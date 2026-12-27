@@ -19,22 +19,39 @@ function AdminApp() {
   const [tunnel, setTunnel] = useState<TunnelHealth | null>(null);
   const [restartRequired, setRestartRequired] = useState(false);
 
-  const refresh = useCallback(async () => {
+  const refreshState = useCallback(async () => {
     try {
-      const [s, t] = await Promise.all([
-        api<AdminState>("/api/admin/state"),
-        api<{ tunnel: TunnelHealth }>("/api/admin/tunnel/status"),
-      ]);
+      const s = await api<AdminState>("/api/admin/state");
       setState(s);
-      setTunnel(t.tunnel);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to load GMcp state");
     }
   }, []);
 
+  const refreshTunnel = useCallback(async () => {
+    try {
+      const t = await api<{ tunnel: TunnelHealth }>("/api/admin/tunnel/status");
+      setTunnel(t.tunnel);
+    } catch {
+      // keep previous tunnel status on transient poll failure
+    }
+  }, []);
+
+  const refresh = useCallback(async () => {
+    void refreshState();
+    void refreshTunnel();
+  }, [refreshState, refreshTunnel]);
+
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    void refreshState();
+    void refreshTunnel();
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void refreshTunnel();
+      }
+    }, 30_000);
+    return () => clearInterval(timer);
+  }, [refreshState, refreshTunnel]);
 
   return (
     <>

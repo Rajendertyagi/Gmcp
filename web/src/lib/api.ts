@@ -18,6 +18,8 @@ export interface AppConfig {
   port: number;
   bindHost: string;
   publicBaseUrl: string;
+  tailscaleHttpsPort: 443 | 8443 | 10000;
+  autoStartTailscaleFunnel: boolean;
   adminLocalOnly: boolean;
   defaultProfile: "readonly" | "standard" | "power";
   mcpTransportMode: "stateless" | "stateful";
@@ -153,15 +155,21 @@ export interface TunnelHealth {
   matchedInstance?: boolean;
   reason?: string;
   latencyMs?: number;
+  oauthDiscovery?: { ok: boolean; statusCode?: number; detail: string };
   watchdog?: WatchdogStatus;
 }
 
 export interface TailscaleStatus {
   installed: boolean;
   binPath?: string;
-  state: "not_installed" | "none" | "ours" | "ours_foreground" | "private" | "other" | "unknown";
+  backendState: string;
+  ready: boolean;
+  detail: string;
+  running: boolean;
+  httpsPort: 443 | 8443 | 10000;
   publicUrl?: string;
-  othersOnPort?: boolean;
+  approvalUrl?: string;
+  operatorCommand?: string;
   error?: string;
 }
 

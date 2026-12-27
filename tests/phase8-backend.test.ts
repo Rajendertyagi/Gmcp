@@ -8,7 +8,12 @@ import { TokenStore } from "../src/auth/tokens.ts";
 import { AuditLog } from "../src/security/audit.ts";
 import { RepoEventBus } from "../src/mcp/events.ts";
 import { SnapshotStore } from "../src/store/snapshots.ts";
-import { classifyServeConfig } from "../src/tunnel/tailscale.ts";
+import {
+  mapBackendState,
+  parseTailscaleOutput,
+  TailscaleFunnelController,
+  type ManagedFunnelProcess,
+} from "../src/tunnel/tailscale.ts";
 import { createAdminRoutes } from "../src/http/routes-admin.ts";
 import { createAdminV2Routes } from "../src/http/routes-admin-v2.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
@@ -85,49 +90,140 @@ async function startServer() {
 }
 
 describe("Phase 8 backend foundations", () => {
-  test("classifyServeConfig handles background, foreground, private, conflict, and none", () => {
-    expect(classifyServeConfig({}, 8788).state).toBe("none");
-
-    const bg = classifyServeConfig(
-      {
-        Web: { "pc.tail.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:8788" } } } },
-        AllowFunnel: { "pc.tail.ts.net:443": true },
-      },
-      8788,
+  test("parseTailscaleOutput, mapBackendState, and TailscaleFunnelController handle start/stop/approval/operator/mutex", async () => {
+    expect(parseTailscaleOutput("Available on https://pc.tail123.ts.net/").publicUrl).toBe("https://pc.tail123.ts.net");
+    expect(parseTailscaleOutput("Available on https://pc.tail123.ts.net:8443/").publicUrl).toBe("https://pc.tail123.ts.net:8443");
+    expect(parseTailscaleOutput("Visit https://login.tailscale.com/f/funnel?node=abc").approvalUrl).toBe(
+      "https://login.tailscale.com/f/funnel?node=abc",
     );
-    expect(bg.state).toBe("ours");
-    expect(bg.publicUrl).toBe("https://pc.tail.ts.net");
+    expect(parseTailscaleOutput("error: Serve config denied").operatorDenied).toBe(true);
 
-    const fg = classifyServeConfig(
-      {
-        Foreground: {
-          "1": {
-            Web: { "pc.tail.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:8788" } } } },
-            AllowFunnel: { "pc.tail.ts.net:443": true },
+    expect(mapBackendState("Running").ready).toBe(true);
+    expect(mapBackendState("NeedsLogin").ready).toBe(false);
+    expect(mapBackendState("Stopped").ready).toBe(false);
+
+    const makeFakeProc = (chunks: string[], autoExitCode?: number): ManagedFunnelProcess & { killed: boolean } => {
+      let exitResolve!: (code: number) => void;
+      const exited = new Promise<number>((r) => {
+        exitResolve = r;
+      });
+      const proc = {
+        killed: false,
+        stdout: new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const c of chunks) controller.enqueue(new TextEncoder().encode(c));
+            if (autoExitCode !== undefined) controller.close();
           },
+        }),
+        stderr: new ReadableStream<Uint8Array>({ start() {} }),
+        exited,
+        kill() {
+          proc.killed = true;
+          exitResolve(0);
         },
-      },
-      8788,
-    );
-    expect(fg.state).toBe("ours_foreground");
+      };
+      if (autoExitCode !== undefined) {
+        queueMicrotask(() => exitResolve(autoExitCode));
+      }
+      return proc;
+    };
 
-    const priv = classifyServeConfig(
-      {
-        Web: { "pc.tail.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:8788" } } } },
-        AllowFunnel: { "pc.tail.ts.net:443": false },
-      },
-      8788,
-    );
-    expect(priv.state).toBe("private");
+    const preflightOk = async () => ({
+      installed: true,
+      binPath: "tailscale",
+      backendState: "Running",
+      ready: true,
+      detail: "Tailscale is running and signed in.",
+    });
 
-    const other = classifyServeConfig(
-      {
-        Web: { "pc.tail.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:9999" } } } },
-        AllowFunnel: { "pc.tail.ts.net:443": true },
+    // Approval required
+    const approvalProc = makeFakeProc(["To enable, visit https://login.tailscale.com/f/funnel?node=xyz\n"]);
+    const approvalCtrl = new TailscaleFunnelController({
+      preflightFn: preflightOk,
+      spawnFn: () => approvalProc,
+    });
+    const approvalRes = await approvalCtrl.start(8788, 443);
+    expect(approvalRes.ok).toBe(false);
+    expect(approvalRes.code).toBe("approval_required");
+    expect(approvalRes.approvalUrl).toBe("https://login.tailscale.com/f/funnel?node=xyz");
+    expect(approvalProc.killed).toBe(true);
+
+    // Operator denied
+    const opProc = makeFakeProc(["access denied: serve config denied\n"]);
+    const opCtrl = new TailscaleFunnelController({
+      preflightFn: preflightOk,
+      spawnFn: () => opProc,
+    });
+    const opRes = await opCtrl.start(8788, 443);
+    expect(opRes.ok).toBe(false);
+    expect(opRes.code).toBe("operator_required");
+    expect(opRes.operatorCommand).toContain("tailscale set --operator=");
+    expect(opProc.killed).toBe(true);
+
+    // Successful start + stop + mutex serialization
+    let spawned = 0;
+    const procs: Array<ReturnType<typeof makeFakeProc>> = [];
+    const ctrl = new TailscaleFunnelController({
+      preflightFn: preflightOk,
+      spawnFn: () => {
+        spawned += 1;
+        const p = makeFakeProc([`Available on https://myhost.ts.net:8443/\n`]);
+        procs.push(p);
+        return p;
       },
-      8788,
-    );
-    expect(other.state).toBe("other");
+    });
+    const [r1, r2] = await Promise.all([ctrl.start(8788, 8443), ctrl.start(8788, 8443)]);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(spawned).toBe(2);
+    expect(procs[0]!.killed).toBe(true);
+    expect(ctrl.isRunning()).toBe(true);
+    expect(ctrl.getPublicUrl()).toBe("https://myhost.ts.net:8443");
+
+    const stopRes = await ctrl.stop();
+    expect(stopRes.ok).toBe(true);
+    expect(stopRes.stopped).toBe(true);
+    expect(ctrl.isRunning()).toBe(false);
+    expect(procs[1]!.killed).toBe(true);
+  });
+
+  test("POST /api/admin/config enforces HTTPS for non-loopback publicBaseUrl", async () => {
+    const { base, adminToken } = await startServer();
+    const headers = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
+
+    // Reject non-loopback http://
+    const bad = await fetch(`${base}/api/admin/config`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ publicBaseUrl: "http://example.com" }),
+    });
+    expect(bad.status).toBe(400);
+    const badBody = (await bad.json()) as { error: string };
+    expect(badBody.error).toContain("https://");
+
+    // Accept https://
+    const okHttps = await fetch(`${base}/api/admin/config`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ publicBaseUrl: "https://tunnel.example.com" }),
+    });
+    expect(okHttps.status).toBe(200);
+
+    // Accept empty string (local-only mode)
+    const okEmpty = await fetch(`${base}/api/admin/config`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ publicBaseUrl: "" }),
+    });
+    expect(okEmpty.status).toBe(200);
+
+    // Accept loopback http://
+    const okLoopback = await fetch(`${base}/api/admin/config`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ publicBaseUrl: "http://127.0.0.1:8788" }),
+    });
+    expect(okLoopback.status).toBe(200);
   });
 
   test("fs/browse lists drives and detects .git + package.json with auto-fill hints", async () => {
@@ -297,17 +393,6 @@ describe("Phase 8 backend foundations", () => {
     const killJson = (await killRes.json()) as { ok: boolean; killed: boolean };
     expect(killJson.ok).toBe(true);
     expect(killJson.killed).toBe(false);
-  });
-
-  test("classifyServeConfig matches [::1] proxy target", () => {
-    const v6 = classifyServeConfig(
-      {
-        Web: { "pc.tail.ts.net:443": { Handlers: { "/": { Proxy: "http://[::1]:8788" } } } },
-        AllowFunnel: { "pc.tail.ts.net:443": true },
-      },
-      8788,
-    );
-    expect(v6.state).toBe("ours");
   });
 
   test("SnapshotStore skips files larger than 1 MB cap", async () => {

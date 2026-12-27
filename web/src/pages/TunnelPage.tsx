@@ -1,11 +1,29 @@
 import { useCallback, useEffect, useState } from "react";
-import { Globe, Play, Square, RefreshCw, CheckCircle2, XCircle, AlertTriangle, Copy } from "lucide-react";
+import {
+  Globe,
+  Play,
+  Square,
+  RefreshCw,
+  CheckCircle2,
+  XCircle,
+  AlertTriangle,
+  Copy,
+  ExternalLink,
+  Trash2,
+} from "lucide-react";
 import { toast } from "sonner";
 import { api, type AdminState, type TailscaleStatus, type TunnelHealth } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
+
+const HTTPS_PORTS: Array<{ value: 443 | 8443 | 10000; label: string }> = [
+  { value: 443, label: "443 (Default)" },
+  { value: 8443, label: "8443" },
+  { value: 10000, label: "10000" },
+];
 
 export function TunnelPage({
   state,
@@ -18,11 +36,24 @@ export function TunnelPage({
 }) {
   const [ts, setTs] = useState<TailscaleStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const [savingUrl, setSavingUrl] = useState(false);
   const [customUrl, setCustomUrl] = useState(state?.config.publicBaseUrl ?? "");
+  const [httpsPort, setHttpsPort] = useState<443 | 8443 | 10000>(state?.config.tailscaleHttpsPort ?? 443);
+  const [autoStart, setAutoStart] = useState<boolean>(state?.config.autoStartTailscaleFunnel ?? false);
 
   useEffect(() => {
     setCustomUrl(state?.config.publicBaseUrl ?? "");
   }, [state?.config.publicBaseUrl]);
+
+  useEffect(() => {
+    if (state?.config.tailscaleHttpsPort) setHttpsPort(state.config.tailscaleHttpsPort);
+  }, [state?.config.tailscaleHttpsPort]);
+
+  useEffect(() => {
+    if (state?.config.autoStartTailscaleFunnel !== undefined) {
+      setAutoStart(state.config.autoStartTailscaleFunnel);
+    }
+  }, [state?.config.autoStartTailscaleFunnel]);
 
   const loadTs = useCallback(async () => {
     try {
@@ -40,19 +71,28 @@ export function TunnelPage({
   const startFunnel = async () => {
     setBusy(true);
     try {
-      const res = await api<{ ok: boolean; tailscale: TailscaleStatus; publicBaseUrl: string }>(
-        "/api/admin/tunnel/tailscale/start",
-        { method: "POST" },
-      );
+      const res = await api<{
+        ok: boolean;
+        code?: string;
+        approvalUrl?: string;
+        operatorCommand?: string;
+        error?: string;
+        tailscale: TailscaleStatus;
+        publicBaseUrl: string;
+      }>("/api/admin/tunnel/tailscale/start", {
+        method: "POST",
+        body: JSON.stringify({ httpsPort }),
+      });
       setTs(res.tailscale);
       if (res.ok) {
         toast.success(`Tailscale Funnel started: ${res.publicBaseUrl || "ready"}`);
         onRefresh();
       } else {
-        toast.error(res.tailscale.error || "Failed to start Tailscale Funnel");
+        toast.error(res.error || res.tailscale.error || "Failed to start Tailscale Funnel");
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Start failed");
+      void loadTs();
     } finally {
       setBusy(false);
     }
@@ -61,17 +101,12 @@ export function TunnelPage({
   const stopFunnel = async () => {
     setBusy(true);
     try {
-      const res = await api<{ ok: boolean; removed: number; tailscale: TailscaleStatus; error?: string }>(
-        "/api/admin/tunnel/tailscale/stop",
-        { method: "POST" },
-      );
+      const res = await api<{ ok: boolean; stopped: boolean; tailscale: TailscaleStatus }>("/api/admin/tunnel/tailscale/stop", {
+        method: "POST",
+      });
       setTs(res.tailscale);
-      if (res.ok) {
-        toast.success(`Stopped Funnel (${res.removed} rule removed)`);
-        onRefresh();
-      } else {
-        toast.error(res.error || "Failed to stop Funnel");
-      }
+      toast.success(res.stopped ? "Tailscale Funnel stopped" : "No active managed Funnel to stop");
+      onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Stop failed");
     } finally {
@@ -79,22 +114,79 @@ export function TunnelPage({
     }
   };
 
+  const toggleAutoStart = async (checked: boolean) => {
+    setAutoStart(checked);
+    try {
+      await api("/api/admin/config", {
+        method: "POST",
+        body: JSON.stringify({ autoStartTailscaleFunnel: checked }),
+      });
+      toast.success(checked ? "Auto-start Funnel enabled" : "Auto-start Funnel disabled");
+      onRefresh();
+    } catch (err) {
+      setAutoStart(!checked);
+      toast.error(err instanceof Error ? err.message : "Failed to save setting");
+    }
+  };
+
   const saveCustomUrl = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSavingUrl(true);
     try {
       await api("/api/admin/config", {
         method: "POST",
         body: JSON.stringify({ publicBaseUrl: customUrl.trim() }),
       });
-      toast.success("Public base URL saved");
+      toast.success(customUrl.trim() ? "Public HTTPS URL saved" : "Cleared public URL (local-only mode)");
+      void loadTs();
       onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to save URL");
+    } finally {
+      setSavingUrl(false);
     }
   };
 
+  const clearCustomUrl = async () => {
+    setSavingUrl(true);
+    try {
+      await api("/api/admin/config", {
+        method: "POST",
+        body: JSON.stringify({ publicBaseUrl: "" }),
+      });
+      setCustomUrl("");
+      toast.success("Returned to local-only mode");
+      void loadTs();
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to clear URL");
+    } finally {
+      setSavingUrl(false);
+    }
+  };
+
+  const copyText = (text: string, label = "Copied") => {
+    void navigator.clipboard.writeText(text);
+    toast.success(label);
+  };
+
   const localTarget = state ? `http://${state.config.bindHost}:${state.config.port}` : "http://127.0.0.1:8788";
-  const isOurs = ts?.state === "ours" || ts?.state === "ours_foreground";
+  const activeUrl = state?.config.publicBaseUrl || "";
+  const wd = tunnel?.watchdog;
+  const overallLabel = !tunnel?.configured
+    ? "Local only"
+    : tunnel.ok
+      ? "Online"
+      : wd?.state === "degraded"
+        ? "Degraded"
+        : "Offline";
+  const overallVariant = !tunnel?.configured
+    ? "secondary"
+    : tunnel.ok
+      ? "success"
+      : wd?.state === "degraded"
+        ? "warning"
+        : "destructive";
 
   return (
     <div className="p-6 max-w-4xl mx-auto space-y-5">
@@ -118,138 +210,259 @@ export function TunnelPage({
         </Button>
       </div>
 
-      {tunnel?.watchdog?.zombieFunnelSuspected ? (
-        <div className="rounded-md border border-warning/40 bg-warning/10 p-3 text-xs text-warning flex items-center gap-2">
-          <AlertTriangle className="h-4 w-4 shrink-0" />
-          <span>
-            Tailscale Funnel reports ON, but public <code>/health</code> is unreachable — toggle Tailscale or check internet.
-          </span>
-        </div>
-      ) : null}
+      {/* Top Status & Diagnostics Card */}
+      <Card>
+        <CardHeader className="flex-row items-center justify-between pb-3">
+          <div>
+            <CardTitle className="text-sm">Public Endpoint & Diagnostics</CardTitle>
+            <CardDescription>Live health, OAuth discovery, and 60s watchdog status</CardDescription>
+          </div>
+          <Badge variant={overallVariant}>{overallLabel}</Badge>
+        </CardHeader>
+        <CardContent className="space-y-3 text-xs">
+          <div className="grid sm:grid-cols-2 gap-3 rounded-md border border-border bg-background p-3">
+            <div>
+              <div className="text-[11px] text-muted-foreground">Active Public URL</div>
+              <div className="font-mono flex items-center gap-1.5 mt-0.5">
+                <span className="truncate">{activeUrl || "(local-only mode)"}</span>
+                {activeUrl ? (
+                  <button
+                    className="text-muted-foreground hover:text-foreground cursor-pointer"
+                    onClick={() => copyText(activeUrl, "Public URL copied")}
+                  >
+                    <Copy className="h-3 w-3" />
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-muted-foreground">Public /health Probe</div>
+              <div className="flex items-center gap-1.5 mt-0.5">
+                {!tunnel?.configured ? (
+                  <span className="text-muted-foreground">Not configured</span>
+                ) : tunnel.ok ? (
+                  <>
+                    <CheckCircle2 className="h-3.5 w-3.5 text-success" />
+                    <span>Reachable ({tunnel.latencyMs ?? 0}ms)</span>
+                  </>
+                ) : (
+                  <>
+                    <XCircle className="h-3.5 w-3.5 text-destructive" />
+                    <span className="text-destructive truncate">{tunnel.reason || "Unreachable"}</span>
+                  </>
+                )}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-muted-foreground">OAuth Discovery (Gemini / Claude)</div>
+              <div className="flex items-center gap-1.5 mt-0.5">
+                {!tunnel?.configured || !tunnel.ok ? (
+                  <span className="text-muted-foreground">Waiting for healthy HTTPS URL</span>
+                ) : tunnel.oauthDiscovery?.ok ? (
+                  <>
+                    <CheckCircle2 className="h-3.5 w-3.5 text-success" />
+                    <span>Ready</span>
+                  </>
+                ) : (
+                  <>
+                    <XCircle className="h-3.5 w-3.5 text-destructive" />
+                    <span className="text-destructive truncate">{tunnel.oauthDiscovery?.detail || "Check failed"}</span>
+                  </>
+                )}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-muted-foreground">Watchdog</div>
+              <div className="mt-0.5 font-mono text-[11px]">
+                {wd ? (
+                  <>
+                    state={wd.state} · heals={wd.healAttempts}/{wd.maxHealAttempts}
+                    {wd.lastCheckAt ? ` · ${new Date(wd.lastCheckAt).toLocaleTimeString()}` : ""}
+                  </>
+                ) : (
+                  "initializing..."
+                )}
+              </div>
+            </div>
+          </div>
 
-      {/* Tailscale Funnel card */}
+          {wd?.zombieFunnelSuspected ? (
+            <div className="rounded-md border border-warning/40 bg-warning/10 p-3 text-xs text-warning flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>
+                  Tailscale Funnel reports ON, but public <code>/health</code> is unreachable — toggle Tailscale or check internet.
+                </span>
+              </div>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void startFunnel()}>
+                <RefreshCw className="h-3.5 w-3.5" />
+                Restart Funnel
+              </Button>
+            </div>
+          ) : null}
+        </CardContent>
+      </Card>
+
+      {/* Managed Tailscale Funnel Card */}
       <Card>
         <CardHeader className="flex-row items-center justify-between">
           <div>
             <CardTitle className="flex items-center gap-2">
               <Globe className="h-4 w-4" /> Tailscale Funnel
             </CardTitle>
-            <CardDescription>One-click managed HTTPS endpoint via your local Tailscale CLI</CardDescription>
+            <CardDescription>Managed foreground HTTPS session — no manual CLI setup required</CardDescription>
           </div>
           <Badge
             variant={
               !ts?.installed
                 ? "warning"
-                : isOurs
+                : ts.running
                   ? "success"
-                  : ts.state === "other"
-                    ? "destructive"
-                    : "secondary"
+                  : ts.ready
+                    ? "secondary"
+                    : "warning"
             }
           >
-            {ts ? ts.state : "checking..."}
+            {!ts ? "checking..." : ts.running ? "running" : ts.backendState}
           </Badge>
         </CardHeader>
-        <CardContent className="space-y-3 text-xs">
+        <CardContent className="space-y-4 text-xs">
           {!ts?.installed ? (
-            <div className="rounded-md border border-warning/30 bg-warning/10 p-3 text-warning flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 shrink-0" />
-              <span>Tailscale CLI not found in PATH. Install Tailscale or use a custom HTTPS tunnel URL below.</span>
+            <div className="rounded-md border border-warning/30 bg-warning/10 p-3 text-warning flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>Tailscale CLI not found. Install Tailscale or use a custom HTTPS URL below.</span>
+              </div>
+              <a href="https://tailscale.com/download" target="_blank" rel="noreferrer">
+                <Button size="sm" variant="outline">
+                  <ExternalLink className="h-3.5 w-3.5" /> Download Tailscale
+                </Button>
+              </a>
             </div>
           ) : (
             <>
-              <div className="grid sm:grid-cols-2 gap-3 rounded-md border border-border bg-background p-3">
-                <div>
-                  <div className="text-[11px] text-muted-foreground">Binary</div>
-                  <div className="font-mono truncate">{ts.binPath}</div>
+              <div className={`rounded-md border p-3 ${ts.ready ? "border-border bg-background" : "border-warning/30 bg-warning/10 text-warning"}`}>
+                <div className="font-medium">{ts.detail}</div>
+                {ts.binPath ? (
+                  <div className="text-[11px] text-muted-foreground font-mono mt-1 truncate">{ts.binPath}</div>
+                ) : null}
+              </div>
+
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="text-[11px] text-muted-foreground font-medium">HTTPS Port</label>
+                  <select
+                    value={httpsPort}
+                    onChange={(e) => setHttpsPort(Number(e.target.value) as 443 | 8443 | 10000)}
+                    disabled={busy}
+                    className="h-9 w-full rounded-md border border-input bg-background px-3 text-xs"
+                  >
+                    {HTTPS_PORTS.map((p) => (
+                      <option key={p.value} value={p.value}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
-                <div>
-                  <div className="text-[11px] text-muted-foreground">Detected Funnel URL</div>
-                  <div className="font-mono flex items-center gap-1.5">
-                    <span className="truncate">{ts.publicUrl || "(not active)"}</span>
-                    {ts.publicUrl ? (
-                      <button
-                        className="text-muted-foreground hover:text-foreground cursor-pointer"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(ts.publicUrl!);
-                          toast.success("URL copied");
-                        }}
-                      >
-                        <Copy className="h-3 w-3" />
-                      </button>
-                    ) : null}
+
+                <div className="flex items-center justify-between rounded-md border border-border bg-background px-3 py-2">
+                  <div>
+                    <div className="text-xs font-medium">Auto-start Funnel with GMcp</div>
+                    <div className="text-[11px] text-muted-foreground">Start automatically on boot</div>
                   </div>
+                  <Switch checked={autoStart} onChange={(v) => void toggleAutoStart(v)} />
                 </div>
               </div>
-              {ts.error ? (
+
+              {ts.approvalUrl ? (
+                <div className="rounded-md border border-warning/40 bg-warning/10 p-3 space-y-2">
+                  <div className="text-warning font-medium">Tailnet Funnel approval required</div>
+                  <p className="text-[11px] text-muted-foreground">
+                    Enable Funnel for your tailnet using the link below, then click <strong>Start Funnel</strong> again.
+                  </p>
+                  <a href={ts.approvalUrl} target="_blank" rel="noreferrer">
+                    <Button size="sm">
+                      <ExternalLink className="h-3.5 w-3.5" /> Enable Funnel on Tailscale
+                    </Button>
+                  </a>
+                </div>
+              ) : null}
+
+              {ts.operatorCommand ? (
+                <div className="rounded-md border border-warning/40 bg-warning/10 p-3 space-y-2">
+                  <div className="text-warning font-medium">Tailscale denied Funnel permission</div>
+                  <p className="text-[11px] text-muted-foreground">
+                    Run this command once in a terminal, then click <strong>Start Funnel</strong> again:
+                  </p>
+                  <div className="flex items-center gap-2 rounded border border-border bg-background px-2.5 py-1.5 font-mono text-[11px]">
+                    <span className="truncate flex-1">{ts.operatorCommand}</span>
+                    <button
+                      className="text-muted-foreground hover:text-foreground cursor-pointer"
+                      onClick={() => copyText(ts.operatorCommand!, "Command copied")}
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {ts.error && !ts.approvalUrl && !ts.operatorCommand ? (
                 <pre className="rounded-md border border-destructive/30 bg-destructive/10 p-2 text-destructive whitespace-pre-wrap">
                   {ts.error}
                 </pre>
               ) : null}
+
               <div className="flex gap-2">
-                <Button size="sm" disabled={busy} onClick={() => void startFunnel()}>
+                <Button size="sm" disabled={busy || !ts.ready} onClick={() => void startFunnel()}>
                   <Play className="h-3.5 w-3.5" />
-                  {isOurs ? "Restart / Refresh Funnel" : "Start Funnel"}
+                  {ts.running ? "Restart Funnel" : "Start Funnel"}
                 </Button>
-                <Button variant="outline" size="sm" disabled={busy || !isOurs} onClick={() => void stopFunnel()}>
+                <Button variant="outline" size="sm" disabled={busy || !ts.running} onClick={() => void stopFunnel()}>
                   <Square className="h-3.5 w-3.5" />
                   Stop Funnel
                 </Button>
               </div>
               <p className="text-[11px] text-muted-foreground">
-                Note: Stopping removes only GMcp's port rule — never resets your other Tailscale Serve/Funnel entries. On Windows, starting Funnel may require running GMcp with Tailscale CLI permission.
+                Runs as a managed foreground session — stopping GMcp or clicking Stop cleans up automatically without touching your other Tailscale Serve/Funnel rules.
               </p>
             </>
           )}
         </CardContent>
       </Card>
 
-      {/* Generic Custom URL card */}
+      {/* Generic Custom HTTPS URL Card */}
       <Card>
         <CardHeader>
           <CardTitle>Custom HTTPS URL (Generic)</CardTitle>
           <CardDescription>
             Works with Cloudflare Tunnel, ngrok, Caddy, nginx, or any reverse proxy pointing to <code>{localTarget}</code>.
+            Cloud MCP clients (Gemini, Claude, ChatGPT) require <code>https://</code>.
           </CardDescription>
         </CardHeader>
-        <CardContent className="space-y-4">
-          <form onSubmit={(e) => void saveCustomUrl(e)} className="flex gap-2">
+        <CardContent className="space-y-3">
+          <form onSubmit={(e) => void saveCustomUrl(e)} className="flex gap-2 flex-wrap sm:flex-nowrap">
             <Input
               value={customUrl}
               onChange={(e) => setCustomUrl(e.target.value)}
-              placeholder="https://your-host.example.com"
+              placeholder="https://your-tunnel.example.com"
               className="font-mono text-xs"
             />
-            <Button type="submit" size="sm">
+            <Button type="submit" size="sm" disabled={savingUrl}>
               Save URL
             </Button>
-          </form>
-
-          <div className="rounded-md border border-border bg-background p-3 text-xs space-y-1.5">
-            <div className="flex items-center gap-2 font-medium">
-              {!tunnel?.configured ? (
-                <AlertTriangle className="h-4 w-4 text-warning" />
-              ) : tunnel.ok ? (
-                <CheckCircle2 className="h-4 w-4 text-success" />
-              ) : (
-                <XCircle className="h-4 w-4 text-destructive" />
-              )}
-              <span>
-                {!tunnel?.configured
-                  ? "No publicBaseUrl configured"
-                  : tunnel.ok
-                    ? "Public /health probe matched this GMcp instance"
-                    : `Public /health check failed: ${tunnel.reason || "unreachable"}`}
-              </span>
-            </div>
-            {tunnel?.url ? <div className="font-mono text-muted-foreground">{tunnel.url}</div> : null}
-            {tunnel?.latencyMs !== undefined ? (
-              <div className="text-muted-foreground">
-                Status: {tunnel.statusCode ?? "-"} · Latency: {tunnel.latencyMs}ms · Instance match:{" "}
-                {String(tunnel.matchedInstance ?? false)}
-              </div>
+            {activeUrl ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={savingUrl}
+                onClick={() => void clearCustomUrl()}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Clear
+              </Button>
             ) : null}
-          </div>
+          </form>
         </CardContent>
       </Card>
     </div>

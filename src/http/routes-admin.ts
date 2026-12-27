@@ -9,6 +9,7 @@ import type { RepoRegistryStore } from "../repos/registry.ts";
 import type { AuditLog } from "../security/audit.ts";
 import { checkRepoAvailability, repoEntrySchema } from "../repos/registry.ts";
 import { checkPublicHealth } from "../tunnel/health-check.ts";
+import type { TailscaleFunnelController } from "../tunnel/tailscale.ts";
 import type { TunnelWatchdog } from "../tunnel/watchdog.ts";
 import { isDirectLoopback } from "./loopback.ts";
 
@@ -20,6 +21,7 @@ export interface AdminRouteDeps {
   repos: RepoRegistryStore;
   audit: AuditLog;
   watchdog?: TunnelWatchdog;
+  tailscale?: TailscaleFunnelController;
   version: string;
   instanceId: string;
   dataDir: string;
@@ -85,6 +87,8 @@ function redactConfig(config: AppConfig) {
     port: config.port,
     bindHost: config.bindHost,
     publicBaseUrl: config.publicBaseUrl,
+    tailscaleHttpsPort: config.tailscaleHttpsPort,
+    autoStartTailscaleFunnel: config.autoStartTailscaleFunnel,
     adminLocalOnly: config.adminLocalOnly,
     defaultProfile: config.defaultProfile,
     mcpTransportMode: config.mcpTransportMode,
@@ -108,6 +112,8 @@ const configUpdateSchema = z.object({
   port: z.number().int().min(1).max(65535).optional(),
   bindHost: z.string().min(1).optional(),
   publicBaseUrl: z.string().optional(),
+  tailscaleHttpsPort: z.union([z.literal(443), z.literal(8443), z.literal(10000)]).optional(),
+  autoStartTailscaleFunnel: z.boolean().optional(),
   defaultProfile: z.enum(["readonly", "standard", "power"]).optional(),
   mcpTransportMode: z.enum(["stateless", "stateful"]).optional(),
   localAuthMode: z.enum(["loopback_open", "require_token"]).optional(),
@@ -223,13 +229,22 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     if (patch.publicBaseUrl !== undefined) {
       const trimmed = patch.publicBaseUrl.trim().replace(/\/+$/, "");
       if (trimmed) {
+        let parsedUrl: URL;
         try {
-          const u = new URL(trimmed);
-          if (u.protocol !== "https:" && u.protocol !== "http:") {
-            return json({ ok: false, error: "publicBaseUrl must use http:// or https://" }, 400);
-          }
+          parsedUrl = new URL(trimmed);
         } catch {
           return json({ ok: false, error: "publicBaseUrl must be a valid URL or empty" }, 400);
+        }
+        const hostname = parsedUrl.hostname.toLowerCase();
+        const isLoopback = hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1" || hostname === "[::1]";
+        if (parsedUrl.protocol === "http:" && !isLoopback) {
+          return json(
+            { ok: false, error: "publicBaseUrl must use https:// (cloud MCP clients require HTTPS)" },
+            400,
+          );
+        }
+        if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+          return json({ ok: false, error: "publicBaseUrl must use https:// (cloud MCP clients require HTTPS)" }, 400);
         }
       }
       patch.publicBaseUrl = trimmed;
@@ -238,12 +253,29 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     const prevPort = deps.config.port;
     const prevBindHost = deps.config.bindHost;
 
+    // Stop managed Tailscale Funnel if user overrides or clears publicBaseUrl.
+    if (patch.publicBaseUrl !== undefined && deps.tailscale?.isRunning()) {
+      const managedUrl = deps.tailscale.getPublicUrl();
+      const norm = (s: string) => {
+        try {
+          return new URL(s).origin.toLowerCase();
+        } catch {
+          return s.trim().replace(/\/+$/, "").toLowerCase();
+        }
+      };
+      if (!patch.publicBaseUrl || (managedUrl && norm(patch.publicBaseUrl) !== norm(managedUrl))) {
+        await deps.tailscale.stop();
+      }
+    }
+
     const saved = await deps.configStore.update((current) => {
       const merged = {
         ...current,
         ...(patch.port !== undefined ? { port: patch.port } : {}),
         ...(patch.bindHost !== undefined ? { bindHost: patch.bindHost } : {}),
         ...(patch.publicBaseUrl !== undefined ? { publicBaseUrl: patch.publicBaseUrl } : {}),
+        ...(patch.tailscaleHttpsPort !== undefined ? { tailscaleHttpsPort: patch.tailscaleHttpsPort } : {}),
+        ...(patch.autoStartTailscaleFunnel !== undefined ? { autoStartTailscaleFunnel: patch.autoStartTailscaleFunnel } : {}),
         ...(patch.defaultProfile !== undefined ? { defaultProfile: patch.defaultProfile } : {}),
         ...(patch.mcpTransportMode !== undefined ? { mcpTransportMode: patch.mcpTransportMode } : {}),
         ...(patch.localAuthMode !== undefined ? { localAuthMode: patch.localAuthMode } : {}),
@@ -264,6 +296,8 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     // Apply live settings immediately in memory; port/bindHost take effect on restart.
     const restartRequired = saved.port !== prevPort || saved.bindHost !== prevBindHost;
     deps.config.publicBaseUrl = saved.publicBaseUrl;
+    deps.config.tailscaleHttpsPort = saved.tailscaleHttpsPort;
+    deps.config.autoStartTailscaleFunnel = saved.autoStartTailscaleFunnel;
     deps.config.defaultProfile = saved.defaultProfile;
     deps.config.mcpTransportMode = saved.mcpTransportMode;
     deps.config.localAuthMode = saved.localAuthMode;
@@ -271,6 +305,14 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     deps.config.allowedCorsOrigins = [...saved.allowedCorsOrigins];
     deps.config.limits = { ...saved.limits };
     deps.onConfigUpdated?.(saved);
+
+    if (patch.publicBaseUrl !== undefined && deps.watchdog) {
+      if (!saved.publicBaseUrl) {
+        deps.watchdog.markIdle();
+      } else {
+        void deps.watchdog.resetAndProbe();
+      }
+    }
 
     return json({ ok: true, restartRequired, config: redactConfig(saved) });
   };
@@ -450,9 +492,44 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
   const tunnelStatus = async (req: Request): Promise<Response> => {
     const denied = await guardAdmin(req, deps);
     if (denied) return denied;
-    const status = await checkPublicHealth(deps.getPublicBaseUrl(), deps.instanceId, deps.config.limits.requestTimeoutMs);
+    const pubUrl = deps.getPublicBaseUrl().trim().replace(/\/+$/, "");
+    const status = await checkPublicHealth(pubUrl, deps.instanceId, 4_000);
+    let oauthDiscovery: { ok: boolean; statusCode?: number; detail: string } | undefined;
+
+    if (pubUrl && status.configured && status.ok) {
+      const metaUrl = `${pubUrl}/.well-known/oauth-authorization-server`;
+      try {
+        const metaRes = await fetch(metaUrl, { signal: AbortSignal.timeout(4_000) });
+        if (!metaRes.ok) {
+          oauthDiscovery = {
+            ok: false,
+            statusCode: metaRes.status,
+            detail: `HTTP ${metaRes.status} from ${metaUrl}`,
+          };
+        } else {
+          const meta = (await metaRes.json()) as Record<string, unknown>;
+          const missing = ["issuer", "authorization_endpoint", "token_endpoint"].filter(
+            (k) => typeof meta[k] !== "string" || !(meta[k] as string).trim(),
+          );
+          oauthDiscovery =
+            missing.length > 0
+              ? { ok: false, statusCode: metaRes.status, detail: `Missing fields: ${missing.join(", ")}` }
+              : { ok: true, statusCode: metaRes.status, detail: "OAuth discovery ready" };
+        }
+      } catch (err) {
+        oauthDiscovery = { ok: false, detail: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
     const watchdog = deps.watchdog?.getStatus();
-    return json({ ok: true, tunnel: { ...status, ...(watchdog ? { watchdog } : {}) } });
+    return json({
+      ok: true,
+      tunnel: {
+        ...status,
+        ...(oauthDiscovery ? { oauthDiscovery } : {}),
+        ...(watchdog ? { watchdog } : {}),
+      },
+    });
   };
 
   const logs = async (req: Request): Promise<Response> => {

@@ -17,10 +17,10 @@ import { handleMcpRequest } from "../mcp/transport.ts";
 import { checkPublicHealth } from "../tunnel/health-check.ts";
 import type { TunnelWatchdog } from "../tunnel/watchdog.ts";
 import {
-  getTailscaleStatus,
-  startTailscaleFunnel,
-  stopTailscaleFunnel,
+  checkTailscaleBackend,
+  TailscaleFunnelController,
 } from "../tunnel/tailscale.ts";
+import type { TailscaleHttpsPort } from "../types.ts";
 import { getAutostartStatus, setAutostartEnabled, scheduleSelfRestart } from "../ops/autostart.ts";
 import { resolveGitBin, resolveRgBin, resolveShell } from "../ops/binaries.ts";
 import { guardAdminRequest } from "./routes-admin.ts";
@@ -40,6 +40,7 @@ export interface AdminV2Deps {
   snapshots: SnapshotStore;
   goals?: GoalsStore;
   watchdog?: TunnelWatchdog;
+  tailscale?: TailscaleFunnelController;
   version: string;
   serverName: string;
   instanceId: string;
@@ -697,29 +698,78 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     }
   };
 
+  const tsController = deps.tailscale ?? new TailscaleFunnelController({ defaultHttpsPort: deps.config.tailscaleHttpsPort });
+
   const tsStatus = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
-    const status = await getTailscaleStatus(deps.config.port);
+    const status = await tsController.getStatus();
     return json({ ok: true, tailscale: status });
   };
 
   const tsStart = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
-    const status = await startTailscaleFunnel(deps.config.port);
-    if (status.ok && status.publicUrl && deps.configStore) {
-      const saved = await deps.configStore.update((c) => ({ ...c, publicBaseUrl: status.publicUrl! }));
-      deps.config.publicBaseUrl = saved.publicBaseUrl;
+    let body: { httpsPort?: unknown } = {};
+    try {
+      body = (await req.json()) as { httpsPort?: unknown };
+    } catch {
+      // empty body is valid
     }
-    return json({ ok: status.ok, tailscale: status, publicBaseUrl: deps.config.publicBaseUrl }, status.ok ? 200 : 500);
+    const rawPort = body.httpsPort ?? deps.config.tailscaleHttpsPort;
+    if (rawPort !== 443 && rawPort !== 8443 && rawPort !== 10000) {
+      return json({ ok: false, error: "httpsPort must be 443, 8443, or 10000" }, 400);
+    }
+    const httpsPort = rawPort as TailscaleHttpsPort;
+    const result = await tsController.start(deps.config.port, httpsPort);
+    if (result.ok && result.publicUrl && deps.configStore) {
+      const saved = await deps.configStore.update((c) => ({
+        ...c,
+        tailscaleHttpsPort: httpsPort,
+        publicBaseUrl: result.publicUrl!,
+      }));
+      deps.config.tailscaleHttpsPort = saved.tailscaleHttpsPort;
+      deps.config.publicBaseUrl = saved.publicBaseUrl;
+      void deps.watchdog?.resetAndProbe();
+    }
+    return json(
+      {
+        ok: result.ok,
+        ...(result.code ? { code: result.code } : {}),
+        ...(result.approvalUrl ? { approvalUrl: result.approvalUrl } : {}),
+        ...(result.operatorCommand ? { operatorCommand: result.operatorCommand } : {}),
+        ...(result.error ? { error: result.error } : {}),
+        tailscale: result.status,
+        publicBaseUrl: deps.config.publicBaseUrl,
+      },
+      result.ok ? 200 : result.code === "approval_required" || result.code === "operator_required" ? 409 : 500,
+    );
   };
 
   const tsStop = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
-    const res = await stopTailscaleFunnel(deps.config.port);
-    return json({ ok: res.ok, removed: res.removed, tailscale: res.status, ...(res.error ? { error: res.error } : {}) }, res.ok ? 200 : 500);
+    const prevManagedUrl = tsController.getPublicUrl();
+    const res = await tsController.stop();
+    if (prevManagedUrl && deps.config.publicBaseUrl) {
+      const norm = (s: string) => {
+        try {
+          return new URL(s).origin.toLowerCase();
+        } catch {
+          return s.trim().replace(/\/+$/, "").toLowerCase();
+        }
+      };
+      if (norm(deps.config.publicBaseUrl) === norm(prevManagedUrl)) {
+        if (deps.configStore) {
+          const saved = await deps.configStore.update((c) => ({ ...c, publicBaseUrl: "" }));
+          deps.config.publicBaseUrl = saved.publicBaseUrl;
+        } else {
+          deps.config.publicBaseUrl = "";
+        }
+        deps.watchdog?.markIdle();
+      }
+    }
+    return json({ ok: res.ok, stopped: res.stopped, tailscale: res.status, publicBaseUrl: deps.config.publicBaseUrl });
   };
 
   const doctor = async (req: Request): Promise<Response> => {
@@ -751,11 +801,12 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       detail: `${enabled.length} enabled, ${degraded.length} degraded (${repos.length} total)`,
     });
 
-    const ts = await getTailscaleStatus(deps.config.port);
+    const ts = deps.tailscale ? await deps.tailscale.getStatus() : await checkTailscaleBackend();
+    const tsRunning = "running" in ts ? ts.running : false;
     checks.push({
       name: "Tailscale CLI",
-      status: !ts.installed ? "warn" : ts.state === "ours" || ts.state === "ours_foreground" ? "ok" : "warn",
-      detail: ts.installed ? `state=${ts.state}${ts.publicUrl ? ` (${ts.publicUrl})` : ""}` : "Not installed",
+      status: !ts.installed ? "warn" : tsRunning ? "ok" : ts.ready ? "ok" : "warn",
+      detail: ts.installed ? `${ts.backendState}${tsRunning ? " (Funnel running)" : ""} — ${ts.detail}` : "Not installed",
     });
 
     const gitBin = resolveGitBin();

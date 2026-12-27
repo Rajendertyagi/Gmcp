@@ -1,10 +1,4 @@
 import { checkPublicHealth, type PublicHealthStatus } from "./health-check.ts";
-import {
-  getTailscaleStatus,
-  startTailscaleFunnel,
-  stopTailscaleFunnel,
-  type TailscaleStatus,
-} from "./tailscale.ts";
 
 export type WatchdogState = "idle" | "healthy" | "degraded" | "offline";
 
@@ -27,39 +21,50 @@ export interface TunnelWatchdogOptions {
   getPublicBaseUrl: () => string;
   intervalMs?: number;
   probeTimeoutMs?: number;
+  initialDelayMs?: number;
   allowAutoHeal?: boolean;
+  isManagedTailscaleActive?: () => boolean;
+  getManagedTailscaleUrl?: () => string | null;
+  restartManagedTailscaleFn?: () => Promise<{ ok: boolean; error?: string }>;
   // Injectable dependencies for deterministic unit testing
   now?: () => number;
   probeFn?: (publicBaseUrl: string, expectedInstanceId: string, timeoutMs: number) => Promise<PublicHealthStatus>;
-  getTailscaleStatusFn?: (port: number) => Promise<TailscaleStatus>;
-  stopFunnelFn?: (port: number) => Promise<{ ok: boolean; error?: string }>;
-  startFunnelFn?: (port: number) => Promise<TailscaleStatus & { ok: boolean }>;
 }
 
 const MAX_HEAL_ATTEMPTS = 3;
 const HEAL_COOLDOWNS_MS = [30_000, 60_000, 120_000] as const;
 
+function normalizeOrigin(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  try {
+    return new URL(trimmed).origin.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
 /**
  * 60s background tunnel watchdog:
  * - Never overlaps concurrent probes.
- * - Single failure -> "degraded" (no thrash).
- * - 2+ consecutive failures -> "offline", inspects Tailscale to flag zombie funnel.
- * - Optional bounded auto-heal (max 3 attempts, 30s -> 60s -> 120s cooldown).
+ * - Initial non-blocking probe ~3s after boot.
+ * - Only blames/restarts Tailscale when the active publicBaseUrl matches the managed Funnel URL.
  */
 export class TunnelWatchdog {
-  private readonly port: number;
   private readonly instanceId: string;
   private readonly getPublicBaseUrl: () => string;
   private readonly intervalMs: number;
   private readonly probeTimeoutMs: number;
+  private readonly initialDelayMs: number;
   private readonly allowAutoHeal: boolean;
+  private readonly isManagedTailscaleActive: () => boolean;
+  private readonly getManagedTailscaleUrl: () => string | null;
+  private readonly restartManagedTailscaleFn: (() => Promise<{ ok: boolean; error?: string }>) | undefined;
   private readonly now: () => number;
   private readonly probeFn: NonNullable<TunnelWatchdogOptions["probeFn"]>;
-  private readonly getTailscaleStatusFn: NonNullable<TunnelWatchdogOptions["getTailscaleStatusFn"]>;
-  private readonly stopFunnelFn: NonNullable<TunnelWatchdogOptions["stopFunnelFn"]>;
-  private readonly startFunnelFn: NonNullable<TunnelWatchdogOptions["startFunnelFn"]>;
 
   private timer: ReturnType<typeof setInterval> | null = null;
+  private initialTimer: ReturnType<typeof setTimeout> | null = null;
   private probing = false;
   private state: WatchdogState = "idle";
   private consecutiveFailures = 0;
@@ -73,32 +78,61 @@ export class TunnelWatchdog {
   private lastHealResult: string | undefined;
 
   constructor(opts: TunnelWatchdogOptions) {
-    this.port = opts.port;
     this.instanceId = opts.instanceId;
     this.getPublicBaseUrl = opts.getPublicBaseUrl;
     this.intervalMs = opts.intervalMs ?? 60_000;
     this.probeTimeoutMs = opts.probeTimeoutMs ?? 4_000;
+    this.initialDelayMs = opts.initialDelayMs ?? 3_000;
     this.allowAutoHeal = opts.allowAutoHeal ?? true;
+    this.isManagedTailscaleActive = opts.isManagedTailscaleActive ?? (() => false);
+    this.getManagedTailscaleUrl = opts.getManagedTailscaleUrl ?? (() => null);
+    this.restartManagedTailscaleFn = opts.restartManagedTailscaleFn;
     this.now = opts.now ?? (() => Date.now());
     this.probeFn = opts.probeFn ?? checkPublicHealth;
-    this.getTailscaleStatusFn = opts.getTailscaleStatusFn ?? getTailscaleStatus;
-    this.stopFunnelFn = opts.stopFunnelFn ?? ((port) => stopTailscaleFunnel(port));
-    this.startFunnelFn = opts.startFunnelFn ?? ((port) => startTailscaleFunnel(port));
   }
 
   start(): void {
     if (this.timer) return;
+    if (this.initialDelayMs > 0) {
+      this.initialTimer = setTimeout(() => {
+        this.initialTimer = null;
+        void this.probeNow();
+      }, this.initialDelayMs);
+      if (typeof this.initialTimer.unref === "function") this.initialTimer.unref();
+    }
     this.timer = setInterval(() => {
       void this.probeNow();
     }, this.intervalMs);
-    // Avoid keeping the event loop alive solely for the watchdog timer.
     if (typeof this.timer.unref === "function") this.timer.unref();
   }
 
   stop(): void {
-    if (!this.timer) return;
-    clearInterval(this.timer);
-    this.timer = null;
+    if (this.initialTimer) {
+      clearTimeout(this.initialTimer);
+      this.initialTimer = null;
+    }
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  markIdle(): void {
+    this.state = "idle";
+    this.consecutiveFailures = 0;
+    this.zombieFunnelSuspected = false;
+    this.healAttempts = 0;
+    this.lastHealAttemptMs = 0;
+    this.lastError = undefined;
+  }
+
+  async resetAndProbe(): Promise<WatchdogStatus> {
+    this.consecutiveFailures = 0;
+    this.zombieFunnelSuspected = false;
+    this.healAttempts = 0;
+    this.lastHealAttemptMs = 0;
+    this.lastError = undefined;
+    return this.probeNow();
   }
 
   getStatus(): WatchdogStatus {
@@ -120,11 +154,7 @@ export class TunnelWatchdog {
     if (this.probing) return this.getStatus();
     const baseUrl = this.getPublicBaseUrl().trim();
     if (!baseUrl) {
-      this.state = "idle";
-      this.consecutiveFailures = 0;
-      this.zombieFunnelSuspected = false;
-      this.healAttempts = 0;
-      this.lastError = undefined;
+      this.markIdle();
       return this.getStatus();
     }
 
@@ -138,6 +168,7 @@ export class TunnelWatchdog {
         this.state = "healthy";
         this.consecutiveFailures = 0;
         this.healAttempts = 0;
+        this.lastHealAttemptMs = 0;
         this.zombieFunnelSuspected = false;
         this.lastOkAt = this.lastCheckAt;
         this.lastError = undefined;
@@ -149,23 +180,25 @@ export class TunnelWatchdog {
 
       if (this.consecutiveFailures === 1) {
         this.state = "degraded";
+        this.zombieFunnelSuspected = false;
         return this.getStatus();
       }
 
       this.state = "offline";
-      let tsStatus: TailscaleStatus | undefined;
-      try {
-        tsStatus = await this.getTailscaleStatusFn(this.port);
-      } catch {
-        tsStatus = undefined;
-      }
+      const managedUrl = this.getManagedTailscaleUrl();
+      const matchesManaged =
+        this.isManagedTailscaleActive() &&
+        Boolean(managedUrl) &&
+        normalizeOrigin(baseUrl) === normalizeOrigin(managedUrl!);
 
-      const funnelReportsOn =
-        Boolean(tsStatus?.installed) &&
-        (tsStatus?.state === "ours" || tsStatus?.state === "ours_foreground");
-      this.zombieFunnelSuspected = funnelReportsOn;
+      this.zombieFunnelSuspected = matchesManaged;
 
-      if (this.allowAutoHeal && funnelReportsOn && this.healAttempts < MAX_HEAL_ATTEMPTS) {
+      if (
+        this.allowAutoHeal &&
+        matchesManaged &&
+        this.restartManagedTailscaleFn &&
+        this.healAttempts < MAX_HEAL_ATTEMPTS
+      ) {
         const cooldown =
           this.healAttempts === 0
             ? 0
@@ -175,11 +208,10 @@ export class TunnelWatchdog {
           this.lastHealAttemptMs = tsMs;
           this.lastHealAttemptAt = new Date(tsMs).toISOString();
           try {
-            const stopped = await this.stopFunnelFn(this.port);
-            const started = await this.startFunnelFn(this.port);
-            this.lastHealResult = started.ok
-              ? `restarted (stop=${stopped.ok ? "ok" : "warn"})`
-              : `start failed: ${started.error ?? "unknown"}`;
+            const restarted = await this.restartManagedTailscaleFn();
+            this.lastHealResult = restarted.ok
+              ? "restarted"
+              : `restart failed: ${restarted.error ?? "unknown"}`;
           } catch (err) {
             this.lastHealResult = `error: ${err instanceof Error ? err.message : String(err)}`;
           }

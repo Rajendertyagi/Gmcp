@@ -18,11 +18,15 @@ export interface AppLimits {
   cmdTimeoutMs: number;
 }
 
+export type TailscaleHttpsPort = 443 | 8443 | 10000;
+
 export interface AppConfig {
   schemaVersion: 1;
   port: number;
   bindHost: string;
   publicBaseUrl: string;
+  tailscaleHttpsPort: TailscaleHttpsPort;
+  autoStartTailscaleFunnel: boolean;
   adminLocalOnly: boolean;
   defaultProfile: DefaultProfile;
   mcpTransportMode: McpTransportMode;

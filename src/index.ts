@@ -14,6 +14,7 @@ import { AuditLog } from "./security/audit.ts";
 import { SnapshotStore } from "./store/snapshots.ts";
 import { GoalsStore } from "./store/goals.ts";
 import { RepoRegistryStore } from "./repos/registry.ts";
+import { TailscaleFunnelController } from "./tunnel/tailscale.ts";
 import { TunnelWatchdog } from "./tunnel/watchdog.ts";
 import adminHtml from "../web/dist/index.html" with { type: "text" };
 
@@ -80,13 +81,29 @@ async function main(): Promise<void> {
 
   const getPublicBaseUrl = () => config.publicBaseUrl;
 
+  const tailscale = new TailscaleFunnelController({
+    defaultHttpsPort: config.tailscaleHttpsPort,
+  });
+
   const watchdog = new TunnelWatchdog({
     port: config.port,
     instanceId,
     getPublicBaseUrl,
     intervalMs: 60_000,
     probeTimeoutMs: 4_000,
+    initialDelayMs: 3_000,
     allowAutoHeal: true,
+    isManagedTailscaleActive: () => tailscale.isRunning(),
+    getManagedTailscaleUrl: () => tailscale.getPublicUrl(),
+    restartManagedTailscaleFn: async () => {
+      const res = await tailscale.start(config.port, config.tailscaleHttpsPort);
+      if (res.ok && res.publicUrl) {
+        const saved = await configStore.update((c) => ({ ...c, publicBaseUrl: res.publicUrl! }));
+        config.publicBaseUrl = saved.publicBaseUrl;
+        return { ok: true };
+      }
+      return { ok: false, ...(res.error ? { error: res.error } : {}) };
+    },
   });
   watchdog.start();
 
@@ -121,6 +138,7 @@ async function main(): Promise<void> {
     repos,
     audit,
     watchdog,
+    tailscale,
     version: VERSION,
     instanceId,
     dataDir,
@@ -138,6 +156,7 @@ async function main(): Promise<void> {
     snapshots,
     goals,
     watchdog,
+    tailscale,
     version: VERSION,
     serverName: SERVER_NAME,
     instanceId,
@@ -188,6 +207,25 @@ async function main(): Promise<void> {
     `[gmcp] listening on ${server.url} (instanceId=${instanceId}, dataDir=${dataDir})`,
   );
 
+  if (config.autoStartTailscaleFunnel) {
+    void (async () => {
+      try {
+        console.log(`[gmcp] auto-starting Tailscale Funnel on HTTPS port ${config.tailscaleHttpsPort}...`);
+        const res = await tailscale.start(config.port, config.tailscaleHttpsPort);
+        if (res.ok && res.publicUrl) {
+          const saved = await configStore.update((c) => ({ ...c, publicBaseUrl: res.publicUrl! }));
+          config.publicBaseUrl = saved.publicBaseUrl;
+          console.log(`[gmcp] Tailscale Funnel active at ${res.publicUrl}`);
+          void watchdog.resetAndProbe();
+        } else {
+          console.warn(`[gmcp] Tailscale Funnel auto-start failed: ${res.error ?? res.code ?? "unknown"}`);
+        }
+      } catch (err) {
+        console.warn("[gmcp] Tailscale Funnel auto-start error", err);
+      }
+    })();
+  }
+
   let stopping = false;
   const shutdown = (signal: string) => {
     if (stopping) return;
@@ -195,6 +233,7 @@ async function main(): Promise<void> {
     watchdog.stop();
     console.log(`[gmcp] received ${signal}, shutting down`);
     void (async () => {
+      await tailscale.stop();
       await killActiveCommands();
       await closeAllSessions();
       await server.stop();
@@ -208,6 +247,7 @@ async function main(): Promise<void> {
     stopping = true;
     watchdog.stop();
     void (async () => {
+      await tailscale.stop();
       await killActiveCommands();
       await closeAllSessions();
       await server.stop(true);
