@@ -1,3 +1,4 @@
+import type { AuditEntry } from "../security/audit.ts";
 import { redactString } from "../security/redact.ts";
 
 export interface ActiveCall {
@@ -244,5 +245,37 @@ export class RepoEventBus {
     }
     all.sort((a, b) => b.ts.localeCompare(a.ts));
     return all.slice(0, Math.max(1, limit));
+  }
+
+  /**
+   * Populate recent tool history from newest-first persisted AuditLog entries on startup.
+   * Does not emit SSE events.
+   */
+  hydrateFromAudit(entries: AuditEntry[]): number {
+    let count = 0;
+    for (const entry of entries) {
+      if (typeof entry.tool !== "string" || !entry.tool) continue;
+      if (typeof entry.repoId !== "string" || !entry.repoId) continue;
+      let list = this.toolsByRepo.get(entry.repoId);
+      if (!list) {
+        list = [];
+        this.toolsByRepo.set(entry.repoId, list);
+      }
+      if (list.length >= MAX_TOOLS) continue;
+      const item: ToolEvent = {
+        id: Bun.randomUUIDv7(),
+        requestId: typeof entry.requestId === "string" ? entry.requestId : "",
+        repoId: entry.repoId,
+        tool: entry.tool,
+        summary: clip(typeof entry.summary === "string" ? entry.summary : "", 240),
+        ok: Boolean(entry.ok),
+        durationMs: typeof entry.durationMs === "number" ? entry.durationMs : 0,
+        ts: typeof entry.ts === "string" ? entry.ts : new Date().toISOString(),
+        ...(typeof entry.error === "string" && entry.error ? { error: clip(entry.error, 500) } : {}),
+      };
+      list.push(item);
+      count++;
+    }
+    return count;
   }
 }

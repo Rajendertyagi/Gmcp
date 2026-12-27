@@ -72,6 +72,7 @@ async function main(): Promise<void> {
   await loadOrCreateAuthPin(dataDir);
   const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
   const events = new RepoEventBus();
+  events.hydrateFromAudit(await audit.query({ limit: 500 }));
   const snapshots = new SnapshotStore(dataDir);
   const goals = new GoalsStore(dataDir);
   await goals.load();
