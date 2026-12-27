@@ -16,6 +16,7 @@ import { registerGoalReadTools, registerGoalWriteTools } from "./goals.ts";
 import { registerSteerTools } from "./steer.ts";
 import { registerProcManageTools } from "./proc.ts";
 import { registerOpenFileTool, registerPanelReadTools, registerShowInPanelTool } from "./panel.ts";
+import { registerWebDebugTools } from "./web-debug.ts";
 import { registerMediaTools } from "./media.ts";
 
 export interface ToolExecContext {
@@ -49,6 +50,7 @@ export function registerRepoTools(
   // Panel display available on writable (non-/ro) routes.
   if (!ctx.readOnly && !ctx.pausedWrites) {
     registerShowInPanelTool(server, ctx, exec);
+    registerWebDebugTools(server, ctx, limits, exec);
   }
 
   // Mutating tools are hard-gated.

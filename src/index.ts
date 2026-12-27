@@ -10,6 +10,7 @@ import { createOAuthRoutes } from "./http/routes-oauth.ts";
 import { RepoEventBus } from "./mcp/events.ts";
 import { closeAllSessions } from "./mcp/transport.ts";
 import { killActiveCommands } from "./mcp/tools/cmd.ts";
+import { closeWebDebugSession } from "./util/cdp-client.ts";
 import { AuditLog } from "./security/audit.ts";
 import { SnapshotStore } from "./store/snapshots.ts";
 import { GoalsStore } from "./store/goals.ts";
@@ -243,6 +244,7 @@ async function main(): Promise<void> {
     void (async () => {
       await tailscale.stop();
       await killActiveCommands();
+      await closeWebDebugSession();
       await closeAllSessions();
       await events.flushPersistence();
       await audit.flush();
@@ -259,6 +261,7 @@ async function main(): Promise<void> {
     void (async () => {
       await tailscale.stop();
       await killActiveCommands();
+      await closeWebDebugSession();
       await closeAllSessions();
       await events.flushPersistence();
       await audit.flush();

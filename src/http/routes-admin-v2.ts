@@ -111,7 +111,7 @@ function classifyToolGroup(name: string, availableOnRo: boolean): string {
   if (name === "checkpoint_undo") return "Checkpoints";
   if (name.endsWith("_goal") || name.endsWith("_goals")) return "Goals";
   if (name === "check_notes") return "Notes";
-  if (name === "show_in_panel" || name === "get_panel_state") return "Panel";
+  if (name === "show_in_panel" || name === "get_panel_state" || name === "web_debug") return "Panel";
   if (name === "open_file") return "OS";
   if (
     name === "harvest_clipboard_image" ||
