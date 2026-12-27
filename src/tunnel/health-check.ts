@@ -78,3 +78,34 @@ export async function checkPublicHealth(
     };
   }
 }
+
+export interface OAuthDiscoveryStatus {
+  ok: boolean;
+  statusCode?: number;
+  url: string;
+  detail: string;
+}
+
+export async function checkOAuthDiscovery(
+  publicBaseUrl: string,
+  timeoutMs = 4_000,
+): Promise<OAuthDiscoveryStatus> {
+  const base = publicBaseUrl.trim().replace(/\/+$/, "");
+  const url = `${base}/.well-known/oauth-authorization-server`;
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) {
+      return { ok: false, statusCode: res.status, url, detail: `HTTP ${res.status} from ${url}` };
+    }
+    const meta = (await res.json()) as Record<string, unknown>;
+    const missing = ["issuer", "authorization_endpoint", "token_endpoint"].filter(
+      (k) => typeof meta[k] !== "string" || !(meta[k] as string).trim(),
+    );
+    if (missing.length > 0) {
+      return { ok: false, statusCode: res.status, url, detail: `Missing fields: ${missing.join(", ")}` };
+    }
+    return { ok: true, statusCode: res.status, url, detail: "OAuth discovery ready" };
+  } catch (err) {
+    return { ok: false, url, detail: err instanceof Error ? err.message : String(err) };
+  }
+}

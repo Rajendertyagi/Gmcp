@@ -170,6 +170,8 @@ export interface TailscaleStatus {
   publicUrl?: string;
   approvalUrl?: string;
   operatorCommand?: string;
+  dnsAdminUrl?: string;
+  errorCode?: string;
   error?: string;
 }
 

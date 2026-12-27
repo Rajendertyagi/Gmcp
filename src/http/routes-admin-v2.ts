@@ -14,7 +14,7 @@ import type { GoalsStore } from "../store/goals.ts";
 import { PathAccessError, resolveRepoPath, toRepoRelative } from "../security/paths.ts";
 import { killRepoPid } from "../mcp/tools/cmd.ts";
 import { handleMcpRequest } from "../mcp/transport.ts";
-import { checkPublicHealth } from "../tunnel/health-check.ts";
+import { checkOAuthDiscovery, checkPublicHealth } from "../tunnel/health-check.ts";
 import type { TunnelWatchdog } from "../tunnel/watchdog.ts";
 import {
   checkTailscaleBackend,
@@ -738,11 +738,19 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
         ...(result.code ? { code: result.code } : {}),
         ...(result.approvalUrl ? { approvalUrl: result.approvalUrl } : {}),
         ...(result.operatorCommand ? { operatorCommand: result.operatorCommand } : {}),
+        ...(result.dnsAdminUrl ? { dnsAdminUrl: result.dnsAdminUrl } : {}),
         ...(result.error ? { error: result.error } : {}),
         tailscale: result.status,
         publicBaseUrl: deps.config.publicBaseUrl,
       },
-      result.ok ? 200 : result.code === "approval_required" || result.code === "operator_required" ? 409 : 500,
+      result.ok
+        ? 200
+        : result.code === "approval_required" ||
+            result.code === "operator_required" ||
+            result.code === "https_certs_disabled" ||
+            result.code === "port_in_use"
+          ? 409
+          : 500,
     );
   };
 
@@ -849,41 +857,12 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     }
 
     if (pub.configured && pub.ok && pubUrl) {
-      const oauthMetaUrl = `${pubUrl}/.well-known/oauth-authorization-server`;
-      try {
-        const metaRes = await fetch(oauthMetaUrl, { signal: AbortSignal.timeout(4000) });
-        if (!metaRes.ok) {
-          checks.push({
-            name: "OAuth discovery",
-            status: "error",
-            detail: `HTTP ${metaRes.status} from ${oauthMetaUrl}`,
-          });
-        } else {
-          const meta = (await metaRes.json()) as Record<string, unknown>;
-          const missing = ["issuer", "authorization_endpoint", "token_endpoint"].filter(
-            (k) => typeof meta[k] !== "string" || !(meta[k] as string).trim(),
-          );
-          if (missing.length > 0) {
-            checks.push({
-              name: "OAuth discovery",
-              status: "error",
-              detail: `Missing fields in ${oauthMetaUrl}: ${missing.join(", ")}`,
-            });
-          } else {
-            checks.push({
-              name: "OAuth discovery",
-              status: "ok",
-              detail: `Valid metadata at ${oauthMetaUrl}`,
-            });
-          }
-        }
-      } catch (err) {
-        checks.push({
-          name: "OAuth discovery",
-          status: "error",
-          detail: err instanceof Error ? err.message : String(err),
-        });
-      }
+      const oauthMeta = await checkOAuthDiscovery(pubUrl, 4_000);
+      checks.push({
+        name: "OAuth discovery",
+        status: oauthMeta.ok ? "ok" : "error",
+        detail: oauthMeta.ok ? `Valid metadata at ${oauthMeta.url}` : oauthMeta.detail,
+      });
     }
 
     const tokenCount = (await deps.tokens.listSummaries()).length;

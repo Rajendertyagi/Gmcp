@@ -93,8 +93,8 @@ async function main(): Promise<void> {
     probeTimeoutMs: 4_000,
     initialDelayMs: 3_000,
     allowAutoHeal: true,
-    isManagedTailscaleActive: () => tailscale.isRunning(),
-    getManagedTailscaleUrl: () => tailscale.getPublicUrl(),
+    isManagedTailscaleActive: () => tailscale.isManagedIntentActive(),
+    getManagedTailscaleUrl: () => tailscale.getManagedUrl(),
     restartManagedTailscaleFn: async () => {
       const res = await tailscale.start(config.port, config.tailscaleHttpsPort);
       if (res.ok && res.publicUrl) {

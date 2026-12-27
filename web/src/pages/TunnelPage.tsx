@@ -12,7 +12,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, type AdminState, type TailscaleStatus, type TunnelHealth } from "@/lib/api";
+import { api, getAdminToken, type AdminState, type TailscaleStatus, type TunnelHealth } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -71,24 +71,40 @@ export function TunnelPage({
   const startFunnel = async () => {
     setBusy(true);
     try {
-      const res = await api<{
+      const token = getAdminToken();
+      const raw = await fetch("/api/admin/tunnel/tailscale/start", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ httpsPort }),
+      });
+      const res = (await raw.json()) as {
         ok: boolean;
         code?: string;
         approvalUrl?: string;
         operatorCommand?: string;
+        dnsAdminUrl?: string;
         error?: string;
         tailscale: TailscaleStatus;
         publicBaseUrl: string;
-      }>("/api/admin/tunnel/tailscale/start", {
-        method: "POST",
-        body: JSON.stringify({ httpsPort }),
-      });
+      };
       setTs(res.tailscale);
       if (res.ok) {
         toast.success(`Tailscale Funnel started: ${res.publicBaseUrl || "ready"}`);
         onRefresh();
+      } else if (
+        raw.status === 409 &&
+        (res.code === "approval_required" ||
+          res.code === "operator_required" ||
+          res.code === "https_certs_disabled" ||
+          res.code === "port_in_use")
+      ) {
+        // Rendered cleanly in the actionable card below — no duplicate red error toast.
       } else {
-        toast.error(res.error || res.tailscale.error || "Failed to start Tailscale Funnel");
+        toast.error(res.error || res.tailscale?.error || "Failed to start Tailscale Funnel");
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Start failed");
@@ -226,12 +242,24 @@ export function TunnelPage({
               <div className="font-mono flex items-center gap-1.5 mt-0.5">
                 <span className="truncate">{activeUrl || "(local-only mode)"}</span>
                 {activeUrl ? (
-                  <button
-                    className="text-muted-foreground hover:text-foreground cursor-pointer"
-                    onClick={() => copyText(activeUrl, "Public URL copied")}
-                  >
-                    <Copy className="h-3 w-3" />
-                  </button>
+                  <>
+                    <button
+                      className="text-muted-foreground hover:text-foreground cursor-pointer"
+                      title="Copy public URL"
+                      onClick={() => copyText(activeUrl, "Public URL copied")}
+                    >
+                      <Copy className="h-3 w-3" />
+                    </button>
+                    <a
+                      href={`${activeUrl.replace(/\/+$/, "")}/health`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-muted-foreground hover:text-foreground"
+                      title="Open public /health"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </>
                 ) : null}
               </div>
             </div>
@@ -273,11 +301,28 @@ export function TunnelPage({
             </div>
             <div>
               <div className="text-[11px] text-muted-foreground">Watchdog</div>
-              <div className="mt-0.5 font-mono text-[11px]">
+              <div className="mt-0.5 font-mono text-[11px] space-y-0.5">
                 {wd ? (
                   <>
-                    state={wd.state} · heals={wd.healAttempts}/{wd.maxHealAttempts}
-                    {wd.lastCheckAt ? ` · ${new Date(wd.lastCheckAt).toLocaleTimeString()}` : ""}
+                    <div>
+                      state={wd.state} · heals={wd.healAttempts}/{wd.maxHealAttempts}
+                      {wd.lastCheckAt ? ` · ${new Date(wd.lastCheckAt).toLocaleTimeString()}` : ""}
+                    </div>
+                    {wd.lastOkAt ? (
+                      <div className="text-[10px] text-muted-foreground">
+                        lastOk: {new Date(wd.lastOkAt).toLocaleTimeString()}
+                      </div>
+                    ) : null}
+                    {wd.lastError ? (
+                      <div className="text-[10px] text-destructive truncate" title={wd.lastError}>
+                        lastErr: {wd.lastError}
+                      </div>
+                    ) : null}
+                    {wd.lastHealResult ? (
+                      <div className="text-[10px] text-warning truncate" title={wd.lastHealResult}>
+                        lastHeal: {wd.lastHealResult}
+                      </div>
+                    ) : null}
                   </>
                 ) : (
                   "initializing..."
@@ -388,6 +433,32 @@ export function TunnelPage({
                 </div>
               ) : null}
 
+              {ts.errorCode === "https_certs_disabled" && ts.dnsAdminUrl ? (
+                <div className="rounded-md border border-warning/40 bg-warning/10 p-3 space-y-2">
+                  <div className="text-warning font-medium">HTTPS Certificates required</div>
+                  <p className="text-[11px] text-muted-foreground">{ts.error}</p>
+                  <a href={ts.dnsAdminUrl} target="_blank" rel="noreferrer">
+                    <Button size="sm">
+                      <ExternalLink className="h-3.5 w-3.5" /> Open Tailscale DNS Settings
+                    </Button>
+                  </a>
+                </div>
+              ) : null}
+
+              {ts.errorCode === "port_in_use" ? (
+                <div className="rounded-md border border-warning/40 bg-warning/10 p-3 space-y-1">
+                  <div className="text-warning font-medium">HTTPS port already in use</div>
+                  <p className="text-[11px] text-muted-foreground">{ts.error}</p>
+                </div>
+              ) : null}
+
+              {ts.errorCode === "operator_required" && !ts.operatorCommand ? (
+                <div className="rounded-md border border-warning/40 bg-warning/10 p-3 space-y-1">
+                  <div className="text-warning font-medium">Administrator permission required</div>
+                  <p className="text-[11px] text-muted-foreground">{ts.error}</p>
+                </div>
+              ) : null}
+
               {ts.operatorCommand ? (
                 <div className="rounded-md border border-warning/40 bg-warning/10 p-3 space-y-2">
                   <div className="text-warning font-medium">Tailscale denied Funnel permission</div>
@@ -406,7 +477,12 @@ export function TunnelPage({
                 </div>
               ) : null}
 
-              {ts.error && !ts.approvalUrl && !ts.operatorCommand ? (
+              {ts.error &&
+              !ts.approvalUrl &&
+              !ts.operatorCommand &&
+              ts.errorCode !== "https_certs_disabled" &&
+              ts.errorCode !== "port_in_use" &&
+              ts.errorCode !== "operator_required" ? (
                 <pre className="rounded-md border border-destructive/30 bg-destructive/10 p-2 text-destructive whitespace-pre-wrap">
                   {ts.error}
                 </pre>
@@ -429,6 +505,48 @@ export function TunnelPage({
           )}
         </CardContent>
       </Card>
+
+      {/* Per-Repo Remote MCP URLs Card */}
+      {activeUrl ? (
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-sm">Remote MCP URLs</CardTitle>
+            <CardDescription>1-click copy URLs for enabled repositories</CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            {(state?.repos.filter((r) => r.enabled) ?? []).length === 0 ? (
+              <div className="text-muted-foreground">No enabled repositories yet.</div>
+            ) : (
+              state?.repos
+                .filter((r) => r.enabled)
+                .map((repo) => {
+                  const base = activeUrl.replace(/\/+$/, "");
+                  const rwUrl = `${base}/mcp/${repo.id}`;
+                  const roUrl = `${base}/mcp/${repo.id}/ro`;
+                  return (
+                    <div
+                      key={repo.id}
+                      className="flex items-center justify-between gap-3 rounded-md border border-border bg-background px-3 py-2 flex-wrap"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium">{repo.name}</div>
+                        <div className="font-mono text-[11px] text-muted-foreground truncate">{rwUrl}</div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <Button size="sm" variant="outline" onClick={() => copyText(rwUrl, `Copied ${repo.name} RW URL`)}>
+                          <Copy className="h-3 w-3" /> Copy RW URL
+                        </Button>
+                        <Button size="sm" variant="outline" onClick={() => copyText(roUrl, `Copied ${repo.name} RO URL`)}>
+                          <Copy className="h-3 w-3" /> Copy RO URL
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })
+            )}
+          </CardContent>
+        </Card>
+      ) : null}
 
       {/* Generic Custom HTTPS URL Card */}
       <Card>

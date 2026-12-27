@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { TunnelWatchdog } from "../src/tunnel/watchdog.ts";
+import { TailscaleFunnelController, type ManagedFunnelProcess } from "../src/tunnel/tailscale.ts";
 
 describe("TunnelWatchdog", () => {
   test("stays idle and skips probe when publicBaseUrl is empty", async () => {
@@ -154,5 +155,73 @@ describe("TunnelWatchdog", () => {
     expect(st.healAttempts).toBe(0);
     expect(st.zombieFunnelSuspected).toBe(false);
     expect(st.lastOkAt).toBeDefined();
+  });
+
+  test("unexpected child crash keeps isManagedIntentActive() true so watchdog auto-restarts Funnel", async () => {
+    let exitFirst!: (code: number) => void;
+    let spawns = 0;
+    const ctrl = new TailscaleFunnelController({
+      preflightFn: async () => ({
+        installed: true,
+        binPath: "tailscale",
+        backendState: "Running",
+        ready: true,
+        detail: "Tailscale is running and signed in.",
+      }),
+      spawnFn: (): ManagedFunnelProcess => {
+        spawns += 1;
+        const exited = new Promise<number>((r) => {
+          if (spawns === 1) exitFirst = r;
+        });
+        return {
+          stdout: new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(new TextEncoder().encode("Available on https://crash-test.ts.net/\n"));
+            },
+          }),
+          stderr: new ReadableStream<Uint8Array>({ start() {} }),
+          exited,
+          kill() {},
+        };
+      },
+    });
+
+    const started = await ctrl.start(8788, 443);
+    expect(started.ok).toBe(true);
+    expect(ctrl.isRunning()).toBe(true);
+    expect(ctrl.isManagedIntentActive()).toBe(true);
+
+    // Simulate unexpected child crash
+    exitFirst(1);
+    await Bun.sleep(20);
+    expect(ctrl.isRunning()).toBe(false);
+    expect(ctrl.isManagedIntentActive()).toBe(true);
+    expect(ctrl.getManagedUrl()).toBe("https://crash-test.ts.net");
+
+    const wd = new TunnelWatchdog({
+      port: 8788,
+      instanceId: "inst-1",
+      getPublicBaseUrl: () => "https://crash-test.ts.net",
+      initialDelayMs: 0,
+      isManagedTailscaleActive: () => ctrl.isManagedIntentActive(),
+      getManagedTailscaleUrl: () => ctrl.getManagedUrl(),
+      probeFn: async () => ({ configured: true, ok: false, reason: "unreachable" }),
+      restartManagedTailscaleFn: async () => {
+        const r = await ctrl.start(8788, 443);
+        return { ok: r.ok, ...(r.error ? { error: r.error } : {}) };
+      },
+    });
+
+    await wd.probeNow();
+    const st = await wd.probeNow();
+    expect(st.zombieFunnelSuspected).toBe(true);
+    expect(st.healAttempts).toBe(1);
+    expect(spawns).toBe(2);
+    expect(ctrl.isRunning()).toBe(true);
+
+    // Explicit stop clears intent
+    await ctrl.stop();
+    expect(ctrl.isManagedIntentActive()).toBe(false);
+    expect(ctrl.getManagedUrl()).toBeNull();
   });
 });

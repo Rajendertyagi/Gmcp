@@ -8,6 +8,7 @@ import { TokenStore } from "../src/auth/tokens.ts";
 import { AuditLog } from "../src/security/audit.ts";
 import { RepoEventBus } from "../src/mcp/events.ts";
 import { SnapshotStore } from "../src/store/snapshots.ts";
+import { checkOAuthDiscovery } from "../src/tunnel/health-check.ts";
 import {
   mapBackendState,
   parseTailscaleOutput,
@@ -148,7 +149,7 @@ describe("Phase 8 backend foundations", () => {
     expect(approvalRes.approvalUrl).toBe("https://login.tailscale.com/f/funnel?node=xyz");
     expect(approvalProc.killed).toBe(true);
 
-    // Operator denied
+    // Operator denied (Windows must NOT suggest --operator=%USERNAME%)
     const opProc = makeFakeProc(["access denied: serve config denied\n"]);
     const opCtrl = new TailscaleFunnelController({
       preflightFn: preflightOk,
@@ -157,8 +158,41 @@ describe("Phase 8 backend foundations", () => {
     const opRes = await opCtrl.start(8788, 443);
     expect(opRes.ok).toBe(false);
     expect(opRes.code).toBe("operator_required");
-    expect(opRes.operatorCommand).toContain("tailscale set --operator=");
+    if (process.platform === "win32") {
+      expect(opRes.operatorCommand).toBeUndefined();
+      expect(opRes.error).toContain("Administrator");
+    } else {
+      expect(opRes.operatorCommand).toContain("tailscale set --operator=");
+    }
     expect(opProc.killed).toBe(true);
+
+    // Fast-exit stream drain captures approvalUrl, https_certs_disabled, and port_in_use
+    const fastApproval = new TailscaleFunnelController({
+      preflightFn: preflightOk,
+      spawnFn: () => makeFakeProc(["Visit https://login.tailscale.com/f/funnel?node=fast"], 1),
+    });
+    const fastApprovalRes = await fastApproval.start(8788, 443);
+    expect(fastApprovalRes.ok).toBe(false);
+    expect(fastApprovalRes.code).toBe("approval_required");
+    expect(fastApprovalRes.approvalUrl).toBe("https://login.tailscale.com/f/funnel?node=fast");
+
+    const certsCtrl = new TailscaleFunnelController({
+      preflightFn: preflightOk,
+      spawnFn: () => makeFakeProc(["HTTPS is not enabled for this tailnet\n"], 1),
+    });
+    const certsRes = await certsCtrl.start(8788, 443);
+    expect(certsRes.ok).toBe(false);
+    expect(certsRes.code).toBe("https_certs_disabled");
+    expect(certsRes.dnsAdminUrl).toBe("https://login.tailscale.com/admin/dns");
+
+    const portCtrl = new TailscaleFunnelController({
+      preflightFn: preflightOk,
+      spawnFn: () => makeFakeProc(["error: port 443 already in use\n"], 1),
+    });
+    const portRes = await portCtrl.start(8788, 443);
+    expect(portRes.ok).toBe(false);
+    expect(portRes.code).toBe("port_in_use");
+    expect(portRes.error).toContain("8443");
 
     // Successful start + stop + mutex serialization
     let spawned = 0;
@@ -393,6 +427,33 @@ describe("Phase 8 backend foundations", () => {
     const killJson = (await killRes.json()) as { ok: boolean; killed: boolean };
     expect(killJson.ok).toBe(true);
     expect(killJson.killed).toBe(false);
+  });
+
+  test("checkOAuthDiscovery validates required fields and handles non-200", async () => {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      routes: {
+        "/.well-known/oauth-authorization-server": () =>
+          Response.json({
+            issuer: "https://example.ts.net",
+            authorization_endpoint: "https://example.ts.net/oauth/authorize",
+            token_endpoint: "https://example.ts.net/token",
+          }),
+      },
+      fetch() {
+        return new Response("no", { status: 404 });
+      },
+    });
+    servers.push(server);
+    const base = server.url.toString().replace(/\/$/, "");
+    const ok = await checkOAuthDiscovery(base, 4_000);
+    expect(ok.ok).toBe(true);
+    expect(ok.statusCode).toBe(200);
+
+    const bad = await checkOAuthDiscovery(`${base}/missing`, 4_000);
+    expect(bad.ok).toBe(false);
+    expect(bad.statusCode).toBe(404);
   });
 
   test("SnapshotStore skips files larger than 1 MB cap", async () => {

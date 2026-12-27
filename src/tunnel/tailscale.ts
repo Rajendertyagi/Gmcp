@@ -1,5 +1,8 @@
 import { resolveTailscaleBin } from "../ops/binaries.ts";
+import { killPidTreeSafe } from "../mcp/tools/proc.ts";
 import type { TailscaleHttpsPort } from "../types.ts";
+
+export const TAILSCALE_DNS_ADMIN_URL = "https://login.tailscale.com/admin/dns";
 
 export interface TailscaleBackendCheck {
   installed: boolean;
@@ -14,6 +17,9 @@ export interface TailscaleParsedOutput {
   approvalUrl?: string;
   operatorDenied?: boolean;
   operatorCommand?: string;
+  httpsCertsDisabled?: boolean;
+  dnsAdminUrl?: string;
+  portInUse?: boolean;
 }
 
 export interface TailscaleStatus {
@@ -27,16 +33,29 @@ export interface TailscaleStatus {
   publicUrl?: string;
   approvalUrl?: string;
   operatorCommand?: string;
+  dnsAdminUrl?: string;
+  errorCode?: TailscaleErrorCode;
   error?: string;
 }
 
+export type TailscaleErrorCode =
+  | "not_installed"
+  | "not_ready"
+  | "approval_required"
+  | "operator_required"
+  | "https_certs_disabled"
+  | "port_in_use"
+  | "failed"
+  | "timeout";
+
 export interface TailscaleStartResult {
   ok: boolean;
-  code?: "not_installed" | "not_ready" | "approval_required" | "operator_required" | "failed" | "timeout";
+  code?: TailscaleErrorCode;
   publicUrl?: string;
   httpsPort: TailscaleHttpsPort;
   approvalUrl?: string;
   operatorCommand?: string;
+  dnsAdminUrl?: string;
   error?: string;
   status: TailscaleStatus;
 }
@@ -51,10 +70,14 @@ export function findTailscaleBin(env: Record<string, string | undefined> = proce
   return resolveTailscaleBin(env) ?? undefined;
 }
 
-export function getOperatorCommand(): string {
+export function getOperatorCommand(): string | undefined {
+  return process.platform === "win32" ? undefined : "sudo tailscale set --operator=$USER";
+}
+
+function getOperatorDeniedMessage(): string {
   return process.platform === "win32"
-    ? "tailscale set --operator=%USERNAME%"
-    : "sudo tailscale set --operator=$USER";
+    ? "Tailscale denied Funnel permission on Windows. Run GMcp as Administrator or check Tailscale app permissions."
+    : "Tailscale denied Funnel permission.";
 }
 
 function normalizeOrigin(rawUrl: string): string | undefined {
@@ -67,15 +90,30 @@ function normalizeOrigin(rawUrl: string): string | undefined {
   }
 }
 
-export function parseTailscaleOutput(text: string): TailscaleParsedOutput {
+export function parseTailscaleOutput(text: string, opts?: { complete?: boolean }): TailscaleParsedOutput {
   const out: TailscaleParsedOutput = {};
+  const complete = opts?.complete ?? true;
 
   if (/serve config denied/i.test(text)) {
     out.operatorDenied = true;
-    out.operatorCommand = getOperatorCommand();
+    const cmd = getOperatorCommand();
+    if (cmd) out.operatorCommand = cmd;
   }
 
-  const approvalMatch = text.match(/https:\/\/[^\s"'<>]+\/f\/[^\s"'<>]+/i);
+  if (/https is not enabled|enable https|certificates?.*not enabled/i.test(text)) {
+    out.httpsCertsDisabled = true;
+    out.dnsAdminUrl = TAILSCALE_DNS_ADMIN_URL;
+  }
+
+  if (/already in use|already serving|port.*busy|background.*serve/i.test(text)) {
+    out.portInUse = true;
+  }
+
+  // Only match approval URL once whitespace/newline follows (or on final flush) to avoid mid-chunk TCP truncation.
+  const approvalRe = complete
+    ? /https:\/\/[^\s"'<>]+\/f\/[^\s"'<>]+/i
+    : /https:\/\/[^\s"'<>]+\/f\/[^\s"'<>]+(?=\s)/i;
+  const approvalMatch = text.match(approvalRe);
   if (approvalMatch?.[0]) {
     out.approvalUrl = approvalMatch[0].replace(/[.,;)]+$/, "");
   }
@@ -180,6 +218,7 @@ export async function checkTailscaleBackend(
 }
 
 export interface ManagedFunnelProcess {
+  pid?: number;
   stdout: ReadableStream<Uint8Array> | null;
   stderr: ReadableStream<Uint8Array> | null;
   exited: Promise<number>;
@@ -201,6 +240,7 @@ function defaultSpawn(bin: string, args: string[]): ManagedFunnelProcess {
     windowsHide: true,
   });
   return {
+    pid: proc.pid,
     stdout: proc.stdout,
     stderr: proc.stderr,
     exited: proc.exited.catch(() => -1),
@@ -217,7 +257,8 @@ function defaultSpawn(bin: string, args: string[]): ManagedFunnelProcess {
 /**
  * Managed foreground Tailscale Funnel controller.
  * - Serializes start/stop via internal async mutex.
- * - No --bg scraping: Tailscale automatically cleans up the foreground session on exit.
+ * - Tracks `wantRunning` + `lastManagedUrl` so watchdog can auto-heal unexpected child crashes.
+ * - Drains stdout/stderr on fast exit before classifying error reason.
  */
 export class TailscaleFunnelController {
   private readonly startupTimeoutMs: number;
@@ -227,10 +268,14 @@ export class TailscaleFunnelController {
   private lock: Promise<void> = Promise.resolve();
   private proc: ManagedFunnelProcess | null = null;
   private running = false;
+  private wantRunning = false;
+  private lastManagedUrl: string | null = null;
   private httpsPort: TailscaleHttpsPort;
   private publicUrl: string | undefined;
   private approvalUrl: string | undefined;
   private operatorCommand: string | undefined;
+  private dnsAdminUrl: string | undefined;
+  private lastErrorCode: TailscaleErrorCode | undefined;
   private lastError: string | undefined;
   private lastBackend: TailscaleBackendCheck | null = null;
 
@@ -260,7 +305,13 @@ export class TailscaleFunnelController {
     } catch {
       // ignore
     }
-    await Promise.race([p.exited.catch(() => -1), Bun.sleep(2_500)]);
+    const exitedInTime = await Promise.race([
+      p.exited.then(() => true, () => true),
+      Bun.sleep(2_500).then(() => false),
+    ]);
+    if (!exitedInTime && p.pid !== undefined) {
+      await killPidTreeSafe(p.pid);
+    }
     return true;
   }
 
@@ -268,8 +319,16 @@ export class TailscaleFunnelController {
     return this.running && this.proc !== null;
   }
 
+  isManagedIntentActive(): boolean {
+    return this.wantRunning;
+  }
+
   getPublicUrl(): string | null {
     return this.running && this.publicUrl ? this.publicUrl : null;
+  }
+
+  getManagedUrl(): string | null {
+    return this.publicUrl ?? this.lastManagedUrl;
   }
 
   async getStatus(): Promise<TailscaleStatus> {
@@ -286,6 +345,8 @@ export class TailscaleFunnelController {
       ...(this.publicUrl ? { publicUrl: this.publicUrl } : {}),
       ...(this.approvalUrl ? { approvalUrl: this.approvalUrl } : {}),
       ...(this.operatorCommand ? { operatorCommand: this.operatorCommand } : {}),
+      ...(this.dnsAdminUrl ? { dnsAdminUrl: this.dnsAdminUrl } : {}),
+      ...(this.lastErrorCode ? { errorCode: this.lastErrorCode } : {}),
       ...(this.lastError ? { error: this.lastError } : {}),
     };
   }
@@ -303,8 +364,18 @@ export class TailscaleFunnelController {
       ...(this.publicUrl ? { publicUrl: this.publicUrl } : {}),
       ...(this.approvalUrl ? { approvalUrl: this.approvalUrl } : {}),
       ...(this.operatorCommand ? { operatorCommand: this.operatorCommand } : {}),
+      ...(this.dnsAdminUrl ? { dnsAdminUrl: this.dnsAdminUrl } : {}),
+      ...(this.lastErrorCode ? { errorCode: this.lastErrorCode } : {}),
       ...(this.lastError ? { error: this.lastError } : {}),
     };
+  }
+
+  private clearErrorState(): void {
+    this.approvalUrl = undefined;
+    this.operatorCommand = undefined;
+    this.dnsAdminUrl = undefined;
+    this.lastErrorCode = undefined;
+    this.lastError = undefined;
   }
 
   async start(localPort: number, httpsPort: TailscaleHttpsPort = this.httpsPort): Promise<TailscaleStartResult> {
@@ -312,13 +383,12 @@ export class TailscaleFunnelController {
       await this.killManagedProc();
       this.httpsPort = httpsPort;
       this.publicUrl = undefined;
-      this.approvalUrl = undefined;
-      this.operatorCommand = undefined;
-      this.lastError = undefined;
+      this.clearErrorState();
 
       const backend = await this.preflightFn();
       this.lastBackend = backend;
       if (!backend.installed || !backend.binPath) {
+        this.lastErrorCode = "not_installed";
         this.lastError = backend.detail;
         return {
           ok: false,
@@ -329,6 +399,7 @@ export class TailscaleFunnelController {
         };
       }
       if (!backend.ready) {
+        this.lastErrorCode = "not_ready";
         this.lastError = backend.detail;
         return {
           ok: false,
@@ -345,6 +416,7 @@ export class TailscaleFunnelController {
         child = this.spawnFn(backend.binPath, args);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        this.lastErrorCode = "failed";
         this.lastError = msg;
         return { ok: false, code: "failed", httpsPort, error: msg, status: this.getCachedStatus() };
       }
@@ -364,6 +436,7 @@ export class TailscaleFunnelController {
         void (async () => {
           await this.killManagedProc();
           const lastLine = combinedOutput.trim().split(/\r?\n/).filter(Boolean).pop();
+          this.lastErrorCode = "timeout";
           this.lastError = lastLine
             ? `Timed out waiting for Tailscale Funnel URL: ${lastLine}`
             : "Timed out waiting for Tailscale Funnel URL.";
@@ -377,45 +450,73 @@ export class TailscaleFunnelController {
         })();
       }, this.startupTimeoutMs);
 
+      const classifyParsed = (parsed: TailscaleParsedOutput): TailscaleStartResult | null => {
+        if (parsed.approvalUrl) {
+          this.approvalUrl = parsed.approvalUrl;
+          this.lastErrorCode = "approval_required";
+          this.lastError = "Enable Funnel for your tailnet, then click Start Funnel again.";
+          return {
+            ok: false,
+            code: "approval_required",
+            httpsPort,
+            approvalUrl: parsed.approvalUrl,
+            error: this.lastError,
+            status: this.getCachedStatus(),
+          };
+        }
+        if (parsed.operatorDenied) {
+          this.operatorCommand = parsed.operatorCommand;
+          this.lastErrorCode = "operator_required";
+          this.lastError = getOperatorDeniedMessage();
+          return {
+            ok: false,
+            code: "operator_required",
+            httpsPort,
+            ...(parsed.operatorCommand ? { operatorCommand: parsed.operatorCommand } : {}),
+            error: this.lastError,
+            status: this.getCachedStatus(),
+          };
+        }
+        if (parsed.httpsCertsDisabled) {
+          this.dnsAdminUrl = parsed.dnsAdminUrl ?? TAILSCALE_DNS_ADMIN_URL;
+          this.lastErrorCode = "https_certs_disabled";
+          this.lastError = "Enable MagicDNS and HTTPS Certificates in Tailscale Admin Console, then retry.";
+          return {
+            ok: false,
+            code: "https_certs_disabled",
+            httpsPort,
+            dnsAdminUrl: this.dnsAdminUrl,
+            error: this.lastError,
+            status: this.getCachedStatus(),
+          };
+        }
+        if (parsed.portInUse) {
+          this.lastErrorCode = "port_in_use";
+          this.lastError = `Port ${httpsPort} is already in use (possibly by an existing background Tailscale rule). Pick port 8443 or 10000 in the dropdown, or run: tailscale funnel --https=${httpsPort} off`;
+          return {
+            ok: false,
+            code: "port_in_use",
+            httpsPort,
+            error: this.lastError,
+            status: this.getCachedStatus(),
+          };
+        }
+        return null;
+      };
+
       const inspectChunk = (chunkText: string) => {
         if (!chunkText) return;
         combinedOutput = (combinedOutput + chunkText).slice(-16_384);
         if (settled) return;
 
-        const parsed = parseTailscaleOutput(combinedOutput);
-        if (parsed.approvalUrl) {
+        const parsed = parseTailscaleOutput(combinedOutput, { complete: false });
+        const fatal = classifyParsed(parsed);
+        if (fatal) {
           settled = true;
           clearTimeout(timer);
-          this.approvalUrl = parsed.approvalUrl;
-          this.lastError = "Enable Funnel for your tailnet, then click Start Funnel again.";
           void (async () => {
             await this.killManagedProc();
-            resolveStartup({
-              ok: false,
-              code: "approval_required",
-              httpsPort,
-              approvalUrl: parsed.approvalUrl!,
-              error: this.lastError!,
-              status: this.getCachedStatus(),
-            });
-          })();
-          return;
-        }
-        if (parsed.operatorDenied) {
-          settled = true;
-          clearTimeout(timer);
-          this.operatorCommand = parsed.operatorCommand;
-          this.lastError = "Tailscale denied Funnel permission.";
-          void (async () => {
-            await this.killManagedProc();
-            resolveStartup({
-              ok: false,
-              code: "operator_required",
-              httpsPort,
-              operatorCommand: parsed.operatorCommand!,
-              error: this.lastError!,
-              status: this.getCachedStatus(),
-            });
+            resolveStartup({ ...fatal, status: this.getCachedStatus() });
           })();
           return;
         }
@@ -423,8 +524,10 @@ export class TailscaleFunnelController {
           settled = true;
           clearTimeout(timer);
           this.running = true;
+          this.wantRunning = true;
           this.publicUrl = parsed.publicUrl;
-          this.lastError = undefined;
+          this.lastManagedUrl = parsed.publicUrl;
+          this.clearErrorState();
           resolveStartup({
             ok: true,
             httpsPort,
@@ -455,10 +558,22 @@ export class TailscaleFunnelController {
         }
       };
 
-      void drainStream(child.stdout);
-      void drainStream(child.stderr);
+      const stdoutDone = drainStream(child.stdout);
+      const stderrDone = drainStream(child.stderr);
 
-      void child.exited.then((code) => {
+      void child.exited.then(async (code) => {
+        if (settled) {
+          // Unexpected exit after startup — mark stopped immediately; keep wantRunning & lastManagedUrl for watchdog auto-heal.
+          if (this.proc === child) {
+            this.proc = null;
+            this.running = false;
+            const lastLine = combinedOutput.trim().split(/\r?\n/).filter(Boolean).pop();
+            this.lastErrorCode = "failed";
+            this.lastError = lastLine || `Tailscale Funnel exited unexpectedly (code ${code}).`;
+          }
+          return;
+        }
+        await Promise.race([Promise.all([stdoutDone, stderrDone]), Bun.sleep(250)]);
         if (!settled) {
           settled = true;
           clearTimeout(timer);
@@ -466,7 +581,14 @@ export class TailscaleFunnelController {
             this.proc = null;
             this.running = false;
           }
+          const finalParsed = parseTailscaleOutput(combinedOutput, { complete: true });
+          const fatal = classifyParsed(finalParsed);
+          if (fatal) {
+            resolveStartup({ ...fatal, status: this.getCachedStatus() });
+            return;
+          }
           const lastLine = combinedOutput.trim().split(/\r?\n/).filter(Boolean).pop();
+          this.lastErrorCode = "failed";
           this.lastError = lastLine || `Tailscale Funnel exited with code ${code}.`;
           resolveStartup({
             ok: false,
@@ -475,14 +597,6 @@ export class TailscaleFunnelController {
             error: this.lastError,
             status: this.getCachedStatus(),
           });
-          return;
-        }
-        // Unexpected exit after startup
-        if (this.proc === child) {
-          this.proc = null;
-          this.running = false;
-          const lastLine = combinedOutput.trim().split(/\r?\n/).filter(Boolean).pop();
-          this.lastError = lastLine || `Tailscale Funnel exited unexpectedly (code ${code}).`;
         }
       });
 
@@ -493,10 +607,10 @@ export class TailscaleFunnelController {
   async stop(): Promise<TailscaleStopResult> {
     return this.withLock(async () => {
       const stopped = await this.killManagedProc();
+      this.wantRunning = false;
+      this.lastManagedUrl = null;
       this.publicUrl = undefined;
-      this.approvalUrl = undefined;
-      this.operatorCommand = undefined;
-      this.lastError = undefined;
+      this.clearErrorState();
       const status = await this.getStatus();
       return { ok: true, stopped, status };
     });

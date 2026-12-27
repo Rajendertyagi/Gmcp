@@ -8,7 +8,7 @@ import type { TokenStore } from "../auth/tokens.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
 import type { AuditLog } from "../security/audit.ts";
 import { checkRepoAvailability, repoEntrySchema } from "../repos/registry.ts";
-import { checkPublicHealth } from "../tunnel/health-check.ts";
+import { checkOAuthDiscovery, checkPublicHealth } from "../tunnel/health-check.ts";
 import type { TailscaleFunnelController } from "../tunnel/tailscale.ts";
 import type { TunnelWatchdog } from "../tunnel/watchdog.ts";
 import { isDirectLoopback } from "./loopback.ts";
@@ -494,33 +494,8 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     if (denied) return denied;
     const pubUrl = deps.getPublicBaseUrl().trim().replace(/\/+$/, "");
     const status = await checkPublicHealth(pubUrl, deps.instanceId, 4_000);
-    let oauthDiscovery: { ok: boolean; statusCode?: number; detail: string } | undefined;
-
-    if (pubUrl && status.configured && status.ok) {
-      const metaUrl = `${pubUrl}/.well-known/oauth-authorization-server`;
-      try {
-        const metaRes = await fetch(metaUrl, { signal: AbortSignal.timeout(4_000) });
-        if (!metaRes.ok) {
-          oauthDiscovery = {
-            ok: false,
-            statusCode: metaRes.status,
-            detail: `HTTP ${metaRes.status} from ${metaUrl}`,
-          };
-        } else {
-          const meta = (await metaRes.json()) as Record<string, unknown>;
-          const missing = ["issuer", "authorization_endpoint", "token_endpoint"].filter(
-            (k) => typeof meta[k] !== "string" || !(meta[k] as string).trim(),
-          );
-          oauthDiscovery =
-            missing.length > 0
-              ? { ok: false, statusCode: metaRes.status, detail: `Missing fields: ${missing.join(", ")}` }
-              : { ok: true, statusCode: metaRes.status, detail: "OAuth discovery ready" };
-        }
-      } catch (err) {
-        oauthDiscovery = { ok: false, detail: err instanceof Error ? err.message : String(err) };
-      }
-    }
-
+    const oauthDiscovery =
+      pubUrl && status.configured && status.ok ? await checkOAuthDiscovery(pubUrl, 4_000) : undefined;
     const watchdog = deps.watchdog?.getStatus();
     return json({
       ok: true,
