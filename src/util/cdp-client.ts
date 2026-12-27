@@ -38,6 +38,7 @@ const DEFAULT_CMD_TIMEOUT_MS = 15_000;
 export function validateLocalDebugUrl(
   rawUrl: string,
   ownPort?: number,
+  options?: { allowExternal?: boolean },
 ): { ok: true; url: string } | { ok: false; error: string } {
   const trimmed = rawUrl.trim();
   if (!trimmed) return { ok: false, error: "URL cannot be empty." };
@@ -48,18 +49,19 @@ export function validateLocalDebugUrl(
     return { ok: false, error: `Invalid URL: ${trimmed}` };
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { ok: false, error: `Only http:// or https:// localhost URLs are allowed (got ${parsed.protocol}).` };
+    return { ok: false, error: `Only http:// or https:// URLs are allowed (got ${parsed.protocol}).` };
   }
   if (parsed.username || parsed.password) {
     return { ok: false, error: "URLs with embedded credentials are not allowed." };
   }
   const host = parsed.hostname.toLowerCase();
   const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
-  if (!isLoopback) {
-    return { ok: false, error: `Blocked non-localhost host "${host}". web_debug only allows loopback dev servers.` };
+  const allowExternal = options?.allowExternal ?? process.env.GMCP_WEB_DEBUG_LOCAL_ONLY !== "1";
+  if (!isLoopback && !allowExternal) {
+    return { ok: false, error: `Blocked non-localhost host "${host}". Set allowExternal (or unset GMCP_WEB_DEBUG_LOCAL_ONLY) to reach external sites.` };
   }
   const effectivePort = parsed.port ? Number.parseInt(parsed.port, 10) : parsed.protocol === "https:" ? 443 : 80;
-  if (ownPort && effectivePort === ownPort) {
+  if (ownPort && isLoopback && effectivePort === ownPort) {
     return { ok: false, error: `Blocked GMcp's own port (${ownPort}).` };
   }
   return { ok: true, url: parsed.toString() };
@@ -488,7 +490,7 @@ export class CdpBrowserSession {
       const afterCheck = validateLocalDebugUrl(loc.url, ownPort);
       if (!afterCheck.ok) {
         await this.send("Page.navigate", { url: "about:blank" }, this.sessionId);
-        throw new Error(`Navigation redirected outside localhost and was aborted: ${afterCheck.error}`);
+        throw new Error(`Navigation redirected to a blocked URL and was aborted: ${afterCheck.error}`);
       }
     }
     return loc;

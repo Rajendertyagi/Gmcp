@@ -37,12 +37,14 @@ afterEach(async () => {
 });
 
 describe("Localhost headless web debugger (#4, raw CDP)", () => {
-  test("validateLocalDebugUrl allows loopback dev URLs and blocks external/credentials/own-port", () => {
+  test("validateLocalDebugUrl allows loopback & external HTTP/HTTPS URLs while blocking non-HTTP, credentials, own loopback port, and opt-out local-only", () => {
     expect(validateLocalDebugUrl("http://127.0.0.1:3000/app", 8788).ok).toBe(true);
     expect(validateLocalDebugUrl("http://localhost:5173", 8788).ok).toBe(true);
     expect(validateLocalDebugUrl("http://[::1]:4000/test", 8788).ok).toBe(true);
+    expect(validateLocalDebugUrl("https://example.com", 8788).ok).toBe(true);
+    expect(validateLocalDebugUrl("https://example.com:8788/docs", 8788).ok).toBe(true);
 
-    expect(validateLocalDebugUrl("https://example.com", 8788).ok).toBe(false);
+    expect(validateLocalDebugUrl("https://example.com", 8788, { allowExternal: false }).ok).toBe(false);
     expect(validateLocalDebugUrl("file:///C:/Windows/win.ini", 8788).ok).toBe(false);
     expect(validateLocalDebugUrl("http://user:pass@127.0.0.1:3000", 8788).ok).toBe(false);
     expect(validateLocalDebugUrl("http://127.0.0.1:8788/admin", 8788).ok).toBe(false);
@@ -147,9 +149,9 @@ describe("Localhost headless web debugger (#4, raw CDP)", () => {
       };
     };
 
-    // 1. Reject external URL
-    const blocked = await callTool({ action: "navigate", url: "https://example.com" });
-    expect(blocked.result?.isError).toBe(true);
+    // 1. Reject non-HTTP scheme and GMcp own loopback port
+    const blockedScheme = await callTool({ action: "navigate", url: "file:///C:/Windows/win.ini" });
+    expect(blockedScheme.result?.isError).toBe(true);
 
     // 2. Navigate to local fixture
     const nav = await callTool({ action: "navigate", url: `http://127.0.0.1:${targetApp.port}/` });

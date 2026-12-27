@@ -18,8 +18,8 @@ import { rm } from "node:fs/promises";
 const webDebugSchema = z.object({
   action: z
     .enum(["navigate", "snapshot", "console", "network", "click", "fill", "screenshot", "close"])
-    .describe("Localhost headless browser debugging action"),
-  url: z.string().optional().describe("Localhost dev-server URL (required for navigate)"),
+    .describe("Headless browser debugging action"),
+  url: z.string().optional().describe("HTTP/HTTPS URL (localhost dev server or external site; required for navigate)"),
   engine: z
     .enum(["chrome", "obscura"])
     .default("chrome")
@@ -48,13 +48,13 @@ export function registerWebDebugTools(
     "web_debug",
     {
       description:
-        "Localhost headless browser debugger over raw CDP (system Edge/Chrome by default, optional Obscura). Navigate loopback dev servers, inspect rendered text/links, console errors, failed network requests, click/fill elements, and capture screenshots. Unavailable on read-only or paused routes.",
+        "Headless browser debugger over raw CDP (system Edge/Chrome by default, optional Obscura). Navigate localhost dev servers or external HTTP/HTTPS sites (set GMCP_WEB_DEBUG_LOCAL_ONLY=1 to restrict to loopback), inspect rendered text/links, console errors, failed network requests, click/fill elements, and capture screenshots. Still blocks GMcp's own loopback port, non-HTTP(S) schemes, and embedded credentials. Unavailable on read-only or paused routes.",
       inputSchema: webDebugSchema,
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
         idempotentHint: false,
-        openWorldHint: false,
+        openWorldHint: true,
       },
     },
     async ({
