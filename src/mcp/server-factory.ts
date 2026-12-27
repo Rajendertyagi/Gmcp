@@ -34,6 +34,7 @@ export interface ServerBuildOptions {
   universalRepos?: UniversalRepoSummary[];
   activeRepoId?: string | null;
   hasResolvedRepo?: boolean;
+  disabledTools?: string[];
 }
 
 const repoArgField = z
@@ -88,9 +89,13 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
     }
   }
 
-  // Wrap registerTool once to apply optional universal `repo` param stripping
-  // and automatic mid-run steer-note piggybacking on tool responses.
-  if (options.universalMode || options.steer) {
+  const disabledSet = new Set(
+    (options.disabledTools ?? []).filter((name) => name !== "list_repos"),
+  );
+
+  // Wrap registerTool once to apply optional universal `repo` param stripping,
+  // automatic mid-run steer-note piggybacking, and SDK-level tool disabling.
+  if (options.universalMode || options.steer || disabledSet.size > 0) {
     const origRegisterTool = server.registerTool.bind(server) as (
       name: string,
       config: Record<string, unknown>,
@@ -129,7 +134,11 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
         }
         return result;
       };
-      return origRegisterTool(name, wrappedConfig, wrappedCb);
+      const registered = origRegisterTool(name, wrappedConfig, wrappedCb) as { disable?: () => void };
+      if (disabledSet.has(name) && typeof registered?.disable === "function") {
+        registered.disable();
+      }
+      return registered;
     };
   }
 

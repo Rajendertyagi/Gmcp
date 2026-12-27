@@ -42,6 +42,7 @@ export const appConfigSchema = z.object({
   allowedRedirectHosts: z.array(z.string().min(1)).default([...DEFAULT_ALLOWED_REDIRECT_HOSTS]),
   allowedCorsOrigins: z.array(z.string().min(1)).default([]),
   blockedCommandPatterns: z.array(z.string().min(1)).default([...DEFAULT_BLOCKED_COMMAND_PATTERNS]),
+  disabledTools: z.array(z.string().min(1)).default([]),
   limits: limitsSchema.default(limitsSchema.parse({})),
 });
 

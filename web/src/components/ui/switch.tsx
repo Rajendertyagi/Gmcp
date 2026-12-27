@@ -1,39 +1,61 @@
+import * as React from "react";
+import { Switch as SwitchPrimitive } from "radix-ui";
 import { cn } from "@/lib/utils";
 
 export function Switch({
   checked,
   onChange,
   label,
+  ariaLabel,
   disabled,
+  className,
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
   label?: string;
+  ariaLabel?: string;
   disabled?: boolean;
+  className?: string;
 }) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
+  const id = React.useId();
+
+  const control = (
+    <SwitchPrimitive.Root
+      id={label ? id : undefined}
+      checked={checked}
+      onCheckedChange={onChange}
       disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className="inline-flex items-center gap-2 text-xs font-medium disabled:opacity-50 cursor-pointer"
+      aria-label={label ? undefined : ariaLabel}
+      className={cn(
+        "peer relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border border-transparent transition-colors cursor-pointer",
+        "data-[state=checked]:bg-primary data-[state=unchecked]:bg-input data-[state=unchecked]:border-border",
+        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+        "disabled:cursor-not-allowed disabled:opacity-50",
+        className,
+      )}
     >
-      <span
+      <SwitchPrimitive.Thumb
         className={cn(
-          "relative inline-flex h-5 w-9 shrink-0 rounded-full border border-transparent transition-colors",
-          checked ? "bg-primary" : "bg-muted border-border",
+          "pointer-events-none block h-4 w-4 rounded-full shadow-xs ring-0 transition-transform",
+          "data-[state=checked]:translate-x-[17px] data-[state=checked]:bg-primary-foreground",
+          "data-[state=unchecked]:translate-x-[1px] data-[state=unchecked]:bg-foreground",
         )}
-      >
-        <span
-          className={cn(
-            "pointer-events-none block h-4 w-4 rounded-full bg-background shadow transition-transform mt-[1px]",
-            checked ? "translate-x-[17px]" : "translate-x-[1px]",
-          )}
-        />
-      </span>
-      {label ? <span className="text-foreground">{label}</span> : null}
-    </button>
+      />
+    </SwitchPrimitive.Root>
+  );
+
+  if (!label) return control;
+
+  return (
+    <label
+      htmlFor={id}
+      className={cn(
+        "inline-flex items-center gap-2 text-xs font-medium text-foreground select-none cursor-pointer",
+        disabled && "cursor-not-allowed opacity-50",
+      )}
+    >
+      {control}
+      <span>{label}</span>
+    </label>
   );
 }

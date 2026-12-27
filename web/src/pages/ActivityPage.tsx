@@ -5,7 +5,8 @@ import { api, type AdminState, type AuditItem, type GlobalToolsResponse } from "
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
-import { Input, Select } from "@/components/ui/input";
+import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ConfirmDialog, Dialog } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
@@ -131,24 +132,38 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
             className="pl-8 text-xs"
           />
         </div>
-        <Select value={repoFilter} onChange={(e) => setRepoFilter(e.target.value)} className="text-xs">
-          <option value="">All repos</option>
-          {(state?.repos ?? []).map((r) => (
-            <option key={r.id} value={r.id}>{r.name} ({r.id})</option>
-          ))}
-        </Select>
+        <Select
+          value={repoFilter}
+          onValueChange={setRepoFilter}
+          className="text-xs"
+          ariaLabel="Filter by repository"
+          options={[
+            { value: "", label: "All repos" },
+            ...(state?.repos ?? []).map((r) => ({ value: r.id, label: `${r.name} (${r.id})` })),
+          ]}
+        />
         <div className="flex gap-2">
-          <Select value={toolFilter} onChange={(e) => setToolFilter(e.target.value)} className="text-xs">
-            <option value="">All tools</option>
-            {toolNames.map((t) => (
-              <option key={t} value={t}>{t}</option>
-            ))}
-          </Select>
-          <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="text-xs">
-            <option value="">All</option>
-            <option value="true">OK</option>
-            <option value="false">Fail</option>
-          </Select>
+          <Select
+            value={toolFilter}
+            onValueChange={setToolFilter}
+            className="text-xs"
+            ariaLabel="Filter by tool"
+            options={[
+              { value: "", label: "All tools" },
+              ...toolNames.map((t) => ({ value: t, label: t })),
+            ]}
+          />
+          <Select
+            value={statusFilter}
+            onValueChange={setStatusFilter}
+            className="text-xs"
+            ariaLabel="Filter by status"
+            options={[
+              { value: "", label: "All" },
+              { value: "true", label: "OK" },
+              { value: "false", label: "Fail" },
+            ]}
+          />
         </div>
       </div>
 

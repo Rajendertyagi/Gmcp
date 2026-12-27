@@ -3,6 +3,7 @@ import { Route, Switch } from "wouter";
 import { Toaster, toast } from "sonner";
 import { api, type AdminState, type TunnelHealth } from "@/lib/api";
 import { ThemeProvider, useTheme } from "@/lib/theme";
+import { applyCustomTheme, loadCachedCustomTheme, saveCachedCustomTheme } from "@/lib/theme-override";
 import { AppShell } from "@/components/app-shell";
 import { OverviewPage } from "@/pages/OverviewPage";
 import { ReposPage } from "@/pages/ReposPage";
@@ -12,6 +13,7 @@ import { ActivityPage } from "@/pages/ActivityPage";
 import { TunnelPage } from "@/pages/TunnelPage";
 import { ClientsAuthPage } from "@/pages/ClientsAuthPage";
 import { SettingsPage } from "@/pages/SettingsPage";
+import { ThemePage } from "@/pages/ThemePage";
 
 function AdminApp() {
   const { theme } = useTheme();
@@ -41,6 +43,20 @@ function AdminApp() {
     void refreshState();
     void refreshTunnel();
   }, [refreshState, refreshTunnel]);
+
+  useEffect(() => {
+    const cached = loadCachedCustomTheme();
+    if (cached) applyCustomTheme(cached);
+    void api<{ ok: boolean; light: Record<string, string>; dark: Record<string, string>; updatedAt: string | null }>("/api/admin/theme")
+      .then((res) => {
+        const next = { light: res.light ?? {}, dark: res.dark ?? {}, updatedAt: res.updatedAt ?? null };
+        applyCustomTheme(next);
+        saveCachedCustomTheme(next);
+      })
+      .catch(() => {
+        // ignore if unavailable
+      });
+  }, []);
 
   useEffect(() => {
     void refreshState();
@@ -76,6 +92,9 @@ function AdminApp() {
           </Route>
           <Route path="/admin/auth">
             {() => <ClientsAuthPage state={state} tunnel={tunnel} />}
+          </Route>
+          <Route path="/admin/theme">
+            {() => <ThemePage />}
           </Route>
           <Route path="/admin/settings">
             {() => (

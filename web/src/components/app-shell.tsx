@@ -6,9 +6,11 @@ import {
   Activity,
   Globe,
   KeyRound,
+  Palette,
   Settings,
   Sun,
   Moon,
+  Monitor,
   RefreshCw,
   PanelLeftClose,
   PanelLeftOpen,
@@ -31,6 +33,7 @@ const NAV_ITEMS = [
   { href: "/admin/activity", label: "Activity", icon: Activity },
   { href: "/admin/tunnel", label: "Tunnel", icon: Globe },
   { href: "/admin/auth", label: "Clients & Auth", icon: KeyRound },
+  { href: "/admin/theme", label: "Theme", icon: Palette },
   { href: "/admin/settings", label: "Settings", icon: Settings },
 ];
 
@@ -48,7 +51,7 @@ export function AppShell({
   children: ReactNode;
 }) {
   const [location] = useLocation();
-  const { theme, toggle } = useTheme();
+  const { preference, toggle } = useTheme();
   const [collapsed, setCollapsed] = useState(false);
   const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
   const [powerBusy, setPowerBusy] = useState<"restart" | "stop" | null>(null);
@@ -120,11 +123,11 @@ export function AppShell({
       {/* Sidebar */}
       <aside
         className={cn(
-          "flex flex-col border-r border-border bg-sidebar transition-all duration-150 shrink-0",
+          "flex flex-col bg-sidebar shadow-sm transition-all duration-150 shrink-0",
           collapsed ? "w-14" : "w-60",
         )}
       >
-        <div className="flex h-14 items-center justify-between border-b border-border px-4">
+        <div className="flex h-14 items-center justify-between px-4">
           {!collapsed ? (
             <div className="flex items-center gap-2 font-semibold text-sm tracking-tight">
               <div className="flex h-6 w-6 items-center justify-center rounded-md bg-primary text-primary-foreground">
@@ -201,7 +204,7 @@ export function AppShell({
           ) : null}
         </nav>
 
-        <div className="border-t border-border p-2">
+        <div className="p-2">
           <button
             onClick={() => setCollapsed((c) => !c)}
             className="flex w-full items-center justify-center gap-2 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
@@ -216,7 +219,7 @@ export function AppShell({
       {/* Main area */}
       <div className="flex flex-1 flex-col min-w-0 overflow-hidden">
         {/* Top bar */}
-        <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border bg-card/70 px-6 backdrop-blur-sm">
+        <header className="flex h-14 shrink-0 items-center justify-between gap-4 bg-background/85 px-6 backdrop-blur-md">
           <div className="flex items-center gap-4 text-xs min-w-0 tabular-nums">
             <div className="flex items-center gap-1.5">
               <span className={cn("h-2 w-2 rounded-full", state ? "bg-success" : "bg-warning")} />
@@ -250,7 +253,7 @@ export function AppShell({
               return activeRepo ? (
                 <Link
                   href="/admin/tunnel"
-                  className="hidden lg:inline-flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-xs text-foreground hover:bg-accent"
+                  className="hidden lg:inline-flex items-center gap-1 rounded-full bg-muted/80 px-2.5 py-0.5 text-xs text-foreground hover:bg-muted"
                   title="Active repo for universal /mcp endpoint"
                 >
                   <span className="text-muted-foreground">/mcp:</span>
@@ -287,8 +290,20 @@ export function AppShell({
             <Button variant="ghost" size="icon" onClick={onRefresh} title="Refresh state">
               <RefreshCw className="h-3.5 w-3.5" />
             </Button>
-            <Button variant="ghost" size="icon" onClick={toggle} title="Toggle theme">
-              {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={toggle}
+              title={`Theme: ${preference} (click to switch)`}
+              aria-label={`Theme: ${preference}. Click to switch.`}
+            >
+              {preference === "light" ? (
+                <Sun className="h-4 w-4" />
+              ) : preference === "dark" ? (
+                <Moon className="h-4 w-4" />
+              ) : (
+                <Monitor className="h-4 w-4" />
+              )}
             </Button>
           </div>
         </header>

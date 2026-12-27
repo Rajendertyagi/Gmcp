@@ -1885,7 +1885,7 @@ export function RepoWorkspacePage({
                       <>
                         {panelState.note ? (
                           <div className="flex items-center gap-2 rounded-md border border-border/60 bg-muted/30 px-2.5 py-1 text-xs text-muted-foreground shrink-0">
-                            <Badge variant="outline" className="text-[10px]">{panelState.mode}</Badge>
+                            <Badge variant="outline" className="text-xs">{panelState.mode}</Badge>
                             <span className="truncate">{panelState.note}</span>
                           </div>
                         ) : null}
@@ -1933,7 +1933,7 @@ export function RepoWorkspacePage({
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-semibold">Mid-run Notes</span>
                       {steerNotes.filter((n) => n.status === "queued").length > 0 ? (
-                        <Badge variant="warning" className="text-[10px]">
+                        <Badge variant="warning" className="text-xs">
                           {steerNotes.filter((n) => n.status === "queued").length} queued
                         </Badge>
                       ) : null}
@@ -1943,14 +1943,14 @@ export function RepoWorkspacePage({
                         type="button"
                         variant="ghost"
                         size="sm"
-                        className="h-6 px-2 text-[11px] text-muted-foreground"
+                        className="h-6 px-2 text-xs text-muted-foreground"
                         onClick={() => void clearDeliveredSteer()}
                       >
                         Clear delivered
                       </Button>
                     ) : null}
                   </div>
-                  <p className="text-[11px] text-muted-foreground">
+                  <p className="text-xs text-muted-foreground">
                     Queue a note for the agent mid-run. Delivered automatically on its next tool response (or via <code>check_notes</code>).
                   </p>
                   <form onSubmit={(e) => void addSteerNote(e)} className="flex gap-2">
@@ -1979,8 +1979,8 @@ export function RepoWorkspacePage({
                         >
                           <div className="min-w-0 space-y-1">
                             <div className="whitespace-pre-wrap break-words">{n.text}</div>
-                            <div className="flex items-center gap-2 text-[10px] text-muted-foreground font-mono">
-                              <Badge variant={n.status === "queued" ? "warning" : "outline"} className="text-[10px] px-1.5 py-0">
+                            <div className="flex items-center gap-2 text-xs text-muted-foreground font-mono">
+                              <Badge variant={n.status === "queued" ? "warning" : "outline"} className="text-xs px-1.5 py-0">
                                 {n.status}
                               </Badge>
                               <span>{fmtTime(n.createdAt)}</span>

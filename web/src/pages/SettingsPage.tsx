@@ -4,7 +4,8 @@ import { toast } from "sonner";
 import { api, getAdminToken, type AdminState, type DoctorCheck } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input, Select } from "@/components/ui/input";
+import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { ConfirmDialog } from "@/components/ui/dialog";
 
@@ -232,25 +233,40 @@ export function SettingsPage({
             </div>
             <div className="space-y-1">
               <label className="text-xs font-medium">MCP Transport Mode</label>
-              <Select value={transportMode} onChange={(e) => setTransportMode(e.target.value as "stateless" | "stateful")}>
-                <option value="stateless">stateless (recommended)</option>
-                <option value="stateful">stateful (sessions)</option>
-              </Select>
+              <Select
+                value={transportMode}
+                onValueChange={(v) => setTransportMode(v as "stateless" | "stateful")}
+                ariaLabel="MCP Transport Mode"
+                options={[
+                  { value: "stateless", label: "stateless (recommended)" },
+                  { value: "stateful", label: "stateful (sessions)" },
+                ]}
+              />
             </div>
             <div className="space-y-1">
               <label className="text-xs font-medium">Local MCP Auth Mode</label>
-              <Select value={localAuthMode} onChange={(e) => setLocalAuthMode(e.target.value as "loopback_open" | "require_token")}>
-                <option value="loopback_open">loopback_open (no token on 127.0.0.1; OAuth for tunnels)</option>
-                <option value="require_token">require_token (strict everywhere)</option>
-              </Select>
+              <Select
+                value={localAuthMode}
+                onValueChange={(v) => setLocalAuthMode(v as "loopback_open" | "require_token")}
+                ariaLabel="Local MCP Auth Mode"
+                options={[
+                  { value: "loopback_open", label: "loopback_open (no token on 127.0.0.1; OAuth for tunnels)" },
+                  { value: "require_token", label: "require_token (strict everywhere)" },
+                ]}
+              />
             </div>
             <div className="space-y-1">
               <label className="text-xs font-medium">Default Profile</label>
-              <Select value={defaultProfile} onChange={(e) => setDefaultProfile(e.target.value as "readonly" | "standard" | "power")}>
-                <option value="readonly">readonly</option>
-                <option value="standard">standard</option>
-                <option value="power">power</option>
-              </Select>
+              <Select
+                value={defaultProfile}
+                onValueChange={(v) => setDefaultProfile(v as "readonly" | "standard" | "power")}
+                ariaLabel="Default Profile"
+                options={[
+                  { value: "readonly", label: "readonly" },
+                  { value: "standard", label: "standard" },
+                  { value: "power", label: "power" },
+                ]}
+              />
             </div>
           </CardContent>
         </Card>

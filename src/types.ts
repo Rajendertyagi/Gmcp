@@ -35,6 +35,7 @@ export interface AppConfig {
   allowedRedirectHosts: string[];
   allowedCorsOrigins: string[];
   blockedCommandPatterns: string[];
+  disabledTools: string[];
   limits: AppLimits;
 }
 

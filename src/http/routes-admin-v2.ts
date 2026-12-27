@@ -3,6 +3,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { AppConfig } from "../types.ts";
 import type { JsonStore } from "../store/json-store.ts";
+import { JsonStore as JsonStoreClass } from "../store/json-store.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
 import { checkRepoAvailability, toRepoContext } from "../repos/registry.ts";
 import type { TokenStore } from "../auth/tokens.ts";
@@ -17,7 +18,7 @@ import { atomicWriteFile } from "../store/fs-durable.ts";
 import { sha256Hex } from "../mcp/tools/shared.ts";
 import { killRepoPid } from "../mcp/tools/cmd.ts";
 import { buildPanelRawResponse } from "../util/panel-render.ts";
-import { handleMcpRequest } from "../mcp/transport.ts";
+import { closeAllSessions, handleMcpRequest } from "../mcp/transport.ts";
 import { checkOAuthDiscovery, checkPublicHealth } from "../tunnel/health-check.ts";
 import type { TunnelWatchdog } from "../tunnel/watchdog.ts";
 import {
@@ -27,6 +28,7 @@ import {
 import type { TailscaleHttpsPort } from "../types.ts";
 import { getAutostartStatus, setAutostartEnabled, scheduleSelfRestart } from "../ops/autostart.ts";
 import { resolveGitBin, resolveRgBin, resolveShell } from "../ops/binaries.ts";
+import { ALLOWED_THEME_VARS } from "../../web/src/lib/theme-override.ts";
 import { runOneShotCommand } from "../mcp/tools/proc.ts";
 import { validateGitRange, validateGitRef } from "../mcp/tools/git.ts";
 import { guardAdminRequest } from "./routes-admin.ts";
@@ -593,6 +595,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
 
   const listToolsForContext = async (
     ctx: ReturnType<typeof toRepoContext>,
+    opts?: { ignoreDisabledTools?: boolean },
   ): Promise<{ status: number; latencyMs: number; tools: McpToolDef[] }> => {
     const mockReq = new Request(`http://127.0.0.1:${deps.config.port}/mcp/${ctx.repoId}`, {
       method: "POST",
@@ -610,6 +613,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       serverName: deps.serverName,
       serverVersion: deps.version,
       requestId: Bun.randomUUIDv7(),
+      ...(opts?.ignoreDisabledTools ? { ignoreDisabledTools: true } : {}),
     });
     const text = await res.text();
     const contentType = res.headers.get("content-type") ?? "";
@@ -665,22 +669,28 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
 
   const getCatalogPair = async () => {
     const [full, ro] = await Promise.all([
-      listToolsForContext({
-        repoId: "__catalog__",
-        root: deps.dataDir,
-        profile: "power",
-        allowWrite: true,
-        allowShell: true,
-        readOnly: false,
-      }),
-      listToolsForContext({
-        repoId: "__catalog_ro__",
-        root: deps.dataDir,
-        profile: "readonly",
-        allowWrite: false,
-        allowShell: false,
-        readOnly: true,
-      }),
+      listToolsForContext(
+        {
+          repoId: "__catalog__",
+          root: deps.dataDir,
+          profile: "power",
+          allowWrite: true,
+          allowShell: true,
+          readOnly: false,
+        },
+        { ignoreDisabledTools: true },
+      ),
+      listToolsForContext(
+        {
+          repoId: "__catalog_ro__",
+          root: deps.dataDir,
+          profile: "readonly",
+          allowWrite: false,
+          allowShell: false,
+          readOnly: true,
+        },
+        { ignoreDisabledTools: true },
+      ),
     ]);
     const roSet = new Set(ro.tools.map((t) => t.name));
     return { fullTools: full.tools, roSet };
@@ -719,13 +729,17 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
         }),
       );
 
+      const disabledTools = [...(deps.config.disabledTools ?? [])];
+      const disabledSet = new Set(disabledTools);
       const tools = fullTools.map((t) => {
         const availableOnRo = roSet.has(t.name);
+        const enabled = t.name === "list_repos" ? true : !disabledSet.has(t.name);
         return {
           name: t.name,
           ...(t.title ? { title: t.title } : {}),
           description: t.description,
           group: classifyToolGroup(t.name, availableOnRo),
+          enabled,
           availableOnRo,
           inputSchema: t.inputSchema,
           ...(t.annotations ? { annotations: t.annotations } : {}),
@@ -738,6 +752,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       return json({
         ok: true,
         totalCount: tools.length,
+        disabledTools,
         tools,
         repos: repoResults,
       });
@@ -1807,9 +1822,128 @@ function parseNumstatMap(raw: string): { addMap: Map<string, number>; delMap: Ma
     });
   };
 
+  const toggleToolSchema = z.object({
+    tool: z.string().min(1),
+    enabled: z.boolean(),
+  });
+
+  const toggleTool = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return json({ ok: false, error: "Invalid JSON body" }, 400);
+    }
+    const parsed = toggleToolSchema.safeParse(body);
+    if (!parsed.success) {
+      return json({ ok: false, error: "Invalid tool toggle payload" }, 400);
+    }
+    const toolName = parsed.data.tool.trim();
+    if (!toolName) {
+      return json({ ok: false, error: "Tool name is required" }, 400);
+    }
+    if (toolName === "list_repos" && !parsed.data.enabled) {
+      return json({ ok: false, error: "list_repos cannot be disabled" }, 400);
+    }
+    const current = new Set(deps.config.disabledTools ?? []);
+    if (parsed.data.enabled) {
+      current.delete(toolName);
+    } else {
+      current.add(toolName);
+    }
+    const nextDisabled = [...current].filter((name) => name !== "list_repos").sort();
+    if (deps.configStore) {
+      await deps.configStore.update((cfg) => ({ ...cfg, disabledTools: nextDisabled }));
+    }
+    deps.config.disabledTools = nextDisabled;
+    await closeAllSessions();
+    return json({ ok: true, tool: toolName, enabled: parsed.data.enabled, disabledTools: nextDisabled });
+  };
+
+  const ALLOWED_THEME_VAR_SET = new Set<string>(ALLOWED_THEME_VARS);
+  const UNSAFE_THEME_VALUE_RE = /[;{}<>\r\n]|url\s*\(|@import|expression\s*\(/i;
+
+  type StoredTheme = {
+    light: Record<string, string>;
+    dark: Record<string, string>;
+    updatedAt: string | null;
+  };
+  const EMPTY_THEME: StoredTheme = { light: {}, dark: {}, updatedAt: null };
+  const themeStore = new JsonStoreClass<StoredTheme>(path.join(deps.dataDir, "theme.json"), EMPTY_THEME);
+
+  const filterThemeMap = (input: unknown, target: Record<string, string>, counts: { ignored: number }) => {
+    if (!input || typeof input !== "object" || Array.isArray(input)) return;
+    for (const [rawKey, rawVal] of Object.entries(input as Record<string, unknown>)) {
+      const k = rawKey.trim().toLowerCase();
+      const key = k.startsWith("--") ? k : `--${k}`;
+      if (!ALLOWED_THEME_VAR_SET.has(key) || typeof rawVal !== "string") {
+        counts.ignored++;
+        continue;
+      }
+      const val = rawVal.trim();
+      if (!val || val.length > 128 || UNSAFE_THEME_VALUE_RE.test(val)) {
+        counts.ignored++;
+        continue;
+      }
+      target[key] = val;
+    }
+  };
+
+  const themeGet = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const saved = await themeStore.load();
+    return json({ ok: true, light: saved.light ?? {}, dark: saved.dark ?? {}, updatedAt: saved.updatedAt ?? null });
+  };
+
+  const themePost = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return json({ ok: false, error: "Invalid JSON body" }, 400);
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return json({ ok: false, error: "Theme payload must be a JSON object" }, 400);
+    }
+    const obj = body as Record<string, unknown>;
+    const cssVars =
+      obj.cssVars && typeof obj.cssVars === "object" && !Array.isArray(obj.cssVars)
+        ? (obj.cssVars as Record<string, unknown>)
+        : obj;
+
+    const light: Record<string, string> = {};
+    const dark: Record<string, string> = {};
+    const counts = { ignored: 0 };
+    if (cssVars.theme) filterThemeMap(cssVars.theme, light, counts);
+    if (cssVars.light) filterThemeMap(cssVars.light, light, counts);
+    if (cssVars.dark) filterThemeMap(cssVars.dark, dark, counts);
+
+    const next: StoredTheme = {
+      light,
+      dark,
+      updatedAt: new Date().toISOString(),
+    };
+    await themeStore.replace(next);
+    return json({ ok: true, ...next, ignoredCount: counts.ignored });
+  };
+
+  const themeDelete = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    await themeStore.replace({ light: {}, dark: {}, updatedAt: null });
+    return json({ ok: true, light: {}, dark: {}, updatedAt: null });
+  };
+
   return {
     "/api/admin/activity": { GET: activity },
+    "/api/admin/theme": { GET: themeGet, POST: themePost, DELETE: themeDelete },
     "/api/admin/tools": { GET: globalTools },
+    "/api/admin/tools/toggle": { POST: toggleTool },
     "/api/admin/fs/browse": { GET: fsBrowse },
     "/api/admin/fs/pick-native": { POST: fsPickNative },
     "/api/admin/repos/:repoId/files": { GET: repoFiles },

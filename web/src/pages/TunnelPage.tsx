@@ -16,7 +16,8 @@ import { api, getAdminToken, type AdminState, type TailscaleStatus, type TunnelH
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input, Select } from "@/components/ui/input";
+import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 
 const HTTPS_PORTS: Array<{ value: 443 | 8443 | 10000; label: string }> = [
@@ -398,18 +399,14 @@ export function TunnelPage({
               <div className="grid sm:grid-cols-2 gap-3">
                 <div className="space-y-1.5">
                   <label className="text-xs text-muted-foreground font-medium">HTTPS Port</label>
-                  <select
-                    value={httpsPort}
-                    onChange={(e) => setHttpsPort(Number(e.target.value) as 443 | 8443 | 10000)}
+                  <Select
+                    value={String(httpsPort)}
+                    onValueChange={(v) => setHttpsPort(Number(v) as 443 | 8443 | 10000)}
                     disabled={busy}
-                    className="h-9 w-full rounded-md border border-input bg-background px-3 text-xs"
-                  >
-                    {HTTPS_PORTS.map((p) => (
-                      <option key={p.value} value={p.value}>
-                        {p.label}
-                      </option>
-                    ))}
-                  </select>
+                    className="text-xs"
+                    ariaLabel="HTTPS Port"
+                    options={HTTPS_PORTS.map((p) => ({ value: String(p.value), label: p.label }))}
+                  />
                 </div>
 
                 <div className="flex items-center justify-between rounded-md border border-border bg-background px-3 py-2">
@@ -417,7 +414,11 @@ export function TunnelPage({
                     <div className="text-xs font-medium">Auto-start Funnel with GMcp</div>
                     <div className="text-xs text-muted-foreground">Start automatically on boot</div>
                   </div>
-                  <Switch checked={autoStart} onChange={(v) => void toggleAutoStart(v)} />
+                  <Switch
+                    checked={autoStart}
+                    onChange={(v) => void toggleAutoStart(v)}
+                    ariaLabel="Auto-start Funnel with GMcp"
+                  />
                 </div>
               </div>
 
@@ -567,15 +568,11 @@ export function TunnelPage({
                         <span className="text-xs text-muted-foreground">Active Repo:</span>
                         <Select
                           value={activeRepo?.id ?? ""}
-                          onChange={(e) => void changeActiveRepo(e.target.value)}
+                          onValueChange={(v) => void changeActiveRepo(v)}
                           className="h-7 text-xs w-40"
-                        >
-                          {enabledRepos.map((r) => (
-                            <option key={r.id} value={r.id}>
-                              {r.name}
-                            </option>
-                          ))}
-                        </Select>
+                          ariaLabel="Active repository"
+                          options={enabledRepos.map((r) => ({ value: r.id, label: r.name }))}
+                        />
                       </div>
                     ) : null}
                   </div>

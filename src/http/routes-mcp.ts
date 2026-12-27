@@ -143,9 +143,59 @@ export async function maybeCompressResponse(req: Request, res: Response): Promis
   return new Response(compressed, { status: res.status, statusText: res.statusText, headers });
 }
 
+async function inspectMcpRequestMeta(
+  req: Request,
+  maxBytes: number,
+): Promise<{ method: string; protocolVersion: string; subscriptionsListen: boolean }> {
+  const httpMethod = req.method.toUpperCase();
+  const headerVersion = req.headers.get("mcp-protocol-version")?.trim() || "";
+  let method = httpMethod;
+  let protocolVersion = headerVersion;
+  let subscriptionsListen = false;
+
+  if (httpMethod === "POST") {
+    const contentLength = req.headers.get("content-length");
+    const cl = contentLength ? Number(contentLength) : NaN;
+    if (!Number.isFinite(cl) || cl <= maxBytes) {
+      try {
+        const buf = await req.clone().arrayBuffer();
+        if (buf.byteLength <= maxBytes) {
+          const parsed = JSON.parse(new TextDecoder().decode(buf)) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const obj = parsed as { method?: unknown; params?: { protocolVersion?: unknown } };
+            if (typeof obj.method === "string" && obj.method.trim()) {
+              method = obj.method.trim();
+            }
+            if (method === "initialize" && typeof obj.params?.protocolVersion === "string" && obj.params.protocolVersion.trim()) {
+              protocolVersion = obj.params.protocolVersion.trim();
+            }
+            subscriptionsListen = method === "subscriptions/listen";
+          }
+        }
+      } catch {
+        // Ignore unparseable or non-JSON bodies; log HTTP method & header version.
+      }
+    }
+  }
+
+  return {
+    method,
+    protocolVersion: protocolVersion || "-",
+    subscriptionsListen,
+  };
+}
+
 export async function withMcpDiagnostics<T extends Response>(
   req: Request,
-  info: { requestId: string; repoId: string; method?: string; tool?: string; slowThresholdMs?: number },
+  info: {
+    requestId: string;
+    repoId: string;
+    method?: string;
+    tool?: string;
+    protocolVersion?: string;
+    subscriptionsListen?: boolean;
+    slowThresholdMs?: number;
+  },
   fn: () => Promise<T>,
 ): Promise<Response> {
   const started = Date.now();
@@ -154,8 +204,10 @@ export async function withMcpDiagnostics<T extends Response>(
   let clientClosedEarly = false;
   let status = 500;
 
-  const rpcMethod = info.method ?? "POST";
+  const rpcMethod = info.method ?? req.method.toUpperCase();
   const toolLabel = info.tool ?? "-";
+  const protocolVersion = info.protocolVersion ?? (req.headers.get("mcp-protocol-version")?.trim() || "-");
+  const subscriptionsListen = Boolean(info.subscriptionsListen ?? rpcMethod === "subscriptions/listen");
 
   const slowTimer = setTimeout(() => {
     slowFired = true;
@@ -185,10 +237,11 @@ export async function withMcpDiagnostics<T extends Response>(
     clearTimeout(slowTimer);
     req.signal.removeEventListener("abort", onAbort);
     const durationMs = Date.now() - started;
+    const line = `[gmcp] mcp_http requestId=${info.requestId} repo=${info.repoId} method=${rpcMethod} protocolVersion=${protocolVersion} subscriptionsListen=${subscriptionsListen} status=${status} durationMs=${durationMs} client=${clientClosedEarly ? "closed_early" : "ok"}`;
     if (slowFired || clientClosedEarly || status >= 400) {
-      console.warn(
-        `[gmcp] mcp_http requestId=${info.requestId} repo=${info.repoId} status=${status} durationMs=${durationMs} client=${clientClosedEarly ? "closed_early" : "ok"}`,
-      );
+      console.warn(line);
+    } else {
+      console.info(line);
     }
   }
 }
@@ -257,10 +310,17 @@ async function handleRepoMcpRequest(
   }
 
   const repoCtx = toRepoContext(repo, readOnly);
+  const reqMeta = await inspectMcpRequestMeta(req, deps.config.limits.maxJsonBodyBytes);
   try {
     const res = await withMcpDiagnostics(
       req,
-      { requestId, repoId },
+      {
+        requestId,
+        repoId,
+        method: reqMeta.method,
+        protocolVersion: reqMeta.protocolVersion,
+        subscriptionsListen: reqMeta.subscriptionsListen,
+      },
       () =>
         handleMcpRequest({
           config: deps.config,
@@ -398,10 +458,17 @@ async function handleUniversalMcpRequest(
         allowShell: false,
       };
 
+  const reqMeta = await inspectMcpRequestMeta(req, deps.config.limits.maxJsonBodyBytes);
   try {
     const res = await withMcpDiagnostics(
       req,
-      { requestId, repoId: repoCtx.repoId },
+      {
+        requestId,
+        repoId: repoCtx.repoId,
+        method: reqMeta.method,
+        protocolVersion: reqMeta.protocolVersion,
+        subscriptionsListen: reqMeta.subscriptionsListen,
+      },
       () =>
         handleMcpRequest({
           config: deps.config,

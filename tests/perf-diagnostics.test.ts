@@ -77,6 +77,29 @@ describe("Pass 1: Performance, gzip & diagnostics", () => {
     expect(res.status).toBe(200);
   });
 
+  test("withMcpDiagnostics logs protocolVersion, method, and subscriptionsListen on successful requests", async () => {
+    const logged: string[] = [];
+    const origInfo = console.info;
+    console.info = (...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    };
+    try {
+      const req = new Request("http://127.0.0.1/mcp", {
+        method: "POST",
+        headers: { "MCP-Protocol-Version": "2025-11-25" },
+      });
+      const res = await withMcpDiagnostics(
+        req,
+        { requestId: "req-2", repoId: "demo", method: "tools/list", protocolVersion: "2025-11-25", subscriptionsListen: false },
+        async () => Response.json({ ok: true }),
+      );
+      expect(res.status).toBe(200);
+      expect(logged.some((l) => l.includes("method=tools/list") && l.includes("protocolVersion=2025-11-25") && l.includes("subscriptionsListen=false") && l.includes("status=200"))).toBe(true);
+    } finally {
+      console.info = origInfo;
+    }
+  });
+
   test("buildShellArgv includes -NoLogo for pwsh and powershell", () => {
     const pwsh = buildShellArgv({ kind: "pwsh", bin: "pwsh.exe" }, "echo hi");
     expect(pwsh).toContain("-NoLogo");

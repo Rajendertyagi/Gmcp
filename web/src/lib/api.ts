@@ -221,6 +221,7 @@ export interface McpToolCatalogItem {
   title?: string;
   description: string;
   group: string;
+  enabled?: boolean;
   availableOnRo: boolean;
   inputSchema: Record<string, unknown>;
   annotations?: McpToolAnnotations;
@@ -245,6 +246,7 @@ export interface RepoToolSummary {
 export interface GlobalToolsResponse {
   ok: boolean;
   totalCount: number;
+  disabledTools?: string[];
   tools: McpToolCatalogItem[];
   repos: RepoToolSummary[];
 }

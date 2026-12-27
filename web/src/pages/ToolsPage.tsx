@@ -23,7 +23,9 @@ import { api, type AdminState, type GlobalToolsResponse } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input, Select } from "@/components/ui/input";
+import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToolParamsList, extractSchemaParams } from "@/components/tool-schema";
 
@@ -46,6 +48,7 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
   const [query, setQuery] = useState("");
   const [groupFilter, setGroupFilter] = useState("");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [toggling, setToggling] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -89,6 +92,23 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
 
   const toggle = (name: string) => {
     setExpanded((prev) => ({ ...prev, [name]: !prev[name] }));
+  };
+
+  const handleToggleTool = async (name: string, nextEnabled: boolean) => {
+    if (name === "list_repos" && !nextEnabled) return;
+    setToggling((prev) => ({ ...prev, [name]: true }));
+    try {
+      await api("/api/admin/tools/toggle", {
+        method: "POST",
+        body: JSON.stringify({ tool: name, enabled: nextEnabled }),
+      });
+      await load();
+      toast.success(`${name} ${nextEnabled ? "enabled" : "hidden"}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : `Failed to update ${name}`);
+    } finally {
+      setToggling((prev) => ({ ...prev, [name]: false }));
+    }
   };
 
   return (
@@ -153,14 +173,19 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
             className="pl-8 text-xs"
           />
         </div>
-        <Select value={groupFilter} onChange={(e) => setGroupFilter(e.target.value)} className="sm:w-48 text-xs">
-          <option value="">All groups ({tools.length})</option>
-          {groups.map((g) => (
-            <option key={g} value={g}>
-              {g} ({tools.filter((t) => t.group === g).length})
-            </option>
-          ))}
-        </Select>
+        <Select
+          value={groupFilter}
+          onValueChange={setGroupFilter}
+          className="sm:w-48 text-xs"
+          ariaLabel="Filter by tool group"
+          options={[
+            { value: "", label: `All groups (${tools.length})` },
+            ...groups.map((g) => ({
+              value: g,
+              label: `${g} (${tools.filter((t) => t.group === g).length})`,
+            })),
+          ]}
+        />
       </div>
 
       {/* Tool Cards */}
@@ -174,8 +199,11 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
             const Icon = groupIcon(tool.group);
             const params = extractSchemaParams(tool.inputSchema);
             const isOpen = !!expanded[tool.name];
+            const isEnabled = tool.name === "list_repos" ? true : tool.enabled !== false;
+            const isLocked = tool.name === "list_repos";
+            const isBusy = !!toggling[tool.name];
             return (
-              <Card key={tool.name} className="p-4 space-y-2.5">
+              <Card key={tool.name} className={`p-4 space-y-2.5 ${!isEnabled ? "opacity-65" : ""}`}>
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <div className="flex h-7 w-7 items-center justify-center rounded-md border border-border bg-secondary shrink-0">
@@ -231,6 +259,14 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
                       </div>
                     </div>
                   </div>
+                  <div className="shrink-0 pt-0.5" title={isLocked ? "list_repos is always enabled" : isEnabled ? "Hide tool from MCP clients" : "Show tool to MCP clients"}>
+                    <Switch
+                      checked={isEnabled}
+                      disabled={isLocked || isBusy}
+                      onChange={(next) => void handleToggleTool(tool.name, next)}
+                      ariaLabel={`Toggle ${tool.name}`}
+                    />
+                  </div>
                 </div>
 
                 <p className="text-xs text-muted-foreground leading-relaxed">
@@ -272,8 +308,8 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
         </div>
       )}
 
-      {/* Repo x Tool Matrix */}
-      {repos.length > 0 && tools.length > 0 ? (
+      {/* Tool x Repo Matrix */}
+      {repos.length > 0 && filteredTools.length > 0 ? (
         <Card className="overflow-hidden">
           <CardHeader className="pb-2">
             <CardTitle>Repository Tool Matrix</CardTitle>
@@ -282,50 +318,60 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
           <Table>
             <TableHeader>
               <TableRow className="border-t border-border bg-secondary/40 hover:bg-secondary/40">
-                <TableHead className="sticky left-0 bg-secondary/40">Repository</TableHead>
-                <TableHead>Count</TableHead>
-                {tools.map((t) => (
-                  <TableHead key={t.name} className="font-mono text-xs normal-case tracking-normal text-center whitespace-nowrap">
-                    {t.name}
+                <TableHead className="sticky left-0 bg-secondary/40 whitespace-nowrap">Tool</TableHead>
+                <TableHead className="whitespace-nowrap">Group</TableHead>
+                {repos.map((r) => (
+                  <TableHead key={r.id} className="text-center whitespace-nowrap normal-case tracking-normal">
+                    <div className="flex flex-col items-center gap-0.5">
+                      <div className="flex items-center gap-1">
+                        <Link href={`/admin/repos/${encodeURIComponent(r.id)}`} className="font-medium text-foreground hover:underline">
+                          {r.name}
+                        </Link>
+                        {r.pausedWrites ? (
+                          <Badge variant="warning" className="text-xs">
+                            paused
+                          </Badge>
+                        ) : null}
+                        {!r.enabled ? (
+                          <Badge variant="outline" className="text-xs">
+                            disabled
+                          </Badge>
+                        ) : null}
+                      </div>
+                      <span className="font-mono text-xs font-normal text-muted-foreground tabular-nums">
+                        {r.activeCount}/{r.totalCount}
+                      </span>
+                    </div>
                   </TableHead>
                 ))}
               </TableRow>
             </TableHeader>
             <TableBody>
-              {repos.map((r) => (
-                <TableRow key={r.id}>
-                  <TableCell className="sticky left-0 bg-card whitespace-nowrap">
-                    <Link href={`/admin/repos/${encodeURIComponent(r.id)}`} className="font-medium hover:underline">
-                      {r.name}
-                    </Link>
-                    {r.pausedWrites ? (
-                      <Badge variant="warning" className="ml-1.5 text-xs">
-                        paused
-                      </Badge>
-                    ) : null}
-                    {!r.enabled ? (
-                      <Badge variant="outline" className="ml-1.5 text-xs">
-                        disabled
-                      </Badge>
-                    ) : null}
-                  </TableCell>
-                  <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap tabular-nums">
-                    {r.activeCount}/{r.totalCount}
-                  </TableCell>
-                  {tools.map((t) => {
-                    const on = r.enabledTools.includes(t.name);
-                    return (
-                      <TableCell key={t.name} className="text-center">
-                        {on ? (
-                          <CheckCircle2 className="h-3.5 w-3.5 text-success mx-auto" />
-                        ) : (
-                          <Minus className="h-3.5 w-3.5 text-muted-foreground/40 mx-auto" />
-                        )}
-                      </TableCell>
-                    );
-                  })}
-                </TableRow>
-              ))}
+              {filteredTools.map((t) => {
+                const isEnabled = t.name === "list_repos" ? true : t.enabled !== false;
+                return (
+                  <TableRow key={t.name} className={!isEnabled ? "opacity-65" : undefined}>
+                    <TableCell className="sticky left-0 bg-card font-mono text-xs font-medium whitespace-nowrap">
+                      {t.name}
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground whitespace-nowrap">
+                      {t.group}
+                    </TableCell>
+                    {repos.map((r) => {
+                      const on = r.enabledTools.includes(t.name);
+                      return (
+                        <TableCell key={r.id} className="text-center">
+                          {on ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-success mx-auto" />
+                          ) : (
+                            <Minus className="h-3.5 w-3.5 text-muted-foreground/40 mx-auto" />
+                          )}
+                        </TableCell>
+                      );
+                    })}
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
         </Card>

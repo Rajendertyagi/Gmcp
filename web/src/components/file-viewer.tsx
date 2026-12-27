@@ -136,6 +136,26 @@ const baseEditorTheme = EditorView.theme({
   },
 });
 
+const darkThemeExtension: Extension = [
+  oneDark,
+  EditorView.theme(
+    {
+      "&": { color: "var(--foreground)", backgroundColor: "var(--background)" },
+      ".cm-gutters": {
+        borderRight: "1px solid var(--border)",
+        backgroundColor: "color-mix(in oklch, var(--secondary) 45%, transparent)",
+        color: "var(--muted-foreground)",
+      },
+      ".cm-activeLine": { backgroundColor: "color-mix(in oklch, var(--accent) 45%, transparent)" },
+      ".cm-activeLineGutter": { backgroundColor: "color-mix(in oklch, var(--accent) 70%, transparent)" },
+      ".cm-selectionBackground, &.cm-focused .cm-selectionBackground": {
+        backgroundColor: "color-mix(in oklch, var(--primary) 25%, transparent)",
+      },
+    },
+    { dark: true },
+  ),
+];
+
 const lightThemeExtension: Extension = [
   syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
   EditorView.theme(
@@ -270,7 +290,7 @@ export function FileViewer({
         ]),
         baseEditorTheme,
         langComp.current.of(languageExtensionForPath(path)),
-        themeComp.current.of(theme === "dark" ? oneDark : lightThemeExtension),
+        themeComp.current.of(theme === "dark" ? darkThemeExtension : lightThemeExtension),
         wrapComp.current.of(wrap ? EditorView.lineWrapping : []),
         readOnlyComp.current.of([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
         EditorView.updateListener.of((update) => {
@@ -310,7 +330,7 @@ export function FileViewer({
     if (!view) return;
     view.dispatch({
       effects: [
-        themeComp.current.reconfigure(theme === "dark" ? oneDark : lightThemeExtension),
+        themeComp.current.reconfigure(theme === "dark" ? darkThemeExtension : lightThemeExtension),
         wrapComp.current.reconfigure(wrap ? EditorView.lineWrapping : []),
         langComp.current.reconfigure(languageExtensionForPath(path)),
         readOnlyComp.current.reconfigure([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),

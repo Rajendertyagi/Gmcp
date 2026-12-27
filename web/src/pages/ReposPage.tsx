@@ -6,7 +6,8 @@ import { api, type AdminState, type GlobalToolsResponse, type RepoRuntime, type 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
-import { Input, Select } from "@/components/ui/input";
+import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Switch } from "@/components/ui/switch";
 import { ConfirmDialog, Dialog } from "@/components/ui/dialog";
@@ -306,11 +307,16 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
 
           <div className="space-y-1.5">
             <label className="text-xs font-medium">Access preset</label>
-            <Select value={preset} onChange={(e) => setPreset(e.target.value as Preset)}>
-              <option value="readonly">Read-only (read, list, stat, search)</option>
-              <option value="readwrite">Read + Write (adds write &amp; edit w/ snapshots)</option>
-              <option value="full">Full w/ Shell (adds bounded run_cmd)</option>
-            </Select>
+            <Select
+              value={preset}
+              onValueChange={(v) => setPreset(v as Preset)}
+              ariaLabel="Access preset"
+              options={[
+                { value: "readonly", label: "Read-only (read, list, stat, search)" },
+                { value: "readwrite", label: "Read + Write (adds write & edit w/ snapshots)" },
+                { value: "full", label: "Full w/ Shell (adds bounded run_cmd)" },
+              ]}
+            />
           </div>
 
           <Switch checked={enabled} onChange={setEnabled} label="Enabled" />

@@ -1,5 +1,7 @@
 import * as React from "react";
+import { Dialog as DialogPrimitive } from "radix-ui";
 import { X } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 export function Dialog({
@@ -17,47 +19,44 @@ export function Dialog({
   children: React.ReactNode;
   className?: string;
 }) {
-  React.useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-
-  if (!open) return null;
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+    <DialogPrimitive.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onClose();
       }}
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        className={cn(
-          "w-full max-w-xl rounded-xl border border-border bg-card text-card-foreground shadow-2xl overflow-hidden flex flex-col max-h-[90vh]",
-          className,
-        )}
-      >
-        <div className="flex items-start justify-between gap-4 border-b border-border px-5 py-3.5">
-          <div>
-            <h2 className="text-sm font-semibold">{title}</h2>
-            {description ? <p className="text-xs text-muted-foreground mt-0.5">{description}</p> : null}
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px]" />
+        <DialogPrimitive.Content
+          className={cn(
+            "fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-xl -translate-x-1/2 -translate-y-1/2",
+            "rounded-2xl bg-card text-card-foreground shadow-2xl overflow-hidden flex flex-col max-h-[90vh]",
+            "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            className,
+          )}
+        >
+          <div className="flex items-start justify-between gap-4 px-5 pt-4 pb-2">
+            <div className="min-w-0">
+              <DialogPrimitive.Title className="text-sm font-semibold">{title}</DialogPrimitive.Title>
+              {description ? (
+                <DialogPrimitive.Description className="text-xs text-muted-foreground mt-0.5">
+                  {description}
+                </DialogPrimitive.Description>
+              ) : (
+                <DialogPrimitive.Description className="sr-only">{title}</DialogPrimitive.Description>
+              )}
+            </div>
+            <DialogPrimitive.Close asChild>
+              <Button variant="ghost" size="icon" className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground" aria-label="Close">
+                <X className="h-4 w-4" />
+              </Button>
+            </DialogPrimitive.Close>
           </div>
-          <button
-            onClick={onClose}
-            className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
-            aria-label="Close"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-        <div className="overflow-y-auto p-5">{children}</div>
-      </div>
-    </div>
+          <div className="overflow-y-auto p-5">{children}</div>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
   );
 }
 
@@ -81,26 +80,20 @@ export function ConfirmDialog({
   return (
     <Dialog open={open} onClose={onClose} title={title} description={description} className="max-w-md">
       <div className="flex justify-end gap-2 pt-2">
-        <button
-          onClick={onClose}
-          className="h-8 rounded-md border border-border px-3 text-xs font-medium hover:bg-accent cursor-pointer"
-        >
+        <Button type="button" variant="outline" size="sm" onClick={onClose}>
           Cancel
-        </button>
-        <button
+        </Button>
+        <Button
+          type="button"
+          variant={destructive ? "destructive" : "default"}
+          size="sm"
           onClick={async () => {
             await onConfirm();
             onClose();
           }}
-          className={cn(
-            "h-8 rounded-md px-3 text-xs font-medium cursor-pointer",
-            destructive
-              ? "bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              : "bg-primary text-primary-foreground hover:bg-primary/90",
-          )}
         >
           {confirmLabel}
-        </button>
+        </Button>
       </div>
     </Dialog>
   );

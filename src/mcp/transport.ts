@@ -24,6 +24,7 @@ export interface McpHandleOptions {
   universalRepos?: UniversalRepoSummary[];
   activeRepoId?: string | null;
   hasResolvedRepo?: boolean;
+  ignoreDisabledTools?: boolean;
 }
 
 type SessionEntry = {
@@ -109,6 +110,9 @@ async function createConnected(
     ...(options.universalRepos ? { universalRepos: options.universalRepos } : {}),
     ...(options.activeRepoId !== undefined ? { activeRepoId: options.activeRepoId } : {}),
     ...(options.hasResolvedRepo !== undefined ? { hasResolvedRepo: options.hasResolvedRepo } : {}),
+    ...(!options.ignoreDisabledTools && options.config.disabledTools?.length
+      ? { disabledTools: options.config.disabledTools }
+      : {}),
   });
   ref.server = server;
 

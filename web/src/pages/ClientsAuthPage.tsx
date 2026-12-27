@@ -13,7 +13,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input, Select } from "@/components/ui/input";
+import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Switch } from "@/components/ui/switch";
 import { ConfirmDialog } from "@/components/ui/dialog";
@@ -346,12 +347,15 @@ export function ClientsAuthPage({ state, tunnel }: { state: AdminState | null; t
           <form onSubmit={(e) => void mintToken(e)} className="flex items-end gap-3 flex-wrap">
             <div className="space-y-1 min-w-44">
               <label className="text-xs text-muted-foreground">Repository</label>
-              <Select value={mintRepo} onChange={(e) => setMintRepo(e.target.value)}>
-                <option value="">Any enabled repo</option>
-                {(state?.repos ?? []).map((r) => (
-                  <option key={r.id} value={r.id}>{r.name} ({r.id})</option>
-                ))}
-              </Select>
+              <Select
+                value={mintRepo}
+                onValueChange={setMintRepo}
+                ariaLabel="Repository"
+                options={[
+                  { value: "", label: "Any enabled repo" },
+                  ...(state?.repos ?? []).map((r) => ({ value: r.id, label: `${r.name} (${r.id})` })),
+                ]}
+              />
             </div>
             <div className="space-y-1 w-28">
               <label className="text-xs text-muted-foreground">TTL (days)</label>
