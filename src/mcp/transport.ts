@@ -78,6 +78,20 @@ async function createConnected(
     maxRequestBodySize: options.config.limits.maxJsonBodyBytes,
   });
 
+  const fwdProto = options.request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  const fwdHost = options.request.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
+  const reqOrigin = fwdProto === "https" && fwdHost
+    ? `https://${fwdHost}`
+    : (() => {
+        try {
+          const u = new URL(options.request.url);
+          return u.protocol === "https:" ? u.origin : undefined;
+        } catch {
+          return undefined;
+        }
+      })();
+  const publicBaseUrl = options.config.publicBaseUrl?.trim() || reqOrigin;
+
   const server = createRepoMcpServer({
     name: options.serverName,
     version: options.serverVersion,
@@ -85,6 +99,7 @@ async function createConnected(
     limits: options.config.limits,
     requestId: options.requestId,
     serverPort: options.config.port,
+    ...(publicBaseUrl ? { publicBaseUrl } : {}),
     ...(options.audit ? { audit: options.audit } : {}),
     ...(options.events ? { events: options.events } : {}),
     ...(options.snapshots ? { snapshots: options.snapshots } : {}),

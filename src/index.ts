@@ -11,7 +11,7 @@ import { RepoEventBus } from "./mcp/events.ts";
 import { closeAllSessions } from "./mcp/transport.ts";
 import { killActiveCommands } from "./mcp/tools/cmd.ts";
 import { closeWebDebugSession } from "./util/cdp-client.ts";
-import { serveBrandIcon } from "./util/brand-icon.ts";
+import { serveBrandIconPng, serveBrandIconSvg } from "./util/brand-icon.ts";
 import { AuditLog } from "./security/audit.ts";
 import { SnapshotStore } from "./store/snapshots.ts";
 import { GoalsStore } from "./store/goals.ts";
@@ -197,8 +197,9 @@ async function main(): Promise<void> {
     idleTimeout: HTTP_IDLE_TIMEOUT_SEC,
     routes: {
       "/health": () => handleHealth({ version: VERSION, instanceId }),
-      "/icon.svg": serveBrandIcon,
-      "/favicon.ico": serveBrandIcon,
+      "/icon.svg": serveBrandIconSvg,
+      "/icon.png": serveBrandIconPng,
+      "/favicon.ico": serveBrandIconPng,
       "/admin": serveAdminPage,
       "/admin/*": serveAdminPage,
       ...oauthRoutes,
