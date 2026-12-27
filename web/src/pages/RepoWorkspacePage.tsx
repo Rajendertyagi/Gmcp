@@ -258,6 +258,7 @@ export function RepoWorkspacePage({
   const [steerText, setSteerText] = useState("");
   const [panelState, setPanelState] = useState<PanelState | null>(null);
   const [panelFileContent, setPanelFileContent] = useState<string>("");
+  const [panelViewMode, setPanelViewMode] = useState<"page" | "source">("page");
   const [expandedTool, setExpandedTool] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -564,6 +565,7 @@ export function RepoWorkspacePage({
       await api(`/api/admin/repos/${encodeURIComponent(repoId)}/panel/clear`, { method: "POST" });
       setPanelState(null);
       setPanelFileContent("");
+      setPanelViewMode("page");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to clear preview");
     }
@@ -595,6 +597,7 @@ export function RepoWorkspacePage({
     setSteerText("");
     setPanelState(null);
     setPanelFileContent("");
+    setPanelViewMode("page");
     setExpandedTool(null);
     setExpandedCatalog({});
     void loadGitChanges();
@@ -1734,6 +1737,30 @@ export function RepoWorkspacePage({
                       ) : null}
                     </div>
                     <div className="flex items-center gap-1.5">
+                      {panelState.mode !== "url" &&
+                      !isBinaryPreviewPath(panelState.path) &&
+                      (panelState.path?.toLowerCase().endsWith(".html") || panelState.path?.toLowerCase().endsWith(".htm")) ? (
+                        <div className="flex items-center rounded-md border border-border bg-muted/40 p-0.5">
+                          <Button
+                            type="button"
+                            variant={panelViewMode === "page" ? "secondary" : "ghost"}
+                            size="sm"
+                            className="h-6 px-2 text-xs"
+                            onClick={() => setPanelViewMode("page")}
+                          >
+                            <Eye className="h-3.5 w-3.5" /> Page
+                          </Button>
+                          <Button
+                            type="button"
+                            variant={panelViewMode === "source" ? "secondary" : "ghost"}
+                            size="sm"
+                            className="h-6 px-2 text-xs"
+                            onClick={() => setPanelViewMode("source")}
+                          >
+                            <FileCode2 className="h-3.5 w-3.5" /> Source
+                          </Button>
+                        </div>
+                      ) : null}
                       {panelState.mode === "url" && panelState.url ? (
                         <a href={panelState.url} target="_blank" rel="noreferrer">
                           <Button variant="outline" size="sm" className="h-7 text-xs">
@@ -1761,7 +1788,7 @@ export function RepoWorkspacePage({
                         Binary or media file cannot be rendered as text. Use <code>open_file</code> to view it in your OS app.
                       </p>
                     </div>
-                  ) : panelState.path?.toLowerCase().endsWith(".html") || panelState.path?.toLowerCase().endsWith(".htm") ? (
+                  ) : (panelState.path?.toLowerCase().endsWith(".html") || panelState.path?.toLowerCase().endsWith(".htm")) && panelViewMode === "page" ? (
                     <iframe
                       srcDoc={panelFileContent}
                       title={panelState.title}
