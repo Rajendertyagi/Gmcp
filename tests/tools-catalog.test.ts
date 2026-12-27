@@ -96,7 +96,7 @@ describe("MCP tools catalog API", () => {
       repos: Array<{ id: string; activeCount: number; roCount: number; totalCount: number }>;
     };
     expect(global.ok).toBe(true);
-    expect(global.totalCount).toBe(10);
+    expect(global.totalCount).toBe(19);
     const runCmd = global.tools.find((t) => t.name === "run_cmd");
     expect(runCmd?.group).toBe("Shell");
     expect(runCmd?.availableOnRo).toBe(false);
@@ -105,9 +105,9 @@ describe("MCP tools catalog API", () => {
 
     const stdSum = global.repos.find((r) => r.id === "std");
     const pwrSum = global.repos.find((r) => r.id === "pwr");
-    expect(stdSum?.activeCount).toBe(9);
-    expect(stdSum?.roCount).toBe(6);
-    expect(pwrSum?.activeCount).toBe(10);
+    expect(stdSum?.activeCount).toBe(18);
+    expect(stdSum?.roCount).toBe(11);
+    expect(pwrSum?.activeCount).toBe(19);
 
     // Per-repo catalog shows exact gating reason for run_cmd on standard repo
     const rRes = await fetch(`${base}/api/admin/repos/std/tools`, { headers: auth });
@@ -117,8 +117,8 @@ describe("MCP tools catalog API", () => {
       totalCount: number;
       tools: Array<{ name: string; enabled: boolean; reason?: string }>;
     };
-    expect(stdDetail.activeCount).toBe(9);
-    expect(stdDetail.totalCount).toBe(10);
+    expect(stdDetail.activeCount).toBe(18);
+    expect(stdDetail.totalCount).toBe(19);
     const stdRunCmd = stdDetail.tools.find((t) => t.name === "run_cmd");
     expect(stdRunCmd?.enabled).toBe(false);
     expect(stdRunCmd?.reason).toContain("allowShell");
@@ -132,7 +132,7 @@ describe("MCP tools catalog API", () => {
       tools: Array<{ name: string; enabled: boolean; reason?: string }>;
     };
     expect(pwrPaused.pausedWrites).toBe(true);
-    expect(pwrPaused.activeCount).toBe(6);
+    expect(pwrPaused.activeCount).toBe(11);
     expect(pwrPaused.tools.find((t) => t.name === "fs_edit_file")?.reason).toContain("paused");
   });
 });

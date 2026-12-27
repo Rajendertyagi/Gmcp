@@ -5,6 +5,7 @@ import type { TokenStore } from "../auth/tokens.ts";
 import type { AuditLog } from "../security/audit.ts";
 import type { RepoEventBus } from "../mcp/events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
+import type { GoalsStore } from "../store/goals.ts";
 import { handleMcpRequest } from "../mcp/transport.ts";
 
 type BunServer = {
@@ -21,6 +22,7 @@ export interface McpRouteDeps {
   audit?: AuditLog;
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
+  goals?: GoalsStore;
 }
 
 function jsonError(
@@ -203,6 +205,7 @@ async function handleRepoMcpRequest(
       ...(deps.audit ? { audit: deps.audit } : {}),
       ...(deps.events ? { events: deps.events } : {}),
       ...(deps.snapshots ? { snapshots: deps.snapshots } : {}),
+      ...(deps.goals ? { goals: deps.goals } : {}),
     });
     return withCors(res, origin);
   } catch (err) {

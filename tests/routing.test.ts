@@ -228,7 +228,7 @@ describe("MCP routing", () => {
     expect(listMsg?.result?.tools).toBeArray();
     const tools = listMsg.result.tools as Array<any>;
     const names = tools.map((t) => t.name).sort();
-    expect(names).toEqual(["fs_manage", "fs_read_batch", "git_diff", "git_log", "git_status", "search_files"]);
+    expect(names).toEqual(["checkpoint_undo", "fs_manage", "fs_outline", "fs_read_batch", "git_diff", "git_log", "git_status", "list_goals", "search_files", "sidecar_guide", "workspace_spec"]);
 
     for (const tool of tools) {
       expect(tool.inputSchema).toBeObject();

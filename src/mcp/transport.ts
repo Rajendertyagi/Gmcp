@@ -4,6 +4,7 @@ import type { AppConfig, RepoContext } from "../types.ts";
 import type { AuditLog } from "../security/audit.ts";
 import type { RepoEventBus } from "./events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
+import type { GoalsStore } from "../store/goals.ts";
 import { createRepoMcpServer } from "./server-factory.ts";
 
 export interface McpHandleOptions {
@@ -16,6 +17,7 @@ export interface McpHandleOptions {
   audit?: AuditLog;
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
+  goals?: GoalsStore;
 }
 
 type SessionEntry = {
@@ -78,6 +80,7 @@ async function createConnected(
     ...(options.audit ? { audit: options.audit } : {}),
     ...(options.events ? { events: options.events } : {}),
     ...(options.snapshots ? { snapshots: options.snapshots } : {}),
+    ...(options.goals ? { goals: options.goals } : {}),
   });
   ref.server = server;
 

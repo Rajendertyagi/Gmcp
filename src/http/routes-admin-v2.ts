@@ -10,6 +10,7 @@ import type { OAuthStore } from "../auth/oauth.ts";
 import type { AuditLog } from "../security/audit.ts";
 import type { RepoEventBus, LiveRepoMessage } from "../mcp/events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
+import type { GoalsStore } from "../store/goals.ts";
 import { PathAccessError, resolveRepoPath, toRepoRelative } from "../security/paths.ts";
 import { killRepoPid } from "../mcp/tools/cmd.ts";
 import { handleMcpRequest } from "../mcp/transport.ts";
@@ -35,6 +36,7 @@ export interface AdminV2Deps {
   audit: AuditLog;
   events: RepoEventBus;
   snapshots: SnapshotStore;
+  goals?: GoalsStore;
   version: string;
   serverName: string;
   instanceId: string;
@@ -95,6 +97,9 @@ async function detectRepoHints(dir: string): Promise<{ isGit: boolean; hasPackag
 }
 
 function classifyToolGroup(name: string, availableOnRo: boolean): string {
+  if (name === "workspace_spec" || name === "sidecar_guide") return "Workspace";
+  if (name === "checkpoint_undo") return "Checkpoints";
+  if (name.endsWith("_goal") || name.endsWith("_goals")) return "Goals";
   if (name.startsWith("git_")) return "Git";
   if (name.startsWith("search_")) return "Search";
   if (name === "run_cmd") return "Shell";
@@ -809,6 +814,66 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     return json({ ok: true, scheduled, message: scheduled ? "Restarting GMcp..." : "Stopping GMcp (manual restart needed)" });
   };
 
+  const repoGoalsGet = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    if (!(await deps.repos.getById(repoId))) return json({ ok: false, error: "Repo not found" }, 404);
+    if (!deps.goals) return json({ ok: true, repoId, goals: [], total: 0, truncated: false });
+    const res = await deps.goals.list(repoId, { status: "all", limit: 200 });
+    return json({ ok: true, repoId, ...res });
+  };
+
+  const repoGoalsPost = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    if (!(await deps.repos.getById(repoId))) return json({ ok: false, error: "Repo not found" }, 404);
+    if (!deps.goals) return json({ ok: false, error: "Goals store not available" }, 501);
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return json({ ok: false, error: "Invalid JSON body" }, 400);
+    }
+    const schema = z.discriminatedUnion("action", [
+      z.object({ action: z.literal("add"), title: z.string().trim().min(1).max(200), note: z.string().max(4000).optional() }),
+      z.object({
+        action: z.literal("update"),
+        id: z.string().min(1),
+        title: z.string().trim().min(1).max(200).optional(),
+        note: z.string().max(4000).optional(),
+        status: z.enum(["open", "completed"]).optional(),
+      }),
+      z.object({ action: z.literal("complete"), id: z.string().min(1) }),
+      z.object({ action: z.literal("delete"), id: z.string().min(1) }),
+    ]);
+    const parsed = schema.safeParse(body);
+    if (!parsed.success) return json({ ok: false, error: "Invalid goal action payload" }, 400);
+
+    const d = parsed.data;
+    if (d.action === "add") {
+      const goal = await deps.goals.add(repoId, { title: d.title, note: d.note });
+      deps.events.notifyGoalsChanged(repoId);
+      return json({ ok: true, goal });
+    }
+    if (d.action === "update") {
+      const res = await deps.goals.update(repoId, { id: d.id, title: d.title, note: d.note, status: d.status });
+      if (res.ok) deps.events.notifyGoalsChanged(repoId);
+      return json(res, res.ok ? 200 : 404);
+    }
+    if (d.action === "complete") {
+      const res = await deps.goals.complete(repoId, { id: d.id });
+      if (res.ok) deps.events.notifyGoalsChanged(repoId);
+      return json(res, res.ok ? 200 : 404);
+    }
+    const res = await deps.goals.remove(repoId, d.id);
+    if (res.ok) deps.events.notifyGoalsChanged(repoId);
+    return json(res, res.ok ? 200 : 404);
+  };
+
   const stopServer = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
@@ -827,6 +892,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     "/api/admin/repos/:repoId/file": { GET: repoFilePreview },
     "/api/admin/repos/:repoId/events": { GET: repoEvents },
     "/api/admin/repos/:repoId/tools": { GET: repoTools },
+    "/api/admin/repos/:repoId/goals": { GET: repoGoalsGet, POST: repoGoalsPost },
     "/api/admin/repos/:repoId/cmd/kill": { POST: repoKillCmd },
     "/api/admin/repos/:repoId/pause-writes": { POST: repoPauseWrites },
     "/api/admin/repos/:repoId/snapshots/:id/revert": { POST: repoSnapshotRevert },

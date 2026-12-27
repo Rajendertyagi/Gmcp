@@ -12,6 +12,7 @@ import { closeAllSessions } from "./mcp/transport.ts";
 import { killActiveCommands } from "./mcp/tools/cmd.ts";
 import { AuditLog } from "./security/audit.ts";
 import { SnapshotStore } from "./store/snapshots.ts";
+import { GoalsStore } from "./store/goals.ts";
 import { RepoRegistryStore } from "./repos/registry.ts";
 import adminHtml from "../web/dist/index.html" with { type: "text" };
 
@@ -68,6 +69,8 @@ async function main(): Promise<void> {
   const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
   const events = new RepoEventBus();
   const snapshots = new SnapshotStore(dataDir);
+  const goals = new GoalsStore(dataDir);
+  await goals.load();
 
   const repos = new RepoRegistryStore(dataDir, tokenStore);
   await repos.load();
@@ -95,6 +98,7 @@ async function main(): Promise<void> {
     audit,
     events,
     snapshots,
+    goals,
   });
 
   const adminRoutes = createAdminRoutes({
@@ -119,6 +123,7 @@ async function main(): Promise<void> {
     audit,
     events,
     snapshots,
+    goals,
     version: VERSION,
     serverName: SERVER_NAME,
     instanceId,

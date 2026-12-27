@@ -13,6 +13,8 @@ import {
   Terminal,
   GitBranch,
   Wrench,
+  Target,
+  History,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api, type AdminState, type GlobalToolsResponse } from "@/lib/api";
@@ -25,6 +27,8 @@ import { ToolParamsList, extractSchemaParams } from "@/components/tool-schema";
 function groupIcon(group: string) {
   if (group === "Shell") return Terminal;
   if (group === "Git") return GitBranch;
+  if (group === "Goals") return Target;
+  if (group === "Checkpoints") return History;
   if (group === "Search") return Search;
   if (group === "Files (Write)") return Pencil;
   if (group === "Files (Read)") return FileText;

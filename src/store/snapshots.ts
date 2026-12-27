@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { resolveRepoPath } from "../security/paths.ts";
@@ -11,9 +12,24 @@ export interface SnapshotRecord {
   createdAt: string;
 }
 
+export interface SnapshotSummary {
+  id: string;
+  repoId: string;
+  relPath: string;
+  existed: boolean;
+  bytes: number;
+  originalSha256: string;
+  createdAt: string;
+}
+
 const MAX_SNAPSHOTS_PER_REPO = 50;
 const MAX_SNAPSHOT_BYTES = 1_048_576; // 1 MB cap per snapshot to prevent disk bloat
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
+const utf8PreserveBom = new TextDecoder("utf-8", { ignoreBOM: true });
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
 
 export class SnapshotStore {
   private readonly baseDir: string;
@@ -62,16 +78,94 @@ export class SnapshotStore {
     }
   }
 
-  async revert(repoRoot: string, repoId: string, id: string): Promise<{ ok: boolean; path?: string; error?: string }> {
+  async list(repoId: string, opts?: { path?: string | undefined; limit?: number | undefined }): Promise<SnapshotSummary[]> {
+    const dir = this.repoDir(repoId);
+    let files: string[];
+    try {
+      files = (await readdir(dir)).filter((f) => f.endsWith(".json")).sort().reverse();
+    } catch {
+      return [];
+    }
+    const filterPath = opts?.path?.replaceAll("\\", "/").replace(/^\.\//, "");
+    const limit = Math.min(Math.max(1, opts?.limit ?? 30), MAX_SNAPSHOTS_PER_REPO);
+    const out: SnapshotSummary[] = [];
+    for (const f of files) {
+      if (out.length >= limit) break;
+      const id = f.slice(0, -5);
+      const rec = await this.get(repoId, id);
+      if (!rec) continue;
+      if (filterPath && rec.relPath !== filterPath) continue;
+      out.push({
+        id: rec.id,
+        repoId: rec.repoId,
+        relPath: rec.relPath,
+        existed: rec.existed,
+        bytes: Buffer.byteLength(rec.originalContent, "utf8"),
+        originalSha256: sha256Hex(rec.originalContent),
+        createdAt: rec.createdAt,
+      });
+    }
+    return out;
+  }
+
+  async diff(
+    repoRoot: string,
+    repoId: string,
+    id: string,
+  ): Promise<{ ok: boolean; path?: string; currentExists?: boolean; currentSha256?: string; originalSha256?: string; diff?: string; error?: string }> {
+    const rec = await this.get(repoId, id);
+    if (!rec) return { ok: false, error: "Snapshot not found" };
+    const abs = await resolveRepoPath(repoRoot, rec.relPath);
+    const file = Bun.file(abs);
+    const currentExists = await file.exists();
+    const currentContent = currentExists ? utf8PreserveBom.decode(await file.arrayBuffer()) : "";
+    let patch: string;
+    try {
+      // Patch shows what restoring would change (current -> snapshot).
+      patch = Bun.diff.createPatch(currentContent, rec.existed ? rec.originalContent : "");
+    } catch {
+      patch = "";
+    }
+    return {
+      ok: true,
+      path: rec.relPath,
+      currentExists,
+      currentSha256: currentExists ? sha256Hex(currentContent) : "",
+      originalSha256: sha256Hex(rec.originalContent),
+      diff: patch,
+    };
+  }
+
+  async revert(
+    repoRoot: string,
+    repoId: string,
+    id: string,
+    expectedCurrentSha256?: string,
+  ): Promise<{ ok: boolean; path?: string; restoredSha256?: string; error?: string }> {
     const record = await this.get(repoId, id);
     if (!record) return { ok: false, error: "Snapshot not found" };
     const abs = await resolveRepoPath(repoRoot, record.relPath);
+    if (expectedCurrentSha256) {
+      const f = Bun.file(abs);
+      if (!(await f.exists())) {
+        return { ok: false, error: "Current file does not exist; SHA-256 check failed" };
+      }
+      const cur = utf8PreserveBom.decode(await f.arrayBuffer());
+      const actual = sha256Hex(cur);
+      if (actual.toLowerCase() !== expectedCurrentSha256.trim().toLowerCase()) {
+        return {
+          ok: false,
+          error: `SHA-256 mismatch (expected ${expectedCurrentSha256.slice(0, 12)}, got ${actual.slice(0, 12)})`,
+        };
+      }
+    }
     if (record.existed) {
       await Bun.write(abs, record.originalContent);
+      return { ok: true, path: record.relPath, restoredSha256: sha256Hex(record.originalContent) };
     } else {
       await rm(abs, { force: true });
+      return { ok: true, path: record.relPath };
     }
-    return { ok: true, path: record.relPath };
   }
 
   private async prune(repoId: string): Promise<void> {

@@ -3,6 +3,7 @@ import type { AppLimits, RepoContext } from "../types.ts";
 import type { AuditLog } from "../security/audit.ts";
 import type { RepoEventBus } from "./events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
+import type { GoalsStore } from "../store/goals.ts";
 import { registerRepoTools } from "./tools/index.ts";
 
 export interface ServerBuildOptions {
@@ -14,6 +15,7 @@ export interface ServerBuildOptions {
   audit?: AuditLog;
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
+  goals?: GoalsStore;
 }
 
 export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
@@ -26,6 +28,7 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
     ...(options.audit ? { audit: options.audit } : {}),
     ...(options.events ? { events: options.events } : {}),
     ...(options.snapshots ? { snapshots: options.snapshots } : {}),
+    ...(options.goals ? { goals: options.goals } : {}),
   });
   return server;
 }

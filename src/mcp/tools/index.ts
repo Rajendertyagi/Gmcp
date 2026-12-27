@@ -3,16 +3,22 @@ import type { AppLimits, RepoContext } from "../../types.ts";
 import type { AuditLog } from "../../security/audit.ts";
 import type { RepoEventBus } from "../events.ts";
 import type { SnapshotStore } from "../../store/snapshots.ts";
+import type { GoalsStore } from "../../store/goals.ts";
 import { registerFsTools, registerFsWriteTools } from "./fs.ts";
 import { registerSearchTools } from "./search.ts";
 import { registerCmdTools } from "./cmd.ts";
-import { registerGitTools } from "./git.ts";
+import { registerGitTools, registerGitWriteTools } from "./git.ts";
+import { registerWorkspaceTools } from "./workspace.ts";
+import { registerOutlineTools } from "./outline.ts";
+import { registerCheckpointTools } from "./checkpoint.ts";
+import { registerGoalReadTools, registerGoalWriteTools } from "./goals.ts";
 
 export interface ToolExecContext {
   requestId: string;
   audit?: AuditLog;
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
+  goals?: GoalsStore;
 }
 
 export function registerRepoTools(
@@ -21,14 +27,20 @@ export function registerRepoTools(
   limits: AppLimits,
   exec: ToolExecContext,
 ): void {
-  // Read tools always available.
+  // Read tools always available (plus mixed checkpoint_undo, which hard-gates restore).
+  registerWorkspaceTools(server, ctx, limits, exec);
   registerFsTools(server, ctx, limits, exec);
+  registerOutlineTools(server, ctx, limits, exec);
   registerSearchTools(server, ctx, limits, exec);
   registerGitTools(server, ctx, limits, exec);
+  registerCheckpointTools(server, ctx, exec);
+  registerGoalReadTools(server, ctx, exec);
 
   // Mutating tools are hard-gated.
   if (!ctx.readOnly && ctx.allowWrite) {
     registerFsWriteTools(server, ctx, limits, exec);
+    registerGitWriteTools(server, ctx, limits, exec);
+    registerGoalWriteTools(server, ctx, exec);
   }
   if (!ctx.readOnly && ctx.allowShell) {
     registerCmdTools(server, ctx, limits, exec);

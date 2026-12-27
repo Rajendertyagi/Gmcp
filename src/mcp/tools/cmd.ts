@@ -81,7 +81,17 @@ function decRepo(repoId: string): void {
   else repoInFlight.set(repoId, next);
 }
 
-async function killPidTree(pid: number): Promise<void> {
+export function trackActivePid(pid: number, repoId: string): void {
+  activePids.add(pid);
+  activePidRepo.set(pid, repoId);
+}
+
+export function untrackActivePid(pid: number): void {
+  activePids.delete(pid);
+  activePidRepo.delete(pid);
+}
+
+export async function killPidTree(pid: number): Promise<void> {
   if (!Number.isInteger(pid) || pid <= 0) return;
   if (process.platform === "win32") {
     try {

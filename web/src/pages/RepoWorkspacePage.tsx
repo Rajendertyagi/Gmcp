@@ -22,6 +22,8 @@ import {
   ChevronDown,
   Target,
   Wrench,
+  Plus,
+  Trash2,
 } from "lucide-react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { toast } from "sonner";
@@ -32,6 +34,7 @@ import {
   type AdminState,
   type DiffEvent,
   type FileEntry,
+  type GoalItem,
   type OutputEvent,
   type RepoToolsResponse,
   type ToolEvent,
@@ -82,6 +85,9 @@ export function RepoWorkspacePage({
   const [tools, setTools] = useState<ToolEvent[]>([]);
   const [outputs, setOutputs] = useState<OutputEvent[]>([]);
   const [diffs, setDiffs] = useState<DiffEvent[]>([]);
+  const [goals, setGoals] = useState<GoalItem[]>([]);
+  const [goalTitle, setGoalTitle] = useState("");
+  const [goalNote, setGoalNote] = useState("");
   const [expandedTool, setExpandedTool] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -116,6 +122,15 @@ export function RepoWorkspacePage({
     }
   }, [repoId]);
 
+  const loadGoals = useCallback(async () => {
+    try {
+      const res = await api<{ goals: GoalItem[] }>(`/api/admin/repos/${encodeURIComponent(repoId)}/goals`);
+      setGoals(res.goals);
+    } catch {
+      setGoals([]);
+    }
+  }, [repoId]);
+
   useEffect(() => {
     void loadToolsCatalog();
   }, [loadToolsCatalog, repo?.allowWrite, repo?.allowShell, repo?.pausedWrites]);
@@ -127,10 +142,14 @@ export function RepoWorkspacePage({
     setTools([]);
     setOutputs([]);
     setDiffs([]);
+    setGoals([]);
+    setGoalTitle("");
+    setGoalNote("");
     setExpandedTool(null);
     setExpandedCatalog({});
     setPreview(null);
     void loadFiles(".");
+    void loadGoals();
     return subscribeRepoEvents(
       repoId,
       (evt) => {
@@ -147,11 +166,13 @@ export function RepoWorkspacePage({
           setOutputs((prev) => [evt.item, ...prev].slice(0, 50));
         } else if (evt.type === "diff") {
           setDiffs((prev) => [evt.item, ...prev].slice(0, 50));
+        } else if (evt.type === "goals") {
+          void loadGoals();
         }
       },
       setConnected,
     );
-  }, [repoId, loadFiles]);
+  }, [repoId, loadFiles, loadGoals]);
 
   const filteredFiles = useMemo(() => {
     const q = fileFilter.trim().toLowerCase();
@@ -217,6 +238,46 @@ export function RepoWorkspacePage({
       else toast.error(`PID ${pid} is no longer running`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Kill failed");
+    }
+  };
+
+  const addGoal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!goalTitle.trim()) return;
+    try {
+      await api(`/api/admin/repos/${encodeURIComponent(repoId)}/goals`, {
+        method: "POST",
+        body: JSON.stringify({ action: "add", title: goalTitle.trim(), note: goalNote.trim() || undefined }),
+      });
+      setGoalTitle("");
+      setGoalNote("");
+      void loadGoals();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to add goal");
+    }
+  };
+
+  const toggleGoal = async (g: GoalItem) => {
+    try {
+      await api(`/api/admin/repos/${encodeURIComponent(repoId)}/goals`, {
+        method: "POST",
+        body: JSON.stringify({ action: "update", id: g.id, status: g.status === "completed" ? "open" : "completed" }),
+      });
+      void loadGoals();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update goal");
+    }
+  };
+
+  const deleteGoal = async (g: GoalItem) => {
+    try {
+      await api(`/api/admin/repos/${encodeURIComponent(repoId)}/goals`, {
+        method: "POST",
+        body: JSON.stringify({ action: "delete", id: g.id }),
+      });
+      void loadGoals();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to delete goal");
     }
   };
 
@@ -379,7 +440,7 @@ export function RepoWorkspacePage({
                 { id: "active", label: "Active", count: active.length },
                 { id: "outputs", label: "Outputs", count: outputs.length },
                 { id: "diffs", label: "Diffs", count: diffs.length },
-                { id: "goals", label: "Goals", count: 0 },
+                { id: "goals", label: "Goals", count: goals.filter((g) => g.status === "open").length },
               ] as Array<{ id: InspectorTab; label: string; count: number }>
             ).map((t) => (
               <button
@@ -714,12 +775,88 @@ export function RepoWorkspacePage({
 
             {/* GOALS */}
             {tab === "goals" ? (
-              <div className="flex h-full flex-col items-center justify-center text-center gap-2 px-6">
-                <Target className="h-6 w-6 text-muted-foreground" />
-                <div className="text-sm font-medium">Goals (coming in v1.1)</div>
-                <p className="text-xs text-muted-foreground max-w-xs">
-                  Project goals &amp; checkpoints will appear here when enabled.
-                </p>
+              <div className="space-y-4">
+                <form onSubmit={(e) => void addGoal(e)} className="rounded-lg border border-border bg-card p-3 space-y-2">
+                  <div className="flex gap-2">
+                    <Input
+                      value={goalTitle}
+                      onChange={(e) => setGoalTitle(e.target.value)}
+                      placeholder="Add a workspace goal..."
+                      className="h-8 text-xs"
+                    />
+                    <Button type="submit" size="sm" className="h-8 shrink-0" disabled={!goalTitle.trim()}>
+                      <Plus className="h-3.5 w-3.5" />
+                      Add
+                    </Button>
+                  </div>
+                  <Input
+                    value={goalNote}
+                    onChange={(e) => setGoalNote(e.target.value)}
+                    placeholder="Optional note or acceptance criteria..."
+                    className="h-7 text-[11px]"
+                  />
+                </form>
+
+                {goals.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center text-center gap-2 py-10 px-6">
+                    <Target className="h-6 w-6 text-muted-foreground" />
+                    <div className="text-sm font-medium">No goals yet</div>
+                    <p className="text-xs text-muted-foreground max-w-xs">
+                      Add goals here or let MCP clients track progress via <code>add_goal</code>, <code>update_goal</code>, <code>complete_goal</code>, and <code>list_goals</code>.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {goals.map((g) => (
+                      <div
+                        key={g.id}
+                        className={cn(
+                          "flex items-start justify-between gap-3 rounded-lg border p-3 transition-colors",
+                          g.status === "completed" ? "border-border/60 bg-card/40 opacity-75" : "border-border bg-card",
+                        )}
+                      >
+                        <button
+                          onClick={() => void toggleGoal(g)}
+                          className="flex items-start gap-2.5 text-left min-w-0 flex-1 cursor-pointer"
+                          title={g.status === "completed" ? "Reopen goal" : "Mark completed"}
+                        >
+                          <CheckCircle2
+                            className={cn(
+                              "h-4 w-4 mt-0.5 shrink-0",
+                              g.status === "completed" ? "text-success" : "text-muted-foreground/60",
+                            )}
+                          />
+                          <div className="min-w-0 space-y-0.5">
+                            <div
+                              className={cn(
+                                "text-xs font-medium",
+                                g.status === "completed" && "line-through text-muted-foreground",
+                              )}
+                            >
+                              {g.title}
+                            </div>
+                            {g.note ? <p className="text-[11px] text-muted-foreground whitespace-pre-wrap">{g.note}</p> : null}
+                            <div className="flex items-center gap-2 pt-0.5">
+                              <Badge variant="outline" className="text-[9px] font-mono">
+                                r{g.revision}
+                              </Badge>
+                              <span className="text-[10px] font-mono text-muted-foreground">{fmtTime(g.updatedAt)}</span>
+                            </div>
+                          </div>
+                        </button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7 shrink-0"
+                          title="Delete goal"
+                          onClick={() => void deleteGoal(g)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             ) : null}
           </div>

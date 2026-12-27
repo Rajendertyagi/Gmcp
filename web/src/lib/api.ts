@@ -214,6 +214,18 @@ export interface RepoToolItem {
   inputSchema: Record<string, unknown>;
 }
 
+export interface GoalItem {
+  id: string;
+  repoId: string;
+  title: string;
+  note: string;
+  status: "open" | "completed";
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
 export interface RepoToolsResponse {
   ok: boolean;
   repoId: string;
@@ -284,7 +296,8 @@ export type LiveRepoEvent =
   | { type: "active"; active: ActiveCall[] }
   | { type: "tool"; item: ToolEvent }
   | { type: "output"; item: OutputEvent }
-  | { type: "diff"; item: DiffEvent };
+  | { type: "diff"; item: DiffEvent }
+  | { type: "goals" };
 
 export function subscribeRepoEvents(
   repoId: string,

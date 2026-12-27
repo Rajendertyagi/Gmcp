@@ -204,7 +204,7 @@ describe("Phase 12 daily-use tool completeness", () => {
     const rootDel = await call("/mcp/demo", tok, "fs_manage_write", { action: "delete", path: "." });
     expect(rootDel.isError).toBe(true);
 
-    const del = (await call("/mcp/demo", tok, "fs_manage_write", { action: "delete", path: "sub/dir/moved.ts" })).data as {
+    const del = (await call("/mcp/demo", tok, "fs_manage_write", { action: "delete", path: "sub/dir/moved.ts", permanent: true })).data as {
       ok: boolean;
       snapshotId: string;
     };
@@ -237,16 +237,17 @@ describe("Phase 12 daily-use tool completeness", () => {
     expect(roTools).toContain("git_diff");
     expect(roTools).toContain("git_log");
 
-    const st = (await call("/mcp/demo/ro", tokRo, "git_status")).data as { ok: boolean; stdout: string };
+    const st = (await call("/mcp/demo/ro", tokRo, "git_status")).data as { ok: boolean; isGit: boolean; unstaged: Array<{ path: string }> };
     expect(st.ok).toBe(true);
-    expect(st.stdout).toContain("src/main.ts");
+    expect(st.isGit).toBe(true);
+    expect(st.unstaged.some((f) => f.path === "src/main.ts")).toBe(true);
 
     const diff = (await call("/mcp/demo/ro", tokRo, "git_diff")).data as { ok: boolean; stdout: string };
     expect(diff.ok).toBe(true);
     expect(diff.stdout).toContain("modified");
 
-    const log = (await call("/mcp/demo/ro", tokRo, "git_log", { limit: 5 })).data as { ok: boolean; stdout: string };
+    const log = (await call("/mcp/demo/ro", tokRo, "git_log", { limit: 5 })).data as { ok: boolean; commits: Array<{ subject: string }> };
     expect(log.ok).toBe(true);
-    expect(log.stdout).toContain("init");
+    expect(log.commits.some((c) => c.subject === "init")).toBe(true);
   });
 });

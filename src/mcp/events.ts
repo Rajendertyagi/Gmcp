@@ -52,7 +52,8 @@ export type LiveRepoMessage =
   | { type: "active"; active: ActiveCall[] }
   | { type: "tool"; item: ToolEvent }
   | { type: "output"; item: OutputEvent }
-  | { type: "diff"; item: DiffEvent };
+  | { type: "diff"; item: DiffEvent }
+  | { type: "goals" };
 
 export interface RepoEventsSnapshot {
   active: ActiveCall[];
@@ -206,6 +207,10 @@ export class RepoEventBus {
       outputs: [...(this.outputsByRepo.get(repoId) ?? [])],
       diffs: [...(this.diffsByRepo.get(repoId) ?? [])],
     };
+  }
+
+  notifyGoalsChanged(repoId: string): void {
+    this.emit(repoId, { type: "goals" });
   }
 
   getGlobalRecentTools(limit = 10): ToolEvent[] {
