@@ -1,5 +1,8 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import type { AuditEntry } from "../security/audit.ts";
 import { redactString } from "../security/redact.ts";
+import { atomicWriteFile } from "../store/fs-durable.ts";
 
 export interface ActiveCall {
   id: string;
@@ -76,10 +79,24 @@ export interface RepoEventsSnapshot {
 }
 
 const MAX_TOOLS = 200;
-const MAX_OUTPUTS = 50;
-const MAX_DIFFS = 50;
+const MAX_OUTPUTS_HARD = 500;
+const MAX_DIFFS_HARD = 500;
+const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const PERSIST_DEBOUNCE_MS = 500;
 const MAX_OUTPUT_CHARS = 32_768;
 const MAX_DIFF_CHARS = 65_536;
+
+function pruneByAge<T extends { ts: string }>(arr: T[], max: number, cutoffMs = Date.now() - RETENTION_MS): T[] {
+  const out: T[] = [];
+  for (const item of arr) {
+    const t = Date.parse(item.ts);
+    if (!Number.isFinite(t) || t >= cutoffMs) {
+      out.push(item);
+      if (out.length >= max) break;
+    }
+  }
+  return out;
+}
 
 function clip(text: string, max: number): string {
   const safe = redactString(text);
@@ -99,6 +116,10 @@ export class RepoEventBus {
   private readonly diffsByRepo = new Map<string, DiffEvent[]>();
   private readonly panelByRepo = new Map<string, PanelState>();
   private readonly listeners = new Map<string, Set<(msg: LiveRepoMessage) => void>>();
+  private persistPath: string | null = null;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private persistDirty = false;
+  private persistQueue: Promise<void> = Promise.resolve();
 
   private emit(repoId: string, msg: LiveRepoMessage): void {
     const subs = this.listeners.get(repoId);
@@ -192,7 +213,9 @@ export class RepoEventBus {
       list = [];
       this.outputsByRepo.set(event.repoId, list);
     }
-    pushCapped(list, item, MAX_OUTPUTS);
+    pushCapped(list, item, MAX_OUTPUTS_HARD);
+    this.outputsByRepo.set(event.repoId, pruneByAge(list, MAX_OUTPUTS_HARD));
+    this.schedulePersist();
     this.emit(event.repoId, { type: "output", item });
     return item;
   }
@@ -209,7 +232,9 @@ export class RepoEventBus {
       list = [];
       this.diffsByRepo.set(event.repoId, list);
     }
-    pushCapped(list, item, MAX_DIFFS);
+    pushCapped(list, item, MAX_DIFFS_HARD);
+    this.diffsByRepo.set(event.repoId, pruneByAge(list, MAX_DIFFS_HARD));
+    this.schedulePersist();
     this.emit(event.repoId, { type: "diff", item });
     return item;
   }
@@ -277,5 +302,77 @@ export class RepoEventBus {
       count++;
     }
     return count;
+  }
+
+  async enablePersistence(dataDir: string): Promise<void> {
+    this.persistPath = path.join(dataDir, "events_history.json");
+    try {
+      const raw = await readFile(this.persistPath, "utf8");
+      const parsed = JSON.parse(raw) as {
+        outputs?: Record<string, OutputEvent[]>;
+        diffs?: Record<string, DiffEvent[]>;
+      };
+      const cutoff = Date.now() - RETENTION_MS;
+      if (parsed.outputs && typeof parsed.outputs === "object") {
+        for (const [repoId, list] of Object.entries(parsed.outputs)) {
+          if (Array.isArray(list)) {
+            const pruned = pruneByAge(list, MAX_OUTPUTS_HARD, cutoff);
+            if (pruned.length > 0) this.outputsByRepo.set(repoId, pruned);
+          }
+        }
+      }
+      if (parsed.diffs && typeof parsed.diffs === "object") {
+        for (const [repoId, list] of Object.entries(parsed.diffs)) {
+          if (Array.isArray(list)) {
+            const pruned = pruneByAge(list, MAX_DIFFS_HARD, cutoff);
+            if (pruned.length > 0) this.diffsByRepo.set(repoId, pruned);
+          }
+        }
+      }
+    } catch {
+      // Missing or unreadable file on first run is fine.
+    }
+  }
+
+  private schedulePersist(): void {
+    if (!this.persistPath) return;
+    this.persistDirty = true;
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      void this.writeSnapshot();
+    }, PERSIST_DEBOUNCE_MS);
+    this.persistTimer.unref?.();
+  }
+
+  private writeSnapshot(): Promise<void> {
+    if (!this.persistPath || !this.persistDirty) return this.persistQueue;
+    this.persistDirty = false;
+    const filePath = this.persistPath;
+    const cutoff = Date.now() - RETENTION_MS;
+    const outputs: Record<string, OutputEvent[]> = {};
+    for (const [repoId, list] of this.outputsByRepo.entries()) {
+      const pruned = pruneByAge(list, MAX_OUTPUTS_HARD, cutoff);
+      if (pruned.length > 0) outputs[repoId] = pruned;
+    }
+    const diffs: Record<string, DiffEvent[]> = {};
+    for (const [repoId, list] of this.diffsByRepo.entries()) {
+      const pruned = pruneByAge(list, MAX_DIFFS_HARD, cutoff);
+      if (pruned.length > 0) diffs[repoId] = pruned;
+    }
+    const payload = JSON.stringify({ outputs, diffs });
+    this.persistQueue = this.persistQueue.then(
+      () => atomicWriteFile(filePath, payload).catch(() => {}),
+      () => atomicWriteFile(filePath, payload).catch(() => {}),
+    );
+    return this.persistQueue;
+  }
+
+  async flushPersistence(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    await this.writeSnapshot();
   }
 }

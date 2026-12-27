@@ -72,6 +72,7 @@ async function main(): Promise<void> {
   await loadOrCreateAuthPin(dataDir);
   const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
   const events = new RepoEventBus();
+  await events.enablePersistence(dataDir);
   events.hydrateFromAudit(await audit.query({ limit: 500 }));
   const snapshots = new SnapshotStore(dataDir);
   const goals = new GoalsStore(dataDir);
@@ -239,6 +240,7 @@ async function main(): Promise<void> {
       await tailscale.stop();
       await killActiveCommands();
       await closeAllSessions();
+      await events.flushPersistence();
       await audit.flush();
       await server.stop();
       process.exit(0);
@@ -254,6 +256,7 @@ async function main(): Promise<void> {
       await tailscale.stop();
       await killActiveCommands();
       await closeAllSessions();
+      await events.flushPersistence();
       await audit.flush();
       await server.stop(true);
       process.exit(1);
