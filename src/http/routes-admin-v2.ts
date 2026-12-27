@@ -116,6 +116,8 @@ function classifyToolGroup(name: string, availableOnRo: boolean): string {
   if (
     name === "harvest_clipboard_image" ||
     name === "capture_screenshot" ||
+    name === "list_windows" ||
+    name === "window_screenshot" ||
     name === "preview_grid" ||
     name === "read_media_file"
   ) {

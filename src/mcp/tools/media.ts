@@ -19,8 +19,10 @@ import {
 } from "../../util/media-extract.ts";
 import {
   captureScreenWindows,
+  captureWindowWindows,
   compressImage,
   getBunImage,
+  listWindowsWindows,
   renderPdfPagesWindows,
   runWinOcr,
   stitchContactSheetWindows,
@@ -326,6 +328,133 @@ export function registerMediaTools(
       } catch (err) {
         const msg = asErrorMessage(err, saveTo);
         await auditTool(exec, ctx, "capture_screenshot", started, false, summary, msg);
+        return textResult(msg, true);
+      } finally {
+        if (callId) exec.events?.endCall(callId);
+      }
+    },
+  );
+
+  const listWindowsSchema = z.object({
+    query: z.string().max(200).optional().describe("Optional case-insensitive filter matching window title or process name"),
+    includeMinimized: z.boolean().default(true).describe("Include minimized windows (default true)"),
+  });
+
+  server.registerTool(
+    "list_windows",
+    {
+      description:
+        "List visible, non-cloaked top-level Windows 11 application windows (hwnd, pid, processName, exact title, minimized, DPI-aware bounds). Read-only.",
+      inputSchema: listWindowsSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async ({ query, includeMinimized }) => {
+      const started = Date.now();
+      const summary = `list_windows${query ? ` (${query.slice(0, 40)})` : ""}`;
+      const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "list_windows", summary });
+      try {
+        const res = await listWindowsWindows({ query, includeMinimized });
+        if (!res.ok) {
+          const msg = res.error ?? "list_windows failed.";
+          await auditTool(exec, ctx, "list_windows", started, false, summary, msg);
+          return textResult(msg, true);
+        }
+        await auditTool(exec, ctx, "list_windows", started, true, `${summary} (${res.windows.length})`);
+        return textResult(JSON.stringify({ ok: true, count: res.windows.length, windows: res.windows }, null, 2));
+      } catch (err) {
+        const msg = asErrorMessage(err);
+        await auditTool(exec, ctx, "list_windows", started, false, summary, msg);
+        return textResult(msg, true);
+      } finally {
+        if (callId) exec.events?.endCall(callId);
+      }
+    },
+  );
+
+  const windowShotSchema = z.object({
+    hwnd: z.string().trim().min(1).optional().describe("Exact window handle (hwnd) returned by list_windows"),
+    title: z.string().trim().min(1).max(500).optional().describe("Exact window title (case-insensitive) when hwnd is omitted"),
+    pid: z.number().int().positive().optional().describe("Optional PID guard to prevent handle/title collisions"),
+    processName: z.string().trim().min(1).max(200).optional().describe("Optional process name filter (without .exe)"),
+    maxDim: z.number().int().min(128).max(4096).default(1600).describe("Resize longest edge to at most maxDim pixels"),
+    format: z.enum(["png", "webp", "jpeg"]).default("webp").describe("Output image format (default webp)"),
+    ocr: z.boolean().default(false).describe("Run built-in Windows OCR on the raw capture before downscaling"),
+    ocrLanguage: z.string().max(32).optional().describe("Optional BCP-47 language tag for OCR (e.g. en-US)"),
+    saveTo: z.string().optional().describe("Optional repo-relative output path to save the image (rejected on /ro)"),
+    includeImage: z.boolean().default(true).describe("Include inline base64 image block in response"),
+  });
+
+  server.registerTool(
+    "window_screenshot",
+    {
+      description:
+        "Capture a specific Windows 11 window by hwnd or exact title (works on background/occluded apps via PrintWindow PW_RENDERFULLCONTENT) with before/after swap protection and optional Windows OCR. Read-only unless `saveTo` is passed (rejected on /ro).",
+      inputSchema: windowShotSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    },
+    async ({ hwnd, title, pid, processName, maxDim, format, ocr, ocrLanguage, saveTo, includeImage }) => {
+      const started = Date.now();
+      const targetLabel = hwnd ? `hwnd=${hwnd}` : `title=${title ?? "(none)"}`;
+      const summary = `window_screenshot (${targetLabel}${saveTo ? ` -> ${saveTo}` : ""})`;
+      const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "window_screenshot", summary });
+      try {
+        if (saveTo && (ctx.readOnly || !ctx.allowWrite || ctx.pausedWrites)) {
+          const msg = "saveTo is blocked on read-only, non-writable, or paused repos";
+          await auditTool(exec, ctx, "window_screenshot", started, false, summary, msg);
+          return textResult(msg, true);
+        }
+        const shot = await captureWindowWindows({ hwnd, title, pid, processName });
+        if (!shot.ok || !shot.bytes || !shot.window) {
+          const msg = shot.error ?? "Window screenshot failed.";
+          await auditTool(exec, ctx, "window_screenshot", started, false, summary, msg);
+          if (shot.candidates && shot.candidates.length > 0) {
+            return textResult(JSON.stringify({ ok: false, error: msg, candidates: shot.candidates }, null, 2), true);
+          }
+          return textResult(msg, true);
+        }
+
+        const ocrInfo = ocr ? await runOcrOnBytes(shot.bytes, ocrLanguage) : {};
+        const compressed = await compressImage(shot.bytes, {
+          maxDim,
+          format: format as ImageOutputFormat,
+        });
+
+        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits);
+        if (!saved.ok) {
+          await auditTool(exec, ctx, "window_screenshot", started, false, summary, saved.error);
+          return textResult(saved.error, true);
+        }
+
+        const meta: Record<string, unknown> = {
+          ok: true,
+          window: shot.window,
+          method: shot.method ?? "print_window",
+          mimeType: compressed.mimeType,
+          format: compressed.format,
+          width: compressed.width,
+          height: compressed.height,
+          originalWidth: compressed.originalWidth,
+          originalHeight: compressed.originalHeight,
+          bytes: compressed.bytes.byteLength,
+          ...(saved.savedPath ? { savedPath: saved.savedPath } : {}),
+          ...ocrInfo,
+        };
+
+        await auditTool(exec, ctx, "window_screenshot", started, true, summary);
+        return buildImageResponse(meta, compressed, includeImage, limits);
+      } catch (err) {
+        const msg = asErrorMessage(err, saveTo);
+        await auditTool(exec, ctx, "window_screenshot", started, false, summary, msg);
         return textResult(msg, true);
       } finally {
         if (callId) exec.events?.endCall(callId);

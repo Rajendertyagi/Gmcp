@@ -667,3 +667,417 @@ try {
   }
 }
 
+export interface WindowInfo {
+  hwnd: string;
+  pid: number;
+  processName: string;
+  title: string;
+  minimized: boolean;
+  bounds: CaptureBounds;
+}
+
+export interface ListWindowsResult {
+  ok: boolean;
+  windows: WindowInfo[];
+  error?: string;
+}
+
+export interface WindowCaptureResult {
+  ok: boolean;
+  bytes?: Uint8Array;
+  window?: WindowInfo;
+  method?: "print_window" | "screen_copy";
+  candidates?: WindowInfo[];
+  error?: string;
+}
+
+const WIN_ENUM_CSHARP = `
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class GmcpWinEnum {
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+  public class WinEntry {
+    public string hwnd;
+    public int pid;
+    public string processName;
+    public string title;
+    public bool minimized;
+    public int x;
+    public int y;
+    public int width;
+    public int height;
+  }
+
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextLengthW(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out RECT pvAttr, int cbAttr);
+  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out int pvAttr, int cbAttr);
+
+  public static string GetTitle(IntPtr hWnd) {
+    int len = GetWindowTextLengthW(hWnd);
+    if (len <= 0) return "";
+    var sb = new StringBuilder(len + 1);
+    GetWindowTextW(hWnd, sb, sb.Capacity);
+    return sb.ToString();
+  }
+
+  public static int GetPid(IntPtr hWnd) {
+    uint pid;
+    GetWindowThreadProcessId(hWnd, out pid);
+    return unchecked((int)pid);
+  }
+
+  public static bool IsCloaked(IntPtr hWnd) {
+    int cloaked = 0;
+    int hr = DwmGetWindowAttribute(hWnd, 14, out cloaked, sizeof(int));
+    return hr == 0 && cloaked != 0;
+  }
+
+  public static RECT GetBounds(IntPtr hWnd) {
+    RECT r;
+    int hr = DwmGetWindowAttribute(hWnd, 9, out r, Marshal.SizeOf(typeof(RECT)));
+    if (hr != 0) GetWindowRect(hWnd, out r);
+    return r;
+  }
+
+  public static string GetProcName(int pid) {
+    if (pid <= 0) return "";
+    try { return Process.GetProcessById(pid).ProcessName; } catch { return ""; }
+  }
+
+  public static List<WinEntry> ListVisible(bool includeMinimized) {
+    var shell = GetShellWindow();
+    var list = new List<WinEntry>();
+    EnumWindows((hWnd, lParam) => {
+      if (hWnd == shell) return true;
+      if (!IsWindowVisible(hWnd)) return true;
+      if (IsCloaked(hWnd)) return true;
+      bool min = IsIconic(hWnd);
+      if (min && !includeMinimized) return true;
+      string title = GetTitle(hWnd);
+      if (string.IsNullOrWhiteSpace(title)) return true;
+      RECT r = GetBounds(hWnd);
+      int w = r.Right - r.Left;
+      int h = r.Bottom - r.Top;
+      if (!min && (w <= 0 || h <= 0)) return true;
+      int pid = GetPid(hWnd);
+      list.Add(new WinEntry {
+        hwnd = hWnd.ToInt64().ToString(),
+        pid = pid,
+        processName = GetProcName(pid),
+        title = title,
+        minimized = min,
+        x = r.Left,
+        y = r.Top,
+        width = w,
+        height = h
+      });
+      return true;
+    }, IntPtr.Zero);
+    return list;
+  }
+}
+`;
+
+/**
+ * List visible, non-cloaked top-level Windows 11 application windows with DPI-aware bounds.
+ */
+export async function listWindowsWindows(opts?: {
+  query?: string | undefined;
+  includeMinimized?: boolean | undefined;
+  timeoutMs?: number;
+}): Promise<ListWindowsResult> {
+  if (process.platform !== "win32") {
+    return { ok: false, windows: [], error: "list_windows is only supported on Windows." };
+  }
+  const ps = getWinPs51Bin();
+  if (!ps) {
+    return { ok: false, windows: [], error: "powershell.exe (Windows PowerShell 5.1) not found." };
+  }
+
+  const script = `
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$ErrorActionPreference = 'Stop'
+$code = @'
+${WIN_ENUM_CSHARP}
+'@
+Add-Type -TypeDefinition $code
+try { [void][GmcpWinEnum]::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch { [void][GmcpWinEnum]::SetProcessDPIAware() }
+$includeMin = $env:GMCP_WIN_MIN -eq '1'
+$q = if ($env:GMCP_WIN_QUERY) { $env:GMCP_WIN_QUERY.Trim().ToLowerInvariant() } else { '' }
+$items = [GmcpWinEnum]::ListVisible($includeMin)
+$out = @()
+foreach ($it in $items) {
+  if ($q) {
+    $t = if ($it.title) { $it.title.ToLowerInvariant() } else { '' }
+    $p = if ($it.processName) { $it.processName.ToLowerInvariant() } else { '' }
+    if (-not ($t.Contains($q) -or $p.Contains($q))) { continue }
+  }
+  $out += @{
+    hwnd = $it.hwnd
+    pid = $it.pid
+    processName = $it.processName
+    title = $it.title
+    minimized = $it.minimized
+    bounds = @{ x = $it.x; y = $it.y; width = $it.width; height = $it.height }
+  }
+}
+Write-Output (@{ ok = $true; windows = $out } | ConvertTo-Json -Compress -Depth 4)
+`;
+
+  const res = await runOneShotCommand({
+    cmd: [ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+    env: {
+      ...process.env,
+      GMCP_WIN_MIN: opts?.includeMinimized === false ? "0" : "1",
+      GMCP_WIN_QUERY: opts?.query ?? "",
+    },
+    timeoutMs: opts?.timeoutMs ?? 15_000,
+    maxStdoutBytes: 524_288,
+    maxStderrBytes: 16_384,
+  });
+
+  if (res.timedOut) return { ok: false, windows: [], error: "list_windows timed out." };
+  const line = res.stdout.trim().split(/\r?\n/).filter(Boolean).pop();
+  if (!line || res.exitCode !== 0) {
+    return { ok: false, windows: [], error: res.stderr.trim() || `list_windows failed (exit ${res.exitCode})` };
+  }
+  try {
+    const parsed = JSON.parse(line) as { ok: boolean; windows?: WindowInfo[]; error?: string };
+    if (!parsed.ok) return { ok: false, windows: [], error: parsed.error || "list_windows failed." };
+    const windows = Array.isArray(parsed.windows) ? parsed.windows : parsed.windows ? [parsed.windows] : [];
+    return { ok: true, windows };
+  } catch {
+    return { ok: false, windows: [], error: `Unexpected list_windows output: ${line.slice(0, 120)}` };
+  }
+}
+
+/**
+ * Capture a specific Windows 11 window by hwnd or exact title (+ optional pid/processName),
+ * using PrintWindow(PW_RENDERFULLCONTENT) for background/occluded apps and swap protection.
+ */
+export async function captureWindowWindows(opts: {
+  hwnd?: string | undefined;
+  title?: string | undefined;
+  pid?: number | undefined;
+  processName?: string | undefined;
+  timeoutMs?: number;
+}): Promise<WindowCaptureResult> {
+  if (process.platform !== "win32") {
+    return { ok: false, error: "window_screenshot is only supported on Windows." };
+  }
+  const hasHwnd = Boolean(opts.hwnd?.trim());
+  const hasTitle = Boolean(opts.title?.trim());
+  if (!hasHwnd && !hasTitle) {
+    return { ok: false, error: "Provide either `hwnd` or exact `title`." };
+  }
+  const ps = getWinPs51Bin();
+  if (!ps) {
+    return { ok: false, error: "powershell.exe (Windows PowerShell 5.1) not found." };
+  }
+
+  const tmpPng = path.join(os.tmpdir(), `gmcp-winshot-${Bun.randomUUIDv7()}.png`);
+  const script = `
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+$code = @'
+${WIN_ENUM_CSHARP}
+'@
+Add-Type -TypeDefinition $code
+try { [void][GmcpWinEnum]::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch { [void][GmcpWinEnum]::SetProcessDPIAware() }
+
+function To-WinObj($hwndPtr, $pidVal, $procName, $titleVal, $isMin, $rect) {
+  return @{
+    hwnd = $hwndPtr.ToInt64().ToString()
+    pid = $pidVal
+    processName = $procName
+    title = $titleVal
+    minimized = $isMin
+    bounds = @{ x = $rect.Left; y = $rect.Top; width = ($rect.Right - $rect.Left); height = ($rect.Bottom - $rect.Top) }
+  }
+}
+
+$targetHwnd = [IntPtr]::Zero
+$reqHwnd = if ($env:GMCP_WS_HWND) { $env:GMCP_WS_HWND.Trim() } else { '' }
+$reqTitle = if ($env:GMCP_WS_TITLE) { $env:GMCP_WS_TITLE.Trim() } else { '' }
+$reqPid = if ($env:GMCP_WS_PID) { [int]$env:GMCP_WS_PID } else { 0 }
+$reqProc = if ($env:GMCP_WS_PROC) { $env:GMCP_WS_PROC.Trim().ToLowerInvariant() } else { '' }
+
+if ($reqHwnd) {
+  try {
+    $parsedVal = [Int64]::Parse($reqHwnd)
+    $targetHwnd = [IntPtr]$parsedVal
+  } catch {
+    Write-Output (@{ ok = $false; error = ('Invalid hwnd: ' + $reqHwnd) } | ConvertTo-Json -Compress)
+    exit 0
+  }
+  if (-not [GmcpWinEnum]::IsWindow($targetHwnd)) {
+    Write-Output (@{ ok = $false; error = ('Window not found for hwnd: ' + $reqHwnd) } | ConvertTo-Json -Compress)
+    exit 0
+  }
+} else {
+  $all = [GmcpWinEnum]::ListVisible($true)
+  $matches = @()
+  $reqTitleLow = $reqTitle.ToLowerInvariant()
+  foreach ($it in $all) {
+    if ($it.title.ToLowerInvariant() -ne $reqTitleLow) { continue }
+    if ($reqPid -gt 0 -and $it.pid -ne $reqPid) { continue }
+    if ($reqProc -and $it.processName.ToLowerInvariant() -ne $reqProc) { continue }
+    $matches += $it
+  }
+  if ($matches.Length -eq 0) {
+    Write-Output (@{ ok = $false; error = ('No window with exact title: ' + $reqTitle) } | ConvertTo-Json -Compress)
+    exit 0
+  }
+  if ($matches.Length -gt 1) {
+    $cands = @()
+    foreach ($m in $matches) {
+      $cands += @{
+        hwnd = $m.hwnd
+        pid = $m.pid
+        processName = $m.processName
+        title = $m.title
+        minimized = $m.minimized
+        bounds = @{ x = $m.x; y = $m.y; width = $m.width; height = $m.height }
+      }
+    }
+    Write-Output (@{ ok = $false; error = 'Multiple windows match exact title; specify hwnd or pid.'; candidates = $cands } | ConvertTo-Json -Compress -Depth 4)
+    exit 0
+  }
+  $targetHwnd = [IntPtr]([Int64]::Parse($matches[0].hwnd))
+}
+
+# Swap protection snapshot BEFORE capture
+$pidBefore = [GmcpWinEnum]::GetPid($targetHwnd)
+$titleBefore = [GmcpWinEnum]::GetTitle($targetHwnd)
+if ($reqPid -gt 0 -and $pidBefore -ne $reqPid) {
+  Write-Output (@{ ok = $false; error = 'Window PID does not match requested pid.' } | ConvertTo-Json -Compress)
+  exit 0
+}
+if ($reqTitle -and $titleBefore.ToLowerInvariant() -ne $reqTitle.ToLowerInvariant()) {
+  Write-Output (@{ ok = $false; error = 'Window title does not match requested exact title.' } | ConvertTo-Json -Compress)
+  exit 0
+}
+if ([GmcpWinEnum]::IsIconic($targetHwnd)) {
+  Write-Output (@{ ok = $false; error = 'Window is minimized; restore it before capturing.' } | ConvertTo-Json -Compress)
+  exit 0
+}
+$rect = [GmcpWinEnum]::GetBounds($targetHwnd)
+$w = $rect.Right - $rect.Left
+$h = $rect.Bottom - $rect.Top
+if ($w -le 0 -or $h -le 0) {
+  Write-Output (@{ ok = $false; error = 'Invalid window bounds.' } | ConvertTo-Json -Compress)
+  exit 0
+}
+
+$bmp = New-Object System.Drawing.Bitmap($w, $h)
+$gfx = [System.Drawing.Graphics]::FromImage($bmp)
+$method = 'print_window'
+try {
+  $hdc = $gfx.GetHdc()
+  try {
+    # PW_RENDERFULLCONTENT = 0x2 renders DirectComposition/Chromium/Electron even when occluded.
+    $okPrint = [GmcpWinEnum]::PrintWindow($targetHwnd, $hdc, 2)
+  } finally {
+    $gfx.ReleaseHdc($hdc)
+  }
+  if (-not $okPrint) {
+    $fg = [GmcpWinEnum]::GetForegroundWindow()
+    if ($fg -eq $targetHwnd) {
+      $method = 'screen_copy'
+      $gfx.CopyFromScreen($rect.Left, $rect.Top, 0, 0, (New-Object System.Drawing.Size($w, $h)))
+    } else {
+      Write-Output (@{ ok = $false; error = 'PrintWindow failed for background window.' } | ConvertTo-Json -Compress)
+      exit 0
+    }
+  }
+  # Swap protection check AFTER capture
+  if (-not [GmcpWinEnum]::IsWindow($targetHwnd)) {
+    Write-Output (@{ ok = $false; error = 'Window closed during capture (swap protection triggered).' } | ConvertTo-Json -Compress)
+    exit 0
+  }
+  $pidAfter = [GmcpWinEnum]::GetPid($targetHwnd)
+  $titleAfter = [GmcpWinEnum]::GetTitle($targetHwnd)
+  if ($pidAfter -ne $pidBefore -or $titleAfter -ne $titleBefore) {
+    Write-Output (@{ ok = $false; error = 'Window changed identity during capture (swap protection triggered).' } | ConvertTo-Json -Compress)
+    exit 0
+  }
+  $bmp.Save($env:GMCP_WS_OUT, [System.Drawing.Imaging.ImageFormat]::Png)
+} finally {
+  $gfx.Dispose()
+  $bmp.Dispose()
+}
+
+$procName = [GmcpWinEnum]::GetProcName($pidBefore)
+$winObj = To-WinObj $targetHwnd $pidBefore $procName $titleBefore $false $rect
+Write-Output (@{ ok = $true; method = $method; window = $winObj } | ConvertTo-Json -Compress -Depth 4)
+`;
+
+  try {
+    const res = await runOneShotCommand({
+      cmd: [ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+      env: {
+        ...process.env,
+        GMCP_WS_HWND: opts.hwnd ?? "",
+        GMCP_WS_TITLE: opts.title ?? "",
+        GMCP_WS_PID: opts.pid ? String(opts.pid) : "",
+        GMCP_WS_PROC: opts.processName ?? "",
+        GMCP_WS_OUT: tmpPng,
+      },
+      timeoutMs: opts.timeoutMs ?? 15_000,
+      maxStdoutBytes: 65_536,
+      maxStderrBytes: 16_384,
+    });
+    if (res.timedOut) return { ok: false, error: "Window screenshot timed out." };
+    const line = res.stdout.trim().split(/\r?\n/).filter(Boolean).pop();
+    if (!line || res.exitCode !== 0) {
+      return { ok: false, error: res.stderr.trim() || `Window screenshot failed (exit ${res.exitCode})` };
+    }
+    const parsed = JSON.parse(line) as {
+      ok: boolean;
+      method?: "print_window" | "screen_copy";
+      window?: WindowInfo;
+      candidates?: WindowInfo[];
+      error?: string;
+    };
+    if (!parsed.ok || !parsed.window) {
+      return {
+        ok: false,
+        error: parsed.error || "Window screenshot failed.",
+        ...(parsed.candidates ? { candidates: parsed.candidates } : {}),
+      };
+    }
+    const bytes = new Uint8Array(await Bun.file(tmpPng).arrayBuffer());
+    return {
+      ok: true,
+      bytes,
+      window: parsed.window,
+      ...(parsed.method ? { method: parsed.method } : {}),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    await rm(tmpPng, { force: true, maxRetries: 4, retryDelay: 50 }).catch(() => {});
+  }
+}
+

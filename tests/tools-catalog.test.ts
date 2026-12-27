@@ -96,7 +96,7 @@ describe("MCP tools catalog API", () => {
       repos: Array<{ id: string; activeCount: number; roCount: number; totalCount: number }>;
     };
     expect(global.ok).toBe(true);
-    expect(global.totalCount).toBe(28);
+    expect(global.totalCount).toBe(30);
     expect(global.tools.find((t) => t.name === "fs_manage_write")).toBeUndefined();
     for (const tool of global.tools) {
       expect(tool.annotations).toBeObject();
@@ -109,6 +109,7 @@ describe("MCP tools catalog API", () => {
         tool.name !== "checkpoint_undo" &&
         tool.name !== "harvest_clipboard_image" &&
         tool.name !== "capture_screenshot" &&
+        tool.name !== "window_screenshot" &&
         tool.name !== "preview_grid"
       ) {
         expect(tool.annotations?.readOnlyHint).toBe(true);
@@ -123,9 +124,9 @@ describe("MCP tools catalog API", () => {
 
     const stdSum = global.repos.find((r) => r.id === "std");
     const pwrSum = global.repos.find((r) => r.id === "pwr");
-    expect(stdSum?.activeCount).toBe(25);
-    expect(stdSum?.roCount).toBe(16);
-    expect(pwrSum?.activeCount).toBe(28);
+    expect(stdSum?.activeCount).toBe(27);
+    expect(stdSum?.roCount).toBe(18);
+    expect(pwrSum?.activeCount).toBe(30);
 
     // Per-repo catalog shows exact gating reason for run_cmd on standard repo
     const rRes = await fetch(`${base}/api/admin/repos/std/tools`, { headers: auth });
@@ -135,8 +136,8 @@ describe("MCP tools catalog API", () => {
       totalCount: number;
       tools: Array<{ name: string; enabled: boolean; reason?: string }>;
     };
-    expect(stdDetail.activeCount).toBe(25);
-    expect(stdDetail.totalCount).toBe(28);
+    expect(stdDetail.activeCount).toBe(27);
+    expect(stdDetail.totalCount).toBe(30);
     const stdRunCmd = stdDetail.tools.find((t) => t.name === "run_cmd");
     expect(stdRunCmd?.enabled).toBe(false);
     expect(stdRunCmd?.reason).toContain("allowShell");
@@ -150,7 +151,7 @@ describe("MCP tools catalog API", () => {
       tools: Array<{ name: string; enabled: boolean; reason?: string }>;
     };
     expect(pwrPaused.pausedWrites).toBe(true);
-    expect(pwrPaused.activeCount).toBe(16);
+    expect(pwrPaused.activeCount).toBe(18);
     expect(pwrPaused.tools.find((t) => t.name === "fs_edit_file")?.reason).toContain("paused");
   });
 });
