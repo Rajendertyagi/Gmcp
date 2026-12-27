@@ -110,7 +110,7 @@ async function bufferResponse(response: Response): Promise<Response> {
 }
 
 export async function handleMcpRequest(options: McpHandleOptions): Promise<Response> {
-  const mode = options.config.mcpTransportMode;
+  const mode = options.universalMode === true ? "stateless" : options.config.mcpTransportMode;
   const method = options.request.method.toUpperCase();
   const requestSessionId = getSessionIdFromRequest(options.request);
 
