@@ -7,6 +7,7 @@ import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
 import { formatSteerBlock, type SteerStore } from "../store/steer.ts";
 import { registerRepoTools } from "./tools/index.ts";
+import { GMCP_SERVER_ICONS } from "../util/brand-icon.ts";
 
 export interface UniversalRepoSummary {
   id: string;
@@ -41,7 +42,7 @@ const repoArgField = z
 
 export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
   const server = new McpServer(
-    { name: options.name, version: options.version },
+    { name: options.name, version: options.version, icons: GMCP_SERVER_ICONS },
     { capabilities: { logging: {}, tools: { listChanged: false } } },
   );
 
