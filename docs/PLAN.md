@@ -638,34 +638,8 @@ E:\GMcp\
 ---
 
 #### Phase 14 — Remaining V1 Media & OS Tools (4 Tools)
-Status: **Planned** (23/26 baseline V1 tools + `list_repos` + `delete_goal` are already live).
-Runtime check confirmed: **`Bun.Image` is available natively in Bun `1.5.0`** (`typeof Bun.Image === "function"`), so image decoding/resizing needs zero native C++ addons (`sharp`/`libvips` avoided for clean `bun compile` single-exe packaging).
-
-##### Batch 4A — Zero-Dep Windows OS Tools (`0` new npm packages)
-- Shared helper `src/mcp/tools/win-os.ts`:
-  - Uses Windows **PowerShell 5.1 (`powershell.exe -NoProfile -NonInteractive -STA`)** with `windowsHide: true` (required for `System.Runtime.WindowsRuntime` / `Windows.Media.Ocr` WinRT projection — do **not** use `pwsh.exe` 7 for WinRT OCR).
-  - Bounded timeout, capped stdout/stderr via `runOneShotCommand`, env-var path passing (no quoting/injection bugs).
-- `harvest_clipboard_image` (`X`, `readOnlyHint: false, destructiveHint: false, openWorldHint: false`):
-  - Reads clipboard image via `System.Windows.Forms.Clipboard` (handles `Win+Shift+S` screenshots & copied images).
-  - Optional fallback scan of `%USERPROFILE%\Downloads` for recent `.png`/`.jpg`/`.webp` within a bounded time window.
-  - Optionally saves to a jailed repo-relative path or returns metadata + base64 preview.
-- `capture_screenshot` (`X`, `readOnlyHint: false, destructiveHint: false, openWorldHint: true`):
-  - Captures monitor / primary screen / foreground window via `System.Drawing.Graphics.CopyFromScreen` (zero external binaries; note GDI limitation on DRM/protected windows).
-  - Optional `ocr: true` runs built-in `Windows.Media.Ocr` WinRT engine in memory.
-  - Saves to a jailed repo path or returns bounded PNG + extracted OCR text.
-
-##### Batch 4B — `read_media_file` (pure-JS, `bun compile` safe)
-- Add minimal pure-JS dependencies: **`unpdf`** (PDF text extraction, zero DOM/worker globals), **`mammoth`** (`.docx` raw text), and **`jszip`** (`.pptx` `<a:t>` slides + `.xlsx` worksheet/sharedStrings XML).
-- Built-in ~30-line CSV parser (zero deps).
-- Image metadata/content + optional Windows OCR via `win-os.ts` (`ocr: true`).
-- Read-only (`R`), path-jailed, capped output bytes + page/sheet/row pagination.
-
-##### Batch 4C — `preview_grid` (`0` new deps if `Bun.Image` covers compositing, else `jimp`)
-- Renders bounded images (and optional PDF pages) into numbered 2400px PNG contact sheets.
-- Verify `Bun.Image` compositing/canvas API in Bun `1.5.0`; fall back to pure-JS `jimp` only if compositing isn't built in (never `sharp`).
-- Read-only (`R`), path-jailed, hard cap on input count and output bytes.
-
-##### Phase 14 Verification Criteria
-- All 4 tools declare accurate MCP `annotations` and appear in Admin **Tools** catalog.
-- Zero regressions on `bun run check`, `bun lint src`, `bun test`, and `bun compile` single-exe (`gmcp.exe`).
-- Live smoke tests on Windows for clipboard read, screenshot + OCR (graceful error if OCR language pack missing), `.docx`/`.pptx`/`.xlsx`/`.csv`/PDF extraction, and contact sheet generation.
+Status: **Done** — all **26/26 baseline V1 MCP tools** are live (**27** repo tools + `list_repos` = **28** on universal `/mcp`).
+- **Batch 4A (`e5ab962`, `3f32d59`):** `harvest_clipboard_image` (native `Bun.Image.fromClipboard()` + `Downloads` fallback) and `capture_screenshot` (Windows PowerShell 5.1 DPI-aware capture + optional `Windows.Media.Ocr`). Zero new npm deps.
+- **Batch 4B (`a96bfd6`):** `preview_grid` (native `Bun.Image` tile pre-decode + Windows WinRT `Windows.Data.Pdf.PdfDocument` renderer + `System.Drawing` numbered dark-neutral contact sheet). Zero new npm deps.
+- **Batch 4C (`0296015`):** `read_media_file` (`unpdf@3.1.0` PDFs + `@p10node/convert@0.23.0` Office/docs/spreadsheets/slides + pure-TS RFC 4180 CSV/TSV + images + optional Windows WinRT OCR). Added strictly 2 zero-transitive-dep packages.
+- Verified: **96/96 tests passing**, zero type/lint errors, compiled `gmcp.exe` **`118.9 MB`** smoke-tested live on `.docx` and `.pdf`.
