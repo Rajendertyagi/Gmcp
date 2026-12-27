@@ -36,6 +36,22 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
   const [toolCounts, setToolCounts] = useState<Record<string, RepoToolSummary>>({});
 
   const repos = state?.repos ?? [];
+  const enabledRepos = repos.filter((r) => r.enabled);
+  const activeRepoId =
+    enabledRepos.find((r) => r.id === state?.config.activeRepoId)?.id ?? enabledRepos[0]?.id ?? "";
+
+  const setActiveRepo = async (r: RepoRuntime) => {
+    try {
+      await api("/api/admin/config", {
+        method: "POST",
+        body: JSON.stringify({ activeRepoId: r.id }),
+      });
+      toast.success(`Active repo set to ${r.name}`);
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to set active repo");
+    }
+  };
 
   useEffect(() => {
     void api<GlobalToolsResponse>("/api/admin/tools")
@@ -201,6 +217,7 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
                           </Link>
                         ) : null}
                         {r.pausedWrites ? <Badge variant="warning">Paused</Badge> : null}
+                        {r.enabled && r.id === activeRepoId ? <Badge variant="success">Active</Badge> : null}
                       </div>
                     </td>
                     <td className="px-3 py-3">
@@ -210,6 +227,11 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center justify-end gap-1">
+                        {r.enabled && r.id !== activeRepoId ? (
+                          <Button variant="ghost" size="sm" onClick={() => void setActiveRepo(r)}>
+                            Set Active
+                          </Button>
+                        ) : null}
                         <Link href={`/admin/repos/${encodeURIComponent(r.id)}`}>
                           <Button variant="outline" size="sm">
                             Workspace <ArrowRight className="h-3 w-3" />

@@ -29,6 +29,7 @@ export const appConfigSchema = z.object({
   port: z.number().int().min(1).max(65535).default(8788),
   bindHost: z.string().min(1).default("127.0.0.1"),
   publicBaseUrl: z.string().default(""),
+  activeRepoId: z.string().default(""),
   tailscaleHttpsPort: z.union([z.literal(443), z.literal(8443), z.literal(10000)]).default(443),
   autoStartTailscaleFunnel: z.boolean().default(false),
   adminLocalOnly: z.boolean().default(true),

@@ -62,6 +62,17 @@ export async function checkRepoAvailability(repo: RepoEntry): Promise<RepoAvaila
   }
 }
 
+export function resolveActiveRepo(repos: RepoEntry[], activeRepoId: string): RepoEntry | null {
+  const enabled = repos.filter((r) => r.enabled);
+  if (enabled.length === 0) return null;
+  const target = activeRepoId.trim();
+  if (target) {
+    const match = enabled.find((r) => r.id === target);
+    if (match) return match;
+  }
+  return enabled[0] ?? null;
+}
+
 export function toRepoContext(repo: RepoEntry, readOnlyRoute: boolean): RepoContext {
   const paused = Boolean(repo.pausedWrites);
   const readOnly = readOnlyRoute || paused || repo.profile === "readonly" || !repo.allowWrite;

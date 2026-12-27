@@ -179,6 +179,20 @@ export function AppShell({
                 {enabledRepos.length} active{degradedCount > 0 ? ` (${degradedCount} degraded)` : ""}
               </span>
             </div>
+            {(() => {
+              const activeRepo =
+                enabledRepos.find((r) => r.id === state?.config.activeRepoId) ?? enabledRepos[0] ?? null;
+              return activeRepo ? (
+                <Link
+                  href="/admin/tunnel"
+                  className="hidden lg:inline-flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-[11px] text-foreground hover:bg-accent"
+                  title="Active repo for universal /mcp endpoint"
+                >
+                  <span className="text-muted-foreground">/mcp:</span>
+                  <span className="font-mono font-medium">{activeRepo.name}</span>
+                </Link>
+              ) : null;
+            })()}
           </div>
 
           <div className="flex items-center gap-1.5">

@@ -18,6 +18,7 @@ export interface AppConfig {
   port: number;
   bindHost: string;
   publicBaseUrl: string;
+  activeRepoId: string;
   tailscaleHttpsPort: 443 | 8443 | 10000;
   autoStartTailscaleFunnel: boolean;
   adminLocalOnly: boolean;

@@ -5,7 +5,7 @@ import type { AuditLog } from "../security/audit.ts";
 import type { RepoEventBus } from "./events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
-import { createRepoMcpServer } from "./server-factory.ts";
+import { createRepoMcpServer, type UniversalRepoSummary } from "./server-factory.ts";
 
 export interface McpHandleOptions {
   config: AppConfig;
@@ -18,6 +18,10 @@ export interface McpHandleOptions {
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
   goals?: GoalsStore;
+  universalMode?: boolean;
+  universalRepos?: UniversalRepoSummary[];
+  activeRepoId?: string | null;
+  hasResolvedRepo?: boolean;
 }
 
 type SessionEntry = {
@@ -57,12 +61,12 @@ async function createConnected(
   options: McpHandleOptions,
 ): Promise<{ transport: WebStandardStreamableHTTPServerTransport; server: McpServer }> {
   const ref: { server?: McpServer } = {};
+  const isStateless = options.universalMode === true || options.config.mcpTransportMode === "stateless";
   const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator:
-      options.config.mcpTransportMode === "stateful" ? () => crypto.randomUUID() : undefined,
-    enableJsonResponse: options.config.mcpTransportMode === "stateless",
+    sessionIdGenerator: isStateless ? undefined : () => crypto.randomUUID(),
+    enableJsonResponse: isStateless,
     onsessioninitialized: async (sessionId) => {
-      if (options.config.mcpTransportMode === "stateful" && ref.server) {
+      if (!isStateless && ref.server) {
         sessions.set(sessionId, { transport, server: ref.server, repoKey: repoKey(options.repo) });
       }
     },
@@ -83,6 +87,10 @@ async function createConnected(
     ...(options.events ? { events: options.events } : {}),
     ...(options.snapshots ? { snapshots: options.snapshots } : {}),
     ...(options.goals ? { goals: options.goals } : {}),
+    ...(options.universalMode !== undefined ? { universalMode: options.universalMode } : {}),
+    ...(options.universalRepos ? { universalRepos: options.universalRepos } : {}),
+    ...(options.activeRepoId !== undefined ? { activeRepoId: options.activeRepoId } : {}),
+    ...(options.hasResolvedRepo !== undefined ? { hasResolvedRepo: options.hasResolvedRepo } : {}),
   });
   ref.server = server;
 

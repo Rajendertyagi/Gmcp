@@ -309,7 +309,7 @@ export class TokenStore {
 
   async validateAccessToken(
     token: string | undefined,
-    expected: { repoId: string; readOnlyRoute: boolean },
+    expected: { repoId: string | null; readOnlyRoute: boolean },
   ): Promise<TokenValidationResult | TokenValidationFailure> {
     if (!token) return { ok: false, reason: "missing" };
     const data = await this.getData();
@@ -317,8 +317,14 @@ export class TokenStore {
     if (!rec) return { ok: false, reason: "invalid" };
     if (rec.expiresAt <= Date.now()) return { ok: false, reason: "expired" };
 
-    // Binding rules.
-    if (rec.repoId && rec.repoId !== expected.repoId) {
+    // Binding rules:
+    // - On universal route (expected.repoId === null), reject repo-pinned tokens.
+    // - On repo-pinned route, allow matching repoId OR universal tokens (rec.repoId === null).
+    if (expected.repoId === null) {
+      if (rec.repoId !== null) {
+        return { ok: false, reason: "repo_mismatch" };
+      }
+    } else if (rec.repoId !== null && rec.repoId !== expected.repoId) {
       return { ok: false, reason: "repo_mismatch" };
     }
     // A read-only token must not be usable on the write route.

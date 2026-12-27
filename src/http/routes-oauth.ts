@@ -92,10 +92,10 @@ function metadata(baseUrl: string) {
   };
 }
 
-function protectedResourceMetadata(baseUrl: string, repoId?: string, readOnly?: boolean) {
+function protectedResourceMetadata(baseUrl: string, repoId?: string | null, readOnly?: boolean) {
   const resource = repoId
     ? resourceUrlForRepo(baseUrl, repoId, Boolean(readOnly))
-    : `${baseUrl}/mcp`;
+    : `${baseUrl}/mcp${readOnly ? "/ro" : ""}`;
   return {
     resource,
     authorization_servers: [baseUrl],
@@ -164,8 +164,8 @@ function renderAuthorizePage(params: {
   <div><b>Client</b>: <code>${escapeHtml(params.clientId)}</code></div>
   <div><b>Redirect URI</b>: <code>${escapeHtml(params.redirectUri)}</code></div>
   <div><b>Scope</b>: <code>${escapeHtml(params.scope)}</code></div>
-  <div><b>Repo</b>: <code>${escapeHtml(params.repoId || "(none / not specified)")}</code></div>
-  <div><b>Access</b>: <code>${escapeHtml(params.repoId ? (params.readOnly ? "read-only" : "read/write route") : "(not bound)")}</code></div>
+  <div><b>Repo</b>: <code>${escapeHtml(params.repoId || (params.resourceLabel ? "All enabled repos (Active Repo default)" : "(none / not specified)"))}</code></div>
+  <div><b>Access</b>: <code>${escapeHtml(params.repoId || params.resourceLabel ? (params.readOnly ? "read-only" : "read/write route") : "(not bound)")}</code></div>
   ${params.resourceLabel ? `<div><b>Resource</b>: <code>${escapeHtml(params.resourceLabel)}</code></div>` : ""}
 </div>
 ${params.errorMessage ? `<div class="err" role="alert">${escapeHtml(params.errorMessage)}</div>` : ""}
@@ -240,11 +240,13 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
     if (resource) {
       const binding = parseResourceBinding(resource, baseUrl);
       if (binding) {
-        const repo = await deps.repos.getById(binding.repoId);
-        if (!repo || !repo.enabled) {
-          return badRequest("invalid_target", "Unknown or disabled repo resource");
+        if (binding.repoId !== null) {
+          const repo = await deps.repos.getById(binding.repoId);
+          if (!repo || !repo.enabled) {
+            return badRequest("invalid_target", "Unknown or disabled repo resource");
+          }
+          repoId = binding.repoId;
         }
-        repoId = binding.repoId;
         readOnly = binding.readOnly;
         resourceLabel = binding.resource;
       } else {
@@ -301,8 +303,10 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
     if (resource) {
       const binding = parseResourceBinding(resource, baseUrl);
       if (!binding) return badRequest("invalid_target", "Unsupported resource for this server");
-      const repo = await deps.repos.getById(binding.repoId);
-      if (!repo || !repo.enabled) return badRequest("invalid_target", "Unknown or disabled repo resource");
+      if (binding.repoId !== null) {
+        const repo = await deps.repos.getById(binding.repoId);
+        if (!repo || !repo.enabled) return badRequest("invalid_target", "Unknown or disabled repo resource");
+      }
       repoId = binding.repoId;
       readOnly = binding.readOnly;
       boundResource = binding.resource;
@@ -525,16 +529,16 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
   const protectedResource = async (req: Request): Promise<Response> => {
     const baseUrl = getBaseUrl(req, deps.getPublicBaseUrl());
     const repoId = getRepoIdFromPath(req);
+    const url = new URL(req.url);
+    const readOnly = url.pathname.endsWith("/ro");
     if (repoId) {
-      const url = new URL(req.url);
-      const readOnly = url.pathname.endsWith("/ro");
       const repo = await deps.repos.getById(repoId);
       if (!repo || !repo.enabled) {
         return json({ error: "not_found" }, 404);
       }
       return json(protectedResourceMetadata(baseUrl, repoId, readOnly));
     }
-    return json(protectedResourceMetadata(baseUrl));
+    return json(protectedResourceMetadata(baseUrl, null, readOnly));
   };
 
   return {
@@ -545,6 +549,12 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
       GET: async (req: Request) => json(metadata(getBaseUrl(req, deps.getPublicBaseUrl()))),
     },
     "/.well-known/oauth-protected-resource": {
+      GET: protectedResource,
+    },
+    "/.well-known/oauth-protected-resource/mcp": {
+      GET: protectedResource,
+    },
+    "/.well-known/oauth-protected-resource/mcp/ro": {
       GET: protectedResource,
     },
     "/.well-known/oauth-protected-resource/mcp/:repoId": {

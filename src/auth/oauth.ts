@@ -33,7 +33,7 @@ export interface AuthCodeRecord {
 }
 
 export interface ResourceBinding {
-  repoId: string;
+  repoId: string | null;
   readOnly: boolean;
   resource: string;
 }
@@ -124,6 +124,12 @@ export function parseResourceBinding(
     return null;
   }
   if (u.origin !== base.origin) return null;
+
+  const universalMatch = u.pathname.match(/^\/mcp(\/ro)?\/?$/);
+  if (universalMatch) {
+    const readOnly = Boolean(universalMatch[1]);
+    return { repoId: null, readOnly, resource: `${base.origin}/mcp${readOnly ? "/ro" : ""}` };
+  }
 
   const m = u.pathname.match(/^\/mcp\/([a-z0-9][a-z0-9_-]{0,63})(\/ro)?\/?$/);
   if (!m) return null;

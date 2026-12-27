@@ -16,7 +16,7 @@ import { api, getAdminToken, type AdminState, type TailscaleStatus, type TunnelH
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { Input, Select } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 
 const HTTPS_PORTS: Array<{ value: 443 | 8443 | 10000; label: string }> = [
@@ -535,37 +535,98 @@ export function TunnelPage({
               <Copy className="h-3.5 w-3.5" /> Copy 2m Pairing Code
             </Button>
           </CardHeader>
-          <CardContent className="space-y-2 text-xs">
-            {(state?.repos.filter((r) => r.enabled) ?? []).length === 0 ? (
-              <div className="text-muted-foreground">No enabled repositories yet.</div>
-            ) : (
-              state?.repos
-                .filter((r) => r.enabled)
-                .map((repo) => {
-                  const base = activeUrl.replace(/\/+$/, "");
-                  const rwUrl = `${base}/mcp/${repo.id}`;
-                  const roUrl = `${base}/mcp/${repo.id}/ro`;
-                  return (
-                    <div
-                      key={repo.id}
-                      className="flex items-center justify-between gap-3 rounded-md border border-border bg-background px-3 py-2 flex-wrap"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-medium">{repo.name}</div>
-                        <div className="font-mono text-[11px] text-muted-foreground truncate">{rwUrl}</div>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <Button size="sm" variant="outline" onClick={() => copyText(rwUrl, `Copied ${repo.name} RW URL`)}>
-                          <Copy className="h-3 w-3" /> Copy RW URL
-                        </Button>
-                        <Button size="sm" variant="outline" onClick={() => copyText(roUrl, `Copied ${repo.name} RO URL`)}>
-                          <Copy className="h-3 w-3" /> Copy RO URL
-                        </Button>
-                      </div>
+          <CardContent className="space-y-4 text-xs">
+            {/* Universal MCP URL (All Repos — Register Once) */}
+            {(() => {
+              const enabledRepos = state?.repos.filter((r) => r.enabled) ?? [];
+              const activeRepo =
+                enabledRepos.find((r) => r.id === state?.config.activeRepoId) ?? enabledRepos[0] ?? null;
+              const base = activeUrl.replace(/\/+$/, "");
+              const universalRw = `${base}/mcp`;
+              const universalRo = `${base}/mcp/ro`;
+              const changeActiveRepo = async (nextId: string) => {
+                try {
+                  await api("/api/admin/config", {
+                    method: "POST",
+                    body: JSON.stringify({ activeRepoId: nextId }),
+                  });
+                  toast.success(`Active repo set to ${nextId || "auto"}`);
+                  onRefresh();
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : "Failed to switch active repo");
+                }
+              };
+              return (
+                <div className="rounded-md border border-primary/30 bg-primary/5 p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="font-medium text-foreground">
+                      Universal MCP URL <span className="text-muted-foreground font-normal">(All Repos — Register Once)</span>
                     </div>
-                  );
-                })
-            )}
+                    {enabledRepos.length > 0 ? (
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11px] text-muted-foreground">Active Repo:</span>
+                        <Select
+                          value={activeRepo?.id ?? ""}
+                          onChange={(e) => void changeActiveRepo(e.target.value)}
+                          className="h-7 text-xs w-40"
+                        >
+                          {enabledRepos.map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {r.name}
+                            </option>
+                          ))}
+                        </Select>
+                      </div>
+                    ) : null}
+                  </div>
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <code className="font-mono text-[11px] truncate">{universalRw}</code>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Button size="sm" onClick={() => copyText(universalRw, "Copied Universal RW URL")}>
+                        <Copy className="h-3 w-3" /> Copy RW URL
+                      </Button>
+                      <Button size="sm" variant="outline" onClick={() => copyText(universalRo, "Copied Universal RO URL")}>
+                        <Copy className="h-3 w-3" /> Copy RO URL
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            <div className="space-y-2">
+              <div className="text-[11px] font-medium text-muted-foreground">Per-repo pinned URLs (optional)</div>
+              {(state?.repos.filter((r) => r.enabled) ?? []).length === 0 ? (
+                <div className="text-muted-foreground">No enabled repositories yet.</div>
+              ) : (
+                state?.repos
+                  .filter((r) => r.enabled)
+                  .map((repo) => {
+                    const base = activeUrl.replace(/\/+$/, "");
+                    const rwUrl = `${base}/mcp/${repo.id}`;
+                    const roUrl = `${base}/mcp/${repo.id}/ro`;
+                    return (
+                      <div
+                        key={repo.id}
+                        className="flex items-center justify-between gap-3 rounded-md border border-border bg-background px-3 py-2 flex-wrap"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-medium">{repo.name}</div>
+                          <div className="font-mono text-[11px] text-muted-foreground truncate">{rwUrl}</div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <Button size="sm" variant="outline" onClick={() => copyText(rwUrl, `Copied ${repo.name} RW URL`)}>
+                            <Copy className="h-3 w-3" /> Copy RW URL
+                          </Button>
+                          <Button size="sm" variant="outline" onClick={() => copyText(roUrl, `Copied ${repo.name} RO URL`)}>
+                            <Copy className="h-3 w-3" /> Copy RO URL
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })
+              )}
+            </div>
           </CardContent>
         </Card>
       ) : null}

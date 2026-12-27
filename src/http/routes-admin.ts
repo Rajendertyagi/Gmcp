@@ -87,6 +87,7 @@ function redactConfig(config: AppConfig) {
     port: config.port,
     bindHost: config.bindHost,
     publicBaseUrl: config.publicBaseUrl,
+    activeRepoId: config.activeRepoId,
     tailscaleHttpsPort: config.tailscaleHttpsPort,
     autoStartTailscaleFunnel: config.autoStartTailscaleFunnel,
     adminLocalOnly: config.adminLocalOnly,
@@ -112,6 +113,7 @@ const configUpdateSchema = z.object({
   port: z.number().int().min(1).max(65535).optional(),
   bindHost: z.string().min(1).optional(),
   publicBaseUrl: z.string().optional(),
+  activeRepoId: z.string().optional(),
   tailscaleHttpsPort: z.union([z.literal(443), z.literal(8443), z.literal(10000)]).optional(),
   autoStartTailscaleFunnel: z.boolean().optional(),
   defaultProfile: z.enum(["readonly", "standard", "power"]).optional(),
@@ -250,6 +252,17 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
       patch.publicBaseUrl = trimmed;
     }
 
+    if (patch.activeRepoId !== undefined) {
+      const trimmedRepoId = patch.activeRepoId.trim();
+      if (trimmedRepoId) {
+        const repo = await deps.repos.getById(trimmedRepoId);
+        if (!repo || !repo.enabled) {
+          return json({ ok: false, error: `Active repo "${trimmedRepoId}" does not exist or is disabled` }, 400);
+        }
+      }
+      patch.activeRepoId = trimmedRepoId;
+    }
+
     const prevPort = deps.config.port;
     const prevBindHost = deps.config.bindHost;
 
@@ -274,6 +287,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         ...(patch.port !== undefined ? { port: patch.port } : {}),
         ...(patch.bindHost !== undefined ? { bindHost: patch.bindHost } : {}),
         ...(patch.publicBaseUrl !== undefined ? { publicBaseUrl: patch.publicBaseUrl } : {}),
+        ...(patch.activeRepoId !== undefined ? { activeRepoId: patch.activeRepoId } : {}),
         ...(patch.tailscaleHttpsPort !== undefined ? { tailscaleHttpsPort: patch.tailscaleHttpsPort } : {}),
         ...(patch.autoStartTailscaleFunnel !== undefined ? { autoStartTailscaleFunnel: patch.autoStartTailscaleFunnel } : {}),
         ...(patch.defaultProfile !== undefined ? { defaultProfile: patch.defaultProfile } : {}),
@@ -296,6 +310,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     // Apply live settings immediately in memory; port/bindHost take effect on restart.
     const restartRequired = saved.port !== prevPort || saved.bindHost !== prevBindHost;
     deps.config.publicBaseUrl = saved.publicBaseUrl;
+    deps.config.activeRepoId = saved.activeRepoId;
     deps.config.tailscaleHttpsPort = saved.tailscaleHttpsPort;
     deps.config.autoStartTailscaleFunnel = saved.autoStartTailscaleFunnel;
     deps.config.defaultProfile = saved.defaultProfile;

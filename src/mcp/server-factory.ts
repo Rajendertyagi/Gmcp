@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/server";
 import type { AppLimits, RepoContext } from "../types.ts";
 import type { AuditLog } from "../security/audit.ts";
@@ -5,6 +6,14 @@ import type { RepoEventBus } from "./events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
 import { registerRepoTools } from "./tools/index.ts";
+
+export interface UniversalRepoSummary {
+  id: string;
+  name: string;
+  profile: string;
+  pausedWrites: boolean;
+  active: boolean;
+}
 
 export interface ServerBuildOptions {
   name: string;
@@ -17,13 +26,89 @@ export interface ServerBuildOptions {
   snapshots?: SnapshotStore;
   goals?: GoalsStore;
   serverPort?: number;
+  universalMode?: boolean;
+  universalRepos?: UniversalRepoSummary[];
+  activeRepoId?: string | null;
+  hasResolvedRepo?: boolean;
 }
+
+const repoArgField = z
+  .string()
+  .optional()
+  .describe("Target repo ID (optional; defaults to active repo. Call list_repos to list available repos.)");
 
 export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
   const server = new McpServer(
     { name: options.name, version: options.version },
     { capabilities: { logging: {}, tools: { listChanged: false } } },
   );
+
+  if (options.universalMode) {
+    const reposList = options.universalRepos ?? [];
+    const activeId = options.activeRepoId ?? null;
+    const routeReadOnly = options.repo.readOnly;
+
+    server.registerTool(
+      "list_repos",
+      {
+        description:
+          "List enabled GMcp repositories available through the universal /mcp endpoint. Active repo controls tools/list visibility; pass repo:\"<id>\" on any tool call to target another enabled repo.",
+        inputSchema: z.object({}),
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      async () => ({
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                activeRepoId: activeId,
+                routeReadOnly,
+                repos: reposList,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      }),
+    );
+
+    if (options.hasResolvedRepo === false) {
+      return server;
+    }
+
+    // Wrap registerTool so every ZodObject repo tool accepts optional `repo` and strips it before handler runs.
+    const origRegisterTool = server.registerTool.bind(server) as (
+      name: string,
+      config: Record<string, unknown>,
+      cb: (args: Record<string, unknown>, extra: unknown) => unknown,
+    ) => unknown;
+
+    (server as unknown as { registerTool: typeof origRegisterTool }).registerTool = (name, config, cb) => {
+      if (name === "list_repos") {
+        return origRegisterTool(name, config, cb);
+      }
+      const schema = config.inputSchema;
+      const wrappedSchema =
+        schema instanceof z.ZodObject ? schema.extend({ repo: repoArgField }) : schema;
+      const wrappedConfig = { ...config, inputSchema: wrappedSchema };
+      const wrappedCb = (args: Record<string, unknown>, extra: unknown) => {
+        if (args && typeof args === "object" && "repo" in args) {
+          const { repo: _repo, ...rest } = args;
+          return cb(rest, extra);
+        }
+        return cb(args, extra);
+      };
+      return origRegisterTool(name, wrappedConfig, wrappedCb);
+    };
+  }
+
   registerRepoTools(server, options.repo, options.limits, {
     requestId: options.requestId,
     ...(options.serverPort !== undefined ? { serverPort: options.serverPort } : {}),

@@ -1,5 +1,5 @@
-import type { AppConfig } from "../types.ts";
-import { checkRepoAvailability, toRepoContext } from "../repos/registry.ts";
+import type { AppConfig, RepoContext } from "../types.ts";
+import { checkRepoAvailability, resolveActiveRepo, toRepoContext } from "../repos/registry.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
 import type { TokenStore } from "../auth/tokens.ts";
 import type { AuditLog } from "../security/audit.ts";
@@ -59,11 +59,14 @@ function getBaseUrl(req: Request, configured: string): string {
   return new URL(req.url).origin;
 }
 
-function resourceMetadataUrl(baseUrl: string, repoId: string, readOnly: boolean): string {
+function resourceMetadataUrl(baseUrl: string, repoId: string | null, readOnly: boolean): string {
+  if (!repoId) {
+    return `${baseUrl}/.well-known/oauth-protected-resource/mcp${readOnly ? "/ro" : ""}`;
+  }
   return `${baseUrl}/.well-known/oauth-protected-resource/mcp/${repoId}${readOnly ? "/ro" : ""}`;
 }
 
-function wwwAuthenticate(baseUrl: string, repoId: string, readOnly: boolean): string {
+function wwwAuthenticate(baseUrl: string, repoId: string | null, readOnly: boolean): string {
   return `Bearer resource_metadata="${resourceMetadataUrl(baseUrl, repoId, readOnly)}"`;
 }
 
@@ -194,8 +197,151 @@ async function handleRepoMcpRequest(
   }
 }
 
+async function readUniversalToolRepo(req: Request, maxBytes: number): Promise<string | null> {
+  if (req.method.toUpperCase() !== "POST") return null;
+  const contentLength = req.headers.get("content-length");
+  if (contentLength) {
+    const n = Number(contentLength);
+    if (Number.isFinite(n) && n > maxBytes) return null;
+  }
+  try {
+    const buf = await req.clone().arrayBuffer();
+    if (buf.byteLength > maxBytes) return null;
+    const parsed = JSON.parse(new TextDecoder().decode(buf)) as unknown;
+    // Ignore JSON-RPC batch arrays or non-object payloads.
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const obj = parsed as { method?: unknown; params?: { name?: unknown; arguments?: Record<string, unknown> } };
+    if (obj.method !== "tools/call") return null;
+    if (obj.params?.name === "list_repos") return null;
+    const repoArg = obj.params?.arguments?.repo;
+    if (typeof repoArg === "string" && repoArg.trim().length > 0) {
+      return repoArg.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function handleUniversalMcpRequest(
+  req: Request,
+  bunServer: BunServer,
+  deps: McpRouteDeps,
+  readOnly: boolean,
+): Promise<Response> {
+  const requestId = Bun.randomUUIDv7();
+  try {
+    bunServer.timeout(req, 0);
+  } catch {
+    // Best effort.
+  }
+
+  const origin = req.headers.get("origin");
+  if (!isAllowedOrigin(origin, deps.config.allowedCorsOrigins)) {
+    console.warn(`[gmcp] mcp origin rejected requestId=${requestId} origin=${origin ?? ""}`);
+    return jsonError(403, "Forbidden origin", requestId);
+  }
+
+  if (req.method.toUpperCase() === "OPTIONS") {
+    return new Response(null, { status: 204, headers: corsHeaders(origin) });
+  }
+
+  const baseUrl = getBaseUrl(req, deps.getPublicBaseUrl());
+  const challenge = wwwAuthenticate(baseUrl, null, readOnly);
+  const bearer = getBearerToken(req);
+  const allowLoopbackOpen =
+    !bearer && deps.config.localAuthMode === "loopback_open" && isDirectLoopback(req);
+  if (!allowLoopbackOpen) {
+    const tokenCheck = await deps.tokens.validateAccessToken(bearer, { repoId: null, readOnlyRoute: readOnly });
+    if (!tokenCheck.ok) {
+      console.warn(
+        `[gmcp] universal mcp auth rejected requestId=${requestId} readOnly=${readOnly} reason=${tokenCheck.reason}`,
+      );
+      return withCors(jsonError(401, "Unauthorized", requestId, undefined, { "www-authenticate": challenge }), origin);
+    }
+  }
+
+  const allRepos = (await deps.registry.get()).repos;
+  const enabledRepos = allRepos.filter((r) => r.enabled);
+  const activeRepo = resolveActiveRepo(allRepos, deps.config.activeRepoId);
+  const activeRepoId = activeRepo?.id ?? null;
+
+  const requestedRepoId = await readUniversalToolRepo(req, deps.config.limits.maxJsonBodyBytes);
+  let targetRepo = activeRepo;
+  if (requestedRepoId) {
+    const found = await deps.registry.getById(requestedRepoId);
+    if (!found || !found.enabled) {
+      return withCors(
+        jsonError(404, `Unknown or disabled repo: ${requestedRepoId}`, requestId, { repoId: requestedRepoId }),
+        origin,
+      );
+    }
+    targetRepo = found;
+  }
+
+  if (targetRepo) {
+    const availability = await checkRepoAvailability(targetRepo);
+    if (!availability.available) {
+      return withCors(
+        jsonError(503, "Repo is unavailable", requestId, {
+          repoId: targetRepo.id,
+          reason: availability.reason ?? "unavailable",
+        }),
+        origin,
+      );
+    }
+  }
+
+  const universalRepos = enabledRepos.map((r) => ({
+    id: r.id,
+    name: r.name,
+    profile: r.profile,
+    pausedWrites: Boolean(r.pausedWrites),
+    active: r.id === activeRepoId,
+  }));
+
+  const repoCtx: RepoContext = targetRepo
+    ? toRepoContext(targetRepo, readOnly)
+    : {
+        repoId: "__none__",
+        root: "",
+        profile: "readonly",
+        readOnly: true,
+        allowWrite: false,
+        allowShell: false,
+      };
+
+  try {
+    const res = await handleMcpRequest({
+      config: deps.config,
+      repo: repoCtx,
+      request: req,
+      serverName: deps.serverName,
+      serverVersion: deps.version,
+      requestId,
+      universalMode: true,
+      universalRepos,
+      activeRepoId,
+      hasResolvedRepo: Boolean(targetRepo),
+      ...(deps.audit ? { audit: deps.audit } : {}),
+      ...(deps.events ? { events: deps.events } : {}),
+      ...(deps.snapshots ? { snapshots: deps.snapshots } : {}),
+      ...(deps.goals ? { goals: deps.goals } : {}),
+    });
+    return withCors(res, origin);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[gmcp] universal mcp error requestId=${requestId}`, err);
+    return withCors(jsonError(500, "MCP request failed", requestId, { message }), origin);
+  }
+}
+
 export function createMcpRoutes(deps: McpRouteDeps) {
   return {
+    "/mcp": (req: Request, server: BunServer) =>
+      handleUniversalMcpRequest(req, server, deps, false),
+    "/mcp/ro": (req: Request, server: BunServer) =>
+      handleUniversalMcpRequest(req, server, deps, true),
     "/mcp/:repoId": (req: Request, server: BunServer) =>
       handleRepoMcpRequest(req, server, deps, false),
     "/mcp/:repoId/ro": (req: Request, server: BunServer) =>
