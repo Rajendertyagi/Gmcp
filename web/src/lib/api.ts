@@ -457,6 +457,7 @@ export function subscribeRepoEvents(
       }
 
       if (stopped) return;
+      onStatus?.(false);
       const baseDelay =
         SSE_BACKOFF_STEPS_MS[Math.min(retryAttempt, SSE_BACKOFF_STEPS_MS.length - 1)] ?? 15_000;
       const jitter = Math.floor(baseDelay * Math.random() * 0.25);
