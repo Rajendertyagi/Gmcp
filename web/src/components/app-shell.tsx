@@ -67,7 +67,7 @@ export function AppShell({
               </div>
               <span>GMcp</span>
               {state?.version ? (
-                <span className="text-[10px] font-mono text-muted-foreground">v{state.version}</span>
+                <span className="text-xs font-mono text-muted-foreground">v{state.version}</span>
               ) : null}
             </div>
           ) : (
@@ -103,7 +103,7 @@ export function AppShell({
 
           {!collapsed && enabledRepos.length > 0 ? (
             <div className="pt-4">
-              <div className="px-2.5 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+              <div className="px-2.5 pb-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                 Workspaces
               </div>
               <div className="space-y-0.5">
@@ -185,7 +185,7 @@ export function AppShell({
               return activeRepo ? (
                 <Link
                   href="/admin/tunnel"
-                  className="hidden lg:inline-flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-[11px] text-foreground hover:bg-accent"
+                  className="hidden lg:inline-flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-xs text-foreground hover:bg-accent"
                   title="Active repo for universal /mcp endpoint"
                 >
                   <span className="text-muted-foreground">/mcp:</span>

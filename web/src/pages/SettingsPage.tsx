@@ -310,7 +310,7 @@ export function SettingsPage({
           <div className="flex items-center justify-between gap-4 flex-wrap">
             <div>
               <div className="text-xs font-medium">Start GMcp automatically at Windows login</div>
-              <div className="text-[11px] text-muted-foreground font-mono">
+              <div className="text-xs text-muted-foreground font-mono">
                 {autostart ? `${autostart.taskName} → ${autostart.targetPath}` : "Checking..."}
               </div>
             </div>

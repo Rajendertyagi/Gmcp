@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "wouter";
 import {
   ArrowLeft,
-  Folder,
   FileCode2,
   FileText,
   Search,
@@ -27,6 +26,8 @@ import {
   ExternalLink,
   Eye,
   X,
+  GitBranch,
+  GitCompare,
 } from "lucide-react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { toast } from "sonner";
@@ -36,7 +37,6 @@ import {
   type ActiveCall,
   type AdminState,
   type DiffEvent,
-  type FileEntry,
   type GoalItem,
   type OutputEvent,
   type PanelState,
@@ -46,19 +46,69 @@ import {
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
-import { Dialog } from "@/components/ui/dialog";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { FileTree, type GitChangeFile } from "@/components/file-tree";
+import { FileViewer } from "@/components/file-viewer";
 import { DiffViewer } from "@/components/diff-viewer";
 import { ConnectClientModal } from "@/components/connect-client-modal";
 import { ToolParamsList, extractSchemaParams } from "@/components/tool-schema";
-import { cn, fmtBytes, fmtDuration, fmtTime } from "@/lib/utils";
+import { cn, fmtDuration, fmtTime } from "@/lib/utils";
 
-type InspectorTab = "tools" | "active" | "outputs" | "diffs" | "goals" | "preview";
+type InspectorTab = "file" | "tools" | "active" | "outputs" | "diffs" | "goals" | "preview";
+
+const MUTATING_TOOLS = new Set([
+  "fs_write_batch",
+  "fs_edit_file",
+  "fs_manage",
+  "checkpoint_undo",
+  "run_cmd",
+  "git_commit",
+]);
+
+interface GitChangesResponse {
+  ok: boolean;
+  isGit: boolean;
+  branch?: string;
+  counts?: { total: number; modified: number; added: number; deleted: number; untracked: number };
+  files: GitChangeFile[];
+}
+
+interface GitDiffResponse {
+  ok: boolean;
+  path: string;
+  scope: "all" | "unstaged" | "staged";
+  diff: string;
+  truncated?: boolean;
+  isUntracked?: boolean;
+  isBinary?: boolean;
+}
+
+const BINARY_PREVIEW_EXTS = new Set([
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico",
+  ".pdf", ".docx", ".xlsx", ".pptx", ".zip", ".tar", ".gz",
+  ".mp3", ".wav", ".mp4", ".webm", ".exe", ".dll",
+]);
+
+function isBinaryPreviewPath(p?: string): boolean {
+  if (!p) return false;
+  const idx = p.lastIndexOf(".");
+  if (idx === -1) return false;
+  return BINARY_PREVIEW_EXTS.has(p.slice(idx).toLowerCase());
+}
 
 function toolIcon(tool: string) {
   if (tool === "run_cmd") return Terminal;
   if (tool === "fs_edit_file" || tool === "fs_write_batch" || tool === "fs_manage") return Pencil;
   if (tool === "search_files") return Search;
   return FileText;
+}
+
+function gitStatusColor(status: GitChangeFile["status"]): string {
+  if (status === "M") return "text-warning";
+  if (status === "A" || status === "?") return "text-success";
+  if (status === "D") return "text-destructive";
+  return "text-primary";
 }
 
 export function RepoWorkspacePage({
@@ -78,11 +128,19 @@ export function RepoWorkspacePage({
   const [connected, setConnected] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
 
-  // Files explorer state
-  const [currentPath, setCurrentPath] = useState(".");
-  const [files, setFiles] = useState<FileEntry[]>([]);
-  const [fileFilter, setFileFilter] = useState("");
-  const [preview, setPreview] = useState<{ path: string; content: string; size: number } | null>(null);
+  // FileTree, FileViewer & Git Changes state
+  const [treeRefreshKey, setTreeRefreshKey] = useState(0);
+  const [selectedFile, setSelectedFile] = useState<{ path: string; content: string; size: number } | null>(null);
+  const [fileLoading, setFileLoading] = useState(false);
+  const [gitChanges, setGitChanges] = useState<GitChangeFile[]>([]);
+  const [gitBranch, setGitBranch] = useState<string | null>(null);
+  const [gitIsRepo, setGitIsRepo] = useState(true);
+  const [diffsMode, setDiffsMode] = useState<"git" | "checkpoints">("git");
+  const [diffScope, setDiffScope] = useState<"all" | "unstaged" | "staged">("all");
+  const [selectedDiffPath, setSelectedDiffPath] = useState<string | null>(null);
+  const [gitDiffText, setGitDiffText] = useState<string>("");
+  const [gitDiffLoading, setGitDiffLoading] = useState(false);
+  const [gitDiffMeta, setGitDiffMeta] = useState<{ truncated?: boolean; isUntracked?: boolean; isBinary?: boolean }>({});
 
   // Live SSE event state
   const [active, setActive] = useState<ActiveCall[]>([]);
@@ -104,16 +162,40 @@ export function RepoWorkspacePage({
     return () => clearInterval(id);
   }, [active.length]);
 
-  const loadFiles = useCallback(
-    async (rel: string) => {
+  const loadGitChanges = useCallback(async () => {
+    try {
+      const res = await api<GitChangesResponse>(
+        `/api/admin/repos/${encodeURIComponent(repoId)}/git/changes`,
+      );
+      setGitIsRepo(res.isGit);
+      setGitBranch(res.branch ?? null);
+      setGitChanges(res.files ?? []);
+    } catch {
+      setGitChanges([]);
+    }
+  }, [repoId]);
+
+  const loadGitDiff = useCallback(
+    async (relPath: string | null, scope: "all" | "unstaged" | "staged") => {
+      setGitDiffLoading(true);
       try {
-        const res = await api<{ path: string; entries: FileEntry[] }>(
-          `/api/admin/repos/${encodeURIComponent(repoId)}/files?path=${encodeURIComponent(rel)}`,
+        const qs = new URLSearchParams({ scope });
+        if (relPath) qs.set("path", relPath);
+        const res = await api<GitDiffResponse>(
+          `/api/admin/repos/${encodeURIComponent(repoId)}/git/diff?${qs.toString()}`,
         );
-        setCurrentPath(res.path || ".");
-        setFiles(res.entries);
+        setGitDiffText(res.diff ?? "");
+        setGitDiffMeta({
+          truncated: res.truncated,
+          isUntracked: res.isUntracked,
+          isBinary: res.isBinary,
+        });
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Failed to load files");
+        setGitDiffText("");
+        setGitDiffMeta({});
+        toast.error(err instanceof Error ? err.message : "Failed to load git diff");
+      } finally {
+        setGitDiffLoading(false);
       }
     },
     [repoId],
@@ -140,19 +222,6 @@ export function RepoWorkspacePage({
   useEffect(() => {
     void loadToolsCatalog();
   }, [loadToolsCatalog, repo?.allowWrite, repo?.allowShell, repo?.pausedWrites]);
-
-  const BINARY_PREVIEW_EXTS = new Set([
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico",
-    ".pdf", ".docx", ".xlsx", ".pptx", ".zip", ".tar", ".gz",
-    ".mp3", ".wav", ".mp4", ".webm", ".exe", ".dll",
-  ]);
-
-  const isBinaryPreviewPath = (p?: string): boolean => {
-    if (!p) return false;
-    const idx = p.lastIndexOf(".");
-    if (idx === -1) return false;
-    return BINARY_PREVIEW_EXTS.has(p.slice(idx).toLowerCase());
-  };
 
   const loadPanelFile = useCallback(
     async (rel: string) => {
@@ -183,8 +252,13 @@ export function RepoWorkspacePage({
   };
 
   useEffect(() => {
-    setCurrentPath(".");
-    setFileFilter("");
+    setSelectedFile(null);
+    setGitChanges([]);
+    setGitBranch(null);
+    setGitIsRepo(true);
+    setSelectedDiffPath(null);
+    setGitDiffText("");
+    setGitDiffMeta({});
     setActive([]);
     setTools([]);
     setOutputs([]);
@@ -196,10 +270,19 @@ export function RepoWorkspacePage({
     setPanelFileContent("");
     setExpandedTool(null);
     setExpandedCatalog({});
-    setPreview(null);
-    void loadFiles(".");
+    void loadGitChanges();
     void loadGoals();
-    return subscribeRepoEvents(
+
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        setTreeRefreshKey((k) => k + 1);
+        void loadGitChanges();
+      }, 350);
+    };
+
+    const unsub = subscribeRepoEvents(
       repoId,
       (evt) => {
         if (evt.type === "snapshot") {
@@ -213,10 +296,12 @@ export function RepoWorkspacePage({
           setActive(evt.active);
         } else if (evt.type === "tool") {
           setTools((prev) => [evt.item, ...prev].slice(0, 200));
+          if (MUTATING_TOOLS.has(evt.item.tool)) scheduleRefresh();
         } else if (evt.type === "output") {
           setOutputs((prev) => [evt.item, ...prev].slice(0, 50));
         } else if (evt.type === "diff") {
           setDiffs((prev) => [evt.item, ...prev].slice(0, 50));
+          scheduleRefresh();
         } else if (evt.type === "goals") {
           void loadGoals();
         } else if (evt.type === "panel") {
@@ -227,34 +312,45 @@ export function RepoWorkspacePage({
       },
       setConnected,
     );
-  }, [repoId, loadFiles, loadGoals, loadPanelFile]);
 
-  const filteredFiles = useMemo(() => {
-    const q = fileFilter.trim().toLowerCase();
-    if (!q) return files;
-    return files.filter((f) => f.name.toLowerCase().includes(q));
-  }, [files, fileFilter]);
+    return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      unsub();
+    };
+  }, [repoId, loadGitChanges, loadGoals, loadPanelFile]);
 
-  const crumbs = useMemo(() => {
-    if (!currentPath || currentPath === ".") return [];
-    const parts = currentPath.split("/").filter(Boolean);
-    return parts.map((name, i) => ({ name, path: parts.slice(0, i + 1).join("/") }));
-  }, [currentPath]);
+  const openFilePath = useCallback(
+    async (relPath: string) => {
+      setFileLoading(true);
+      setTab("file");
+      try {
+        const res = await api<{ path: string; content: string; size: number }>(
+          `/api/admin/repos/${encodeURIComponent(repoId)}/file?path=${encodeURIComponent(relPath)}`,
+        );
+        setSelectedFile(res);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Failed to open file");
+      } finally {
+        setFileLoading(false);
+      }
+    },
+    [repoId],
+  );
 
-  const openFile = async (entry: FileEntry) => {
-    if (entry.type === "directory") {
-      void loadFiles(entry.path);
-      return;
-    }
-    try {
-      const res = await api<{ path: string; content: string; size: number }>(
-        `/api/admin/repos/${encodeURIComponent(repoId)}/file?path=${encodeURIComponent(entry.path)}`,
-      );
-      setPreview(res);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Preview failed");
-    }
-  };
+  const selectedGitChange = useMemo(
+    () => (selectedFile ? gitChanges.find((f) => f.path === selectedFile.path) : undefined),
+    [selectedFile, gitChanges],
+  );
+
+  const openGitDiffFor = useCallback(
+    (relPath: string | null, scope: "all" | "unstaged" | "staged" = diffScope) => {
+      setTab("diffs");
+      setDiffsMode("git");
+      setSelectedDiffPath(relPath);
+      void loadGitDiff(relPath, scope);
+    },
+    [loadGitDiff, diffScope],
+  );
 
   const togglePause = async () => {
     if (!repo) return;
@@ -343,7 +439,8 @@ export function RepoWorkspacePage({
         method: "POST",
       });
       toast.success(`Reverted ${d.path}`);
-      void loadFiles(currentPath);
+      setTreeRefreshKey((k) => k + 1);
+      void loadGitChanges();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Revert failed");
     }
@@ -362,6 +459,8 @@ export function RepoWorkspacePage({
     );
   }
 
+  const totalDiffCount = gitChanges.length || diffs.length;
+
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {/* Workspace header */}
@@ -373,14 +472,21 @@ export function RepoWorkspacePage({
             </Button>
           </Link>
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-sm font-semibold truncate">{repo.name}</h1>
               <Badge variant={!repo.enabled ? "outline" : repo.available ? "success" : "destructive"}>
                 {!repo.enabled ? "disabled" : repo.available ? "online" : "degraded"}
               </Badge>
+              {gitBranch ? (
+                <Badge variant="outline" className="gap-1 font-mono">
+                  <GitBranch className="h-3 w-3" />
+                  {gitBranch}
+                </Badge>
+              ) : null}
               {repo.pausedWrites ? <Badge variant="warning">Writes paused</Badge> : null}
               {catalog ? (
                 <button
+                  type="button"
                   onClick={() => {
                     setTab("tools");
                     setToolsView("catalog");
@@ -388,18 +494,18 @@ export function RepoWorkspacePage({
                   className="cursor-pointer"
                   title="View all MCP tools for this repository"
                 >
-                  <Badge variant="outline" className="gap-1 hover:bg-accent">
-                    <Wrench className="h-2.5 w-2.5" />
+                  <Badge variant="outline" className="gap-1 hover:bg-accent tabular-nums">
+                    <Wrench className="h-3 w-3" />
                     {catalog.activeCount}/{catalog.totalCount} tools
                   </Badge>
                 </button>
               ) : null}
               <span
-                className={cn("h-1.5 w-1.5 rounded-full", connected ? "bg-success" : "bg-muted-foreground")}
+                className={cn("h-1.5 w-1.5 rounded-full shrink-0", connected ? "bg-success" : "bg-muted-foreground")}
                 title={connected ? "Live SSE connected" : "Reconnecting..."}
               />
             </div>
-            <div className="text-[11px] font-mono text-muted-foreground truncate">{repo.path}</div>
+            <div className="text-xs font-mono text-muted-foreground truncate">{repo.path}</div>
           </div>
         </div>
 
@@ -421,95 +527,45 @@ export function RepoWorkspacePage({
 
       {/* Resizable Split-Pane Workspace */}
       <Group orientation="horizontal" className="flex-1 min-h-0">
-        {/* LEFT PANE — Files Explorer */}
-        <Panel defaultSize="36%" minSize="20%" className="flex flex-col min-h-0 bg-background">
-          <div className="flex items-center gap-2 border-b border-border px-3 py-2 shrink-0">
-            <div className="flex items-center gap-1 text-xs min-w-0 flex-1 overflow-x-auto">
-              <button
-                onClick={() => void loadFiles(".")}
-                className="font-medium text-sky-400 hover:underline shrink-0 cursor-pointer"
-              >
-                Files
-              </button>
-              {crumbs.map((c) => (
-                <span key={c.path} className="flex items-center gap-1 shrink-0">
-                  <ChevronRight className="h-3 w-3 text-muted-foreground" />
-                  <button onClick={() => void loadFiles(c.path)} className="hover:underline text-muted-foreground hover:text-foreground cursor-pointer">
-                    {c.name}
-                  </button>
-                </span>
-              ))}
-              <span className="ml-1 text-[11px] text-muted-foreground shrink-0">{filteredFiles.length}</span>
-            </div>
-            <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => void loadFiles(currentPath)} title="Refresh files">
-              <RefreshCw className="h-3 w-3" />
-            </Button>
-          </div>
-
-          <div className="border-b border-border px-2.5 py-1.5 shrink-0">
-            <div className="relative">
-              <Search className="h-3.5 w-3.5 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" />
-              <Input
-                value={fileFilter}
-                onChange={(e) => setFileFilter(e.target.value)}
-                placeholder="Filter"
-                className="h-7 pl-7 text-xs bg-secondary/40 border-transparent focus-visible:border-border"
-              />
-            </div>
-          </div>
-
-          <div className="flex-1 overflow-y-auto px-1.5 py-1">
-            {filteredFiles.length === 0 ? (
-              <div className="py-8 text-center text-xs text-muted-foreground">No matching files.</div>
-            ) : (
-              filteredFiles.map((f) => (
-                <button
-                  key={f.path}
-                  onClick={() => void openFile(f)}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-accent/70 cursor-pointer transition-colors"
-                >
-                  {f.type === "directory" ? (
-                    <Folder className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                  ) : (
-                    <FileCode2 className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                  )}
-                  <span className="truncate flex-1">{f.name}</span>
-                  {f.type === "file" && f.size !== undefined ? (
-                    <span className="text-[11px] font-mono text-muted-foreground shrink-0">{fmtBytes(f.size)}</span>
-                  ) : null}
-                </button>
-              ))
-            )}
-          </div>
+        {/* LEFT PANE — Expandable FileTree with Git status badges */}
+        <Panel defaultSize="32%" minSize="18%" className="flex flex-col min-h-0 bg-background">
+          <FileTree
+            repoId={repoId}
+            gitFiles={gitChanges}
+            selectedPath={selectedFile?.path ?? null}
+            onSelectFile={(rel) => void openFilePath(rel)}
+            refreshKey={treeRefreshKey}
+          />
         </Panel>
 
         <Separator className="w-[1px] bg-border hover:bg-primary/60 transition-colors cursor-col-resize" />
 
         {/* RIGHT PANE — Live Tabbed Inspector */}
-        <Panel defaultSize="64%" minSize="30%" className="flex flex-col min-h-0 bg-card/20">
-          {/* Tabs bar matching GemSideMCP screenshot */}
-          <div className="flex items-center border-b border-border px-2 shrink-0 gap-1">
+        <Panel defaultSize="68%" minSize="30%" className="flex flex-col min-h-0 bg-card/20">
+          <div className="flex items-center border-b border-border px-2 shrink-0 gap-1 overflow-x-auto">
             {(
               [
+                ...(selectedFile || fileLoading ? [{ id: "file" as const, label: "File", count: 0 }] : []),
                 { id: "tools", label: "Tools", count: tools.length },
                 { id: "active", label: "Active", count: active.length },
                 { id: "outputs", label: "Outputs", count: outputs.length },
-                { id: "diffs", label: "Diffs", count: diffs.length },
+                { id: "diffs", label: "Diffs", count: totalDiffCount },
                 { id: "goals", label: "Goals", count: goals.filter((g) => g.status === "open").length },
                 { id: "preview", label: "Preview", count: panelState ? 1 : 0 },
               ] as Array<{ id: InspectorTab; label: string; count: number }>
             ).map((t) => (
               <button
+                type="button"
                 key={t.id}
                 onClick={() => setTab(t.id)}
                 className={cn(
-                  "relative px-3 py-2.5 text-xs font-medium transition-colors cursor-pointer",
+                  "relative px-3 py-2.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer",
                   tab === t.id ? "text-foreground" : "text-muted-foreground hover:text-foreground",
                 )}
               >
                 <span>{t.label}</span>
                 {t.count > 0 ? (
-                  <span className="ml-1.5 text-[10px] font-mono text-muted-foreground">{t.count}</span>
+                  <span className="ml-1.5 text-xs font-mono tabular-nums text-muted-foreground">{t.count}</span>
                 ) : null}
                 {tab === t.id ? (
                   <span className="absolute bottom-0 left-2 right-2 h-[2px] rounded-full bg-primary" />
@@ -519,33 +575,53 @@ export function RepoWorkspacePage({
           </div>
 
           <div className="flex-1 overflow-y-auto p-4">
+            {/* FILE VIEWER */}
+            {tab === "file" ? (
+              fileLoading ? (
+                <div className="space-y-2 rounded-lg border border-border bg-background p-4">
+                  <Skeleton className="h-5 w-1/3" />
+                  <Skeleton className="h-4 w-full" />
+                  <Skeleton className="h-4 w-5/6" />
+                  <Skeleton className="h-4 w-4/5" />
+                  <Skeleton className="h-4 w-2/3" />
+                </div>
+              ) : selectedFile ? (
+                <FileViewer
+                  path={selectedFile.path}
+                  size={selectedFile.size}
+                  content={selectedFile.content}
+                  gitChange={selectedGitChange}
+                  onViewDiff={selectedGitChange ? () => openGitDiffFor(selectedFile.path) : undefined}
+                  onClose={() => {
+                    setSelectedFile(null);
+                    setTab("tools");
+                  }}
+                />
+              ) : (
+                <div className="flex h-full flex-col items-center justify-center text-center gap-2 text-xs text-muted-foreground">
+                  <FileCode2 className="h-6 w-6 text-muted-foreground/70" />
+                  <span>Select a file from the tree to inspect it.</span>
+                </div>
+              )
+            ) : null}
+
             {/* TOOLS TIMELINE + LIVE CATALOG */}
             {tab === "tools" ? (
               <div className="space-y-3 h-full flex flex-col">
                 <div className="flex items-center justify-between gap-2 shrink-0 flex-wrap">
-                  <div className="inline-flex rounded-md border border-border bg-secondary/40 p-0.5 text-[11px]">
-                    <button
-                      onClick={() => setToolsView("calls")}
-                      className={cn(
-                        "rounded px-2.5 py-1 font-medium transition-colors cursor-pointer",
-                        toolsView === "calls" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      Live calls ({tools.length})
-                    </button>
-                    <button
-                      onClick={() => setToolsView("catalog")}
-                      className={cn(
-                        "rounded px-2.5 py-1 font-medium transition-colors cursor-pointer",
-                        toolsView === "catalog" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      Available ({catalog ? `${catalog.activeCount}/${catalog.totalCount}` : "..."})
-                    </button>
-                  </div>
+                  <Tabs value={toolsView} onValueChange={(v) => setToolsView(v as "calls" | "catalog")}>
+                    <TabsList>
+                      <TabsTrigger value="calls" className="tabular-nums">
+                        Live calls ({tools.length})
+                      </TabsTrigger>
+                      <TabsTrigger value="catalog" className="tabular-nums">
+                        Available ({catalog ? `${catalog.activeCount}/${catalog.totalCount}` : "..."})
+                      </TabsTrigger>
+                    </TabsList>
+                  </Tabs>
                   {toolsView === "catalog" ? (
-                    <Button variant="ghost" size="sm" onClick={() => void loadToolsCatalog()} className="h-7 text-[11px]">
-                      <RefreshCw className="h-3 w-3" />
+                    <Button variant="ghost" size="sm" onClick={() => void loadToolsCatalog()} className="h-7 text-xs">
+                      <RefreshCw className="h-3.5 w-3.5" />
                       Refresh
                     </Button>
                   ) : null}
@@ -553,8 +629,10 @@ export function RepoWorkspacePage({
 
                 {toolsView === "catalog" ? (
                   !catalog ? (
-                    <div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">
-                      Loading tool catalog...
+                    <div className="space-y-2">
+                      <Skeleton className="h-16 w-full" />
+                      <Skeleton className="h-16 w-full" />
+                      <Skeleton className="h-16 w-full" />
                     </div>
                   ) : (
                     <div className="space-y-2 pb-2">
@@ -566,7 +644,7 @@ export function RepoWorkspacePage({
                           <div
                             key={t.name}
                             className={cn(
-                              "rounded-lg border p-2.5 space-y-1.5",
+                              "rounded-lg border p-3 space-y-1.5",
                               t.enabled ? "border-border bg-card" : "border-border/60 bg-card/40 opacity-80",
                             )}
                           >
@@ -580,35 +658,28 @@ export function RepoWorkspacePage({
                                 />
                                 <Icon className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
                                 <code className="font-mono text-xs font-semibold">{t.name}</code>
-                                <Badge variant="outline" className="text-[10px]">
-                                  {t.group}
-                                </Badge>
-                                {t.availableOnRo ? (
-                                  <Badge variant="success" className="text-[10px]">
-                                    /ro
-                                  </Badge>
-                                ) : null}
+                                <Badge variant="outline">{t.group}</Badge>
+                                {t.availableOnRo ? <Badge variant="success">/ro</Badge> : null}
                               </div>
                               <div className="flex items-center gap-1.5">
                                 {t.enabled ? (
-                                  <Badge variant="success" className="text-[10px]">
-                                    enabled
-                                  </Badge>
+                                  <Badge variant="success">enabled</Badge>
                                 ) : (
-                                  <Badge variant="outline" className="text-[10px] text-warning border-warning/40">
+                                  <Badge variant="outline" className="text-warning border-warning/40">
                                     {t.reason ?? "disabled"}
                                   </Badge>
                                 )}
                               </div>
                             </div>
-                            <p className="text-[11px] text-muted-foreground leading-relaxed">
+                            <p className="text-xs text-muted-foreground leading-relaxed">
                               {t.description || "No description provided."}
                             </p>
                             <button
+                              type="button"
                               onClick={() => setExpandedCatalog((prev) => ({ ...prev, [t.name]: !prev[t.name] }))}
-                              className="flex items-center gap-1 text-[10px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                              className="flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer tabular-nums"
                             >
-                              {isOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                              {isOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                               Parameters ({params.length})
                             </button>
                             {isOpen ? (
@@ -670,6 +741,7 @@ export function RepoWorkspacePage({
                             <span className={cn("h-1.5 w-1.5 rounded-full", item.ok ? "bg-success" : "bg-destructive")} />
                           </span>
                           <button
+                            type="button"
                             onClick={() => setExpandedTool(open ? null : item.id)}
                             className="w-full rounded-lg border border-border bg-card p-2.5 text-left hover:bg-accent/40 transition-colors cursor-pointer"
                           >
@@ -677,23 +749,23 @@ export function RepoWorkspacePage({
                               <Icon className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
                               <code className="font-mono font-medium shrink-0">{item.tool}</code>
                               <span className="text-muted-foreground truncate flex-1">{item.summary}</span>
-                              <span className="font-mono text-[11px] text-muted-foreground shrink-0">
+                              <span className="font-mono text-xs tabular-nums text-muted-foreground shrink-0">
                                 {fmtDuration(item.durationMs)}
                               </span>
-                              <span className="font-mono text-[10px] text-muted-foreground shrink-0">
+                              <span className="font-mono text-xs tabular-nums text-muted-foreground shrink-0">
                                 {fmtTime(item.ts)}
                               </span>
                             </div>
                             {open ? (
-                              <div className="mt-2 pt-2 border-t border-border/60 text-[11px] space-y-1">
+                              <div className="mt-2 pt-2 border-t border-border/60 text-xs space-y-1">
                                 <div className="flex items-center gap-2">
                                   {item.ok ? (
                                     <span className="inline-flex items-center gap-1 text-success">
-                                      <CheckCircle2 className="h-3 w-3" /> Succeeded
+                                      <CheckCircle2 className="h-3.5 w-3.5" /> Succeeded
                                     </span>
                                   ) : (
                                     <span className="inline-flex items-center gap-1 text-destructive">
-                                      <XCircle className="h-3 w-3" /> Failed
+                                      <XCircle className="h-3.5 w-3.5" /> Failed
                                     </span>
                                   )}
                                   <span className="text-muted-foreground font-mono">req={item.requestId}</span>
@@ -764,27 +836,27 @@ export function RepoWorkspacePage({
                           <Badge variant={o.exitCode === 0 && !o.timedOut && !o.overflow ? "success" : "destructive"}>
                             {o.timedOut ? "timeout" : o.overflow ? "overflow" : `exit ${o.exitCode ?? "?"}`}
                           </Badge>
-                          <span className="text-[11px] font-mono text-muted-foreground">{fmtDuration(o.durationMs)}</span>
+                          <span className="text-xs font-mono tabular-nums text-muted-foreground">{fmtDuration(o.durationMs)}</span>
                           <Button
                             variant="ghost"
                             size="icon"
-                            className="h-6 w-6"
+                            className="h-7 w-7"
                             onClick={() => {
                               void navigator.clipboard.writeText(o.stdout + (o.stderr ? `\n${o.stderr}` : ""));
                               toast.success("Output copied");
                             }}
                           >
-                            <Copy className="h-3 w-3" />
+                            <Copy className="h-3.5 w-3.5" />
                           </Button>
                         </div>
                       </div>
                       {o.stdout ? (
-                        <pre className="max-h-60 overflow-auto rounded-md border border-border bg-background p-2 text-[11px] font-mono whitespace-pre-wrap">
+                        <pre className="max-h-60 overflow-auto rounded-md border border-border bg-background p-2.5 text-xs font-mono whitespace-pre-wrap">
                           {o.stdout}
                         </pre>
                       ) : null}
                       {o.stderr ? (
-                        <pre className="max-h-40 overflow-auto rounded-md border border-destructive/30 bg-destructive/10 p-2 text-[11px] font-mono text-destructive whitespace-pre-wrap">
+                        <pre className="max-h-40 overflow-auto rounded-md border border-destructive/30 bg-destructive/10 p-2.5 text-xs font-mono text-destructive whitespace-pre-wrap">
                           {o.stderr}
                         </pre>
                       ) : null}
@@ -794,39 +866,148 @@ export function RepoWorkspacePage({
               )
             ) : null}
 
-            {/* DIFFS */}
+            {/* DIFFS — Git Changes + Checkpoints */}
             {tab === "diffs" ? (
-              diffs.length === 0 ? (
-                <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
-                  No file edits or diffs recorded yet.
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {diffs.map((d) => (
-                    <div key={d.id} className="rounded-lg border border-border bg-card p-3 space-y-2">
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Badge variant="outline">{d.action}</Badge>
-                          <code className="text-xs font-mono font-medium truncate">{d.path}</code>
-                          <span className="text-[11px] font-mono text-muted-foreground">{fmtTime(d.ts)}</span>
-                        </div>
-                        {d.snapshotId ? (
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            onClick={() => void revert(d)}
-                            title="Restore pre-edit snapshot (1-way)"
-                          >
-                            <RotateCcw className="h-3 w-3" />
-                            Revert
-                          </Button>
-                        ) : null}
-                      </div>
-                      <DiffViewer diff={d.diff} className="max-h-72" />
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <Tabs value={diffsMode} onValueChange={(v) => setDiffsMode(v as "git" | "checkpoints")}>
+                    <TabsList>
+                      <TabsTrigger value="git" className="tabular-nums">
+                        <GitCompare className="h-3.5 w-3.5" />
+                        Git Changes ({gitChanges.length})
+                      </TabsTrigger>
+                      <TabsTrigger value="checkpoints" className="tabular-nums">
+                        Checkpoints ({diffs.length})
+                      </TabsTrigger>
+                    </TabsList>
+                  </Tabs>
+                  {diffsMode === "git" ? (
+                    <div className="flex items-center gap-1.5">
+                      <Tabs
+                        value={diffScope}
+                        onValueChange={(v) => {
+                          const next = v as "all" | "unstaged" | "staged";
+                          setDiffScope(next);
+                          if (selectedDiffPath !== null || gitDiffText) void loadGitDiff(selectedDiffPath, next);
+                        }}
+                      >
+                        <TabsList>
+                          <TabsTrigger value="all">All</TabsTrigger>
+                          <TabsTrigger value="unstaged">Unstaged</TabsTrigger>
+                          <TabsTrigger value="staged">Staged</TabsTrigger>
+                        </TabsList>
+                      </Tabs>
+                      <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => void loadGitChanges()} title="Refresh git status">
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      </Button>
                     </div>
-                  ))}
+                  ) : null}
                 </div>
-              )
+
+                {diffsMode === "git" ? (
+                  !gitIsRepo ? (
+                    <div className="rounded-lg border border-border bg-card p-6 text-center text-xs text-muted-foreground">
+                      This directory is not a Git repository.
+                    </div>
+                  ) : gitChanges.length === 0 ? (
+                    <div className="rounded-lg border border-border bg-card p-6 text-center text-xs text-muted-foreground">
+                      Working tree is clean — no uncommitted changes.
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="rounded-lg border border-border bg-card divide-y divide-border/60">
+                        {gitChanges.map((f) => (
+                          <div
+                            key={f.path}
+                            className={cn(
+                              "flex items-center gap-2 px-3 py-2 text-xs hover:bg-accent/50 transition-colors",
+                              selectedDiffPath === f.path && "bg-accent",
+                            )}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => openGitDiffFor(f.path)}
+                              className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                            >
+                              <span className={cn("font-mono font-semibold w-4 shrink-0", gitStatusColor(f.status))}>
+                                {f.status}
+                              </span>
+                              <span className="font-mono truncate flex-1">{f.path}</span>
+                              {f.staged ? <Badge variant="outline">staged</Badge> : null}
+                              <span className="font-mono tabular-nums text-success shrink-0">+{f.additions}</span>
+                              <span className="font-mono tabular-nums text-destructive shrink-0">-{f.deletions}</span>
+                            </button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-7 px-2 text-xs shrink-0"
+                              onClick={() => void openFilePath(f.path)}
+                            >
+                              View
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+
+                      {gitDiffLoading ? (
+                        <div className="space-y-2 rounded-lg border border-border bg-background p-4">
+                          <Skeleton className="h-5 w-1/3" />
+                          <Skeleton className="h-4 w-full" />
+                          <Skeleton className="h-4 w-5/6" />
+                          <Skeleton className="h-4 w-4/5" />
+                        </div>
+                      ) : selectedDiffPath ? (
+                        gitDiffMeta.isBinary ? (
+                          <div className="rounded-lg border border-border bg-background p-4 text-xs text-muted-foreground">
+                            Binary file — diff preview unavailable.
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5">
+                            <DiffViewer diff={gitDiffText} title={selectedDiffPath} />
+                            {gitDiffMeta.truncated ? (
+                              <p className="text-xs text-warning">Diff truncated at 512 KiB.</p>
+                            ) : null}
+                          </div>
+                        )
+                      ) : (
+                        <div className="rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
+                          Select a changed file above to inspect its unified or split diff.
+                        </div>
+                      )}
+                    </div>
+                  )
+                ) : diffs.length === 0 ? (
+                  <div className="rounded-lg border border-border bg-card p-6 text-center text-xs text-muted-foreground">
+                    No MCP file edits or checkpoint diffs recorded yet.
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {diffs.map((d) => (
+                      <div key={d.id} className="rounded-lg border border-border bg-card p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <Badge variant="outline">{d.action}</Badge>
+                            <code className="text-xs font-mono font-medium truncate">{d.path}</code>
+                            <span className="text-xs font-mono tabular-nums text-muted-foreground">{fmtTime(d.ts)}</span>
+                          </div>
+                          {d.snapshotId ? (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => void revert(d)}
+                              title="Restore pre-edit snapshot (1-way)"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              Revert
+                            </Button>
+                          ) : null}
+                        </div>
+                        <DiffViewer diff={d.diff} className="max-h-72" />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             ) : null}
 
             {/* PREVIEW */}
@@ -848,19 +1029,19 @@ export function RepoWorkspacePage({
                         <span className="text-xs font-medium truncate">{panelState.title}</span>
                       </div>
                       {panelState.note ? (
-                        <p className="text-[11px] text-muted-foreground mt-0.5 truncate">{panelState.note}</p>
+                        <p className="text-xs text-muted-foreground mt-0.5 truncate">{panelState.note}</p>
                       ) : null}
                     </div>
                     <div className="flex items-center gap-1.5">
                       {panelState.mode === "url" && panelState.url ? (
                         <a href={panelState.url} target="_blank" rel="noreferrer">
-                          <Button variant="outline" size="sm" className="h-7 text-[11px]">
-                            <ExternalLink className="h-3 w-3" /> Open
+                          <Button variant="outline" size="sm" className="h-7 text-xs">
+                            <ExternalLink className="h-3.5 w-3.5" /> Open
                           </Button>
                         </a>
                       ) : null}
-                      <Button variant="ghost" size="sm" className="h-7 text-[11px]" onClick={() => void clearPanel()}>
-                        <X className="h-3 w-3" /> Clear
+                      <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => void clearPanel()}>
+                        <X className="h-3.5 w-3.5" /> Clear
                       </Button>
                     </div>
                   </div>
@@ -875,7 +1056,7 @@ export function RepoWorkspacePage({
                     <div className="flex flex-1 flex-col items-center justify-center rounded-lg border border-border bg-background p-6 text-center gap-2 min-h-[240px]">
                       <Eye className="h-5 w-5 text-muted-foreground" />
                       <div className="text-xs font-medium">{panelState.path}</div>
-                      <p className="text-[11px] text-muted-foreground max-w-xs">
+                      <p className="text-xs text-muted-foreground max-w-xs">
                         Binary or media file cannot be rendered as text. Use <code>open_file</code> to view it in your OS app.
                       </p>
                     </div>
@@ -915,7 +1096,7 @@ export function RepoWorkspacePage({
                     value={goalNote}
                     onChange={(e) => setGoalNote(e.target.value)}
                     placeholder="Optional note or acceptance criteria..."
-                    className="h-7 text-[11px]"
+                    className="h-8 text-xs"
                   />
                 </form>
 
@@ -938,6 +1119,7 @@ export function RepoWorkspacePage({
                         )}
                       >
                         <button
+                          type="button"
                           onClick={() => void toggleGoal(g)}
                           className="flex items-start gap-2.5 text-left min-w-0 flex-1 cursor-pointer"
                           title={g.status === "completed" ? "Reopen goal" : "Mark completed"}
@@ -957,12 +1139,12 @@ export function RepoWorkspacePage({
                             >
                               {g.title}
                             </div>
-                            {g.note ? <p className="text-[11px] text-muted-foreground whitespace-pre-wrap">{g.note}</p> : null}
+                            {g.note ? <p className="text-xs text-muted-foreground whitespace-pre-wrap">{g.note}</p> : null}
                             <div className="flex items-center gap-2 pt-0.5">
-                              <Badge variant="outline" className="text-[9px] font-mono">
+                              <Badge variant="outline" className="font-mono">
                                 r{g.revision}
                               </Badge>
-                              <span className="text-[10px] font-mono text-muted-foreground">{fmtTime(g.updatedAt)}</span>
+                              <span className="text-xs font-mono tabular-nums text-muted-foreground">{fmtTime(g.updatedAt)}</span>
                             </div>
                           </div>
                         </button>
@@ -984,19 +1166,6 @@ export function RepoWorkspacePage({
           </div>
         </Panel>
       </Group>
-
-      {/* File Preview Dialog */}
-      <Dialog
-        open={!!preview}
-        onClose={() => setPreview(null)}
-        title={preview?.path ?? ""}
-        description={preview ? fmtBytes(preview.size) : undefined}
-        className="max-w-4xl"
-      >
-        <pre className="max-h-[70vh] overflow-auto rounded-md border border-border bg-background p-3 text-xs font-mono leading-5 whitespace-pre">
-          {preview?.content ?? ""}
-        </pre>
-      </Dialog>
 
       <ConnectClientModal open={connectOpen} repo={repo} onClose={() => setConnectOpen(false)} />
     </div>

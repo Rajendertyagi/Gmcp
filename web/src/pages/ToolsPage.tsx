@@ -195,35 +195,35 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
                         </button>
                       </div>
                       <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
-                        <Badge variant="outline" className="text-[10px]">
+                        <Badge variant="outline" className="text-xs">
                           {tool.group}
                         </Badge>
                         {tool.availableOnRo ? (
-                          <Badge variant="success" className="text-[10px]">
+                          <Badge variant="success" className="text-xs">
                             /ro
                           </Badge>
                         ) : (
-                          <Badge variant="warning" className="text-[10px]">
+                          <Badge variant="warning" className="text-xs">
                             write/mutating
                           </Badge>
                         )}
                         {tool.annotations?.readOnlyHint ? (
-                          <Badge variant="secondary" className="text-[9px] font-mono">
+                          <Badge variant="secondary" className="text-xs font-mono">
                             readOnly
                           </Badge>
                         ) : null}
                         {tool.annotations?.destructiveHint ? (
-                          <Badge variant="destructive" className="text-[9px] font-mono">
+                          <Badge variant="destructive" className="text-xs font-mono">
                             destructive
                           </Badge>
                         ) : null}
                         {tool.annotations?.idempotentHint ? (
-                          <Badge variant="outline" className="text-[9px] font-mono">
+                          <Badge variant="outline" className="text-xs font-mono">
                             idempotent
                           </Badge>
                         ) : null}
                         {tool.annotations?.openWorldHint ? (
-                          <Badge variant="outline" className="text-[9px] font-mono border-warning/40 text-warning">
+                          <Badge variant="outline" className="text-xs font-mono border-warning/40 text-warning">
                             openWorld
                           </Badge>
                         ) : null}
@@ -236,14 +236,14 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
                   {tool.description || "No description provided."}
                 </p>
 
-                <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+                <div className="flex items-center gap-1.5 flex-wrap text-xs">
                   <span className="text-muted-foreground">Enabled on:</span>
                   {tool.enabledRepos.length === 0 ? (
                     <span className="text-muted-foreground italic">no repos</span>
                   ) : (
                     tool.enabledRepos.map((r) => (
                       <Link key={r.id} href={`/admin/repos/${encodeURIComponent(r.id)}`}>
-                        <Badge variant="secondary" className="hover:bg-accent cursor-pointer text-[10px]">
+                        <Badge variant="secondary" className="hover:bg-accent cursor-pointer text-xs">
                           {r.name}
                         </Badge>
                       </Link>
@@ -254,7 +254,7 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
                 <div className="pt-1 border-t border-border/60">
                   <button
                     onClick={() => toggle(tool.name)}
-                    className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                    className="flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer"
                   >
                     {isOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                     Parameters ({params.length})
@@ -285,7 +285,7 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
                   <th className="px-4 py-2 font-medium sticky left-0 bg-secondary/40">Repository</th>
                   <th className="px-3 py-2 font-medium">Count</th>
                   {tools.map((t) => (
-                    <th key={t.name} className="px-2 py-2 font-mono text-[10px] font-medium text-center whitespace-nowrap">
+                    <th key={t.name} className="px-2 py-2 font-mono text-xs font-medium text-center whitespace-nowrap">
                       {t.name}
                     </th>
                   ))}
@@ -299,17 +299,17 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
                         {r.name}
                       </Link>
                       {r.pausedWrites ? (
-                        <Badge variant="warning" className="ml-1.5 text-[9px]">
+                        <Badge variant="warning" className="ml-1.5 text-xs">
                           paused
                         </Badge>
                       ) : null}
                       {!r.enabled ? (
-                        <Badge variant="outline" className="ml-1.5 text-[9px]">
+                        <Badge variant="outline" className="ml-1.5 text-xs">
                           disabled
                         </Badge>
                       ) : null}
                     </td>
-                    <td className="px-3 py-2 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
+                    <td className="px-3 py-2 font-mono text-xs text-muted-foreground whitespace-nowrap">
                       {r.activeCount}/{r.totalCount}
                     </td>
                     {tools.map((t) => {

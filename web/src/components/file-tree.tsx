@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ChevronRight, ChevronDown, FileCode, Folder, FolderOpen, RefreshCw, Search } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, type FileEntry } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
 import { cn, fmtBytes } from "@/lib/utils";
 
 export interface GitChangeFile {
@@ -13,13 +14,6 @@ export interface GitChangeFile {
   unstaged: boolean;
   additions: number;
   deletions: number;
-}
-
-interface TreeEntry {
-  name: string;
-  path: string;
-  type: "dir" | "file";
-  size?: number;
 }
 
 function statusBadgeColor(status: GitChangeFile["status"]): string {
@@ -42,7 +36,7 @@ export function FileTree({
   onSelectFile: (relPath: string) => void;
   refreshKey?: number;
 }) {
-  const [cache, setCache] = useState<Record<string, TreeEntry[]>>({});
+  const [cache, setCache] = useState<Record<string, FileEntry[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(["."]));
   const [filter, setFilter] = useState("");
   const [changedOnly, setChangedOnly] = useState(false);
@@ -52,7 +46,7 @@ export function FileTree({
     async (dirPath: string) => {
       setLoadingDir(dirPath);
       try {
-        const res = await api<{ entries: TreeEntry[] }>(
+        const res = await api<{ entries: FileEntry[] }>(
           `/api/admin/repos/${encodeURIComponent(repoId)}/files?path=${encodeURIComponent(dirPath)}`,
         );
         setCache((prev) => ({ ...prev, [dirPath]: res.entries }));
@@ -112,12 +106,22 @@ export function FileTree({
   const q = filter.trim().toLowerCase();
 
   const renderDir = (dirPath: string, depth: number) => {
-    const entries = cache[dirPath] ?? [];
+    const entries = cache[dirPath];
+    if (!entries && loadingDir === dirPath) {
+      return (
+        <div className="space-y-1.5 px-2 py-2" style={{ paddingLeft: `${12 + depth * 12}px` }}>
+          <Skeleton className="h-4 w-3/4" />
+          <Skeleton className="h-4 w-2/3" />
+          <Skeleton className="h-4 w-1/2" />
+        </div>
+      );
+    }
+    const list = entries ?? [];
     const filtered = q
-      ? entries.filter((e) => e.name.toLowerCase().includes(q) || e.path.toLowerCase().includes(q))
-      : entries;
+      ? list.filter((e) => e.name.toLowerCase().includes(q) || e.path.toLowerCase().includes(q))
+      : list;
     return filtered.map((e) => {
-      const isDir = e.type === "dir";
+      const isDir = e.type === "directory";
       const isOpen = expanded.has(e.path);
       const git = !isDir ? statusMap.get(e.path) : undefined;
       const hasDirtyChild = isDir && dirtyDirs.has(e.path);
@@ -125,27 +129,28 @@ export function FileTree({
       return (
         <div key={e.path}>
           <button
+            type="button"
             onClick={() => (isDir ? toggleDir(e.path) : onSelectFile(e.path))}
             className={cn(
-              "flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-xs hover:bg-accent cursor-pointer",
+              "flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs hover:bg-accent cursor-pointer transition-colors",
               selectedPath === e.path && "bg-accent text-foreground font-medium",
             )}
             style={{ paddingLeft: `${8 + depth * 12}px` }}
           >
             {isDir ? (
               isOpen ? (
-                <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
               ) : (
-                <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" />
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
               )
             ) : (
-              <span className="w-3 shrink-0" />
+              <span className="w-3.5 shrink-0" />
             )}
             {isDir ? (
               isOpen ? (
-                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-primary/80" />
+                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-amber-400" />
               ) : (
-                <Folder className="h-3.5 w-3.5 shrink-0 text-primary/80" />
+                <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400" />
               )
             ) : (
               <FileCode className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
@@ -153,11 +158,11 @@ export function FileTree({
             <span className="truncate flex-1">{e.name}</span>
             {hasDirtyChild ? <span className="h-1.5 w-1.5 rounded-full bg-warning shrink-0" /> : null}
             {git ? (
-              <span className={cn("font-mono text-[10px] font-semibold shrink-0", statusBadgeColor(git.status))}>
+              <span className={cn("font-mono text-xs font-semibold tabular-nums shrink-0", statusBadgeColor(git.status))}>
                 {git.status}
               </span>
             ) : !isDir && e.size !== undefined ? (
-              <span className="text-[10px] text-muted-foreground shrink-0">{fmtBytes(e.size)}</span>
+              <span className="text-xs font-mono tabular-nums text-muted-foreground shrink-0">{fmtBytes(e.size)}</span>
             ) : null}
           </button>
           {isDir && isOpen ? renderDir(e.path, depth + 1) : null}
@@ -172,27 +177,27 @@ export function FileTree({
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      <div className="p-2 border-b border-border flex items-center gap-1.5">
+      <div className="p-2 border-b border-border flex items-center gap-1.5 shrink-0">
         <div className="relative flex-1 min-w-0">
-          <Search className="h-3 w-3 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" />
+          <Search className="h-3.5 w-3.5 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" />
           <Input
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder="Filter files..."
-            className="h-7 pl-6 text-xs"
+            className="h-7 pl-7 text-xs bg-secondary/40 border-transparent focus-visible:border-border"
           />
         </div>
         <Button
           variant={changedOnly ? "secondary" : "outline"}
           size="sm"
-          className="h-7 px-2 text-[11px] shrink-0"
+          className="h-7 px-2 text-xs tabular-nums shrink-0"
           onClick={() => setChangedOnly((c) => !c)}
           title="Show changed files only"
         >
           Changed ({gitFiles.length})
         </Button>
         <Button variant="ghost" size="icon" className="h-7 w-7 shrink-0" onClick={refreshAll} title="Refresh tree">
-          <RefreshCw className={cn("h-3 w-3", loadingDir && "animate-spin")} />
+          <RefreshCw className={cn("h-3.5 w-3.5", loadingDir && "animate-spin")} />
         </Button>
       </div>
 
@@ -203,18 +208,19 @@ export function FileTree({
           ) : (
             filteredChanged.map((f) => (
               <button
+                type="button"
                 key={f.path}
                 onClick={() => onSelectFile(f.path)}
                 className={cn(
-                  "flex w-full items-center gap-1.5 rounded px-2 py-1.5 text-left text-xs hover:bg-accent cursor-pointer",
+                  "flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs hover:bg-accent cursor-pointer transition-colors",
                   selectedPath === f.path && "bg-accent font-medium",
                 )}
               >
-                <span className={cn("font-mono text-[10px] font-semibold w-3 shrink-0", statusBadgeColor(f.status))}>
+                <span className={cn("font-mono text-xs font-semibold w-3.5 shrink-0", statusBadgeColor(f.status))}>
                   {f.status}
                 </span>
-                <span className="font-mono text-[11px] truncate flex-1">{f.path}</span>
-                <Badge variant="outline" className="text-[10px] font-mono shrink-0 px-1">
+                <span className="font-mono text-xs truncate flex-1">{f.path}</span>
+                <Badge variant="outline" className="font-mono text-xs tabular-nums shrink-0 px-1.5">
                   +{f.additions}/-{f.deletions}
                 </Badge>
               </button>

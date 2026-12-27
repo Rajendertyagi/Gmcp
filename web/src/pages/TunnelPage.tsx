@@ -240,7 +240,7 @@ export function TunnelPage({
         <CardContent className="space-y-3 text-xs">
           <div className="grid sm:grid-cols-2 gap-3 rounded-md border border-border bg-background p-3">
             <div>
-              <div className="text-[11px] text-muted-foreground">Active Public URL</div>
+              <div className="text-xs text-muted-foreground">Active Public URL</div>
               <div className="font-mono flex items-center gap-1.5 mt-0.5">
                 <span className="truncate">{activeUrl || "(local-only mode)"}</span>
                 {activeUrl ? (
@@ -266,7 +266,7 @@ export function TunnelPage({
               </div>
             </div>
             <div>
-              <div className="text-[11px] text-muted-foreground">Public /health Probe</div>
+              <div className="text-xs text-muted-foreground">Public /health Probe</div>
               <div className="flex items-center gap-1.5 mt-0.5">
                 {!tunnel?.configured ? (
                   <span className="text-muted-foreground">Not configured</span>
@@ -284,7 +284,7 @@ export function TunnelPage({
               </div>
             </div>
             <div>
-              <div className="text-[11px] text-muted-foreground">OAuth Discovery (Gemini / Claude)</div>
+              <div className="text-xs text-muted-foreground">OAuth Discovery (Gemini / Claude)</div>
               <div className="flex items-center gap-1.5 mt-0.5">
                 {!tunnel?.configured || !tunnel.ok ? (
                   <span className="text-muted-foreground">Waiting for healthy HTTPS URL</span>
@@ -302,8 +302,8 @@ export function TunnelPage({
               </div>
             </div>
             <div>
-              <div className="text-[11px] text-muted-foreground">Watchdog</div>
-              <div className="mt-0.5 font-mono text-[11px] space-y-0.5">
+              <div className="text-xs text-muted-foreground">Watchdog</div>
+              <div className="mt-0.5 font-mono text-xs space-y-0.5">
                 {wd ? (
                   <>
                     <div>
@@ -311,17 +311,17 @@ export function TunnelPage({
                       {wd.lastCheckAt ? ` · ${new Date(wd.lastCheckAt).toLocaleTimeString()}` : ""}
                     </div>
                     {wd.lastOkAt ? (
-                      <div className="text-[10px] text-muted-foreground">
+                      <div className="text-xs text-muted-foreground">
                         lastOk: {new Date(wd.lastOkAt).toLocaleTimeString()}
                       </div>
                     ) : null}
                     {wd.lastError ? (
-                      <div className="text-[10px] text-destructive truncate" title={wd.lastError}>
+                      <div className="text-xs text-destructive truncate" title={wd.lastError}>
                         lastErr: {wd.lastError}
                       </div>
                     ) : null}
                     {wd.lastHealResult ? (
-                      <div className="text-[10px] text-warning truncate" title={wd.lastHealResult}>
+                      <div className="text-xs text-warning truncate" title={wd.lastHealResult}>
                         lastHeal: {wd.lastHealResult}
                       </div>
                     ) : null}
@@ -391,13 +391,13 @@ export function TunnelPage({
               <div className={`rounded-md border p-3 ${ts.ready ? "border-border bg-background" : "border-warning/30 bg-warning/10 text-warning"}`}>
                 <div className="font-medium">{ts.detail}</div>
                 {ts.binPath ? (
-                  <div className="text-[11px] text-muted-foreground font-mono mt-1 truncate">{ts.binPath}</div>
+                  <div className="text-xs text-muted-foreground font-mono mt-1 truncate">{ts.binPath}</div>
                 ) : null}
               </div>
 
               <div className="grid sm:grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <label className="text-[11px] text-muted-foreground font-medium">HTTPS Port</label>
+                  <label className="text-xs text-muted-foreground font-medium">HTTPS Port</label>
                   <select
                     value={httpsPort}
                     onChange={(e) => setHttpsPort(Number(e.target.value) as 443 | 8443 | 10000)}
@@ -415,7 +415,7 @@ export function TunnelPage({
                 <div className="flex items-center justify-between rounded-md border border-border bg-background px-3 py-2">
                   <div>
                     <div className="text-xs font-medium">Auto-start Funnel with GMcp</div>
-                    <div className="text-[11px] text-muted-foreground">Start automatically on boot</div>
+                    <div className="text-xs text-muted-foreground">Start automatically on boot</div>
                   </div>
                   <Switch checked={autoStart} onChange={(v) => void toggleAutoStart(v)} />
                 </div>
@@ -424,7 +424,7 @@ export function TunnelPage({
               {ts.approvalUrl ? (
                 <div className="rounded-md border border-warning/40 bg-warning/10 p-3 space-y-2">
                   <div className="text-warning font-medium">Tailnet Funnel approval required</div>
-                  <p className="text-[11px] text-muted-foreground">
+                  <p className="text-xs text-muted-foreground">
                     Enable Funnel for your tailnet using the link below, then click <strong>Start Funnel</strong> again.
                   </p>
                   <a href={ts.approvalUrl} target="_blank" rel="noreferrer">
@@ -438,7 +438,7 @@ export function TunnelPage({
               {ts.errorCode === "https_certs_disabled" && ts.dnsAdminUrl ? (
                 <div className="rounded-md border border-warning/40 bg-warning/10 p-3 space-y-2">
                   <div className="text-warning font-medium">HTTPS Certificates required</div>
-                  <p className="text-[11px] text-muted-foreground">{ts.error}</p>
+                  <p className="text-xs text-muted-foreground">{ts.error}</p>
                   <a href={ts.dnsAdminUrl} target="_blank" rel="noreferrer">
                     <Button size="sm">
                       <ExternalLink className="h-3.5 w-3.5" /> Open Tailscale DNS Settings
@@ -450,24 +450,24 @@ export function TunnelPage({
               {ts.errorCode === "port_in_use" ? (
                 <div className="rounded-md border border-warning/40 bg-warning/10 p-3 space-y-1">
                   <div className="text-warning font-medium">HTTPS port already in use</div>
-                  <p className="text-[11px] text-muted-foreground">{ts.error}</p>
+                  <p className="text-xs text-muted-foreground">{ts.error}</p>
                 </div>
               ) : null}
 
               {ts.errorCode === "operator_required" && !ts.operatorCommand ? (
                 <div className="rounded-md border border-warning/40 bg-warning/10 p-3 space-y-1">
                   <div className="text-warning font-medium">Administrator permission required</div>
-                  <p className="text-[11px] text-muted-foreground">{ts.error}</p>
+                  <p className="text-xs text-muted-foreground">{ts.error}</p>
                 </div>
               ) : null}
 
               {ts.operatorCommand ? (
                 <div className="rounded-md border border-warning/40 bg-warning/10 p-3 space-y-2">
                   <div className="text-warning font-medium">Tailscale denied Funnel permission</div>
-                  <p className="text-[11px] text-muted-foreground">
+                  <p className="text-xs text-muted-foreground">
                     Run this command once in a terminal, then click <strong>Start Funnel</strong> again:
                   </p>
-                  <div className="flex items-center gap-2 rounded border border-border bg-background px-2.5 py-1.5 font-mono text-[11px]">
+                  <div className="flex items-center gap-2 rounded border border-border bg-background px-2.5 py-1.5 font-mono text-xs">
                     <span className="truncate flex-1">{ts.operatorCommand}</span>
                     <button
                       className="text-muted-foreground hover:text-foreground cursor-pointer"
@@ -500,7 +500,7 @@ export function TunnelPage({
                   Stop Funnel
                 </Button>
               </div>
-              <p className="text-[11px] text-muted-foreground">
+              <p className="text-xs text-muted-foreground">
                 Runs as a managed foreground session — stopping GMcp or clicking Stop cleans up automatically without touching your other Tailscale Serve/Funnel rules.
               </p>
             </>
@@ -564,7 +564,7 @@ export function TunnelPage({
                     </div>
                     {enabledRepos.length > 0 ? (
                       <div className="flex items-center gap-1.5">
-                        <span className="text-[11px] text-muted-foreground">Active Repo:</span>
+                        <span className="text-xs text-muted-foreground">Active Repo:</span>
                         <Select
                           value={activeRepo?.id ?? ""}
                           onChange={(e) => void changeActiveRepo(e.target.value)}
@@ -580,7 +580,7 @@ export function TunnelPage({
                     ) : null}
                   </div>
                   <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <code className="font-mono text-[11px] truncate">{universalRw}</code>
+                    <code className="font-mono text-xs truncate">{universalRw}</code>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <Button size="sm" onClick={() => copyText(universalRw, "Copied Universal RW URL")}>
                         <Copy className="h-3 w-3" /> Copy RW URL
@@ -595,7 +595,7 @@ export function TunnelPage({
             })()}
 
             <div className="space-y-2">
-              <div className="text-[11px] font-medium text-muted-foreground">Per-repo pinned URLs (optional)</div>
+              <div className="text-xs font-medium text-muted-foreground">Per-repo pinned URLs (optional)</div>
               {(state?.repos.filter((r) => r.enabled) ?? []).length === 0 ? (
                 <div className="text-muted-foreground">No enabled repositories yet.</div>
               ) : (
@@ -612,7 +612,7 @@ export function TunnelPage({
                       >
                         <div className="min-w-0">
                           <div className="font-medium">{repo.name}</div>
-                          <div className="font-mono text-[11px] text-muted-foreground truncate">{rwUrl}</div>
+                          <div className="font-mono text-xs text-muted-foreground truncate">{rwUrl}</div>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <Button size="sm" variant="outline" onClick={() => copyText(rwUrl, `Copied ${repo.name} RW URL`)}>

@@ -113,7 +113,7 @@ export function FolderPicker({
             {data.hints.isGit ? <Badge variant="success">.git</Badge> : null}
             {data.hints.hasPackageJson ? <Badge variant="secondary">package.json</Badge> : null}
             {data.hints.hasPyproject ? <Badge variant="secondary">pyproject.toml</Badge> : null}
-            <span className="text-[11px] text-muted-foreground ml-auto">
+            <span className="text-xs text-muted-foreground ml-auto">
               Slug: <code className="font-mono">{data.suggestedId}</code>
             </span>
           </div>

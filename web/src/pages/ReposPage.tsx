@@ -199,9 +199,9 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
                       <Link href={`/admin/repos/${encodeURIComponent(r.id)}`} className="font-medium text-sm hover:underline">
                         {r.name}
                       </Link>
-                      <div className="text-[11px] font-mono text-muted-foreground">{r.id}</div>
+                      <div className="text-xs font-mono text-muted-foreground">{r.id}</div>
                     </td>
-                    <td className="px-3 py-3 font-mono text-[11px] text-muted-foreground max-w-xs truncate">
+                    <td className="px-3 py-3 font-mono text-xs text-muted-foreground max-w-xs truncate">
                       {r.path}
                     </td>
                     <td className="px-3 py-3">
@@ -211,7 +211,7 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
                         </Badge>
                         {toolCounts[r.id] ? (
                           <Link href="/admin/tools" title={toolCounts[r.id]!.enabledTools.join(", ")}>
-                            <Badge variant="secondary" className="font-mono text-[10px] hover:bg-accent cursor-pointer">
+                            <Badge variant="secondary" className="font-mono text-xs hover:bg-accent cursor-pointer">
                               {toolCounts[r.id]!.activeCount}/{toolCounts[r.id]!.totalCount} tools
                             </Badge>
                           </Link>

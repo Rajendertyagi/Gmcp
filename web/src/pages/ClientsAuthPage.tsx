@@ -225,7 +225,7 @@ export function ClientsAuthPage({ state, tunnel }: { state: AdminState | null; t
           <div className="flex items-center gap-1.5">
             <span className="text-muted-foreground">Public URL:</span>
             {activePublicUrl ? (
-              <code className="font-mono text-[11px]">{activePublicUrl}</code>
+              <code className="font-mono text-xs">{activePublicUrl}</code>
             ) : (
               <Link href="/admin/tunnel" className="text-warning hover:underline flex items-center gap-1">
                 <AlertTriangle className="h-3.5 w-3.5" /> Local-only mode
@@ -247,13 +247,13 @@ export function ClientsAuthPage({ state, tunnel }: { state: AdminState | null; t
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="text-muted-foreground">Redirect Hosts:</span>
             {(state?.config.allowedRedirectHosts ?? []).map((h) => (
-              <Badge key={h} variant="outline" className="font-mono text-[10px]">
+              <Badge key={h} variant="outline" className="font-mono text-xs">
                 {h}
               </Badge>
             ))}
           </div>
         </div>
-        <Link href="/admin/settings" className="text-[11px] text-primary hover:underline shrink-0">
+        <Link href="/admin/settings" className="text-xs text-primary hover:underline shrink-0">
           Edit in Settings
         </Link>
       </div>
@@ -272,7 +272,7 @@ export function ClientsAuthPage({ state, tunnel }: { state: AdminState | null; t
                   {pairing ? pairing.code : "--- ---"}
                 </code>
                 {pairing ? (
-                  <div className={`text-[11px] mt-0.5 ${pairingExpired ? "text-destructive font-medium" : "text-muted-foreground"}`}>
+                  <div className={`text-xs mt-0.5 ${pairingExpired ? "text-destructive font-medium" : "text-muted-foreground"}`}>
                     {fmtCountdown(pairingRemainingMs)}
                   </div>
                 ) : null}
@@ -297,7 +297,7 @@ export function ClientsAuthPage({ state, tunnel }: { state: AdminState | null; t
         <Card>
           <CardHeader>
             <CardTitle>Static Approval PIN</CardTitle>
-            <CardDescription className="truncate font-mono text-[11px]">{pinPath || "data/auth_pin.txt"}</CardDescription>
+            <CardDescription className="truncate font-mono text-xs">{pinPath || "data/auth_pin.txt"}</CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
             <div className="flex items-center justify-between rounded-md border border-border bg-background px-3 py-2">
@@ -403,10 +403,10 @@ export function ClientsAuthPage({ state, tunnel }: { state: AdminState | null; t
                     <td className="px-4 py-2.5">
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <Badge variant="outline">{detectClientLabel(c)}</Badge>
-                        <span className="font-mono text-[11px] text-muted-foreground">{c.clientId}</span>
+                        <span className="font-mono text-xs text-muted-foreground">{c.clientId}</span>
                       </div>
                     </td>
-                    <td className="px-3 py-2.5 font-mono text-[11px] text-muted-foreground">
+                    <td className="px-3 py-2.5 font-mono text-xs text-muted-foreground">
                       {c.redirectUris.map((u) => <div key={u}>{u}</div>)}
                     </td>
                     <td className="px-3 py-2.5 text-muted-foreground">

@@ -153,7 +153,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
 
       {mode === "raw" ? (
         <Card className="p-3">
-          <pre className="max-h-[60vh] overflow-auto text-[11px] font-mono whitespace-pre-wrap break-words">
+          <pre className="max-h-[60vh] overflow-auto text-xs font-mono whitespace-pre-wrap break-words">
             {rawLog || "(empty)"}
           </pre>
         </Card>
@@ -227,17 +227,17 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
             </div>
             {selected.summary ? (
               <div>
-                <div className="text-[11px] font-medium text-muted-foreground mb-1">Summary</div>
+                <div className="text-xs font-medium text-muted-foreground mb-1">Summary</div>
                 <pre className="rounded-md border border-border bg-background p-2 font-mono whitespace-pre-wrap">{selected.summary}</pre>
               </div>
             ) : null}
             {selected.error ? (
               <div>
-                <div className="text-[11px] font-medium text-destructive mb-1">Error</div>
+                <div className="text-xs font-medium text-destructive mb-1">Error</div>
                 <pre className="rounded-md border border-destructive/30 bg-destructive/10 p-2 font-mono text-destructive whitespace-pre-wrap">{selected.error}</pre>
               </div>
             ) : null}
-            <pre className="rounded-md border border-border bg-background p-2 text-[11px] font-mono overflow-auto">
+            <pre className="rounded-md border border-border bg-background p-2 text-xs font-mono overflow-auto">
               {JSON.stringify(selected, null, 2)}
             </pre>
           </div>

@@ -151,7 +151,7 @@ export function ConnectClientModal({
             <button
               onClick={() => setReadOnly(false)}
               className={cn(
-                "rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer",
+                "rounded-md px-2 py-0.5 text-xs font-medium border cursor-pointer",
                 !readOnly ? "border-primary bg-primary/10 text-foreground" : "border-border text-muted-foreground",
               )}
             >
@@ -160,7 +160,7 @@ export function ConnectClientModal({
             <button
               onClick={() => setReadOnly(true)}
               className={cn(
-                "rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer",
+                "rounded-md px-2 py-0.5 text-xs font-medium border cursor-pointer",
                 readOnly ? "border-primary bg-primary/10 text-foreground" : "border-border text-muted-foreground",
               )}
             >
@@ -171,7 +171,7 @@ export function ConnectClientModal({
 
         <div className="rounded-lg border border-border bg-background p-3 space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-medium text-muted-foreground">MCP Connector URL</span>
+            <span className="text-xs font-medium text-muted-foreground">MCP Connector URL</span>
             {!repo.mcpUrl && isRemote ? <Badge variant="warning">Set publicBaseUrl in Tunnel / Settings</Badge> : null}
           </div>
           <div className="flex items-center gap-2">
@@ -216,7 +216,7 @@ export function ConnectClientModal({
               <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-secondary/30 p-3">
                 <div className="text-xs">
                   <div className="font-medium">Static Bearer Token (90 days)</div>
-                  <div className="text-muted-foreground text-[11px]">
+                  <div className="text-muted-foreground text-xs">
                     {mintedToken ? "Token inserted into snippet below." : "Optional: mint a token to auto-fill the snippet."}
                   </div>
                 </div>

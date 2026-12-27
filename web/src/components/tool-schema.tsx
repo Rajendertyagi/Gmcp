@@ -43,7 +43,7 @@ export function extractSchemaParams(inputSchema: Record<string, unknown>): Array
 export function ToolParamsList({ inputSchema }: { inputSchema: Record<string, unknown> }) {
   const params = extractSchemaParams(inputSchema);
   if (params.length === 0) {
-    return <div className="text-[11px] text-muted-foreground italic">No parameters required.</div>;
+    return <div className="text-xs text-muted-foreground italic">No parameters required.</div>;
   }
 
   return (
@@ -51,26 +51,26 @@ export function ToolParamsList({ inputSchema }: { inputSchema: Record<string, un
       {params.map((p) => (
         <div
           key={p.name}
-          className="rounded-md border border-border/70 bg-background/60 px-2.5 py-1.5 text-[11px] space-y-0.5"
+          className="rounded-md border border-border/70 bg-background/60 px-2.5 py-1.5 text-xs space-y-0.5"
         >
           <div className="flex items-center gap-1.5 flex-wrap">
             <code className="font-mono font-medium text-foreground">{p.name}</code>
-            <span className="font-mono text-[10px] text-muted-foreground">{p.type}</span>
+            <span className="font-mono text-xs text-muted-foreground">{p.type}</span>
             {p.required ? (
-              <Badge variant="outline" className="text-[9px] px-1 py-0 border-warning/40 text-warning">
+              <Badge variant="outline" className="text-xs px-1 py-0 border-warning/40 text-warning">
                 required
               </Badge>
             ) : (
-              <span className="text-[10px] text-muted-foreground">optional</span>
+              <span className="text-xs text-muted-foreground">optional</span>
             )}
             {p.defaultValue !== undefined ? (
-              <span className="text-[10px] font-mono text-muted-foreground">default={p.defaultValue}</span>
+              <span className="text-xs font-mono text-muted-foreground">default={p.defaultValue}</span>
             ) : null}
           </div>
           {p.enumValues.length > 0 ? (
             <div className="flex items-center gap-1 flex-wrap pt-0.5">
               {p.enumValues.map((v) => (
-                <code key={v} className="rounded bg-secondary px-1 py-0.5 text-[10px] font-mono text-foreground">
+                <code key={v} className="rounded bg-secondary px-1 py-0.5 text-xs font-mono text-foreground">
                   {v}
                 </code>
               ))}

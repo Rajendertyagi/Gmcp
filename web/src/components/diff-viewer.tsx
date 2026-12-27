@@ -119,53 +119,53 @@ export function DiffViewer({ diff, title, className }: { diff: string; title?: s
 
   if (!diff.trim()) {
     return (
-      <div className="rounded-md border border-border bg-background p-4 text-xs text-muted-foreground">
+      <div className="rounded-lg border border-border bg-background p-4 text-xs text-muted-foreground">
         No diff content.
       </div>
     );
   }
 
   return (
-    <div className="rounded-md border border-border bg-background overflow-hidden">
-      <div className="flex items-center justify-between gap-2 border-b border-border bg-secondary/40 px-3 py-1.5 text-[11px] flex-wrap">
+    <div className="rounded-lg border border-border bg-background overflow-hidden">
+      <div className="flex items-center justify-between gap-2 border-b border-border bg-secondary/40 px-3 py-1.5 text-xs flex-wrap">
         <div className="flex items-center gap-2 min-w-0">
           {title ? <span className="font-mono font-medium truncate">{title}</span> : null}
-          <span className="text-success font-mono">+{parsed.additions}</span>
-          <span className="text-destructive font-mono">-{parsed.deletions}</span>
+          <span className="text-success font-mono tabular-nums">+{parsed.additions}</span>
+          <span className="text-destructive font-mono tabular-nums">-{parsed.deletions}</span>
         </div>
         <div className="flex items-center gap-1 shrink-0">
           <Button
             variant={mode === "unified" ? "secondary" : "ghost"}
             size="sm"
-            className="h-6 px-2 text-[11px]"
+            className="h-7 px-2 text-xs"
             onClick={() => setMode("unified")}
           >
-            <AlignJustify className="h-3 w-3" /> Unified
+            <AlignJustify className="h-3.5 w-3.5" /> Unified
           </Button>
           <Button
             variant={mode === "split" ? "secondary" : "ghost"}
             size="sm"
-            className="h-6 px-2 text-[11px]"
+            className="h-7 px-2 text-xs"
             onClick={() => setMode("split")}
           >
-            <Columns2 className="h-3 w-3" /> Split
+            <Columns2 className="h-3.5 w-3.5" /> Split
           </Button>
           <Button
             variant={wrap ? "secondary" : "ghost"}
             size="sm"
-            className="h-6 px-2 text-[11px]"
+            className="h-7 px-2 text-xs"
             onClick={() => setWrap((w) => !w)}
             title="Toggle word wrap"
           >
-            <WrapText className="h-3 w-3" />
+            <WrapText className="h-3.5 w-3.5" />
           </Button>
-          <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={copyDiff} title="Copy diff">
-            {copied ? <Check className="h-3 w-3 text-success" /> : <Copy className="h-3 w-3" />}
+          <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={copyDiff} title="Copy diff">
+            {copied ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}
           </Button>
         </div>
       </div>
 
-      <div className={cn("overflow-auto max-h-[520px] font-mono text-[11px] leading-5", className)}>
+      <div className={cn("overflow-auto max-h-[520px] font-mono text-xs leading-5", className)}>
         {mode === "unified" ? (
           <table className="w-full border-collapse">
             <tbody>
@@ -179,10 +179,10 @@ export function DiffViewer({ diff, title, className }: { diff: string; title?: s
                     line.kind === "meta" && "bg-secondary/30 text-muted-foreground",
                   )}
                 >
-                  <td className="select-none w-10 px-1.5 text-right text-muted-foreground/70 border-r border-border/40 align-top">
+                  <td className="select-none w-11 px-1.5 text-right tabular-nums text-muted-foreground/70 border-r border-border/40 align-top">
                     {line.oldNo ?? ""}
                   </td>
-                  <td className="select-none w-10 px-1.5 text-right text-muted-foreground/70 border-r border-border/40 align-top">
+                  <td className="select-none w-11 px-1.5 text-right tabular-nums text-muted-foreground/70 border-r border-border/40 align-top">
                     {line.newNo ?? ""}
                   </td>
                   <td className="select-none w-5 text-center align-top">
@@ -207,12 +207,12 @@ export function DiffViewer({ diff, title, className }: { diff: string; title?: s
                   </tr>
                 ) : (
                   <tr key={i}>
-                    <td className="select-none w-9 px-1 text-right text-muted-foreground/70 border-r border-border/40 align-top">
+                    <td className="select-none w-10 px-1 text-right tabular-nums text-muted-foreground/70 border-r border-border/40 align-top">
                       {row.left?.oldNo ?? ""}
                     </td>
                     <td
                       className={cn(
-                        "w-[calc(50%-2.25rem)] px-2 border-r border-border align-top",
+                        "w-[calc(50%-2.5rem)] px-2 border-r border-border align-top",
                         row.left?.kind === "del" && "bg-destructive/10 text-destructive",
                         !row.left && "bg-secondary/20",
                         wrap ? "whitespace-pre-wrap break-all" : "whitespace-pre overflow-hidden text-ellipsis",
@@ -220,12 +220,12 @@ export function DiffViewer({ diff, title, className }: { diff: string; title?: s
                     >
                       {row.left?.text ?? ""}
                     </td>
-                    <td className="select-none w-9 px-1 text-right text-muted-foreground/70 border-r border-border/40 align-top">
+                    <td className="select-none w-10 px-1 text-right tabular-nums text-muted-foreground/70 border-r border-border/40 align-top">
                       {row.right?.newNo ?? ""}
                     </td>
                     <td
                       className={cn(
-                        "w-[calc(50%-2.25rem)] px-2 align-top",
+                        "w-[calc(50%-2.5rem)] px-2 align-top",
                         row.right?.kind === "add" && "bg-success/10 text-success",
                         !row.right && "bg-secondary/20",
                         wrap ? "whitespace-pre-wrap break-all" : "whitespace-pre overflow-hidden text-ellipsis",

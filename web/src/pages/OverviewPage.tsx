@@ -45,7 +45,7 @@ function TrendChart({ items }: { items: AuditItem[] }) {
                 <div className="flex-1 bg-primary/80" />
               </div>
             </div>
-            <span className="text-[10px] text-muted-foreground">{d.label}</span>
+            <span className="text-xs text-muted-foreground">{d.label}</span>
           </div>
         );
       })}
@@ -150,7 +150,7 @@ export function OverviewPage({
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-semibold">{enabled.length}</div>
-            <p className="text-[11px] text-muted-foreground mt-0.5">
+            <p className="text-xs text-muted-foreground mt-0.5">
               {degraded.length > 0 ? `${degraded.length} degraded` : `${repos.length} total configured`}
             </p>
           </CardContent>
@@ -165,7 +165,7 @@ export function OverviewPage({
             <div className="text-2xl font-semibold">
               {!tunnel?.configured ? "Local" : tunnel.ok ? "Online" : "Offline"}
             </div>
-            <p className="text-[11px] text-muted-foreground mt-0.5 truncate">
+            <p className="text-xs text-muted-foreground mt-0.5 truncate">
               {tunnel?.latencyMs !== undefined ? `${tunnel.latencyMs}ms latency` : state?.config.mcpTransportMode}
             </p>
           </CardContent>
@@ -178,7 +178,7 @@ export function OverviewPage({
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-semibold">{activity.length}</div>
-            <p className="text-[11px] text-muted-foreground mt-0.5">
+            <p className="text-xs text-muted-foreground mt-0.5">
               {okCount} ok · {failCount} failed
             </p>
           </CardContent>
@@ -191,7 +191,7 @@ export function OverviewPage({
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-semibold">{fmtDuration(avgMs)}</div>
-            <p className="text-[11px] text-muted-foreground mt-0.5">
+            <p className="text-xs text-muted-foreground mt-0.5">
               Transport: {state?.mcpTransportMode ?? "-"}
             </p>
           </CardContent>
@@ -246,7 +246,7 @@ export function OverviewPage({
                         <Badge variant="outline">{r.profile}</Badge>
                         {r.pausedWrites ? <Badge variant="warning">Paused</Badge> : null}
                       </div>
-                      <div className="text-[11px] font-mono text-muted-foreground truncate">{r.path}</div>
+                      <div className="text-xs font-mono text-muted-foreground truncate">{r.path}</div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <Badge variant={!r.enabled ? "outline" : r.available ? "success" : "destructive"}>
