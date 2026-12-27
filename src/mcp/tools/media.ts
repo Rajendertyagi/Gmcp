@@ -1,4 +1,4 @@
-import { readdir, rm, stat } from "node:fs/promises";
+import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
@@ -10,13 +10,17 @@ import {
   captureScreenWindows,
   compressImage,
   getBunImage,
+  renderPdfPagesWindows,
   runWinOcr,
+  stitchContactSheetWindows,
+  type GridTileInput,
   type ImageOutputFormat,
 } from "../../util/win-media.ts";
 import type { ToolExecContext } from "./index.ts";
-import { asErrorMessage, auditTool, textResult, type ToolContent } from "./shared.ts";
+import { asErrorMessage, auditTool, isIgnoredRelPath, textResult, type ToolContent } from "./shared.ts";
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".bmp"]);
+const GRID_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic", ".avif"]);
 // Keep base64 image blocks safe for remote cloud MCP clients (Gemini/Claude).
 const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
 
@@ -313,6 +317,237 @@ export function registerMediaTools(
         await auditTool(exec, ctx, "capture_screenshot", started, false, summary, msg);
         return textResult(msg, true);
       } finally {
+        if (callId) exec.events?.endCall(callId);
+      }
+    },
+  );
+
+  const previewGridSchema = z.object({
+    paths: z
+      .array(z.string().min(1))
+      .max(24)
+      .optional()
+      .describe("Explicit repo-relative image files (.png/.jpg/.webp/.gif/.bmp/.heic/.avif) or a single .pdf file"),
+    dir: z.string().optional().describe("Repo-relative directory to scan for images when paths is omitted"),
+    pdfPages: z
+      .array(z.number().int().min(1).max(2000))
+      .max(24)
+      .optional()
+      .describe("Optional 1-based PDF page numbers (defaults to 1..min(totalPages, maxTiles))"),
+    cols: z.number().int().min(1).max(6).default(3).describe("Columns per contact sheet"),
+    tileSize: z.number().int().min(160).max(800).default(400).describe("Max width/height per tile in pixels"),
+    maxTiles: z.number().int().min(1).max(24).default(12).describe("Hard cap on tiles per contact sheet"),
+    maxDim: z.number().int().min(512).max(2400).default(2000).describe("Max final sheet dimension before compression"),
+    format: z.enum(["webp", "png", "jpeg"]).default("webp").describe("Output image format (default webp)"),
+    saveTo: z.string().optional().describe("Optional repo-relative path to save the contact sheet (requires write permission)"),
+    includeImage: z.boolean().default(true).describe("Include inline base64 MCP image block"),
+  });
+
+  server.registerTool(
+    "preview_grid",
+    {
+      description:
+        "Generate a numbered contact sheet PNG/WebP from repo images or PDF pages (via native Bun.Image + Windows WinRT PDF). Read-only unless `saveTo` is passed (rejected on /ro).",
+      inputSchema: previewGridSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ paths: rawPaths, dir, pdfPages, cols, tileSize, maxTiles, maxDim, format, saveTo, includeImage }) => {
+      const started = Date.now();
+      const summary = `preview_grid (${rawPaths ? `${rawPaths.length} paths` : dir ?? "."}${saveTo ? ` -> ${saveTo}` : ""})`;
+      const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "preview_grid", summary });
+      const workDir = path.join(os.tmpdir(), `gmcp-grid-${Bun.randomUUIDv7()}`);
+
+      try {
+        if (saveTo && (ctx.readOnly || !ctx.allowWrite || ctx.pausedWrites)) {
+          const msg = "saveTo is blocked on read-only, non-writable, or paused repos";
+          await auditTool(exec, ctx, "preview_grid", started, false, summary, msg);
+          return textResult(msg, true);
+        }
+
+        let inputRelPaths: string[] = [];
+        if (rawPaths && rawPaths.length > 0) {
+          inputRelPaths = rawPaths;
+        } else {
+          const scanDirRel = dir?.trim() || ".";
+          const scanAbs = await resolveRepoPath(ctx.root, scanDirRel);
+          const scanSt = await stat(scanAbs);
+          if (!scanSt.isDirectory()) {
+            const msg = `Not a directory: ${scanDirRel}`;
+            await auditTool(exec, ctx, "preview_grid", started, false, summary, msg);
+            return textResult(msg, true);
+          }
+          const entries = (await readdir(scanAbs)).sort();
+          for (const entry of entries) {
+            if (inputRelPaths.length >= maxTiles) break;
+            const ext = path.extname(entry).toLowerCase();
+            if (!GRID_IMAGE_EXTS.has(ext)) continue;
+            const relCandidate = path.posix.join(scanDirRel === "." ? "" : scanDirRel.replaceAll("\\", "/"), entry);
+            if (isIgnoredRelPath(relCandidate)) continue;
+            const st = await stat(path.join(scanAbs, entry)).catch(() => null);
+            if (st?.isFile()) inputRelPaths.push(relCandidate);
+          }
+        }
+
+        if (inputRelPaths.length === 0) {
+          const msg = "No matching images or PDF found to build preview grid.";
+          await auditTool(exec, ctx, "preview_grid", started, false, summary, msg);
+          return textResult(msg, true);
+        }
+
+        await mkdir(workDir, { recursive: true });
+
+        const stitchTiles: GridTileInput[] = [];
+        const metaTiles: Array<{ index: number; label: string; sourcePath: string; page?: number; error?: string }> = [];
+        let totalPdfPages: number | undefined;
+
+        const isSinglePdf =
+          inputRelPaths.length === 1 && path.extname(inputRelPaths[0]!).toLowerCase() === ".pdf";
+
+        if (isSinglePdf) {
+          const pdfRel = inputRelPaths[0]!;
+          const pdfAbs = await resolveRepoPath(ctx.root, pdfRel);
+          const pdfRelClean = toRepoRelative(ctx.root, pdfAbs).replaceAll("\\", "/");
+          const pdfName = path.basename(pdfRelClean);
+          const requestedPages = pdfPages && pdfPages.length > 0 ? pdfPages.slice(0, maxTiles) : undefined;
+          const renderRes = await renderPdfPagesWindows(pdfAbs, workDir, {
+            pages: requestedPages,
+            maxPages: maxTiles,
+            tileWidth: tileSize,
+          });
+          if (!renderRes.ok) {
+            const msg = renderRes.error ?? "PDF rendering failed.";
+            await auditTool(exec, ctx, "preview_grid", started, false, summary, msg);
+            return textResult(msg, true);
+          }
+          totalPdfPages = renderRes.totalPages;
+          for (const item of renderRes.rendered) {
+            const idx = stitchTiles.length + 1;
+            const label = `${pdfName} p.${item.page}`;
+            stitchTiles.push({
+              ...(item.path ? { imagePath: item.path } : {}),
+              label,
+              badge: `#${idx}`,
+              ...(item.error ? { error: item.error } : {}),
+            });
+            metaTiles.push({
+              index: idx,
+              label,
+              sourcePath: pdfRelClean,
+              page: item.page,
+              ...(item.error ? { error: item.error } : {}),
+            });
+          }
+        } else {
+          const capped = inputRelPaths.slice(0, maxTiles);
+          const ImageCtor = getBunImage();
+          // Bounded concurrency of 4 for native Bun.Image tile decoding.
+          const decodedResults: Array<{
+            relClean: string;
+            label: string;
+            tmpPath?: string;
+            error?: string;
+          }> = new Array(capped.length);
+
+          for (let start = 0; start < capped.length; start += 4) {
+            const slice = capped.slice(start, start + 4);
+            await Promise.all(
+              slice.map(async (rel, offset) => {
+                const i = start + offset;
+                try {
+                  const abs = await resolveRepoPath(ctx.root, rel);
+                  const relClean = toRepoRelative(ctx.root, abs).replaceAll("\\", "/");
+                  const raw = new Uint8Array(await Bun.file(abs).arrayBuffer());
+                  const tileBuf = await new ImageCtor(raw, { maxPixels: 64_000_000 })
+                    .resize(tileSize, tileSize, { fit: "inside", withoutEnlargement: true })
+                    .png()
+                    .toBuffer();
+                  const tmpTile = path.join(workDir, `tile-${i + 1}.png`);
+                  await Bun.write(tmpTile, tileBuf);
+                  decodedResults[i] = { relClean, label: path.basename(relClean), tmpPath: tmpTile };
+                } catch (err) {
+                  decodedResults[i] = {
+                    relClean: rel.replaceAll("\\", "/"),
+                    label: path.basename(rel),
+                    error: asErrorMessage(err, rel),
+                  };
+                }
+              }),
+            );
+          }
+
+          for (const d of decodedResults) {
+            const idx = stitchTiles.length + 1;
+            stitchTiles.push({
+              ...(d.tmpPath ? { imagePath: d.tmpPath } : {}),
+              label: d.label,
+              badge: `#${idx}`,
+              ...(d.error ? { error: d.error } : {}),
+            });
+            metaTiles.push({
+              index: idx,
+              label: d.label,
+              sourcePath: d.relClean,
+              ...(d.error ? { error: d.error } : {}),
+            });
+          }
+        }
+
+        if (stitchTiles.length === 0) {
+          const msg = "No renderable tiles produced.";
+          await auditTool(exec, ctx, "preview_grid", started, false, summary, msg);
+          return textResult(msg, true);
+        }
+
+        const stitched = await stitchContactSheetWindows({
+          tiles: stitchTiles,
+          cols,
+          tileSize,
+          maxSheetDim: maxDim,
+        });
+        if (!stitched.ok || !stitched.bytes) {
+          const msg = stitched.error ?? "Contact sheet stitching failed.";
+          await auditTool(exec, ctx, "preview_grid", started, false, summary, msg);
+          return textResult(msg, true);
+        }
+
+        const compressed = await compressImage(stitched.bytes, {
+          maxDim,
+          format: format as ImageOutputFormat,
+        });
+
+        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits);
+        if (!saved.ok) {
+          await auditTool(exec, ctx, "preview_grid", started, false, summary, saved.error);
+          return textResult(saved.error, true);
+        }
+
+        const meta: Record<string, unknown> = {
+          ok: true,
+          tileCount: metaTiles.length,
+          cols: Math.min(cols, metaTiles.length),
+          ...(totalPdfPages !== undefined ? { totalPdfPages } : {}),
+          mimeType: compressed.mimeType,
+          format: compressed.format,
+          width: compressed.width,
+          height: compressed.height,
+          bytes: compressed.bytes.byteLength,
+          ...(saved.savedPath ? { savedPath: saved.savedPath } : {}),
+          tiles: metaTiles,
+        };
+
+        await auditTool(exec, ctx, "preview_grid", started, true, summary);
+        return buildImageResponse(meta, compressed, includeImage, limits);
+      } catch (err) {
+        const msg = asErrorMessage(err, saveTo ?? dir ?? rawPaths?.[0]);
+        await auditTool(exec, ctx, "preview_grid", started, false, summary, msg);
+        return textResult(msg, true);
+      } finally {
+        await rm(workDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }).catch(() => {});
         if (callId) exec.events?.endCall(callId);
       }
     },

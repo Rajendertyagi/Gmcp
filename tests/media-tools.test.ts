@@ -159,4 +159,157 @@ describe("Batch 4A media tools", () => {
     expect(travJson.result.isError).toBe(true);
     expect(travJson.result.content[0]!.text.toLowerCase()).toMatch(/escapes|traversal|outside|not allowed|\.\./);
   });
+
+  test("preview_grid stitches 4 images, supports dir + maxTiles cap, saveTo, /ro reject, and universal repo param", async () => {
+    const dir = await makeTempDir();
+    const dataDir = path.join(dir, "data");
+    const repoDir = path.join(dir, "repo");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(repoDir, { recursive: true });
+
+    const webpBytes = (await compressImage(TINY_PNG, { maxDim: 64, format: "webp" })).bytes;
+    await writeFile(path.join(repoDir, "img1.png"), TINY_PNG);
+    await writeFile(path.join(repoDir, "img2.png"), TINY_PNG);
+    await writeFile(path.join(repoDir, "img3.webp"), webpBytes);
+    await writeFile(path.join(repoDir, "img4.png"), TINY_PNG);
+
+    const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+    const tokens = new TokenStore(dataDir);
+    await tokens.load();
+    const registry = new RepoRegistryStore(dataDir, tokens);
+    await registry.load();
+    await registry.upsertRepo({
+      id: "demo",
+      name: "Demo",
+      path: repoDir,
+      enabled: true,
+      profile: "power",
+      allowWrite: true,
+      allowShell: true,
+    });
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      routes: {
+        ...createMcpRoutes({
+          config,
+          registry,
+          tokens,
+          version: "test",
+          serverName: "gmcp-test",
+          getPublicBaseUrl: () => "",
+        }),
+      },
+      fetch() {
+        return new Response("no", { status: 404 });
+      },
+    });
+    servers.push(server);
+    const base = server.url.toString().replace(/\/$/, "");
+
+    // Registration check on universal /mcp
+    const listRes = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    const listJson = (await listRes.json()) as {
+      result: {
+        tools: Array<{ name: string; inputSchema: { properties?: Record<string, unknown> }; annotations?: Record<string, unknown> }>;
+      };
+    };
+    const gridTool = listJson.result.tools.find((t) => t.name === "preview_grid");
+    expect(gridTool).toBeDefined();
+    expect(gridTool!.inputSchema.properties?.repo).toBeDefined();
+    expect(gridTool!.annotations?.idempotentHint).toBe(true);
+
+    // Explicit 4 images + saveTo
+    const gridRes = await fetch(`${base}/mcp/demo`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "preview_grid",
+          arguments: {
+            paths: ["img1.png", "img2.png", "img3.webp", "img4.png"],
+            cols: 2,
+            tileSize: 160,
+            format: "webp",
+            saveTo: "sheet.webp",
+          },
+        },
+      }),
+    });
+    const gridJson = (await gridRes.json()) as {
+      result: { isError?: boolean; content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> };
+    };
+    expect(gridJson.result.isError).toBeFalsy();
+    const meta = JSON.parse(gridJson.result.content[0]!.text!) as {
+      ok: boolean;
+      tileCount: number;
+      width: number;
+      height: number;
+      savedPath: string;
+      tiles: Array<{ index: number; label: string; sourcePath: string }>;
+    };
+    expect(meta.ok).toBe(true);
+    expect(meta.tileCount).toBe(4);
+    expect(meta.width).toBeGreaterThan(100);
+    expect(meta.height).toBeGreaterThan(100);
+    expect(meta.savedPath).toBe("sheet.webp");
+    expect(meta.tiles.map((t) => t.index)).toEqual([1, 2, 3, 4]);
+    expect(gridJson.result.content[1]?.type).toBe("image");
+    expect(gridJson.result.content[1]?.mimeType).toBe("image/webp");
+    expect(await Bun.file(path.join(repoDir, "sheet.webp")).exists()).toBe(true);
+
+    // dir scan + maxTiles=2 cap
+    const dirRes = await fetch(`${base}/mcp/demo/ro`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "preview_grid", arguments: { dir: ".", maxTiles: 2, tileSize: 160 } },
+      }),
+    });
+    const dirJson = (await dirRes.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    expect(dirJson.result.isError).toBeFalsy();
+    const dirMeta = JSON.parse(dirJson.result.content[0]!.text) as { tileCount: number };
+    expect(dirMeta.tileCount).toBe(2);
+
+    // saveTo blocked on /ro
+    const roSave = await fetch(`${base}/mcp/demo/ro`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "preview_grid", arguments: { dir: ".", saveTo: "nope.webp" } },
+      }),
+    });
+    const roJson = (await roSave.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    expect(roJson.result.isError).toBe(true);
+    expect(roJson.result.content[0]!.text).toContain("read-only");
+
+    // saveTo path traversal blocked
+    const travSave = await fetch(`${base}/mcp/demo`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "preview_grid", arguments: { paths: ["img1.png"], saveTo: "../escape.webp" } },
+      }),
+    });
+    const travJson2 = (await travSave.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    expect(travJson2.result.isError).toBe(true);
+    expect(travJson2.result.content[0]!.text.toLowerCase()).toMatch(/escapes|traversal|outside|not allowed|\.\./);
+  });
 });

@@ -106,7 +106,7 @@ function classifyToolGroup(name: string, availableOnRo: boolean): string {
   if (name.endsWith("_goal") || name.endsWith("_goals")) return "Goals";
   if (name === "show_in_panel" || name === "get_panel_state") return "Panel";
   if (name === "open_file") return "OS";
-  if (name === "harvest_clipboard_image" || name === "capture_screenshot") return "Media";
+  if (name === "harvest_clipboard_image" || name === "capture_screenshot" || name === "preview_grid") return "Media";
   if (name === "run_cmd" || name === "proc_manage") return "Shell";
   if (name.startsWith("git_")) return "Git";
   if (name.startsWith("search_")) return "Search";

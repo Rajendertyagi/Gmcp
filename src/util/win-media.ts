@@ -310,3 +310,360 @@ Write-Output (@{ ok = $true; bounds = @{ x = $x; y = $y; width = $w; height = $h
     await rm(tmpPng, { force: true, maxRetries: 4, retryDelay: 50 }).catch(() => {});
   }
 }
+
+export interface RenderedPdfPage {
+  page: number;
+  path?: string;
+  error?: string;
+}
+
+export interface RenderPdfPagesResult {
+  ok: boolean;
+  totalPages?: number;
+  rendered: RenderedPdfPage[];
+  error?: string;
+}
+
+export interface GridTileInput {
+  imagePath?: string;
+  label: string;
+  badge: string;
+  error?: string;
+}
+
+export interface StitchContactSheetResult {
+  ok: boolean;
+  bytes?: Uint8Array;
+  width?: number;
+  height?: number;
+  error?: string;
+}
+
+/**
+ * Render PDF pages to PNGs in outDir using Windows 11 built-in WinRT Windows.Data.Pdf.PdfDocument.
+ * If `pages` is empty/omitted, renders 1..min(PageCount, maxPages) in the SAME PowerShell spawn.
+ */
+export async function renderPdfPagesWindows(
+  pdfPath: string,
+  outDir: string,
+  opts?: { pages?: number[] | undefined; maxPages?: number; tileWidth?: number; timeoutMs?: number },
+): Promise<RenderPdfPagesResult> {
+  if (process.platform !== "win32") {
+    return { ok: false, rendered: [], error: "PDF rendering is only supported on Windows." };
+  }
+  const ps = getWinPs51Bin();
+  if (!ps) {
+    return { ok: false, rendered: [], error: "powershell.exe (Windows PowerShell 5.1) not found." };
+  }
+
+  const manifestPath = path.join(outDir, `gmcp-pdf-${Bun.randomUUIDv7()}.json`);
+  const manifest = {
+    pdfPath: path.resolve(pdfPath),
+    outDir: path.resolve(outDir),
+    pages: opts?.pages ?? [],
+    maxPages: Math.max(1, Math.min(24, opts?.maxPages ?? 12)),
+    tileWidth: Math.max(160, Math.min(1600, opts?.tileWidth ?? 400)),
+  };
+
+  const script = `
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime]
+$null = [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType = WindowsRuntime]
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+
+$getOpAwaiter = [WindowsRuntimeSystemExtensions].GetMember('GetAwaiter', 'Method', 'Public,Static') |
+  Where-Object { $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1' } | Select-Object -First 1
+$getActionAwaiter = [WindowsRuntimeSystemExtensions].GetMethod('GetAwaiter', [Type[]]@([Windows.Foundation.IAsyncAction]))
+
+function AwaitOp($op, [Type]$t) { $getOpAwaiter.MakeGenericMethod($t).Invoke($null, @($op)).GetResult() }
+function AwaitAction($op) { $getActionAwaiter.Invoke($null, @($op)).GetResult() }
+
+$cfg = Get-Content -Raw -Encoding UTF8 -Path $env:GMCP_PDF_MANIFEST | ConvertFrom-Json
+$file = AwaitOp ([Windows.Storage.StorageFile]::GetFileFromPathAsync([string]$cfg.pdfPath)) ([Windows.Storage.StorageFile])
+$pdf = AwaitOp ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+
+if ($pdf.IsPasswordProtected) {
+  Write-Output '{"ok":false,"rendered":[],"error":"PDF is password-protected."}'
+  exit 0
+}
+
+$total = [int]$pdf.PageCount
+$reqPages = @()
+if ($cfg.pages -and @($cfg.pages).Count -gt 0) {
+  $reqPages = @($cfg.pages | ForEach-Object { [int]$_ })
+} else {
+  $count = [Math]::Min($total, [int]$cfg.maxPages)
+  for ($i = 1; $i -le $count; $i++) { $reqPages += $i }
+}
+
+$rendered = @()
+foreach ($p in $reqPages) {
+  if ($p -lt 1 -or $p -gt $total) {
+    $rendered += @{ page = $p; error = "Page $p out of range (1..$total)" }
+    continue
+  }
+  $page = $null
+  $mem = $null
+  $readStream = $null
+  $fs = $null
+  try {
+    $page = $pdf.GetPage([uint32]($p - 1))
+    $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+    $opts.DestinationWidth = [uint32]$cfg.tileWidth
+    $mem = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+    AwaitAction ($page.RenderToStreamAsync($mem, $opts))
+    $mem.Seek(0)
+    $outPath = Join-Path ([string]$cfg.outDir) ("pdf-page-$p.png")
+    $readStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($mem)
+    $fs = [System.IO.File]::Create($outPath)
+    $readStream.CopyTo($fs)
+    $fs.Flush()
+    $rendered += @{ page = $p; path = $outPath }
+  } catch {
+    $rendered += @{ page = $p; error = [string]$_.Exception.Message }
+  } finally {
+    if ($fs) { $fs.Dispose() }
+    if ($readStream) { $readStream.Dispose() }
+    if ($mem) { $mem.Dispose() }
+    if ($page) { $page.Dispose() }
+  }
+}
+
+Write-Output (@{ ok = $true; totalPages = $total; rendered = $rendered } | ConvertTo-Json -Depth 5 -Compress)
+`;
+
+  try {
+    await Bun.write(manifestPath, JSON.stringify(manifest));
+    const res = await runOneShotCommand({
+      cmd: [ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+      env: { ...process.env, GMCP_PDF_MANIFEST: manifestPath },
+      timeoutMs: opts?.timeoutMs ?? 30_000,
+      maxStdoutBytes: 65_536,
+      maxStderrBytes: 16_384,
+    });
+    if (res.timedOut) {
+      return { ok: false, rendered: [], error: "PDF rendering timed out." };
+    }
+    const line = res.stdout.trim().split(/\r?\n/).filter(Boolean).pop();
+    if (!line || res.exitCode !== 0) {
+      return { ok: false, rendered: [], error: res.stderr.trim() || `PDF render failed (exit ${res.exitCode})` };
+    }
+    const parsed = JSON.parse(line) as RenderPdfPagesResult;
+    return {
+      ok: Boolean(parsed.ok),
+      ...(parsed.totalPages !== undefined ? { totalPages: parsed.totalPages } : {}),
+      rendered: Array.isArray(parsed.rendered) ? parsed.rendered : [],
+      ...(parsed.error ? { error: parsed.error } : {}),
+    };
+  } catch (err) {
+    return { ok: false, rendered: [], error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    await rm(manifestPath, { force: true, maxRetries: 4, retryDelay: 50 }).catch(() => {});
+  }
+}
+
+/**
+ * Stitch pre-decoded PNG tile images into a single numbered dark-neutral contact sheet via System.Drawing.
+ * Loads each tile through a MemoryStream and disposes immediately so temp files are never locked.
+ */
+export async function stitchContactSheetWindows(opts: {
+  tiles: GridTileInput[];
+  cols: number;
+  tileSize: number;
+  maxSheetDim?: number;
+  timeoutMs?: number;
+}): Promise<StitchContactSheetResult> {
+  if (process.platform !== "win32") {
+    return { ok: false, error: "Contact sheet stitching is only supported on Windows." };
+  }
+  const ps = getWinPs51Bin();
+  if (!ps) {
+    return { ok: false, error: "powershell.exe (Windows PowerShell 5.1) not found." };
+  }
+  if (opts.tiles.length === 0) {
+    return { ok: false, error: "No tiles to stitch." };
+  }
+
+  const stamp = Bun.randomUUIDv7();
+  const manifestPath = path.join(os.tmpdir(), `gmcp-grid-${stamp}.json`);
+  const outPng = path.join(os.tmpdir(), `gmcp-grid-${stamp}.png`);
+  const manifest = {
+    tiles: opts.tiles,
+    cols: Math.max(1, Math.min(6, opts.cols)),
+    tileSize: Math.max(160, Math.min(800, opts.tileSize)),
+    maxSheetDim: Math.max(512, Math.min(2400, opts.maxSheetDim ?? 2400)),
+  };
+
+  const script = `
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+
+$cfg = Get-Content -Raw -Encoding UTF8 -Path $env:GMCP_GRID_MANIFEST | ConvertFrom-Json
+$tiles = @($cfg.tiles)
+$count = $tiles.Count
+$cols = [Math]::Min([int]$cfg.cols, $count)
+if ($cols -lt 1) { $cols = 1 }
+$rows = [int][Math]::Ceiling($count / [double]$cols)
+$pad = 12
+$footerH = 28
+$tileSize = [int]$cfg.tileSize
+$maxSheet = [int]$cfg.maxSheetDim
+
+$sheetW = $pad + ($cols * ($tileSize + $pad))
+$sheetH = $pad + ($rows * ($tileSize + $footerH + $pad))
+
+# Scale tileSize down proportionally if canvas would exceed maxSheetDim
+if ($sheetW -gt $maxSheet -or $sheetH -gt $maxSheet) {
+  $scaleW = ($maxSheet - $pad * ($cols + 1)) / [double]($cols * $tileSize)
+  $scaleH = ($maxSheet - $pad * ($rows + 1) - ($rows * $footerH)) / [double]($rows * $tileSize)
+  $scale = [Math]::Min($scaleW, $scaleH)
+  if ($scale -lt 0.25) { $scale = 0.25 }
+  $tileSize = [int][Math]::Floor($tileSize * $scale)
+  $sheetW = $pad + ($cols * ($tileSize + $pad))
+  $sheetH = $pad + ($rows * ($tileSize + $footerH + $pad))
+}
+
+$bmp = $null; $g = $null
+$bgBrush = $null; $tileBrush = $null; $footerBrush = $null; $badgeBrush = $null; $textBrush = $null; $errBrush = $null
+$framePen = $null; $labelFont = $null; $badgeFont = $null; $sf = $null; $sfCenter = $null
+
+try {
+  $bmp = New-Object System.Drawing.Bitmap($sheetW, $sheetH)
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+  $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+  $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
+
+  $bgBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(24, 24, 27))
+  $tileBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(39, 39, 42))
+  $footerBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(30, 30, 34))
+  $badgeBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(230, 15, 23, 42))
+  $textBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(244, 244, 245))
+  $errBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(248, 113, 113))
+  $framePen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(63, 63, 70), 1)
+  $labelFont = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Regular)
+  $badgeFont = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+
+  $sf = New-Object System.Drawing.StringFormat
+  $sf.Trimming = [System.Drawing.StringTrimming]::EllipsisPath
+  $sf.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+  $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
+
+  $sfCenter = New-Object System.Drawing.StringFormat
+  $sfCenter.Alignment = [System.Drawing.StringAlignment]::Center
+  $sfCenter.LineAlignment = [System.Drawing.StringAlignment]::Center
+
+  $g.FillRectangle($bgBrush, 0, 0, $sheetW, $sheetH)
+
+  for ($i = 0; $i -lt $count; $i++) {
+    $t = $tiles[$i]
+    $c = $i % $cols
+    $r = [int][Math]::Floor($i / [double]$cols)
+    $tx = $pad + ($c * ($tileSize + $pad))
+    $ty = $pad + ($r * ($tileSize + $footerH + $pad))
+
+    $g.FillRectangle($tileBrush, $tx, $ty, $tileSize, $tileSize)
+    $g.FillRectangle($footerBrush, $tx, $ty + $tileSize, $tileSize, $footerH)
+
+    $drew = $false
+    if ($t.imagePath -and (Test-Path -LiteralPath ([string]$t.imagePath))) {
+      $ms = $null; $tImg = $null
+      try {
+        $bytes = [System.IO.File]::ReadAllBytes([string]$t.imagePath)
+        $ms = New-Object System.IO.MemoryStream(,$bytes)
+        $tImg = [System.Drawing.Image]::FromStream($ms)
+        $ratio = [Math]::Min($tileSize / [double]$tImg.Width, $tileSize / [double]$tImg.Height)
+        if ($ratio -gt 1) { $ratio = 1 }
+        $dw = [int][Math]::Max(1, [Math]::Round($tImg.Width * $ratio))
+        $dh = [int][Math]::Max(1, [Math]::Round($tImg.Height * $ratio))
+        $dx = $tx + [int][Math]::Floor(($tileSize - $dw) / 2)
+        $dy = $ty + [int][Math]::Floor(($tileSize - $dh) / 2)
+        $g.DrawImage($tImg, $dx, $dy, $dw, $dh)
+        $drew = $true
+      } catch {
+        $drew = $false
+      } finally {
+        if ($tImg) { $tImg.Dispose() }
+        if ($ms) { $ms.Dispose() }
+      }
+    }
+
+    if (-not $drew) {
+      $errRect = New-Object System.Drawing.RectangleF(($tx + 8), ($ty + 8), ($tileSize - 16), ($tileSize - 16))
+      $errMsg = if ($t.error) { [string]$t.error } else { 'Failed to render tile' }
+      $g.DrawString($errMsg, $labelFont, $errBrush, $errRect, $sfCenter)
+    }
+
+    $g.DrawRectangle($framePen, $tx, $ty, $tileSize, ($tileSize + $footerH))
+
+    # Top-left numbered badge pill
+    $badgeText = [string]$t.badge
+    $bSize = $g.MeasureString($badgeText, $badgeFont)
+    $bw = [Math]::Ceiling($bSize.Width) + 12
+    $bh = [Math]::Ceiling($bSize.Height) + 4
+    $g.FillRectangle($badgeBrush, ($tx + 6), ($ty + 6), $bw, $bh)
+    $g.DrawString($badgeText, $badgeFont, $textBrush, ($tx + 12), ($ty + 8))
+
+    # Bottom footer label
+    $lblRect = New-Object System.Drawing.RectangleF(($tx + 8), ($ty + $tileSize), ($tileSize - 16), $footerH)
+    $g.DrawString([string]$t.label, $labelFont, $textBrush, $lblRect, $sf)
+  }
+
+  $bmp.Save($env:GMCP_GRID_OUT, [System.Drawing.Imaging.ImageFormat]::Png)
+  Write-Output (@{ ok = $true; width = $sheetW; height = $sheetH } | ConvertTo-Json -Compress)
+} finally {
+  if ($sfCenter) { $sfCenter.Dispose() }
+  if ($sf) { $sf.Dispose() }
+  if ($badgeFont) { $badgeFont.Dispose() }
+  if ($labelFont) { $labelFont.Dispose() }
+  if ($framePen) { $framePen.Dispose() }
+  if ($errBrush) { $errBrush.Dispose() }
+  if ($textBrush) { $textBrush.Dispose() }
+  if ($badgeBrush) { $badgeBrush.Dispose() }
+  if ($footerBrush) { $footerBrush.Dispose() }
+  if ($tileBrush) { $tileBrush.Dispose() }
+  if ($bgBrush) { $bgBrush.Dispose() }
+  if ($g) { $g.Dispose() }
+  if ($bmp) { $bmp.Dispose() }
+}
+`;
+
+  try {
+    await Bun.write(manifestPath, JSON.stringify(manifest));
+    const res = await runOneShotCommand({
+      cmd: [ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+      env: { ...process.env, GMCP_GRID_MANIFEST: manifestPath, GMCP_GRID_OUT: outPng },
+      timeoutMs: opts.timeoutMs ?? 30_000,
+      maxStdoutBytes: 16_384,
+      maxStderrBytes: 16_384,
+    });
+    if (res.timedOut) {
+      return { ok: false, error: "Contact sheet stitching timed out." };
+    }
+    const line = res.stdout.trim().split(/\r?\n/).filter(Boolean).pop();
+    if (!line || res.exitCode !== 0) {
+      return { ok: false, error: res.stderr.trim() || `Contact sheet failed (exit ${res.exitCode})` };
+    }
+    const parsed = JSON.parse(line) as { ok: boolean; width?: number; height?: number; error?: string };
+    if (!parsed.ok) {
+      return { ok: false, error: parsed.error || "Contact sheet stitching failed." };
+    }
+    const bytes = new Uint8Array(await Bun.file(outPng).arrayBuffer());
+    return {
+      ok: true,
+      bytes,
+      ...(parsed.width !== undefined ? { width: parsed.width } : {}),
+      ...(parsed.height !== undefined ? { height: parsed.height } : {}),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    await rm(manifestPath, { force: true, maxRetries: 4, retryDelay: 50 }).catch(() => {});
+    await rm(outPng, { force: true, maxRetries: 4, retryDelay: 50 }).catch(() => {});
+  }
+}
+
