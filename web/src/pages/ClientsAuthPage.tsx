@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Select } from "@/components/ui/input";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Switch } from "@/components/ui/switch";
 import { ConfirmDialog } from "@/components/ui/dialog";
 import { fmtDateTime } from "@/lib/utils";
@@ -383,47 +384,49 @@ export function ClientsAuthPage({ state, tunnel }: { state: AdminState | null; t
         <CardHeader>
           <CardTitle>OAuth Clients ({clients.length})</CardTitle>
         </CardHeader>
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs">
-            <thead>
-              <tr className="border-y border-border bg-secondary/40 text-left text-muted-foreground">
-                <th className="px-4 py-2 font-medium">Client</th>
-                <th className="px-3 py-2 font-medium">Redirect URIs</th>
-                <th className="px-3 py-2 font-medium">Last Authorized</th>
-                <th className="px-3 py-2 font-medium">Tokens</th>
-                <th className="px-4 py-2 font-medium text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border/60">
-              {clients.length === 0 ? (
-                <tr><td colSpan={5} className="px-4 py-6 text-center text-muted-foreground">No OAuth clients registered yet.</td></tr>
-              ) : (
-                clients.map((c) => (
-                  <tr key={c.clientId}>
-                    <td className="px-4 py-2.5">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <Badge variant="outline">{detectClientLabel(c)}</Badge>
-                        <span className="font-mono text-xs text-muted-foreground">{c.clientId}</span>
-                      </div>
-                    </td>
-                    <td className="px-3 py-2.5 font-mono text-xs text-muted-foreground">
-                      {c.redirectUris.map((u) => <div key={u}>{u}</div>)}
-                    </td>
-                    <td className="px-3 py-2.5 text-muted-foreground">
-                      {c.authorizedAt ? fmtDateTime(c.authorizedAt) : "Not yet"}
-                    </td>
-                    <td className="px-3 py-2.5">{tokenCountByClient.get(c.clientId) ?? 0}</td>
-                    <td className="px-4 py-2.5 text-right">
-                      <Button variant="ghost" size="sm" onClick={() => void removeClient(c.clientId)}>
-                        <Trash2 className="h-3.5 w-3.5 text-destructive" /> Remove
-                      </Button>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
+        <Table>
+          <TableHeader>
+            <TableRow className="border-t border-border bg-secondary/40 hover:bg-secondary/40">
+              <TableHead>Client</TableHead>
+              <TableHead>Redirect URIs</TableHead>
+              <TableHead>Last Authorized</TableHead>
+              <TableHead>Tokens</TableHead>
+              <TableHead className="text-right">Actions</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {clients.length === 0 ? (
+              <TableRow>
+                <TableCell colSpan={5} className="px-4 py-6 text-center text-muted-foreground">
+                  No OAuth clients registered yet.
+                </TableCell>
+              </TableRow>
+            ) : (
+              clients.map((c) => (
+                <TableRow key={c.clientId}>
+                  <TableCell>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <Badge variant="outline">{detectClientLabel(c)}</Badge>
+                      <span className="font-mono text-xs text-muted-foreground">{c.clientId}</span>
+                    </div>
+                  </TableCell>
+                  <TableCell className="font-mono text-xs text-muted-foreground">
+                    {c.redirectUris.map((u) => <div key={u}>{u}</div>)}
+                  </TableCell>
+                  <TableCell className="text-xs text-muted-foreground tabular-nums">
+                    {c.authorizedAt ? fmtDateTime(c.authorizedAt) : "Not yet"}
+                  </TableCell>
+                  <TableCell className="tabular-nums">{tokenCountByClient.get(c.clientId) ?? 0}</TableCell>
+                  <TableCell className="text-right">
+                    <Button variant="ghost" size="sm" onClick={() => void removeClient(c.clientId)}>
+                      <Trash2 className="h-3.5 w-3.5 text-destructive" /> Remove
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
       </Card>
 
       {/* Active Tokens */}
@@ -436,57 +439,59 @@ export function ClientsAuthPage({ state, tunnel }: { state: AdminState | null; t
             </Button>
           ) : null}
         </CardHeader>
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs">
-            <thead>
-              <tr className="border-y border-border bg-secondary/40 text-left text-muted-foreground">
-                <th className="px-4 py-2 font-medium">Hash ID</th>
-                <th className="px-3 py-2 font-medium">Client</th>
-                <th className="px-3 py-2 font-medium">Kind</th>
-                <th className="px-3 py-2 font-medium">Repo</th>
-                <th className="px-3 py-2 font-medium">Access</th>
-                <th className="px-3 py-2 font-medium">Expires</th>
-                <th className="px-4 py-2 font-medium text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border/60">
-              {tokens.length === 0 ? (
-                <tr><td colSpan={7} className="px-4 py-6 text-center text-muted-foreground">No active MCP tokens.</td></tr>
-              ) : (
-                tokens.map((t) => {
-                  const client = t.clientId ? clientMap.get(t.clientId) : undefined;
-                  const clientLabel = !t.clientId
-                    ? "Static Bearer"
-                    : client
-                      ? detectClientLabel(client)
-                      : t.clientId;
-                  const tokenOrigin = getOriginSafe(t.resource);
-                  const staleUrl = Boolean(activePublicOrigin && tokenOrigin && tokenOrigin !== activePublicOrigin);
-                  return (
-                    <tr key={t.id}>
-                      <td className="px-4 py-2 font-mono">{t.id}</td>
-                      <td className="px-3 py-2">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span>{clientLabel}</span>
-                          {staleUrl ? <Badge variant="warning">Stale URL</Badge> : null}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2"><Badge variant="outline">{t.kind}</Badge></td>
-                      <td className="px-3 py-2">{t.repoId ?? "(any)"}</td>
-                      <td className="px-3 py-2">
-                        <Badge variant={t.readOnly ? "secondary" : "warning"}>{t.readOnly ? "read-only" : "read/write"}</Badge>
-                      </td>
-                      <td className="px-3 py-2 text-muted-foreground">{fmtDateTime(t.expiresAt)}</td>
-                      <td className="px-4 py-2 text-right">
-                        <Button variant="ghost" size="sm" onClick={() => void revokeId(t.id)}>Revoke</Button>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+        <Table>
+          <TableHeader>
+            <TableRow className="border-t border-border bg-secondary/40 hover:bg-secondary/40">
+              <TableHead>Hash ID</TableHead>
+              <TableHead>Client</TableHead>
+              <TableHead>Kind</TableHead>
+              <TableHead>Repo</TableHead>
+              <TableHead>Access</TableHead>
+              <TableHead>Expires</TableHead>
+              <TableHead className="text-right">Actions</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {tokens.length === 0 ? (
+              <TableRow>
+                <TableCell colSpan={7} className="px-4 py-6 text-center text-muted-foreground">
+                  No active MCP tokens.
+                </TableCell>
+              </TableRow>
+            ) : (
+              tokens.map((t) => {
+                const client = t.clientId ? clientMap.get(t.clientId) : undefined;
+                const clientLabel = !t.clientId
+                  ? "Static Bearer"
+                  : client
+                    ? detectClientLabel(client)
+                    : t.clientId;
+                const tokenOrigin = getOriginSafe(t.resource);
+                const staleUrl = Boolean(activePublicOrigin && tokenOrigin && tokenOrigin !== activePublicOrigin);
+                return (
+                  <TableRow key={t.id}>
+                    <TableCell className="font-mono text-xs">{t.id}</TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span>{clientLabel}</span>
+                        {staleUrl ? <Badge variant="warning">Stale URL</Badge> : null}
+                      </div>
+                    </TableCell>
+                    <TableCell><Badge variant="outline">{t.kind}</Badge></TableCell>
+                    <TableCell className="font-mono text-xs">{t.repoId ?? "(any)"}</TableCell>
+                    <TableCell>
+                      <Badge variant={t.readOnly ? "secondary" : "warning"}>{t.readOnly ? "read-only" : "read/write"}</Badge>
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground tabular-nums">{fmtDateTime(t.expiresAt)}</TableCell>
+                    <TableCell className="text-right">
+                      <Button variant="ghost" size="sm" onClick={() => void revokeId(t.id)}>Revoke</Button>
+                    </TableCell>
+                  </TableRow>
+                );
+              })
+            )}
+          </TableBody>
+        </Table>
       </Card>
 
       <ConfirmDialog

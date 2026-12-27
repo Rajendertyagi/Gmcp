@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Input, Select } from "@/components/ui/input";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Switch } from "@/components/ui/switch";
 import { ConfirmDialog, Dialog } from "@/components/ui/dialog";
 import { FolderPicker, type FolderPickResult } from "@/components/folder-picker";
@@ -181,84 +182,82 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
         </Card>
       ) : (
         <Card className="overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead>
-                <tr className="border-b border-border bg-secondary/40 text-left text-muted-foreground">
-                  <th className="px-4 py-2.5 font-medium">Repository</th>
-                  <th className="px-3 py-2.5 font-medium">Path</th>
-                  <th className="px-3 py-2.5 font-medium">Preset</th>
-                  <th className="px-3 py-2.5 font-medium">Status</th>
-                  <th className="px-4 py-2.5 font-medium text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/60">
-                {repos.map((r) => (
-                  <tr key={r.id} className="hover:bg-accent/30 transition-colors">
-                    <td className="px-4 py-3">
-                      <Link href={`/admin/repos/${encodeURIComponent(r.id)}`} className="font-medium text-sm hover:underline">
-                        {r.name}
-                      </Link>
-                      <div className="text-xs font-mono text-muted-foreground">{r.id}</div>
-                    </td>
-                    <td className="px-3 py-3 font-mono text-xs text-muted-foreground max-w-xs truncate">
-                      {r.path}
-                    </td>
-                    <td className="px-3 py-3">
-                      <div className="flex items-center gap-1 flex-wrap">
-                        <Badge variant="outline">
-                          {r.allowShell ? "Full w/ Shell" : r.allowWrite ? "Read + Write" : "Read-only"}
-                        </Badge>
-                        {toolCounts[r.id] ? (
-                          <Link href="/admin/tools" title={toolCounts[r.id]!.enabledTools.join(", ")}>
-                            <Badge variant="secondary" className="font-mono text-xs hover:bg-accent cursor-pointer">
-                              {toolCounts[r.id]!.activeCount}/{toolCounts[r.id]!.totalCount} tools
-                            </Badge>
-                          </Link>
-                        ) : null}
-                        {r.pausedWrites ? <Badge variant="warning">Paused</Badge> : null}
-                        {r.enabled && r.id === activeRepoId ? <Badge variant="success">Active</Badge> : null}
-                      </div>
-                    </td>
-                    <td className="px-3 py-3">
-                      <Badge variant={!r.enabled ? "outline" : r.available ? "success" : "destructive"}>
-                        {!r.enabled ? "disabled" : r.available ? "online" : "degraded"}
+          <Table>
+            <TableHeader>
+              <TableRow className="bg-secondary/40 hover:bg-secondary/40">
+                <TableHead>Repository</TableHead>
+                <TableHead>Path</TableHead>
+                <TableHead>Preset</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead className="text-right">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {repos.map((r) => (
+                <TableRow key={r.id}>
+                  <TableCell>
+                    <Link href={`/admin/repos/${encodeURIComponent(r.id)}`} className="font-medium text-sm hover:underline">
+                      {r.name}
+                    </Link>
+                    <div className="text-xs font-mono text-muted-foreground">{r.id}</div>
+                  </TableCell>
+                  <TableCell className="font-mono text-xs text-muted-foreground max-w-xs truncate">
+                    {r.path}
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex items-center gap-1 flex-wrap">
+                      <Badge variant="outline">
+                        {r.allowShell ? "Full w/ Shell" : r.allowWrite ? "Read + Write" : "Read-only"}
                       </Badge>
-                    </td>
-                    <td className="px-4 py-3">
-                      <div className="flex items-center justify-end gap-1">
-                        {r.enabled && r.id !== activeRepoId ? (
-                          <Button variant="ghost" size="sm" onClick={() => void setActiveRepo(r)}>
-                            Set Active
-                          </Button>
-                        ) : null}
-                        <Link href={`/admin/repos/${encodeURIComponent(r.id)}`}>
-                          <Button variant="outline" size="sm">
-                            Workspace <ArrowRight className="h-3 w-3" />
-                          </Button>
+                      {toolCounts[r.id] ? (
+                        <Link href="/admin/tools" title={toolCounts[r.id]!.enabledTools.join(", ")}>
+                          <Badge variant="secondary" className="font-mono text-xs hover:bg-accent cursor-pointer tabular-nums">
+                            {toolCounts[r.id]!.activeCount}/{toolCounts[r.id]!.totalCount} tools
+                          </Badge>
                         </Link>
-                        <Button variant="ghost" size="icon" title="Connect client" onClick={() => setConnectRepo(r)}>
-                          <Plug className="h-3.5 w-3.5" />
+                      ) : null}
+                      {r.pausedWrites ? <Badge variant="warning">Paused</Badge> : null}
+                      {r.enabled && r.id === activeRepoId ? <Badge variant="success">Active</Badge> : null}
+                    </div>
+                  </TableCell>
+                  <TableCell>
+                    <Badge variant={!r.enabled ? "outline" : r.available ? "success" : "destructive"}>
+                      {!r.enabled ? "disabled" : r.available ? "online" : "degraded"}
+                    </Badge>
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex items-center justify-end gap-1">
+                      {r.enabled && r.id !== activeRepoId ? (
+                        <Button variant="ghost" size="sm" onClick={() => void setActiveRepo(r)}>
+                          Set Active
                         </Button>
-                        <Button variant="ghost" size="icon" title="Test connection" onClick={() => void testRepo(r)}>
-                          <FlaskConical className="h-3.5 w-3.5" />
+                      ) : null}
+                      <Link href={`/admin/repos/${encodeURIComponent(r.id)}`}>
+                        <Button variant="outline" size="sm">
+                          Workspace <ArrowRight className="h-3 w-3" />
                         </Button>
-                        <Button variant="ghost" size="icon" title="Edit" onClick={() => openEdit(r)}>
-                          <Pencil className="h-3.5 w-3.5" />
-                        </Button>
-                        <Button variant="ghost" size="sm" onClick={() => void toggleEnabled(r)}>
-                          {r.enabled ? "Disable" : "Enable"}
-                        </Button>
-                        <Button variant="ghost" size="icon" title="Remove" onClick={() => setRemoveTarget(r)}>
-                          <Trash2 className="h-3.5 w-3.5 text-destructive" />
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                      </Link>
+                      <Button variant="ghost" size="icon" title="Connect client" onClick={() => setConnectRepo(r)}>
+                        <Plug className="h-3.5 w-3.5" />
+                      </Button>
+                      <Button variant="ghost" size="icon" title="Test connection" onClick={() => void testRepo(r)}>
+                        <FlaskConical className="h-3.5 w-3.5" />
+                      </Button>
+                      <Button variant="ghost" size="icon" title="Edit" onClick={() => openEdit(r)}>
+                        <Pencil className="h-3.5 w-3.5" />
+                      </Button>
+                      <Button variant="ghost" size="sm" onClick={() => void toggleEnabled(r)}>
+                        {r.enabled ? "Disable" : "Enable"}
+                      </Button>
+                      <Button variant="ghost" size="icon" title="Remove" onClick={() => setRemoveTarget(r)}>
+                        <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                      </Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
         </Card>
       )}
 

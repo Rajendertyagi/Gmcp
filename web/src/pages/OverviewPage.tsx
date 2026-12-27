@@ -79,11 +79,11 @@ export function OverviewPage({
       : 0;
 
   return (
-    <div className="p-6 max-w-6xl mx-auto space-y-5">
+    <div className="p-6 max-w-7xl mx-auto space-y-6">
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Overview</h1>
-          <p className="text-xs text-muted-foreground mt-0.5">
+          <p className="text-sm text-muted-foreground mt-0.5">
             Live status of your GMcp server, repos, public tunnel, and recent MCP tool calls.
           </p>
         </div>
@@ -141,57 +141,57 @@ export function OverviewPage({
       ) : null}
 
       {/* KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <Card>
-          <CardHeader className="pb-1">
-            <CardDescription className="flex items-center gap-1.5">
+          <CardHeader className="pb-2">
+            <CardDescription className="flex items-center gap-1.5 text-xs font-medium">
               <FolderGit2 className="h-3.5 w-3.5" /> Active Repos
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-semibold">{enabled.length}</div>
-            <p className="text-xs text-muted-foreground mt-0.5">
+            <div className="text-3xl font-semibold tracking-tight tabular-nums">{enabled.length}</div>
+            <p className="text-xs text-muted-foreground mt-1 tabular-nums">
               {degraded.length > 0 ? `${degraded.length} degraded` : `${repos.length} total configured`}
             </p>
           </CardContent>
         </Card>
         <Card>
-          <CardHeader className="pb-1">
-            <CardDescription className="flex items-center gap-1.5">
+          <CardHeader className="pb-2">
+            <CardDescription className="flex items-center gap-1.5 text-xs font-medium">
               <Globe className="h-3.5 w-3.5" /> Public Tunnel
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-semibold">
+            <div className="text-3xl font-semibold tracking-tight">
               {!tunnel?.configured ? "Local" : tunnel.ok ? "Online" : "Offline"}
             </div>
-            <p className="text-xs text-muted-foreground mt-0.5 truncate">
+            <p className="text-xs text-muted-foreground mt-1 truncate tabular-nums">
               {tunnel?.latencyMs !== undefined ? `${tunnel.latencyMs}ms latency` : state?.config.mcpTransportMode}
             </p>
           </CardContent>
         </Card>
         <Card>
-          <CardHeader className="pb-1">
-            <CardDescription className="flex items-center gap-1.5">
+          <CardHeader className="pb-2">
+            <CardDescription className="flex items-center gap-1.5 text-xs font-medium">
               <Activity className="h-3.5 w-3.5" /> Recent Tool Calls
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-semibold">{activity.length}</div>
-            <p className="text-xs text-muted-foreground mt-0.5">
+            <div className="text-3xl font-semibold tracking-tight tabular-nums">{activity.length}</div>
+            <p className="text-xs text-muted-foreground mt-1 tabular-nums">
               {okCount} ok · {failCount} failed
             </p>
           </CardContent>
         </Card>
         <Card>
-          <CardHeader className="pb-1">
-            <CardDescription className="flex items-center gap-1.5">
+          <CardHeader className="pb-2">
+            <CardDescription className="flex items-center gap-1.5 text-xs font-medium">
               <Zap className="h-3.5 w-3.5" /> Avg Latency
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-semibold">{fmtDuration(avgMs)}</div>
-            <p className="text-xs text-muted-foreground mt-0.5">
+            <div className="text-3xl font-semibold tracking-tight tabular-nums">{fmtDuration(avgMs)}</div>
+            <p className="text-xs text-muted-foreground mt-1">
               Transport: {state?.mcpTransportMode ?? "-"}
             </p>
           </CardContent>

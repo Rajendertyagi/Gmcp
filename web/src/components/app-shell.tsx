@@ -55,11 +55,11 @@ export function AppShell({
       {/* Sidebar */}
       <aside
         className={cn(
-          "flex flex-col border-r border-border bg-card transition-all duration-150 shrink-0",
-          collapsed ? "w-14" : "w-56",
+          "flex flex-col border-r border-border bg-sidebar transition-all duration-150 shrink-0",
+          collapsed ? "w-14" : "w-60",
         )}
       >
-        <div className="flex h-12 items-center justify-between border-b border-border px-3">
+        <div className="flex h-14 items-center justify-between border-b border-border px-4">
           {!collapsed ? (
             <div className="flex items-center gap-2 font-semibold text-sm tracking-tight">
               <div className="flex h-6 w-6 items-center justify-center rounded-md bg-primary text-primary-foreground">
@@ -88,10 +88,10 @@ export function AppShell({
                 key={item.href}
                 href={item.href}
                 className={cn(
-                  "flex items-center gap-2.5 rounded-md px-2.5 py-2 text-xs font-medium transition-colors",
+                  "flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors",
                   active
-                    ? "bg-accent text-foreground"
-                    : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                    ? "bg-primary/10 text-primary"
+                    : "text-muted-foreground hover:bg-accent hover:text-foreground",
                   collapsed && "justify-center px-0",
                 )}
               >
@@ -115,10 +115,10 @@ export function AppShell({
                       key={r.id}
                       href={href}
                       className={cn(
-                        "flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs transition-colors",
+                        "flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-colors",
                         active
                           ? "bg-accent text-foreground font-medium"
-                          : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                          : "text-muted-foreground hover:bg-accent/70 hover:text-foreground",
                       )}
                     >
                       <span
@@ -151,8 +151,8 @@ export function AppShell({
       {/* Main area */}
       <div className="flex flex-1 flex-col min-w-0 overflow-hidden">
         {/* Top bar */}
-        <header className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-border bg-card/60 px-4">
-          <div className="flex items-center gap-4 text-xs min-w-0">
+        <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border bg-card/70 px-6 backdrop-blur-sm">
+          <div className="flex items-center gap-4 text-xs min-w-0 tabular-nums">
             <div className="flex items-center gap-1.5">
               <span className={cn("h-2 w-2 rounded-full", state ? "bg-success" : "bg-warning")} />
               <span className="text-muted-foreground">Server</span>

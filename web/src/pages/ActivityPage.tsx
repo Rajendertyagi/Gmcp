@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
 import { Input, Select } from "@/components/ui/input";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ConfirmDialog, Dialog } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { fmtDateTime, fmtDuration, fmtTime } from "@/lib/utils";
@@ -159,56 +160,56 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
         </Card>
       ) : (
         <Card className="overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead>
-                <tr className="border-b border-border bg-secondary/40 text-left text-muted-foreground">
-                  <th className="px-3 py-2 font-medium">Time</th>
-                  <th className="px-3 py-2 font-medium">Repo</th>
-                  <th className="px-3 py-2 font-medium">Tool</th>
-                  <th className="px-3 py-2 font-medium">Status</th>
-                  <th className="px-3 py-2 font-medium">Summary</th>
-                  <th className="px-3 py-2 font-medium text-right">Duration</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/60">
-                {items.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="px-4 py-10 text-center text-muted-foreground">
-                      No matching tool calls found.
-                    </td>
-                  </tr>
-                ) : (
-                  items.map((item, idx) => (
-                    <tr
-                      key={`${item.requestId}-${idx}`}
-                      onClick={() => setSelected(item)}
-                      className="hover:bg-accent/40 cursor-pointer transition-colors"
-                    >
-                      <td className="px-3 py-2 font-mono text-muted-foreground whitespace-nowrap">{fmtTime(item.ts)}</td>
-                      <td className="px-3 py-2">
-                        <Badge variant="outline">{item.repoId ?? "-"}</Badge>
-                      </td>
-                      <td className="px-3 py-2 font-mono font-medium">{item.tool ?? item.event}</td>
-                      <td className="px-3 py-2">
-                        {item.ok ? (
-                          <Badge variant="success"><CheckCircle2 className="h-3 w-3" /> ok</Badge>
-                        ) : (
-                          <Badge variant="destructive"><XCircle className="h-3 w-3" /> fail</Badge>
-                        )}
-                      </td>
-                      <td className="px-3 py-2 text-muted-foreground max-w-md truncate">
-                        {item.summary || item.error || "-"}
-                      </td>
-                      <td className="px-3 py-2 font-mono text-muted-foreground text-right whitespace-nowrap">
-                        {fmtDuration(item.durationMs)}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+          <Table>
+            <TableHeader>
+              <TableRow className="bg-secondary/40 hover:bg-secondary/40">
+                <TableHead>Time</TableHead>
+                <TableHead>Repo</TableHead>
+                <TableHead>Tool</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Summary</TableHead>
+                <TableHead className="text-right">Duration</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {items.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={6} className="px-4 py-10 text-center text-muted-foreground">
+                    No matching tool calls found.
+                  </TableCell>
+                </TableRow>
+              ) : (
+                items.map((item, idx) => (
+                  <TableRow
+                    key={`${item.requestId}-${idx}`}
+                    onClick={() => setSelected(item)}
+                    className="cursor-pointer"
+                  >
+                    <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap tabular-nums">
+                      {fmtTime(item.ts)}
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant="outline">{item.repoId ?? "-"}</Badge>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs font-medium">{item.tool ?? item.event}</TableCell>
+                    <TableCell>
+                      {item.ok ? (
+                        <Badge variant="success"><CheckCircle2 className="h-3 w-3" /> ok</Badge>
+                      ) : (
+                        <Badge variant="destructive"><XCircle className="h-3 w-3" /> fail</Badge>
+                      )}
+                    </TableCell>
+                    <TableCell className="text-muted-foreground max-w-md truncate">
+                      {item.summary || item.error || "-"}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground text-right whitespace-nowrap tabular-nums">
+                      {fmtDuration(item.durationMs)}
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
         </Card>
       )}
 

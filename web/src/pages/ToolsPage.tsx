@@ -24,6 +24,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Select } from "@/components/ui/input";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToolParamsList, extractSchemaParams } from "@/components/tool-schema";
 
 function groupIcon(group: string) {
@@ -278,57 +279,55 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
             <CardTitle>Repository Tool Matrix</CardTitle>
             <CardDescription>Effective tool access per repository on its main /mcp/:repoId route</CardDescription>
           </CardHeader>
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead>
-                <tr className="border-y border-border bg-secondary/40 text-left text-muted-foreground">
-                  <th className="px-4 py-2 font-medium sticky left-0 bg-secondary/40">Repository</th>
-                  <th className="px-3 py-2 font-medium">Count</th>
-                  {tools.map((t) => (
-                    <th key={t.name} className="px-2 py-2 font-mono text-xs font-medium text-center whitespace-nowrap">
-                      {t.name}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/60">
-                {repos.map((r) => (
-                  <tr key={r.id} className="hover:bg-accent/30 transition-colors">
-                    <td className="px-4 py-2 sticky left-0 bg-card whitespace-nowrap">
-                      <Link href={`/admin/repos/${encodeURIComponent(r.id)}`} className="font-medium hover:underline">
-                        {r.name}
-                      </Link>
-                      {r.pausedWrites ? (
-                        <Badge variant="warning" className="ml-1.5 text-xs">
-                          paused
-                        </Badge>
-                      ) : null}
-                      {!r.enabled ? (
-                        <Badge variant="outline" className="ml-1.5 text-xs">
-                          disabled
-                        </Badge>
-                      ) : null}
-                    </td>
-                    <td className="px-3 py-2 font-mono text-xs text-muted-foreground whitespace-nowrap">
-                      {r.activeCount}/{r.totalCount}
-                    </td>
-                    {tools.map((t) => {
-                      const on = r.enabledTools.includes(t.name);
-                      return (
-                        <td key={t.name} className="px-2 py-2 text-center">
-                          {on ? (
-                            <CheckCircle2 className="h-3.5 w-3.5 text-success mx-auto" />
-                          ) : (
-                            <Minus className="h-3.5 w-3.5 text-muted-foreground/40 mx-auto" />
-                          )}
-                        </td>
-                      );
-                    })}
-                  </tr>
+          <Table>
+            <TableHeader>
+              <TableRow className="border-t border-border bg-secondary/40 hover:bg-secondary/40">
+                <TableHead className="sticky left-0 bg-secondary/40">Repository</TableHead>
+                <TableHead>Count</TableHead>
+                {tools.map((t) => (
+                  <TableHead key={t.name} className="font-mono text-xs normal-case tracking-normal text-center whitespace-nowrap">
+                    {t.name}
+                  </TableHead>
                 ))}
-              </tbody>
-            </table>
-          </div>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {repos.map((r) => (
+                <TableRow key={r.id}>
+                  <TableCell className="sticky left-0 bg-card whitespace-nowrap">
+                    <Link href={`/admin/repos/${encodeURIComponent(r.id)}`} className="font-medium hover:underline">
+                      {r.name}
+                    </Link>
+                    {r.pausedWrites ? (
+                      <Badge variant="warning" className="ml-1.5 text-xs">
+                        paused
+                      </Badge>
+                    ) : null}
+                    {!r.enabled ? (
+                      <Badge variant="outline" className="ml-1.5 text-xs">
+                        disabled
+                      </Badge>
+                    ) : null}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap tabular-nums">
+                    {r.activeCount}/{r.totalCount}
+                  </TableCell>
+                  {tools.map((t) => {
+                    const on = r.enabledTools.includes(t.name);
+                    return (
+                      <TableCell key={t.name} className="text-center">
+                        {on ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-success mx-auto" />
+                        ) : (
+                          <Minus className="h-3.5 w-3.5 text-muted-foreground/40 mx-auto" />
+                        )}
+                      </TableCell>
+                    );
+                  })}
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
         </Card>
       ) : null}
     </div>
