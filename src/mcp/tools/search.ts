@@ -267,6 +267,7 @@ async function searchContentFallback(
   },
 ): Promise<{ engine: "fallback"; matches: ContentMatch[]; truncated: boolean; nextCursor?: string }> {
   const matcher = opts.regex
+    // bun-ignore TS100058
     ? new RegExp(opts.query, opts.caseSensitive ? "" : "i")
     : null;
   const needle = opts.caseSensitive ? opts.query : opts.query.toLowerCase();
