@@ -7,6 +7,17 @@ import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import { atomicWriteFile } from "../../store/fs-durable.ts";
 import {
+  CSV_EXTS,
+  DOC_EXTS,
+  extractCsv,
+  extractOffice,
+  extractPdf,
+  MEDIA_IMAGE_EXTS,
+  SHEET_EXTS,
+  SLIDE_EXTS,
+  truncateText,
+} from "../../util/media-extract.ts";
+import {
   captureScreenWindows,
   compressImage,
   getBunImage,
@@ -548,6 +559,223 @@ export function registerMediaTools(
         return textResult(msg, true);
       } finally {
         await rm(workDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }).catch(() => {});
+        if (callId) exec.events?.endCall(callId);
+      }
+    },
+  );
+
+  const readMediaSchema = z.object({
+    path: z.string().min(1).describe("Repo-relative path to PDF, Office/document/spreadsheet/presentation, CSV/TSV, or image file"),
+    pages: z.array(z.number().int().min(1).max(5000)).max(50).optional().describe("Explicit 1-based page numbers (PDF)"),
+    startPage: z.number().int().min(1).default(1).describe("1-based start page (PDF)"),
+    maxPages: z.number().int().min(1).max(50).default(20).describe("Max pages to extract (PDF)"),
+    includeOutline: z.boolean().default(false).describe("Include PDF bookmarks/outline tree"),
+    sheet: z.string().optional().describe("Sheet name or 1-based sheet number (spreadsheets)"),
+    startRow: z.number().int().min(1).default(1).describe("1-based start row (spreadsheets & CSV/TSV)"),
+    maxRows: z.number().int().min(1).max(2000).default(200).describe("Max rows to return (spreadsheets & CSV/TSV)"),
+    outputFormat: z.enum(["md", "txt"]).default("md").describe("Text format for document files (.docx/.doc/.rtf/.odt/etc.)"),
+    maxChars: z.number().int().min(500).max(200000).default(60000).describe("Character cap for extracted text"),
+    ocr: z.boolean().default(false).describe("Run Windows WinRT OCR on images or sparse/scanned PDF pages"),
+    ocrLanguage: z.string().optional().describe("Optional BCP-47 language tag for OCR"),
+    password: z.string().optional().describe("Optional password for encrypted PDF files"),
+    includeImage: z.boolean().default(true).describe("For images only: include compressed inline MCP image block"),
+    maxDim: z.number().int().min(256).max(4096).default(1600).describe("For images only: max width/height"),
+    format: z.enum(["webp", "png", "jpeg"]).default("webp").describe("For images only: output format"),
+  });
+
+  server.registerTool(
+    "read_media_file",
+    {
+      description:
+        "Read-only extractor for PDFs (unpdf + optional Windows OCR), Office documents/spreadsheets/presentations (.docx/.xlsx/.pptx/.rtf/.odt/.ods/.odp/etc.), CSV/TSV (paginated), and images (metadata + optional OCR + inline preview). Available on /ro.",
+      inputSchema: readMediaSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({
+      path: relPath,
+      pages,
+      startPage,
+      maxPages,
+      includeOutline,
+      sheet,
+      startRow,
+      maxRows,
+      outputFormat,
+      maxChars,
+      ocr,
+      ocrLanguage,
+      password,
+      includeImage,
+      maxDim,
+      format,
+    }) => {
+      const started = Date.now();
+      const summary = `read_media_file ${relPath}`;
+      const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "read_media_file", summary });
+      try {
+        const abs = await resolveRepoPath(ctx.root, relPath);
+        const relClean = toRepoRelative(ctx.root, abs).replaceAll("\\", "/");
+        const st = await stat(abs);
+        if (!st.isFile()) {
+          const msg = `Not a file: ${relClean}`;
+          await auditTool(exec, ctx, "read_media_file", started, false, summary, msg);
+          return textResult(msg, true);
+        }
+        if (st.size > limits.maxFileReadBytes) {
+          const msg = `File too large (${st.size} bytes > max ${limits.maxFileReadBytes})`;
+          await auditTool(exec, ctx, "read_media_file", started, false, summary, msg);
+          return textResult(msg, true);
+        }
+
+        const ext = path.extname(relClean).toLowerCase();
+        const bytes = new Uint8Array(await Bun.file(abs).arrayBuffer());
+
+        // 1. Images
+        if (MEDIA_IMAGE_EXTS.has(ext)) {
+          const ocrInfo = ocr ? await runOcrOnBytes(bytes, ocrLanguage) : {};
+          const compressed = await compressImage(bytes, { maxDim, format: format as ImageOutputFormat });
+          const meta: Record<string, unknown> = {
+            ok: true,
+            path: relClean,
+            kind: "image",
+            mimeType: compressed.mimeType,
+            format: compressed.format,
+            width: compressed.width,
+            height: compressed.height,
+            originalWidth: compressed.originalWidth,
+            originalHeight: compressed.originalHeight,
+            bytes: compressed.bytes.byteLength,
+            ...ocrInfo,
+          };
+          await auditTool(exec, ctx, "read_media_file", started, true, summary);
+          return buildImageResponse(meta, compressed, includeImage, limits);
+        }
+
+        // 2. CSV / TSV
+        if (CSV_EXTS.has(ext)) {
+          const decoded = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+          const csv = extractCsv(decoded, {
+            delimiter: ext === ".tsv" ? "\t" : ",",
+            startRow,
+            maxRows,
+          });
+          const cap = truncateText(csv.text, maxChars);
+          await auditTool(exec, ctx, "read_media_file", started, true, summary);
+          return textResult(
+            JSON.stringify(
+              {
+                ok: true,
+                path: relClean,
+                kind: ext === ".tsv" ? "tsv" : "csv",
+                totalRows: csv.totalRows,
+                startRow: csv.startRow,
+                returnedRows: csv.returnedRows,
+                headers: csv.headers,
+                truncated: csv.truncated || cap.truncated,
+                totalChars: cap.totalChars,
+                text: cap.text,
+              },
+              null,
+              2,
+            ),
+          );
+        }
+
+        // 3. PDF
+        if (ext === ".pdf") {
+          const pdfRes = await extractPdf(bytes, {
+            pages,
+            startPage,
+            maxPages,
+            includeOutline,
+            ocr,
+            ocrLanguage,
+            pdfPath: abs,
+            password,
+          });
+          if (!pdfRes.ok) {
+            const msg = pdfRes.error ?? "PDF extraction failed.";
+            await auditTool(exec, ctx, "read_media_file", started, false, summary, msg);
+            return textResult(msg, true);
+          }
+          const cap = truncateText(pdfRes.text ?? "", maxChars);
+          await auditTool(exec, ctx, "read_media_file", started, true, summary);
+          return textResult(
+            JSON.stringify(
+              {
+                ok: true,
+                path: relClean,
+                kind: "pdf",
+                totalPages: pdfRes.totalPages,
+                selectedPages: pdfRes.selectedPages,
+                ...(pdfRes.meta ? { meta: pdfRes.meta } : {}),
+                ...(pdfRes.outline ? { outline: pdfRes.outline } : {}),
+                ...(pdfRes.formFields ? { formFields: pdfRes.formFields } : {}),
+                ...(pdfRes.ocrUsedPages ? { ocrUsedPages: pdfRes.ocrUsedPages } : {}),
+                truncated: cap.truncated || (pdfRes.selectedPages?.length ?? 0) < (pdfRes.totalPages ?? 0),
+                totalChars: cap.totalChars,
+                text: cap.text,
+              },
+              null,
+              2,
+            ),
+          );
+        }
+
+        // 4. Office & document formats via @p10node/convert
+        if (DOC_EXTS.has(ext) || SHEET_EXTS.has(ext) || SLIDE_EXTS.has(ext)) {
+          const offRes = await extractOffice(bytes, path.basename(relClean), {
+            outputFormat,
+            sheet,
+            startRow,
+            maxRows,
+          });
+          if (!offRes.ok) {
+            const msg = offRes.error ?? "Office extraction failed.";
+            await auditTool(exec, ctx, "read_media_file", started, false, summary, msg);
+            return textResult(msg, true);
+          }
+          const cap = truncateText(offRes.text ?? "", maxChars);
+          await auditTool(exec, ctx, "read_media_file", started, true, summary);
+          return textResult(
+            JSON.stringify(
+              {
+                ok: true,
+                path: relClean,
+                kind: offRes.kind,
+                ...(offRes.from ? { from: offRes.from } : {}),
+                ...(offRes.warnings ? { warnings: offRes.warnings } : {}),
+                ...(offRes.csv
+                  ? {
+                      totalRows: offRes.csv.totalRows,
+                      startRow: offRes.csv.startRow,
+                      returnedRows: offRes.csv.returnedRows,
+                      headers: offRes.csv.headers,
+                    }
+                  : {}),
+                truncated: cap.truncated || Boolean(offRes.csv?.truncated),
+                totalChars: cap.totalChars,
+                text: cap.text,
+              },
+              null,
+              2,
+            ),
+          );
+        }
+
+        const msg = `Unsupported media extension: ${ext || "(none)"}`;
+        await auditTool(exec, ctx, "read_media_file", started, false, summary, msg);
+        return textResult(msg, true);
+      } catch (err) {
+        const msg = asErrorMessage(err, relPath);
+        await auditTool(exec, ctx, "read_media_file", started, false, summary, msg);
+        return textResult(msg, true);
+      } finally {
         if (callId) exec.events?.endCall(callId);
       }
     },
