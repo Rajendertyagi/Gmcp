@@ -25,6 +25,7 @@ export interface ToolExecContext {
   audit?: AuditLog;
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
+  allowEditsWithoutBackup?: boolean;
   goals?: GoalsStore;
   steer?: SteerStore;
 }

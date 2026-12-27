@@ -56,7 +56,7 @@ async function mcpCall(base: string, route: string, token: string, name: string,
   return { status: res.status, msg: parseSseJson(text)[0] };
 }
 
-async function startServer(opts?: { withSnapshots?: boolean }) {
+async function startServer(opts?: { withSnapshots?: boolean; allowEditsWithoutBackup?: boolean }) {
   const dir = await makeTempDir();
   const dataDir = path.join(dir, "data");
   const repoRoot = path.join(dir, "repo");
@@ -66,6 +66,7 @@ async function startServer(opts?: { withSnapshots?: boolean }) {
   await Bun.write(path.join(dataDir, "config.json"), JSON.stringify({
     schemaVersion: 1, port: 8788, bindHost: "127.0.0.1", publicBaseUrl: "", adminLocalOnly: true,
     defaultProfile: "standard", mcpTransportMode: "stateless",
+    ...(opts?.allowEditsWithoutBackup !== undefined ? { allowEditsWithoutBackup: opts.allowEditsWithoutBackup } : {}),
     limits: { maxFileReadBytes: 4 * 1024 * 1024, maxFileWriteBytes: 4 * 1024 * 1024 },
   }, null, 2));
   await Bun.write(path.join(dataDir, "repos.json"), JSON.stringify({
@@ -101,12 +102,14 @@ async function startServer(opts?: { withSnapshots?: boolean }) {
   servers.push(server);
   const base = server.url.toString().replace(/\/$/, "");
   const token = await tokenStore.issueToken({ clientId: "test", repoId: "demo", readOnly: false, resource: `${base}/mcp/demo` });
-  return { base, repoRoot, token: token.accessToken };
+  return { base, repoRoot, token: token.accessToken, config };
 }
 
-describe("Backup-before-edit safety guard", () => {
-  test("refuses edit and overwrite on >1 MB file without allowWithoutBackup, succeeds with it", async () => {
-    const { base, repoRoot, token } = await startServer({ withSnapshots: true });
+describe("Backup-before-edit safety guard (server-owner config only)", () => {
+  test("refuses edit and overwrite on >1 MB file even if AI passes allowWithoutBackup:true; allows when server config enables it", async () => {
+    const { base, repoRoot, token, config } = await startServer({ withSnapshots: true });
+    expect(config.allowEditsWithoutBackup).toBe(false);
+
     const bigPath = path.join(repoRoot, "big.txt");
     const original = `HEAD\n${"x".repeat(1_050_000)}\n`;
     await writeFile(bigPath, original);
@@ -115,45 +118,49 @@ describe("Backup-before-edit safety guard", () => {
       path: "big.txt",
       target: "HEAD",
       replacement: "NEXT",
+      allowWithoutBackup: true,
     });
     expect(blockedEdit.msg.result.isError).toBe(true);
-    expect(blockedEdit.msg.result.content[0].text).toContain("allowWithoutBackup");
+    expect(blockedEdit.msg.result.content[0].text).toContain("allowEditsWithoutBackup");
     expect(await Bun.file(bigPath).text()).toStartWith("HEAD\n");
 
     const blockedWrite = await mcpCall(base, "/mcp/demo", token, "fs_write_batch", {
-      files: [{ path: "big.txt", content: "replaced\n", mode: "overwrite" }],
+      files: [{ path: "big.txt", content: "replaced\n", mode: "overwrite", allowWithoutBackup: true }],
     });
     const bwJson = JSON.parse(blockedWrite.msg.result.content[0].text);
     expect(bwJson.results[0].ok).toBe(false);
-    expect(bwJson.results[0].error).toContain("allowWithoutBackup");
+    expect(bwJson.results[0].error).toContain("allowEditsWithoutBackup");
     expect(await Bun.file(bigPath).text()).toStartWith("HEAD\n");
 
-    // Creating a new file still works without allowWithoutBackup.
+    // Creating a new file still works when allowEditsWithoutBackup is false.
     const createNew = await mcpCall(base, "/mcp/demo", token, "fs_write_batch", {
       files: [{ path: "brand-new.txt", content: "hi\n", mode: "create" }],
     });
     expect(JSON.parse(createNew.msg.result.content[0].text).results[0].ok).toBe(true);
 
-    // Explicit opt-in succeeds for edit and overwrite.
-    const allowedEdit = await mcpCall(base, "/mcp/demo", token, "fs_edit_file", {
+    // Server-owner config setting allows edit and overwrite.
+    const allowed = await startServer({ withSnapshots: true, allowEditsWithoutBackup: true });
+    const bigPath2 = path.join(allowed.repoRoot, "big.txt");
+    await writeFile(bigPath2, original);
+
+    const allowedEdit = await mcpCall(allowed.base, "/mcp/demo", allowed.token, "fs_edit_file", {
       path: "big.txt",
       target: "HEAD",
       replacement: "NEXT",
-      allowWithoutBackup: true,
     });
     expect(JSON.parse(allowedEdit.msg.result.content[0].text).ok).toBe(true);
-    expect(await Bun.file(bigPath).text()).toStartWith("NEXT\n");
+    expect(await Bun.file(bigPath2).text()).toStartWith("NEXT\n");
 
-    const allowedWrite = await mcpCall(base, "/mcp/demo", token, "fs_write_batch", {
-      files: [{ path: "big.txt", content: "replaced\n", mode: "overwrite", allowWithoutBackup: true }],
+    const allowedWrite = await mcpCall(allowed.base, "/mcp/demo", allowed.token, "fs_write_batch", {
+      files: [{ path: "big.txt", content: "replaced\n", mode: "overwrite" }],
     });
     const awJson = JSON.parse(allowedWrite.msg.result.content[0].text);
     expect(awJson.results[0].ok).toBe(true);
-    expect(awJson.results[0].warning).toContain("allowWithoutBackup");
-    expect(await Bun.file(bigPath).text()).toBe("replaced\n");
+    expect(awJson.results[0].warning).toContain("allowEditsWithoutBackup");
+    expect(await Bun.file(bigPath2).text()).toBe("replaced\n");
   });
 
-  test("refuses edit and overwrite when snapshot store is unavailable unless allowWithoutBackup is true", async () => {
+  test("refuses edit when snapshot store is unavailable unless server config enables allowEditsWithoutBackup", async () => {
     const { base, repoRoot, token } = await startServer({ withSnapshots: false });
     const filePath = path.join(repoRoot, "note.txt");
     await writeFile(filePath, "original\n");
@@ -164,16 +171,18 @@ describe("Backup-before-edit safety guard", () => {
       replacement: "updated",
     });
     expect(blockedEdit.msg.result.isError).toBe(true);
-    expect(blockedEdit.msg.result.content[0].text).toContain("allowWithoutBackup");
+    expect(blockedEdit.msg.result.content[0].text).toContain("allowEditsWithoutBackup");
     expect(await Bun.file(filePath).text()).toBe("original\n");
 
-    const allowedEdit = await mcpCall(base, "/mcp/demo", token, "fs_edit_file", {
+    const allowed = await startServer({ withSnapshots: false, allowEditsWithoutBackup: true });
+    const filePath2 = path.join(allowed.repoRoot, "note.txt");
+    await writeFile(filePath2, "original\n");
+    const allowedEdit = await mcpCall(allowed.base, "/mcp/demo", allowed.token, "fs_edit_file", {
       path: "note.txt",
       target: "original",
       replacement: "updated",
-      allowWithoutBackup: true,
     });
     expect(JSON.parse(allowedEdit.msg.result.content[0].text).ok).toBe(true);
-    expect(await Bun.file(filePath).text()).toBe("updated\n");
+    expect(await Bun.file(filePath2).text()).toBe("updated\n");
   });
 });

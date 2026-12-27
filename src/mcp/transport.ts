@@ -104,6 +104,7 @@ async function createConnected(
     ...(options.audit ? { audit: options.audit } : {}),
     ...(options.events ? { events: options.events } : {}),
     ...(options.snapshots ? { snapshots: options.snapshots } : {}),
+    ...(options.config.allowEditsWithoutBackup ? { allowEditsWithoutBackup: true } : {}),
     ...(options.goals ? { goals: options.goals } : {}),
     ...(options.steer ? { steer: options.steer } : {}),
     ...(options.universalMode !== undefined ? { universalMode: options.universalMode } : {}),

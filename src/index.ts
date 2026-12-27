@@ -17,6 +17,7 @@ import { SnapshotStore } from "./store/snapshots.ts";
 import { GoalsStore } from "./store/goals.ts";
 import { SteerStore } from "./store/steer.ts";
 import { RepoRegistryStore } from "./repos/registry.ts";
+import { logCrashCause, runSupervised } from "./ops/supervisor.ts";
 import { TailscaleFunnelController } from "./tunnel/tailscale.ts";
 import { TunnelWatchdog } from "./tunnel/watchdog.ts";
 import adminHtml from "../web/dist/index.html" with { type: "text" };
@@ -309,6 +310,13 @@ async function main(): Promise<void> {
   triggerShutdown = requestShutdown;
 
   const fatalShutdown = (label: string, err: unknown) => {
+    const errText = err instanceof Error ? err.stack ?? err.message : String(err);
+    logCrashCause(dataDir, {
+      source: label,
+      action: "fatal_shutdown",
+      exitCode: 1,
+      error: errText,
+    });
     console.error(`[gmcp] ${label}`, err);
     requestShutdown(label, 1);
   };
@@ -319,4 +327,10 @@ async function main(): Promise<void> {
   process.on("unhandledRejection", (reason) => fatalShutdown("unhandledRejection", reason));
 }
 
-await main();
+if (process.env.GMCP_SUPERVISED === "1" || process.env.GMCP_NO_SUPERVISOR === "1") {
+  await main();
+} else {
+  const dataDir = resolveDataDir(process.env);
+  const exitCode = await runSupervised({ dataDir });
+  process.exit(exitCode);
+}

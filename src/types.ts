@@ -36,6 +36,7 @@ export interface AppConfig {
   allowedCorsOrigins: string[];
   blockedCommandPatterns: string[];
   disabledTools: string[];
+  allowEditsWithoutBackup: boolean;
   limits: AppLimits;
 }
 

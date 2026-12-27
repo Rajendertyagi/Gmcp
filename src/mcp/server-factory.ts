@@ -26,6 +26,7 @@ export interface ServerBuildOptions {
   audit?: AuditLog;
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
+  allowEditsWithoutBackup?: boolean;
   goals?: GoalsStore;
   steer?: SteerStore;
   serverPort?: number;
@@ -148,6 +149,7 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
     ...(options.audit ? { audit: options.audit } : {}),
     ...(options.events ? { events: options.events } : {}),
     ...(options.snapshots ? { snapshots: options.snapshots } : {}),
+    ...(options.allowEditsWithoutBackup !== undefined ? { allowEditsWithoutBackup: options.allowEditsWithoutBackup } : {}),
     ...(options.goals ? { goals: options.goals } : {}),
     ...(options.steer ? { steer: options.steer } : {}),
   });

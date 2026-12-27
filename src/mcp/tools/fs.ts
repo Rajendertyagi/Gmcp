@@ -110,7 +110,6 @@ const writeBatchInputSchema = z.object({
         mode: z.enum(["overwrite", "create", "append"]).default("overwrite").describe("Write mode (default overwrite)"),
         expectedExists: z.boolean().optional().describe("Fail if file existence does not match"),
         expectedSha256: z.string().optional().describe("Optimistic concurrency guard when file exists"),
-        allowWithoutBackup: z.boolean().default(false).describe("Allow overwriting/appending an existing file even if a backup snapshot cannot be created"),
       }),
     )
     .min(1)
@@ -143,7 +142,6 @@ const editFileInputSchema = z.object({
     .optional()
     .describe("Optional verification command run after writing (requires allowShell)"),
   rollbackOnFail: z.boolean().default(true).describe("Automatically restore original file if verify command fails"),
-  allowWithoutBackup: z.boolean().default(false).describe("Allow editing even if a backup snapshot cannot be created"),
 });
 
 function findNearMissHint(fileTextLf: string, target: string): string {
@@ -548,34 +546,35 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
               return;
             }
 
-            // Never overwrite/append an existing file without a backup unless explicitly allowed.
+            // Never overwrite/append an existing file without a backup unless enabled by the user in server config.
+            const allowWithoutBackup = exec.allowEditsWithoutBackup === true;
             let snap: { id: string } | null | undefined;
             if (existed) {
               if (!originalLoaded) {
-                if (!file.allowWithoutBackup) {
+                if (!allowWithoutBackup) {
                   results.push({
                     path: relClean,
                     ok: false,
-                    error: "Backup snapshot could not be created (existing file could not be read as text or exceeds maxFileReadBytes). Pass allowWithoutBackup:true to overwrite without a backup.",
+                    error: "Backup snapshot could not be created (existing file could not be read as text or exceeds maxFileReadBytes). Only the server owner can enable allowEditsWithoutBackup in config.json.",
                   });
                   return;
                 }
               } else if (!exec.snapshots) {
-                if (!file.allowWithoutBackup) {
+                if (!allowWithoutBackup) {
                   results.push({
                     path: relClean,
                     ok: false,
-                    error: "Backup snapshot store is unavailable. Pass allowWithoutBackup:true to overwrite without a backup.",
+                    error: "Backup snapshot store is unavailable. Only the server owner can enable allowEditsWithoutBackup in config.json.",
                   });
                   return;
                 }
               } else {
                 snap = await exec.snapshots.save({ repoId: ctx.repoId, relPath: relClean, existed, originalContent });
-                if (!snap && !file.allowWithoutBackup) {
+                if (!snap && !allowWithoutBackup) {
                   results.push({
                     path: relClean,
                     ok: false,
-                    error: "Backup snapshot could not be created (file exceeds 1 MB snapshot limit). Pass allowWithoutBackup:true to overwrite without a backup.",
+                    error: "Backup snapshot could not be created (file exceeds 1 MB snapshot limit). Only the server owner can enable allowEditsWithoutBackup in config.json.",
                   });
                   return;
                 }
@@ -610,7 +609,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
               bytes: size,
               sha256: sha256Hex(nextContent),
               ...(snap ? { snapshotId: snap.id } : {}),
-              ...(!originalLoaded ? { warning: "Existing file exceeded maxFileReadBytes; snapshot and diff skipped." } : !snap && existed ? { warning: "Backup snapshot skipped (allowWithoutBackup:true)." } : {}),
+              ...(!originalLoaded ? { warning: "Existing file exceeded maxFileReadBytes; snapshot and diff skipped." } : !snap && existed ? { warning: "Backup snapshot skipped (allowEditsWithoutBackup enabled in server config)." } : {}),
             });
             });
           } catch (err) {
@@ -647,7 +646,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
         openWorldHint: false,
       },
     },
-    async ({ path: relPath, target, replacement, replaceAll, edits, expectedSha256, dryRun, verify, rollbackOnFail, allowWithoutBackup }) => {
+    async ({ path: relPath, target, replacement, replaceAll, edits, expectedSha256, dryRun, verify, rollbackOnFail }) => {
       const started = Date.now();
       const summary = `edit ${relPath}${dryRun ? " (dryRun)" : ""}`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "fs_edit_file", summary });
@@ -835,8 +834,9 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
           );
         }
 
+        const allowWithoutBackup = exec.allowEditsWithoutBackup === true;
         if (!exec.snapshots && !allowWithoutBackup) {
-          const msg = "Backup snapshot store is unavailable. Pass allowWithoutBackup:true to edit without a backup.";
+          const msg = "Backup snapshot store is unavailable. Only the server owner can enable allowEditsWithoutBackup in config.json.";
           await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
           return textResult(msg, true);
         }
@@ -844,7 +844,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
           ? await exec.snapshots.save({ repoId: ctx.repoId, relPath: relClean, existed: true, originalContent: originalRaw })
           : undefined;
         if (!snap && !allowWithoutBackup) {
-          const msg = "Backup snapshot could not be created (file exceeds 1 MB snapshot limit). Pass allowWithoutBackup:true to edit without a backup.";
+          const msg = "Backup snapshot could not be created (file exceeds 1 MB snapshot limit). Only the server owner can enable allowEditsWithoutBackup in config.json.";
           await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
           return textResult(msg, true);
         }

@@ -43,6 +43,7 @@ export const appConfigSchema = z.object({
   allowedCorsOrigins: z.array(z.string().min(1)).default([]),
   blockedCommandPatterns: z.array(z.string().min(1)).default([...DEFAULT_BLOCKED_COMMAND_PATTERNS]),
   disabledTools: z.array(z.string().min(1)).default([]),
+  allowEditsWithoutBackup: z.boolean().default(false),
   limits: limitsSchema.default(limitsSchema.parse({})),
 });
 
