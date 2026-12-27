@@ -58,6 +58,8 @@ function normalize(data: unknown): OAuthStoreData {
 export const DEFAULT_REDIRECT_HOSTS = [
   "gemini.google.com",
   "oauth-redirect.googleusercontent.com",
+  "oauth-redirect-sandbox.googleusercontent.com",
+  "oauth-redirect-test.googleusercontent.com",
   "claude.ai",
   "claude.com",
   "chatgpt.com",

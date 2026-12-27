@@ -19,6 +19,8 @@ const limitsSchema = z.object({
 export const DEFAULT_ALLOWED_REDIRECT_HOSTS: string[] = [
   "gemini.google.com",
   "oauth-redirect.googleusercontent.com",
+  "oauth-redirect-sandbox.googleusercontent.com",
+  "oauth-redirect-test.googleusercontent.com",
   "claude.ai",
   "claude.com",
   "chatgpt.com",
