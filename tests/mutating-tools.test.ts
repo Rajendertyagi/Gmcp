@@ -151,7 +151,7 @@ describe("Phase 4 mutating tools", () => {
     const listed = await mcpList(base, "/mcp/demo/ro", roToken);
     expect(listed.status).toBe(200);
     const names = listed.tools.map((t: any) => t.name).sort();
-    expect(names).toEqual(["checkpoint_undo", "fs_outline", "fs_read_batch", "get_panel_state", "git_diff", "git_log", "git_status", "list_goals", "search_files", "sidecar_guide", "workspace_spec"]);
+    expect(names).toEqual(["checkpoint_undo", "fs_outline", "fs_read_batch", "get_panel_state", "git_diff", "git_log", "git_status", "list_goals", "repo_guide", "repo_info", "search_files"]);
     expect(names).not.toContain("fs_write_batch");
     expect(names).not.toContain("fs_edit_file");
     expect(names).not.toContain("fs_manage");

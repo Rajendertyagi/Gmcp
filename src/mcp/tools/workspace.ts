@@ -185,7 +185,7 @@ export function registerWorkspaceTools(
   exec: ToolExecContext,
 ): void {
   server.registerTool(
-    "workspace_spec",
+    "repo_info",
     {
       description:
         "Inspect the workspace root summary, bounded directory tree (optional glob filter), single-file stat metadata, Git metadata (supports .git directory or worktree/submodule file), policy flags, and active server limits. Read-only.",
@@ -199,8 +199,8 @@ export function registerWorkspaceTools(
     },
     async ({ path: targetPath, glob, maxDepth, maxEntries, includeIgnored }) => {
       const started = Date.now();
-      const summary = `workspace_spec ${targetPath}${glob ? ` (${glob})` : ""} depth=${maxDepth}`;
-      const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "workspace_spec", summary });
+      const summary = `repo_info ${targetPath}${glob ? ` (${glob})` : ""} depth=${maxDepth}`;
+      const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "repo_info", summary });
       try {
         const abs = await resolveRepoPath(ctx.root, targetPath);
         const st = await stat(abs);
@@ -233,7 +233,7 @@ export function registerWorkspaceTools(
             truncated: false,
             tree: [],
           };
-          await auditTool(exec, ctx, "workspace_spec", started, true, summary);
+          await auditTool(exec, ctx, "repo_info", started, true, summary);
           return textResult(JSON.stringify(payload, null, 2));
         }
 
@@ -299,11 +299,11 @@ export function registerWorkspaceTools(
           truncated: tree.truncated,
           tree: tree.entries,
         };
-        await auditTool(exec, ctx, "workspace_spec", started, true, summary);
+        await auditTool(exec, ctx, "repo_info", started, true, summary);
         return textResult(JSON.stringify(payload, null, 2));
       } catch (err) {
         const msg = asErrorMessage(err, targetPath);
-        await auditTool(exec, ctx, "workspace_spec", started, false, summary, msg);
+        await auditTool(exec, ctx, "repo_info", started, false, summary, msg);
         return textResult(msg, true);
       } finally {
         if (callId) exec.events?.endCall(callId);
@@ -312,7 +312,7 @@ export function registerWorkspaceTools(
   );
 
   server.registerTool(
-    "sidecar_guide",
+    "repo_guide",
     {
       description:
         "Return active workspace capabilities, limits, permission gates, and recommended tool workflows. Read-only.",
@@ -326,8 +326,8 @@ export function registerWorkspaceTools(
     },
     async () => {
       const started = Date.now();
-      const summary = "sidecar_guide";
-      const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "sidecar_guide", summary });
+      const summary = "repo_guide";
+      const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "repo_guide", summary });
       try {
         const canWrite = !ctx.readOnly && ctx.allowWrite && !ctx.pausedWrites;
         const canShell = !ctx.readOnly && ctx.allowShell && !ctx.pausedWrites;
@@ -343,7 +343,7 @@ export function registerWorkspaceTools(
           },
           limits,
           workflows: [
-            "Orient: call workspace_spec (depth=2) to map the repo, Git branch, and active limits.",
+            "Orient: call repo_info (depth=2) to map the repo, Git branch, and active limits.",
             "Locate: use search_files with `query` (ripgrep content search) or `pattern` (glob filenames).",
             "Understand: call fs_outline on large files to get symbol line ranges before reading slices.",
             "Read: call fs_read_batch with startLine/endLine or cursor; keep sha256 and N:hh line IDs for safe edits.",
@@ -352,12 +352,12 @@ export function registerWorkspaceTools(
           ],
           notes: [
             "All paths must be repo-relative; traversal, UNC, and alternate data streams are rejected.",
-            "Use workspace_spec for directory listing/glob/stat; fs_manage is the write-only tool (mkdir/copy/rename/delete/zip).",
+            "Use repo_info for directory listing/glob/stat; fs_manage is the write-only tool (mkdir/copy/rename/delete/zip).",
             "fs_edit_file preserves original UTF-8 BOM and CRLF/LF line endings and saves pre-edit snapshots.",
             "fs_write_batch supports mode: overwrite | create | append, expectedExists, expectedSha256, and operationId.",
           ],
         };
-        await auditTool(exec, ctx, "sidecar_guide", started, true, summary);
+        await auditTool(exec, ctx, "repo_guide", started, true, summary);
         return textResult(JSON.stringify(guide, null, 2));
       } finally {
         if (callId) exec.events?.endCall(callId);

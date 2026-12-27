@@ -154,9 +154,9 @@ async function startEnv(opts?: { allowShell?: boolean; gitFile?: boolean }) {
 }
 
 describe("Batch 1 MCP tools", () => {
-  test("workspace_spec handles .git directory and .git file + sidecar_guide reports live limits", async () => {
+  test("repo_info handles .git directory and .git file + repo_guide reports live limits", async () => {
     const dirEnv = await startEnv({ gitFile: false });
-    const spec = await mcpCall(dirEnv.base, "/mcp/demo/ro", "workspace_spec", { maxDepth: 2 });
+    const spec = await mcpCall(dirEnv.base, "/mcp/demo/ro", "repo_info", { maxDepth: 2 });
     expect(spec.isError).toBe(false);
     const sJson = spec.json as { git: { isGit: boolean; kind: string; branch: string; head: string }; tree: Array<{ path: string }>; limits: { maxFileReadBytes: number } };
     expect(sJson.git.isGit).toBe(true);
@@ -167,13 +167,13 @@ describe("Batch 1 MCP tools", () => {
     expect(sJson.limits.maxFileReadBytes).toBeGreaterThan(0);
 
     const wtEnv = await startEnv({ gitFile: true });
-    const wtSpec = await mcpCall(wtEnv.base, "/mcp/demo/ro", "workspace_spec", { maxDepth: 1 });
+    const wtSpec = await mcpCall(wtEnv.base, "/mcp/demo/ro", "repo_info", { maxDepth: 1 });
     const wJson = wtSpec.json as { git: { isGit: boolean; kind: string; branch: string } };
     expect(wJson.git.isGit).toBe(true);
     expect(wJson.git.kind).toBe("file");
     expect(wJson.git.branch).toBe("feat/worktree");
 
-    const guide = await mcpCall(dirEnv.base, "/mcp/demo/ro", "sidecar_guide", {});
+    const guide = await mcpCall(dirEnv.base, "/mcp/demo/ro", "repo_guide", {});
     expect(guide.isError).toBe(false);
     const gJson = guide.json as { capabilities: { read: boolean; write: boolean }; workflows: string[] };
     expect(gJson.capabilities.read).toBe(true);

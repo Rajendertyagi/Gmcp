@@ -101,7 +101,7 @@ async function detectRepoHints(dir: string): Promise<{ isGit: boolean; hasPackag
 }
 
 function classifyToolGroup(name: string, availableOnRo: boolean): string {
-  if (name === "workspace_spec" || name === "sidecar_guide") return "Workspace";
+  if (name === "repo_info" || name === "repo_guide" || name === "list_repos") return "Workspace";
   if (name === "checkpoint_undo") return "Checkpoints";
   if (name.endsWith("_goal") || name.endsWith("_goals")) return "Goals";
   if (name === "show_in_panel" || name === "get_panel_state") return "Panel";

@@ -355,9 +355,9 @@ describe("Batch 2 MCP tools", () => {
 
     // 1. Clean Not found errors (no raw ENOENT or absolute host path leak)
     for (const [tool, args] of [
-      ["workspace_spec", { path: "missing-dir" }],
+      ["repo_info", { path: "missing-dir" }],
       ["fs_outline", { path: "missing.ts" }],
-      ["workspace_spec", { path: "missing.txt" }],
+      ["repo_info", { path: "missing.txt" }],
     ] as Array<[string, Record<string, unknown>]>) {
       const res = await mcpCall(base, "/mcp/demo/ro", tool, args);
       expect(res.isError).toBe(true);
