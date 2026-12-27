@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -109,7 +110,7 @@ function getWinPs51Bin(): string | null {
   // Must use Windows PowerShell 5.1 (not pwsh 7) for WinRT / System.Runtime.WindowsRuntime projection.
   const sysRoot = process.env.SystemRoot || "C:\\Windows";
   const canonical = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  return Bun.which(canonical) ?? Bun.which("powershell.exe") ?? null;
+  return existsSync(canonical) ? canonical : Bun.which("powershell.exe") ?? null;
 }
 
 /**
@@ -140,17 +141,22 @@ export async function runWinOcr(
     "function Await($op, [Type]$t) { $getAwaiter.MakeGenericMethod($t).Invoke($null, @($op)).GetResult() }",
     "$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:GMCP_OCR_PATH)) ([Windows.Storage.StorageFile])",
     "$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])",
-    "$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])",
-    "$bmp = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])",
-    "$engine = $null",
-    "$reqLang = $env:GMCP_OCR_LANG",
-    "if ($reqLang) { $langObj = New-Object Windows.Globalization.Language($reqLang); $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langObj) }",
-    "if (-not $engine) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }",
-    "if (-not $engine) { Write-Output '{\"ok\":false,\"text\":\"\",\"warning\":\"OCR engine unavailable. Install a Windows OCR language pack in Settings > Time & Language.\"}'; exit 0 }",
-    "$res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])",
-    "$out = @{ ok = $true; text = [string]$res.Text; language = [string]$engine.RecognizerLanguage.LanguageTag } | ConvertTo-Json -Compress",
-    "$stream.Dispose()",
-    "Write-Output $out",
+    "$bmp = $null",
+    "try {",
+    "  $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])",
+    "  $bmp = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])",
+    "  $engine = $null",
+    "  $reqLang = $env:GMCP_OCR_LANG",
+    "  if ($reqLang) { try { $langObj = New-Object Windows.Globalization.Language($reqLang); $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langObj) } catch { $engine = $null } }",
+    "  if (-not $engine) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }",
+    "  if (-not $engine) { Write-Output '{\"ok\":false,\"text\":\"\",\"warning\":\"OCR engine unavailable. Install a Windows OCR language pack in Settings > Time & Language.\"}'; exit 0 }",
+    "  $res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])",
+    "  $out = @{ ok = $true; text = [string]$res.Text; language = [string]$engine.RecognizerLanguage.LanguageTag } | ConvertTo-Json -Compress",
+    "  Write-Output $out",
+    "} finally {",
+    "  if ($bmp) { $bmp.Dispose() }",
+    "  if ($stream) { $stream.Dispose() }",
+    "}",
   ].join("; ");
 
   const res = await runOneShotCommand({

@@ -57,7 +57,7 @@ const harvestSchema = z.object({
     .describe("Where to get the image: clipboard only, Downloads folder only, or auto (clipboard then Downloads)"),
   maxAgeMinutes: z.number().int().min(1).max(1440).default(15).describe("Max age in minutes when scanning Downloads"),
   maxDim: z.number().int().min(256).max(4096).default(1600).describe("Max width/height after resize"),
-  format: z.enum(["png", "webp", "jpeg"]).default("png").describe("Output image format"),
+  format: z.enum(["png", "webp", "jpeg"]).default("png").describe("Output image format (webp is faster and smaller than png)"),
   ocr: z.boolean().default(false).describe("Run Windows built-in OCR on the image"),
   ocrLanguage: z.string().optional().describe("Optional BCP-47 language tag for OCR"),
   saveTo: z.string().optional().describe("Optional repo-relative path to save the image (requires write permission)"),
@@ -71,7 +71,7 @@ const screenshotSchema = z.object({
     .describe("Screen capture mode"),
   monitorIndex: z.number().int().min(0).max(15).optional().describe("0-based monitor index when mode=monitor"),
   maxDim: z.number().int().min(256).max(4096).default(1600).describe("Max width/height after resize"),
-  format: z.enum(["png", "webp", "jpeg"]).default("png").describe("Output image format"),
+  format: z.enum(["png", "webp", "jpeg"]).default("png").describe("Output image format (webp is faster and smaller than png)"),
   ocr: z.boolean().default(false).describe("Run Windows built-in OCR on the raw capture before downscaling"),
   ocrLanguage: z.string().optional().describe("Optional BCP-47 language tag for OCR"),
   saveTo: z.string().optional().describe("Optional repo-relative path to save the screenshot (requires write permission)"),
@@ -175,7 +175,9 @@ export function registerMediaTools(
 
         if (source === "clipboard" || source === "auto") {
           const ImageCtor = getBunImage();
-          if (typeof ImageCtor.fromClipboard === "function") {
+          const hasClip =
+            typeof ImageCtor.hasClipboardImage === "function" ? ImageCtor.hasClipboardImage() : true;
+          if (hasClip && typeof ImageCtor.fromClipboard === "function") {
             const clip = await ImageCtor.fromClipboard();
             if (clip) {
               const buf = await clip.png().toBuffer();
