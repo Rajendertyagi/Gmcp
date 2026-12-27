@@ -21,7 +21,9 @@ export function isIgnoredRelPath(relPath: string): boolean {
 }
 
 export type TextContent = { type: "text"; text: string };
-export type ToolResult = { content: TextContent[]; isError?: boolean };
+export type ImageContent = { type: "image"; data: string; mimeType: string };
+export type ToolContent = TextContent | ImageContent;
+export type ToolResult = { content: ToolContent[]; isError?: boolean };
 
 export function textResult(text: string, isError = false): ToolResult {
   return { content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) };

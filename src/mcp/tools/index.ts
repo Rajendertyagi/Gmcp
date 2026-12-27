@@ -14,6 +14,7 @@ import { registerCheckpointTools } from "./checkpoint.ts";
 import { registerGoalReadTools, registerGoalWriteTools } from "./goals.ts";
 import { registerProcManageTools } from "./proc.ts";
 import { registerOpenFileTool, registerPanelReadTools, registerShowInPanelTool } from "./panel.ts";
+import { registerMediaTools } from "./media.ts";
 
 export interface ToolExecContext {
   requestId: string;
@@ -39,6 +40,7 @@ export function registerRepoTools(
   registerCheckpointTools(server, ctx, exec);
   registerGoalReadTools(server, ctx, exec);
   registerPanelReadTools(server, ctx, exec);
+  registerMediaTools(server, ctx, limits, exec);
 
   // Panel display available on writable (non-/ro) routes.
   if (!ctx.readOnly && !ctx.pausedWrites) {
