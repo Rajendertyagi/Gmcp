@@ -2,6 +2,7 @@ import { Link, useLocation } from "wouter";
 import {
   LayoutDashboard,
   FolderGit2,
+  Wrench,
   Activity,
   Globe,
   KeyRound,
@@ -22,6 +23,7 @@ import { Button } from "@/components/ui/button";
 const NAV_ITEMS = [
   { href: "/admin", label: "Overview", icon: LayoutDashboard, exact: true },
   { href: "/admin/repos", label: "Repos", icon: FolderGit2 },
+  { href: "/admin/tools", label: "Tools", icon: Wrench },
   { href: "/admin/activity", label: "Activity", icon: Activity },
   { href: "/admin/tunnel", label: "Tunnel", icon: Globe },
   { href: "/admin/auth", label: "Clients & Auth", icon: KeyRound },

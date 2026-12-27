@@ -21,6 +21,7 @@ export interface AppConfig {
   adminLocalOnly: boolean;
   defaultProfile: "readonly" | "standard" | "power";
   mcpTransportMode: "stateless" | "stateful";
+  localAuthMode: "loopback_open" | "require_token";
   allowedRedirectHosts: string[];
   allowedCorsOrigins: string[];
   limits: AppLimits;
@@ -168,6 +169,63 @@ export interface TokenSummary {
   readOnly: boolean;
   resource: string | null;
   expiresAt: number;
+}
+
+export interface McpToolCatalogItem {
+  name: string;
+  title?: string;
+  description: string;
+  group: string;
+  availableOnRo: boolean;
+  inputSchema: Record<string, unknown>;
+  enabledRepos: Array<{ id: string; name: string }>;
+}
+
+export interface RepoToolSummary {
+  id: string;
+  name: string;
+  enabled: boolean;
+  profile: string;
+  allowWrite: boolean;
+  allowShell: boolean;
+  pausedWrites: boolean;
+  activeCount: number;
+  roCount: number;
+  totalCount: number;
+  enabledTools: string[];
+  roTools: string[];
+}
+
+export interface GlobalToolsResponse {
+  ok: boolean;
+  totalCount: number;
+  tools: McpToolCatalogItem[];
+  repos: RepoToolSummary[];
+}
+
+export interface RepoToolItem {
+  name: string;
+  title?: string;
+  description: string;
+  group: string;
+  enabled: boolean;
+  availableOnRo: boolean;
+  reason?: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface RepoToolsResponse {
+  ok: boolean;
+  repoId: string;
+  repoName: string;
+  profile: string;
+  allowWrite: boolean;
+  allowShell: boolean;
+  pausedWrites: boolean;
+  totalCount: number;
+  activeCount: number;
+  roCount: number;
+  tools: RepoToolItem[];
 }
 
 let cachedToken = "";

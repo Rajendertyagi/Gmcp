@@ -71,7 +71,7 @@ async function startServer() {
   await mkdir(dataDir, { recursive: true });
   await Bun.write(path.join(dataDir, "config.json"), JSON.stringify({
     schemaVersion: 1, port: 8788, bindHost: "127.0.0.1", publicBaseUrl: "", adminLocalOnly: true,
-    defaultProfile: "standard", mcpTransportMode: "stateless", limits: {},
+    defaultProfile: "standard", mcpTransportMode: "stateless", localAuthMode: "require_token", limits: {},
   }, null, 2));
   await Bun.write(path.join(dataDir, "repos.json"), JSON.stringify({
     schemaVersion: 1,

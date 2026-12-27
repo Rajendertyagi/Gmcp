@@ -106,6 +106,28 @@ function withCors(response: Response, origin: string | null): Response {
   });
 }
 
+function hasProxyHeaders(req: Request): boolean {
+  for (const [key] of req.headers) {
+    const k = key.toLowerCase();
+    if (k === "x-forwarded-for" || k === "x-forwarded-host" || k === "forwarded") return true;
+    if (k.startsWith("tailscale-user-")) return true;
+  }
+  return false;
+}
+
+function isDirectLoopback(req: Request): boolean {
+  if (hasProxyHeaders(req)) return false;
+  const hostHeader = req.headers.get("host");
+  if (!hostHeader) return false;
+  const host = hostHeader.trim().toLowerCase();
+  if (host.startsWith("[")) {
+    const m = host.match(/^\[([^\]]+)\](?::\d+)?$/);
+    return !!m && m[1] === "::1";
+  }
+  const name = host.replace(/:\d+$/, "");
+  return name === "127.0.0.1" || name === "localhost" || name === "::1";
+}
+
 async function handleRepoMcpRequest(
   req: Request,
   bunServer: BunServer,
@@ -137,12 +159,16 @@ async function handleRepoMcpRequest(
   const baseUrl = getBaseUrl(req, deps.getPublicBaseUrl());
   const challenge = wwwAuthenticate(baseUrl, repoId, readOnly);
   const bearer = getBearerToken(req);
-  const tokenCheck = await deps.tokens.validateAccessToken(bearer, { repoId, readOnlyRoute: readOnly });
-  if (!tokenCheck.ok) {
-    console.warn(
-      `[gmcp] mcp auth rejected requestId=${requestId} repoId=${repoId} readOnly=${readOnly} reason=${tokenCheck.reason}`,
-    );
-    return withCors(jsonError(401, "Unauthorized", requestId, { repoId }, { "www-authenticate": challenge }), origin);
+  const allowLoopbackOpen =
+    !bearer && deps.config.localAuthMode === "loopback_open" && isDirectLoopback(req);
+  if (!allowLoopbackOpen) {
+    const tokenCheck = await deps.tokens.validateAccessToken(bearer, { repoId, readOnlyRoute: readOnly });
+    if (!tokenCheck.ok) {
+      console.warn(
+        `[gmcp] mcp auth rejected requestId=${requestId} repoId=${repoId} readOnly=${readOnly} reason=${tokenCheck.reason}`,
+      );
+      return withCors(jsonError(401, "Unauthorized", requestId, { repoId }, { "www-authenticate": challenge }), origin);
+    }
   }
 
   const repo = await deps.registry.getById(repoId);

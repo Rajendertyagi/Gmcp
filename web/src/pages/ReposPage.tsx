@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "wouter";
 import { Plus, FolderOpen, ArrowRight, Plug, Trash2, Pencil, FlaskConical } from "lucide-react";
 import { toast } from "sonner";
-import { api, type AdminState, type RepoRuntime } from "@/lib/api";
+import { api, type AdminState, type GlobalToolsResponse, type RepoRuntime, type RepoToolSummary } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
@@ -33,8 +33,19 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
   const [preset, setPreset] = useState<Preset>("readwrite");
   const [enabled, setEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [toolCounts, setToolCounts] = useState<Record<string, RepoToolSummary>>({});
 
   const repos = state?.repos ?? [];
+
+  useEffect(() => {
+    void api<GlobalToolsResponse>("/api/admin/tools")
+      .then((res) => {
+        const map: Record<string, RepoToolSummary> = {};
+        for (const r of res.repos) map[r.id] = r;
+        setToolCounts(map);
+      })
+      .catch(() => {});
+  }, [state]);
 
   const openAdd = () => {
     setEditing(false);
@@ -103,8 +114,11 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
         `/api/admin/repos/${encodeURIComponent(r.id)}/test`,
         { method: "POST" },
       );
-      if (res.ok) toast.success(`${r.name}: OK (${res.tools.length} tools, ${res.latencyMs}ms)`);
-      else toast.error(`${r.name}: test failed`);
+      if (res.ok) {
+        toast.success(`${r.name}: OK (${res.tools.length} tools, ${res.latencyMs}ms)`, {
+          description: res.tools.join(", "),
+        });
+      } else toast.error(`${r.name}: test failed`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Test failed");
     }
@@ -175,10 +189,19 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
                       {r.path}
                     </td>
                     <td className="px-3 py-3">
-                      <Badge variant="outline">
-                        {r.allowShell ? "Full w/ Shell" : r.allowWrite ? "Read + Write" : "Read-only"}
-                      </Badge>
-                      {r.pausedWrites ? <Badge variant="warning" className="ml-1">Paused</Badge> : null}
+                      <div className="flex items-center gap-1 flex-wrap">
+                        <Badge variant="outline">
+                          {r.allowShell ? "Full w/ Shell" : r.allowWrite ? "Read + Write" : "Read-only"}
+                        </Badge>
+                        {toolCounts[r.id] ? (
+                          <Link href="/admin/tools" title={toolCounts[r.id]!.enabledTools.join(", ")}>
+                            <Badge variant="secondary" className="font-mono text-[10px] hover:bg-accent cursor-pointer">
+                              {toolCounts[r.id]!.activeCount}/{toolCounts[r.id]!.totalCount} tools
+                            </Badge>
+                          </Link>
+                        ) : null}
+                        {r.pausedWrites ? <Badge variant="warning">Paused</Badge> : null}
+                      </div>
                     </td>
                     <td className="px-3 py-3">
                       <Badge variant={!r.enabled ? "outline" : r.available ? "success" : "destructive"}>

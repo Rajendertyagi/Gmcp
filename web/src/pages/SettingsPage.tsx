@@ -1,10 +1,20 @@
 import { useEffect, useState } from "react";
-import { Download, Stethoscope, CheckCircle2, AlertTriangle, XCircle, Save } from "lucide-react";
+import { Download, Stethoscope, CheckCircle2, AlertTriangle, XCircle, Save, RotateCw, Power } from "lucide-react";
 import { toast } from "sonner";
 import { api, getAdminToken, type AdminState, type DoctorCheck } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Select } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
+import { ConfirmDialog } from "@/components/ui/dialog";
+
+interface AutostartStatus {
+  supported: boolean;
+  enabled: boolean;
+  taskName: string;
+  targetPath: string;
+  detail?: string;
+}
 
 export function SettingsPage({
   state,
@@ -18,13 +28,24 @@ export function SettingsPage({
   const [port, setPort] = useState(8788);
   const [defaultProfile, setDefaultProfile] = useState<"readonly" | "standard" | "power">("standard");
   const [transportMode, setTransportMode] = useState<"stateless" | "stateful">("stateless");
+  const [localAuthMode, setLocalAuthMode] = useState<"loopback_open" | "require_token">("loopback_open");
   const [redirectHosts, setRedirectHosts] = useState("");
   const [corsOrigins, setCorsOrigins] = useState("");
   const [limits, setLimits] = useState<Record<string, number>>({});
   const [saving, setSaving] = useState(false);
 
+  const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
+
   const [doctorChecks, setDoctorChecks] = useState<DoctorCheck[] | null>(null);
   const [doctorBusy, setDoctorBusy] = useState(false);
+
+  useEffect(() => {
+    void api<{ autostart: AutostartStatus }>("/api/admin/autostart")
+      .then((r) => setAutostart(r.autostart))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     const c = state?.config;
@@ -34,10 +55,45 @@ export function SettingsPage({
     setPort(c.port);
     setDefaultProfile(c.defaultProfile);
     setTransportMode(c.mcpTransportMode);
+    setLocalAuthMode(c.localAuthMode ?? "loopback_open");
     setRedirectHosts(c.allowedRedirectHosts.join(", "));
     setCorsOrigins(c.allowedCorsOrigins.join(", "));
     setLimits({ ...c.limits });
   }, [state]);
+
+  const toggleAutostart = async (enabled: boolean) => {
+    setAutostartBusy(true);
+    try {
+      const res = await api<{ ok: boolean; autostart: AutostartStatus }>("/api/admin/autostart", {
+        method: "POST",
+        body: JSON.stringify({ enabled }),
+      });
+      setAutostart(res.autostart);
+      toast.success(enabled ? "Auto-start on Windows login enabled" : "Auto-start disabled");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update auto-start");
+    } finally {
+      setAutostartBusy(false);
+    }
+  };
+
+  const restartServer = async () => {
+    try {
+      const res = await api<{ message: string }>("/api/admin/server/restart", { method: "POST" });
+      toast.success(res.message);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Restart failed");
+    }
+  };
+
+  const stopServer = async () => {
+    try {
+      const res = await api<{ message: string }>("/api/admin/server/stop", { method: "POST" });
+      toast.success(res.message);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Stop failed");
+    }
+  };
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -51,6 +107,7 @@ export function SettingsPage({
           port: Number(port),
           defaultProfile,
           mcpTransportMode: transportMode,
+          localAuthMode,
           allowedRedirectHosts: redirectHosts.split(",").map((s) => s.trim()).filter(Boolean),
           allowedCorsOrigins: corsOrigins.split(",").map((s) => s.trim()).filter(Boolean),
           limits,
@@ -181,6 +238,13 @@ export function SettingsPage({
               </Select>
             </div>
             <div className="space-y-1">
+              <label className="text-xs font-medium">Local MCP Auth Mode</label>
+              <Select value={localAuthMode} onChange={(e) => setLocalAuthMode(e.target.value as "loopback_open" | "require_token")}>
+                <option value="loopback_open">loopback_open (no token on 127.0.0.1; OAuth for tunnels)</option>
+                <option value="require_token">require_token (strict everywhere)</option>
+              </Select>
+            </div>
+            <div className="space-y-1">
               <label className="text-xs font-medium">Default Profile</label>
               <Select value={defaultProfile} onChange={(e) => setDefaultProfile(e.target.value as "readonly" | "standard" | "power")}>
                 <option value="readonly">readonly</option>
@@ -234,6 +298,51 @@ export function SettingsPage({
           </Button>
         </div>
       </form>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Background Service &amp; Power</CardTitle>
+          <CardDescription>
+            Keep GMcp running independently of terminals/IDEs and auto-restart across Windows logins.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="flex items-center justify-between gap-4 flex-wrap">
+            <div>
+              <div className="text-xs font-medium">Start GMcp automatically at Windows login</div>
+              <div className="text-[11px] text-muted-foreground font-mono">
+                {autostart ? `${autostart.taskName} → ${autostart.targetPath}` : "Checking..."}
+              </div>
+            </div>
+            <Switch
+              checked={Boolean(autostart?.enabled)}
+              disabled={autostartBusy || !autostart?.supported}
+              onChange={(next) => void toggleAutostart(next)}
+              label={autostart?.enabled ? "Enabled" : "Disabled"}
+            />
+          </div>
+          <div className="flex items-center gap-2 pt-2 border-t border-border">
+            <Button variant="outline" size="sm" onClick={() => void restartServer()}>
+              <RotateCw className="h-3.5 w-3.5" />
+              Restart GMcp
+            </Button>
+            <Button variant="destructive" size="sm" onClick={() => setStopConfirmOpen(true)}>
+              <Power className="h-3.5 w-3.5" />
+              Stop GMcp
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      <ConfirmDialog
+        open={stopConfirmOpen}
+        title="Stop GMcp server?"
+        description="This shuts down gmcp.exe cleanly. Connected MCP clients will disconnect until you start it again."
+        confirmLabel="Stop GMcp"
+        destructive
+        onClose={() => setStopConfirmOpen(false)}
+        onConfirm={stopServer}
+      />
     </div>
   );
 }

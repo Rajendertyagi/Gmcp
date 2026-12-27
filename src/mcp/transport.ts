@@ -98,7 +98,28 @@ async function bufferResponse(response: Response): Promise<Response> {
 
 export async function handleMcpRequest(options: McpHandleOptions): Promise<Response> {
   const mode = options.config.mcpTransportMode;
+  const method = options.request.method.toUpperCase();
   const requestSessionId = getSessionIdFromRequest(options.request);
+
+  // Per MCP Streamable HTTP spec, stateless servers do not offer a standalone
+  // GET SSE stream or session DELETE. Returning 405 immediately prevents
+  // buffering an infinite SSE stream inside bufferResponse().
+  if (mode === "stateless" && (method === "GET" || method === "DELETE")) {
+    return Response.json(
+      {
+        jsonrpc: "2.0",
+        error: { code: -32000, message: "Method not allowed." },
+        id: null,
+      },
+      {
+        status: 405,
+        headers: {
+          Allow: "POST",
+          "Content-Type": "application/json",
+        },
+      },
+    );
+  }
 
   if (mode === "stateful" && requestSessionId) {
     const entry = sessions.get(requestSessionId);

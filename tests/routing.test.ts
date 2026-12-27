@@ -58,6 +58,7 @@ async function startTestServer(opts?: { repoPath?: string; repoEnabled?: boolean
         adminLocalOnly: true,
         defaultProfile: "standard",
         mcpTransportMode: "stateless",
+        localAuthMode: "require_token",
         limits: {},
       },
       null,
@@ -172,7 +173,7 @@ describe("MCP routing", () => {
     await mkdir(dataDir, { recursive: true });
     const repoRoot = path.join(dir, "repo");
     await mkdir(repoRoot, { recursive: true });
-    await Bun.write(path.join(dataDir, "config.json"), JSON.stringify({ schemaVersion: 1, port: 8788, bindHost: "127.0.0.1", publicBaseUrl: "", adminLocalOnly: true, defaultProfile: "standard", mcpTransportMode: "stateless", limits: {} }));
+    await Bun.write(path.join(dataDir, "config.json"), JSON.stringify({ schemaVersion: 1, port: 8788, bindHost: "127.0.0.1", publicBaseUrl: "", adminLocalOnly: true, defaultProfile: "standard", mcpTransportMode: "stateless", localAuthMode: "require_token", limits: {} }));
     await Bun.write(path.join(dataDir, "repos.json"), JSON.stringify({ schemaVersion: 1, repos: [{ id: "dis", name: "Dis", path: repoRoot, enabled: false, profile: "standard", allowWrite: false, allowShell: false }] }));
     const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
     const ts = new TokenStore(dataDir); await ts.load();

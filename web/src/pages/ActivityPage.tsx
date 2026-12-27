@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { RefreshCw, Search, Trash2, CheckCircle2, XCircle, FileText, ListFilter } from "lucide-react";
 import { toast } from "sonner";
-import { api, type AdminState, type AuditItem } from "@/lib/api";
+import { api, type AdminState, type AuditItem, type GlobalToolsResponse } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
@@ -21,6 +21,13 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
   const [autoRefresh, setAutoRefresh] = useState(false);
   const [selected, setSelected] = useState<AuditItem | null>(null);
   const [clearOpen, setClearOpen] = useState(false);
+  const [toolNames, setToolNames] = useState<string[]>([]);
+
+  useEffect(() => {
+    void api<GlobalToolsResponse>("/api/admin/tools")
+      .then((res) => setToolNames(res.tools.map((t) => t.name)))
+      .catch(() => {});
+  }, [state?.instanceId]);
 
   const load = useCallback(async () => {
     try {
@@ -132,18 +139,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
         <div className="flex gap-2">
           <Select value={toolFilter} onChange={(e) => setToolFilter(e.target.value)} className="text-xs">
             <option value="">All tools</option>
-            {[
-              "fs_read_batch",
-              "fs_write_batch",
-              "fs_edit_file",
-              "fs_manage",
-              "fs_manage_write",
-              "search_files",
-              "git_status",
-              "git_diff",
-              "git_log",
-              "run_cmd",
-            ].map((t) => (
+            {toolNames.map((t) => (
               <option key={t} value={t}>{t}</option>
             ))}
           </Select>

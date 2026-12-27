@@ -19,9 +19,11 @@ import {
   CheckCircle2,
   XCircle,
   ChevronRight,
+  ChevronDown,
   Target,
+  Wrench,
 } from "lucide-react";
-import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
+import { Group, Panel, Separator } from "react-resizable-panels";
 import { toast } from "sonner";
 import {
   api,
@@ -31,6 +33,7 @@ import {
   type DiffEvent,
   type FileEntry,
   type OutputEvent,
+  type RepoToolsResponse,
   type ToolEvent,
 } from "@/lib/api";
 import { Button } from "@/components/ui/button";
@@ -39,6 +42,7 @@ import { Input } from "@/components/ui/input";
 import { Dialog } from "@/components/ui/dialog";
 import { DiffViewer } from "@/components/diff-viewer";
 import { ConnectClientModal } from "@/components/connect-client-modal";
+import { ToolParamsList, extractSchemaParams } from "@/components/tool-schema";
 import { cn, fmtBytes, fmtDuration, fmtTime } from "@/lib/utils";
 
 type InspectorTab = "tools" | "active" | "outputs" | "diffs" | "goals";
@@ -61,6 +65,9 @@ export function RepoWorkspacePage({
 }) {
   const repo = state?.repos.find((r) => r.id === repoId) ?? null;
   const [tab, setTab] = useState<InspectorTab>("tools");
+  const [toolsView, setToolsView] = useState<"calls" | "catalog">("calls");
+  const [catalog, setCatalog] = useState<RepoToolsResponse | null>(null);
+  const [expandedCatalog, setExpandedCatalog] = useState<Record<string, boolean>>({});
   const [connected, setConnected] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
 
@@ -100,6 +107,19 @@ export function RepoWorkspacePage({
     [repoId],
   );
 
+  const loadToolsCatalog = useCallback(async () => {
+    try {
+      const res = await api<RepoToolsResponse>(`/api/admin/repos/${encodeURIComponent(repoId)}/tools`);
+      setCatalog(res);
+    } catch {
+      setCatalog(null);
+    }
+  }, [repoId]);
+
+  useEffect(() => {
+    void loadToolsCatalog();
+  }, [loadToolsCatalog, repo?.allowWrite, repo?.allowShell, repo?.pausedWrites]);
+
   useEffect(() => {
     setCurrentPath(".");
     setFileFilter("");
@@ -108,6 +128,7 @@ export function RepoWorkspacePage({
     setOutputs([]);
     setDiffs([]);
     setExpandedTool(null);
+    setExpandedCatalog({});
     setPreview(null);
     void loadFiles(".");
     return subscribeRepoEvents(
@@ -242,6 +263,21 @@ export function RepoWorkspacePage({
                 {!repo.enabled ? "disabled" : repo.available ? "online" : "degraded"}
               </Badge>
               {repo.pausedWrites ? <Badge variant="warning">Writes paused</Badge> : null}
+              {catalog ? (
+                <button
+                  onClick={() => {
+                    setTab("tools");
+                    setToolsView("catalog");
+                  }}
+                  className="cursor-pointer"
+                  title="View all MCP tools for this repository"
+                >
+                  <Badge variant="outline" className="gap-1 hover:bg-accent">
+                    <Wrench className="h-2.5 w-2.5" />
+                    {catalog.activeCount}/{catalog.totalCount} tools
+                  </Badge>
+                </button>
+              ) : null}
               <span
                 className={cn("h-1.5 w-1.5 rounded-full", connected ? "bg-success" : "bg-muted-foreground")}
                 title={connected ? "Live SSE connected" : "Reconnecting..."}
@@ -268,9 +304,9 @@ export function RepoWorkspacePage({
       </div>
 
       {/* Resizable Split-Pane Workspace */}
-      <PanelGroup direction="horizontal" className="flex-1 min-h-0">
+      <Group orientation="horizontal" className="flex-1 min-h-0">
         {/* LEFT PANE — Files Explorer */}
-        <Panel defaultSize={36} minSize={20} className="flex flex-col min-h-0 bg-background">
+        <Panel defaultSize="36%" minSize="20%" className="flex flex-col min-h-0 bg-background">
           <div className="flex items-center gap-2 border-b border-border px-3 py-2 shrink-0">
             <div className="flex items-center gap-1 text-xs min-w-0 flex-1 overflow-x-auto">
               <button
@@ -331,10 +367,10 @@ export function RepoWorkspacePage({
           </div>
         </Panel>
 
-        <PanelResizeHandle className="w-[1px] bg-border hover:bg-primary/60 transition-colors cursor-col-resize" />
+        <Separator className="w-[1px] bg-border hover:bg-primary/60 transition-colors cursor-col-resize" />
 
         {/* RIGHT PANE — Live Tabbed Inspector */}
-        <Panel defaultSize={64} minSize={30} className="flex flex-col min-h-0 bg-card/20">
+        <Panel defaultSize="64%" minSize="30%" className="flex flex-col min-h-0 bg-card/20">
           {/* Tabs bar matching GemSideMCP screenshot */}
           <div className="flex items-center border-b border-border px-2 shrink-0 gap-1">
             {(
@@ -366,92 +402,199 @@ export function RepoWorkspacePage({
           </div>
 
           <div className="flex-1 overflow-y-auto p-4">
-            {/* TOOLS TIMELINE */}
+            {/* TOOLS TIMELINE + LIVE CATALOG */}
             {tab === "tools" ? (
-              tools.length === 0 ? (
-                <div className="flex h-full flex-col items-center justify-center text-center px-6">
-                  <div className="flex flex-col items-center gap-3 mb-4 opacity-70">
-                    <div className="flex items-center gap-3">
-                      <div className="flex h-8 w-8 items-center justify-center rounded-full border border-border bg-secondary">
-                        <FileText className="h-3.5 w-3.5 text-muted-foreground" />
-                      </div>
-                      <div className="h-1.5 w-24 rounded-full bg-muted" />
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <div className="flex h-8 w-8 items-center justify-center rounded-full border border-border bg-secondary">
-                        <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
-                      </div>
-                      <div className="h-1.5 w-32 rounded-full bg-muted" />
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <div className="flex h-8 w-8 items-center justify-center rounded-full border border-border bg-secondary">
-                        <Terminal className="h-3.5 w-3.5 text-muted-foreground" />
-                      </div>
-                      <div className="h-1.5 w-20 rounded-full bg-muted" />
-                    </div>
+              <div className="space-y-3 h-full flex flex-col">
+                <div className="flex items-center justify-between gap-2 shrink-0 flex-wrap">
+                  <div className="inline-flex rounded-md border border-border bg-secondary/40 p-0.5 text-[11px]">
+                    <button
+                      onClick={() => setToolsView("calls")}
+                      className={cn(
+                        "rounded px-2.5 py-1 font-medium transition-colors cursor-pointer",
+                        toolsView === "calls" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      Live calls ({tools.length})
+                    </button>
+                    <button
+                      onClick={() => setToolsView("catalog")}
+                      className={cn(
+                        "rounded px-2.5 py-1 font-medium transition-colors cursor-pointer",
+                        toolsView === "catalog" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      Available ({catalog ? `${catalog.activeCount}/${catalog.totalCount}` : "..."})
+                    </button>
                   </div>
-                  <div className="text-sm font-semibold">Nothing yet</div>
-                  <p className="text-xs text-muted-foreground max-w-xs mt-1">
-                    Every tool call from Gemini, Claude, ChatGPT, or local MCP clients adds a dot to this line: what it did, how long it took, and whether it failed.
-                  </p>
+                  {toolsView === "catalog" ? (
+                    <Button variant="ghost" size="sm" onClick={() => void loadToolsCatalog()} className="h-7 text-[11px]">
+                      <RefreshCw className="h-3 w-3" />
+                      Refresh
+                    </Button>
+                  ) : null}
                 </div>
-              ) : (
-                <div className="relative pl-6 space-y-2 before:absolute before:left-[11px] before:top-2 before:bottom-2 before:w-[1px] before:bg-border">
-                  {tools.map((item) => {
-                    const Icon = toolIcon(item.tool);
-                    const open = expandedTool === item.id;
-                    return (
-                      <div key={item.id} className="relative">
-                        <span
-                          className={cn(
-                            "absolute -left-[21px] top-2.5 flex h-4 w-4 items-center justify-center rounded-full border bg-background",
-                            item.ok ? "border-success/50 text-success" : "border-destructive/60 text-destructive",
-                          )}
-                        >
-                          <span className={cn("h-1.5 w-1.5 rounded-full", item.ok ? "bg-success" : "bg-destructive")} />
-                        </span>
-                        <button
-                          onClick={() => setExpandedTool(open ? null : item.id)}
-                          className="w-full rounded-lg border border-border bg-card p-2.5 text-left hover:bg-accent/40 transition-colors cursor-pointer"
-                        >
-                          <div className="flex items-center gap-2 text-xs">
-                            <Icon className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                            <code className="font-mono font-medium shrink-0">{item.tool}</code>
-                            <span className="text-muted-foreground truncate flex-1">{item.summary}</span>
-                            <span className="font-mono text-[11px] text-muted-foreground shrink-0">
-                              {fmtDuration(item.durationMs)}
-                            </span>
-                            <span className="font-mono text-[10px] text-muted-foreground shrink-0">
-                              {fmtTime(item.ts)}
-                            </span>
-                          </div>
-                          {open ? (
-                            <div className="mt-2 pt-2 border-t border-border/60 text-[11px] space-y-1">
-                              <div className="flex items-center gap-2">
-                                {item.ok ? (
-                                  <span className="inline-flex items-center gap-1 text-success">
-                                    <CheckCircle2 className="h-3 w-3" /> Succeeded
-                                  </span>
-                                ) : (
-                                  <span className="inline-flex items-center gap-1 text-destructive">
-                                    <XCircle className="h-3 w-3" /> Failed
-                                  </span>
-                                )}
-                                <span className="text-muted-foreground font-mono">req={item.requestId}</span>
+
+                {toolsView === "catalog" ? (
+                  !catalog ? (
+                    <div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">
+                      Loading tool catalog...
+                    </div>
+                  ) : (
+                    <div className="space-y-2 pb-2">
+                      {catalog.tools.map((t) => {
+                        const Icon = toolIcon(t.name);
+                        const params = extractSchemaParams(t.inputSchema);
+                        const isOpen = !!expandedCatalog[t.name];
+                        return (
+                          <div
+                            key={t.name}
+                            className={cn(
+                              "rounded-lg border p-2.5 space-y-1.5",
+                              t.enabled ? "border-border bg-card" : "border-border/60 bg-card/40 opacity-80",
+                            )}
+                          >
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className={cn(
+                                    "h-2 w-2 rounded-full shrink-0",
+                                    t.enabled ? "bg-success" : "bg-muted-foreground/50",
+                                  )}
+                                />
+                                <Icon className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                                <code className="font-mono text-xs font-semibold">{t.name}</code>
+                                <Badge variant="outline" className="text-[10px]">
+                                  {t.group}
+                                </Badge>
+                                {t.availableOnRo ? (
+                                  <Badge variant="success" className="text-[10px]">
+                                    /ro
+                                  </Badge>
+                                ) : null}
                               </div>
-                              {item.error ? (
-                                <pre className="rounded bg-destructive/10 p-2 text-destructive whitespace-pre-wrap">
-                                  {item.error}
-                                </pre>
-                              ) : null}
+                              <div className="flex items-center gap-1.5">
+                                {t.enabled ? (
+                                  <Badge variant="success" className="text-[10px]">
+                                    enabled
+                                  </Badge>
+                                ) : (
+                                  <Badge variant="outline" className="text-[10px] text-warning border-warning/40">
+                                    {t.reason ?? "disabled"}
+                                  </Badge>
+                                )}
+                              </div>
                             </div>
-                          ) : null}
-                        </button>
+                            <p className="text-[11px] text-muted-foreground leading-relaxed">
+                              {t.description || "No description provided."}
+                            </p>
+                            <button
+                              onClick={() => setExpandedCatalog((prev) => ({ ...prev, [t.name]: !prev[t.name] }))}
+                              className="flex items-center gap-1 text-[10px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                            >
+                              {isOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                              Parameters ({params.length})
+                            </button>
+                            {isOpen ? (
+                              <div className="pt-1">
+                                <ToolParamsList inputSchema={t.inputSchema} />
+                              </div>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )
+                ) : tools.length === 0 ? (
+                  <div className="flex flex-1 flex-col items-center justify-center text-center px-6">
+                    <div className="flex flex-col items-center gap-3 mb-4 opacity-70">
+                      <div className="flex items-center gap-3">
+                        <div className="flex h-8 w-8 items-center justify-center rounded-full border border-border bg-secondary">
+                          <FileText className="h-3.5 w-3.5 text-muted-foreground" />
+                        </div>
+                        <div className="h-1.5 w-24 rounded-full bg-muted" />
                       </div>
-                    );
-                  })}
-                </div>
-              )
+                      <div className="flex items-center gap-3">
+                        <div className="flex h-8 w-8 items-center justify-center rounded-full border border-border bg-secondary">
+                          <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
+                        </div>
+                        <div className="h-1.5 w-32 rounded-full bg-muted" />
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <div className="flex h-8 w-8 items-center justify-center rounded-full border border-border bg-secondary">
+                          <Terminal className="h-3.5 w-3.5 text-muted-foreground" />
+                        </div>
+                        <div className="h-1.5 w-20 rounded-full bg-muted" />
+                      </div>
+                    </div>
+                    <div className="text-sm font-semibold">Nothing yet</div>
+                    <p className="text-xs text-muted-foreground max-w-xs mt-1">
+                      Every tool call from Gemini, Claude, ChatGPT, or local MCP clients adds a dot to this line: what it did, how long it took, and whether it failed.
+                    </p>
+                    {catalog ? (
+                      <Button variant="outline" size="sm" className="mt-4" onClick={() => setToolsView("catalog")}>
+                        <Wrench className="h-3.5 w-3.5" />
+                        Browse all {catalog.activeCount}/{catalog.totalCount} available tools
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : (
+                  <div className="relative pl-6 space-y-2 before:absolute before:left-[11px] before:top-2 before:bottom-2 before:w-[1px] before:bg-border">
+                    {tools.map((item) => {
+                      const Icon = toolIcon(item.tool);
+                      const open = expandedTool === item.id;
+                      return (
+                        <div key={item.id} className="relative">
+                          <span
+                            className={cn(
+                              "absolute -left-[21px] top-2.5 flex h-4 w-4 items-center justify-center rounded-full border bg-background",
+                              item.ok ? "border-success/50 text-success" : "border-destructive/60 text-destructive",
+                            )}
+                          >
+                            <span className={cn("h-1.5 w-1.5 rounded-full", item.ok ? "bg-success" : "bg-destructive")} />
+                          </span>
+                          <button
+                            onClick={() => setExpandedTool(open ? null : item.id)}
+                            className="w-full rounded-lg border border-border bg-card p-2.5 text-left hover:bg-accent/40 transition-colors cursor-pointer"
+                          >
+                            <div className="flex items-center gap-2 text-xs">
+                              <Icon className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                              <code className="font-mono font-medium shrink-0">{item.tool}</code>
+                              <span className="text-muted-foreground truncate flex-1">{item.summary}</span>
+                              <span className="font-mono text-[11px] text-muted-foreground shrink-0">
+                                {fmtDuration(item.durationMs)}
+                              </span>
+                              <span className="font-mono text-[10px] text-muted-foreground shrink-0">
+                                {fmtTime(item.ts)}
+                              </span>
+                            </div>
+                            {open ? (
+                              <div className="mt-2 pt-2 border-t border-border/60 text-[11px] space-y-1">
+                                <div className="flex items-center gap-2">
+                                  {item.ok ? (
+                                    <span className="inline-flex items-center gap-1 text-success">
+                                      <CheckCircle2 className="h-3 w-3" /> Succeeded
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 text-destructive">
+                                      <XCircle className="h-3 w-3" /> Failed
+                                    </span>
+                                  )}
+                                  <span className="text-muted-foreground font-mono">req={item.requestId}</span>
+                                </div>
+                                {item.error ? (
+                                  <pre className="rounded bg-destructive/10 p-2 text-destructive whitespace-pre-wrap">
+                                    {item.error}
+                                  </pre>
+                                ) : null}
+                              </div>
+                            ) : null}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             ) : null}
 
             {/* ACTIVE */}
@@ -581,7 +724,7 @@ export function RepoWorkspacePage({
             ) : null}
           </div>
         </Panel>
-      </PanelGroup>
+      </Group>
 
       {/* File Preview Dialog */}
       <Dialog

@@ -32,6 +32,7 @@ export const appConfigSchema = z.object({
   adminLocalOnly: z.boolean().default(true),
   defaultProfile: z.enum(["readonly", "standard", "power"]).default("standard"),
   mcpTransportMode: z.enum(["stateless", "stateful"]).default("stateless"),
+  localAuthMode: z.enum(["loopback_open", "require_token"]).default("loopback_open"),
   allowedRedirectHosts: z.array(z.string().min(1)).default([...DEFAULT_ALLOWED_REDIRECT_HOSTS]),
   allowedCorsOrigins: z.array(z.string().min(1)).default([]),
   limits: limitsSchema.default(limitsSchema.parse({})),

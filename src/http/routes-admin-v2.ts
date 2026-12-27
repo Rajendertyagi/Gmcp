@@ -19,6 +19,7 @@ import {
   startTailscaleFunnel,
   stopTailscaleFunnel,
 } from "../tunnel/tailscale.ts";
+import { getAutostartStatus, setAutostartEnabled, scheduleSelfRestart } from "../ops/autostart.ts";
 import { guardAdminRequest } from "./routes-admin.ts";
 
 type BunServer = {
@@ -92,6 +93,34 @@ async function detectRepoHints(dir: string): Promise<{ isGit: boolean; hasPackag
   ]);
   return { isGit, hasPackageJson, hasPyproject };
 }
+
+function classifyToolGroup(name: string, availableOnRo: boolean): string {
+  if (name.startsWith("git_")) return "Git";
+  if (name.startsWith("search_")) return "Search";
+  if (name === "run_cmd") return "Shell";
+  if (name.startsWith("fs_")) return availableOnRo ? "Files (Read)" : "Files (Write)";
+  return "Other";
+}
+
+function gateReason(
+  name: string,
+  repo: { allowWrite: boolean; allowShell: boolean; pausedWrites?: boolean | undefined },
+  enabled: boolean,
+  availableOnRo: boolean,
+): string | undefined {
+  if (enabled) return undefined;
+  if (repo.pausedWrites && !availableOnRo) return "Writes paused on this repo";
+  if (name === "run_cmd" && !repo.allowShell) return "Shell disabled (allowShell is off)";
+  if (!repo.allowWrite && !availableOnRo) return "Write disabled (allowWrite is off)";
+  return "Disabled by repo policy";
+}
+
+type McpToolDef = {
+  name: string;
+  title?: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+};
 
 const pauseSchema = z.object({ paused: z.boolean() });
 const killSchema = z.object({ pid: z.number().int().positive() });
@@ -426,6 +455,193 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     }
   };
 
+  const listToolsForContext = async (
+    ctx: ReturnType<typeof toRepoContext>,
+  ): Promise<{ status: number; latencyMs: number; tools: McpToolDef[] }> => {
+    const mockReq = new Request(`http://127.0.0.1:${deps.config.port}/mcp/${ctx.repoId}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    const started = Date.now();
+    const res = await handleMcpRequest({
+      config: { ...deps.config, mcpTransportMode: "stateless" },
+      repo: ctx,
+      request: mockReq,
+      serverName: deps.serverName,
+      serverVersion: deps.version,
+      requestId: Bun.randomUUIDv7(),
+    });
+    const text = await res.text();
+    const tools: McpToolDef[] = [];
+    for (const block of text.split(/\r?\n\r?\n/)) {
+      const dataLine = block
+        .split(/\r?\n/)
+        .filter((l) => l.startsWith("data:"))
+        .map((l) => l.slice(5).trimStart())
+        .join("\n")
+        .trim();
+      if (!dataLine) continue;
+      try {
+        const parsed = JSON.parse(dataLine) as {
+          result?: {
+            tools?: Array<{
+              name?: string;
+              title?: string;
+              description?: string;
+              inputSchema?: Record<string, unknown>;
+            }>;
+          };
+        };
+        for (const t of parsed.result?.tools ?? []) {
+          if (typeof t.name === "string") {
+            tools.push({
+              name: t.name,
+              ...(typeof t.title === "string" ? { title: t.title } : {}),
+              description: typeof t.description === "string" ? t.description : "",
+              inputSchema: t.inputSchema && typeof t.inputSchema === "object" ? t.inputSchema : {},
+            });
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return { status: res.status, latencyMs: Date.now() - started, tools };
+  };
+
+  const getCatalogPair = async () => {
+    const [full, ro] = await Promise.all([
+      listToolsForContext({
+        repoId: "__catalog__",
+        root: deps.dataDir,
+        profile: "power",
+        allowWrite: true,
+        allowShell: true,
+        readOnly: false,
+      }),
+      listToolsForContext({
+        repoId: "__catalog_ro__",
+        root: deps.dataDir,
+        profile: "readonly",
+        allowWrite: false,
+        allowShell: false,
+        readOnly: true,
+      }),
+    ]);
+    const roSet = new Set(ro.tools.map((t) => t.name));
+    return { fullTools: full.tools, roSet };
+  };
+
+  const globalTools = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    try {
+      const [{ fullTools, roSet }, repos] = await Promise.all([
+        getCatalogPair(),
+        deps.repos.listRuntime(),
+      ]);
+      const repoResults = await Promise.all(
+        repos.map(async (repo) => {
+          const [rwRes, roRes] = await Promise.all([
+            listToolsForContext(toRepoContext(repo, false)),
+            listToolsForContext(toRepoContext(repo, true)),
+          ]);
+          const enabledTools = rwRes.tools.map((t) => t.name);
+          const roTools = roRes.tools.map((t) => t.name);
+          return {
+            id: repo.id,
+            name: repo.name,
+            enabled: repo.enabled,
+            profile: repo.profile,
+            allowWrite: repo.allowWrite,
+            allowShell: repo.allowShell,
+            pausedWrites: Boolean(repo.pausedWrites),
+            activeCount: enabledTools.length,
+            roCount: roTools.length,
+            totalCount: fullTools.length,
+            enabledTools,
+            roTools,
+          };
+        }),
+      );
+
+      const tools = fullTools.map((t) => {
+        const availableOnRo = roSet.has(t.name);
+        return {
+          name: t.name,
+          ...(t.title ? { title: t.title } : {}),
+          description: t.description,
+          group: classifyToolGroup(t.name, availableOnRo),
+          availableOnRo,
+          inputSchema: t.inputSchema,
+          enabledRepos: repoResults
+            .filter((r) => r.enabledTools.includes(t.name))
+            .map((r) => ({ id: r.id, name: r.name })),
+        };
+      });
+
+      return json({
+        ok: true,
+        totalCount: tools.length,
+        tools,
+        repos: repoResults,
+      });
+    } catch (err) {
+      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  };
+
+  const repoTools = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    const repo = await deps.repos.getById(repoId);
+    if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+    try {
+      const [{ fullTools, roSet }, rwRes, roRes] = await Promise.all([
+        getCatalogPair(),
+        listToolsForContext(toRepoContext(repo, false)),
+        listToolsForContext(toRepoContext(repo, true)),
+      ]);
+      const rwSet = new Set(rwRes.tools.map((t) => t.name));
+      const tools = fullTools.map((t) => {
+        const availableOnRo = roSet.has(t.name);
+        const enabled = rwSet.has(t.name);
+        const reason = gateReason(t.name, repo, enabled, availableOnRo);
+        return {
+          name: t.name,
+          ...(t.title ? { title: t.title } : {}),
+          description: t.description,
+          group: classifyToolGroup(t.name, availableOnRo),
+          enabled,
+          availableOnRo,
+          ...(reason ? { reason } : {}),
+          inputSchema: t.inputSchema,
+        };
+      });
+      return json({
+        ok: true,
+        repoId: repo.id,
+        repoName: repo.name,
+        profile: repo.profile,
+        allowWrite: repo.allowWrite,
+        allowShell: repo.allowShell,
+        pausedWrites: Boolean(repo.pausedWrites),
+        totalCount: tools.length,
+        activeCount: rwSet.size,
+        roCount: roRes.tools.length,
+        tools,
+      });
+    } catch (err) {
+      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  };
+
   const repoTest = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
@@ -437,48 +653,13 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     if (!avail.available) return json({ ok: false, error: avail.reason ?? "Repo unavailable" }, 503);
 
     const ctx = toRepoContext(repo, false);
-    const mockReq = new Request(`http://127.0.0.1:${deps.config.port}/mcp/${repoId}`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream",
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
-    });
-    const started = Date.now();
     try {
-      const res = await handleMcpRequest({
-        config: { ...deps.config, mcpTransportMode: "stateless" },
-        repo: ctx,
-        request: mockReq,
-        serverName: deps.serverName,
-        serverVersion: deps.version,
-        requestId: Bun.randomUUIDv7(),
-      });
-      const text = await res.text();
-      const tools: string[] = [];
-      for (const block of text.split(/\r?\n\r?\n/)) {
-        const dataLine = block
-          .split(/\r?\n/)
-          .filter((l) => l.startsWith("data:"))
-          .map((l) => l.slice(5).trimStart())
-          .join("\n")
-          .trim();
-        if (!dataLine) continue;
-        try {
-          const parsed = JSON.parse(dataLine) as { result?: { tools?: Array<{ name?: string }> } };
-          for (const t of parsed.result?.tools ?? []) {
-            if (typeof t.name === "string") tools.push(t.name);
-          }
-        } catch {
-          // ignore
-        }
-      }
+      const res = await listToolsForContext(ctx);
       return json({
         ok: res.status === 200,
         statusCode: res.status,
-        latencyMs: Date.now() - started,
-        tools,
+        latencyMs: res.latencyMs,
+        tools: res.tools.map((t) => t.name),
         readOnly: ctx.readOnly,
       });
     } catch (err) {
@@ -596,13 +777,56 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     return json({ ok: true, ...created });
   };
 
+  const autostartGet = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const status = await getAutostartStatus();
+    return json({ ok: true, autostart: status });
+  };
+
+  const autostartPost = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return json({ ok: false, error: "Invalid JSON body" }, 400);
+    }
+    const parsed = z.object({ enabled: z.boolean() }).safeParse(body);
+    if (!parsed.success) return json({ ok: false, error: "Invalid enabled flag" }, 400);
+    const res = await setAutostartEnabled(parsed.data.enabled);
+    return json({ ok: res.ok, autostart: res.status, ...(res.error ? { error: res.error } : {}) }, res.ok ? 200 : 500);
+  };
+
+  const restartServer = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const scheduled = scheduleSelfRestart();
+    setTimeout(() => {
+      process.emit("SIGTERM", "SIGTERM");
+    }, 250);
+    return json({ ok: true, scheduled, message: scheduled ? "Restarting GMcp..." : "Stopping GMcp (manual restart needed)" });
+  };
+
+  const stopServer = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    setTimeout(() => {
+      process.emit("SIGTERM", "SIGTERM");
+    }, 250);
+    return json({ ok: true, message: "Stopping GMcp..." });
+  };
+
   return {
     "/api/admin/activity": { GET: activity },
+    "/api/admin/tools": { GET: globalTools },
     "/api/admin/fs/browse": { GET: fsBrowse },
     "/api/admin/fs/pick-native": { POST: fsPickNative },
     "/api/admin/repos/:repoId/files": { GET: repoFiles },
     "/api/admin/repos/:repoId/file": { GET: repoFilePreview },
     "/api/admin/repos/:repoId/events": { GET: repoEvents },
+    "/api/admin/repos/:repoId/tools": { GET: repoTools },
     "/api/admin/repos/:repoId/cmd/kill": { POST: repoKillCmd },
     "/api/admin/repos/:repoId/pause-writes": { POST: repoPauseWrites },
     "/api/admin/repos/:repoId/snapshots/:id/revert": { POST: repoSnapshotRevert },
@@ -613,5 +837,8 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     "/api/admin/doctor": { GET: doctor },
     "/api/admin/export": { GET: exportConfig },
     "/api/admin/pin/pairing-code": { POST: pairingCode },
+    "/api/admin/autostart": { GET: autostartGet, POST: autostartPost },
+    "/api/admin/server/restart": { POST: restartServer },
+    "/api/admin/server/stop": { POST: stopServer },
   };
 }

@@ -1,5 +1,7 @@
 export type McpTransportMode = "stateless" | "stateful";
 
+export type LocalAuthMode = "loopback_open" | "require_token";
+
 export type RepoProfile = "readonly" | "standard" | "power";
 export type DefaultProfile = RepoProfile;
 
@@ -24,6 +26,7 @@ export interface AppConfig {
   adminLocalOnly: boolean;
   defaultProfile: DefaultProfile;
   mcpTransportMode: McpTransportMode;
+  localAuthMode: LocalAuthMode;
   allowedRedirectHosts: string[];
   allowedCorsOrigins: string[];
   limits: AppLimits;

@@ -18,9 +18,48 @@ import adminHtml from "../web/dist/index.html" with { type: "text" };
 const VERSION = "0.1.0";
 const SERVER_NAME = "gmcp";
 
+async function checkAlreadyRunning(bindHost: string, port: number): Promise<boolean> {
+  const probeHost = bindHost === "0.0.0.0" || bindHost === "::" ? "127.0.0.1" : bindHost;
+  const host = probeHost.includes(":") && !probeHost.startsWith("[") ? `[${probeHost}]` : probeHost;
+  try {
+    const res = await fetch(`http://${host}:${port}/health`, {
+      signal: AbortSignal.timeout(1200),
+    });
+    if (!res.ok) return false;
+    const data = (await res.json()) as { ok?: boolean; name?: string };
+    return data.ok === true && data.name === SERVER_NAME;
+  } catch {
+    return false;
+  }
+}
+
+function openBrowser(url: string): void {
+  if (process.platform !== "win32") return;
+  try {
+    Bun.spawn(["cmd", "/c", "start", "", url], {
+      stdout: "ignore",
+      stderr: "ignore",
+      stdin: "ignore",
+    });
+  } catch {
+    // ignore
+  }
+}
+
 async function main(): Promise<void> {
   const dataDir = resolveDataDir(process.env);
   const { config, store: configStore } = await loadConfig(dataDir, process.env);
+
+  // Single-instance check: if another GMcp is already healthy on this port, open /admin and exit cleanly.
+  if (await checkAlreadyRunning(config.bindHost, config.port)) {
+    const probeHost = config.bindHost === "0.0.0.0" || config.bindHost === "::" ? "127.0.0.1" : config.bindHost;
+    const host = probeHost.includes(":") && !probeHost.startsWith("[") ? `[${probeHost}]` : probeHost;
+    const adminUrl = `http://${host}:${config.port}/admin`;
+    console.log(`[gmcp] already running at ${adminUrl} — opening admin UI`);
+    openBrowser(adminUrl);
+    return;
+  }
+
   const tokenStore = new TokenStore(dataDir);
   await tokenStore.load();
   const oauthStore = new OAuthStore(dataDir);

@@ -7,6 +7,7 @@ import { AppShell } from "@/components/app-shell";
 import { OverviewPage } from "@/pages/OverviewPage";
 import { ReposPage } from "@/pages/ReposPage";
 import { RepoWorkspacePage } from "@/pages/RepoWorkspacePage";
+import { ToolsPage } from "@/pages/ToolsPage";
 import { ActivityPage } from "@/pages/ActivityPage";
 import { TunnelPage } from "@/pages/TunnelPage";
 import { ClientsAuthPage } from "@/pages/ClientsAuthPage";
@@ -46,6 +47,9 @@ function AdminApp() {
           </Route>
           <Route path="/admin/repos">
             {() => <ReposPage state={state} onRefresh={() => void refresh()} />}
+          </Route>
+          <Route path="/admin/tools">
+            {() => <ToolsPage state={state} />}
           </Route>
           <Route path="/admin/activity">
             {() => <ActivityPage state={state} />}

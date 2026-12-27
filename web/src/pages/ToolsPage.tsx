@@ -1,0 +1,308 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link } from "wouter";
+import {
+  RefreshCw,
+  Search,
+  Copy,
+  ChevronDown,
+  ChevronRight,
+  CheckCircle2,
+  Minus,
+  FileText,
+  Pencil,
+  Terminal,
+  GitBranch,
+  Wrench,
+} from "lucide-react";
+import { toast } from "sonner";
+import { api, type AdminState, type GlobalToolsResponse } from "@/lib/api";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input, Select } from "@/components/ui/input";
+import { ToolParamsList, extractSchemaParams } from "@/components/tool-schema";
+
+function groupIcon(group: string) {
+  if (group === "Shell") return Terminal;
+  if (group === "Git") return GitBranch;
+  if (group === "Search") return Search;
+  if (group === "Files (Write)") return Pencil;
+  if (group === "Files (Read)") return FileText;
+  return Wrench;
+}
+
+export function ToolsPage({ state }: { state: AdminState | null }) {
+  const [data, setData] = useState<GlobalToolsResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [query, setQuery] = useState("");
+  const [groupFilter, setGroupFilter] = useState("");
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await api<GlobalToolsResponse>("/api/admin/tools");
+      setData(res);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to load MCP tools");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load, state?.instanceId, state?.repos.length]);
+
+  const tools = data?.tools ?? [];
+  const repos = data?.repos ?? [];
+
+  const groups = useMemo(() => {
+    return [...new Set(tools.map((t) => t.group))];
+  }, [tools]);
+
+  const filteredTools = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return tools.filter((t) => {
+      if (groupFilter && t.group !== groupFilter) return false;
+      if (!q) return true;
+      return (
+        t.name.toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q) ||
+        t.group.toLowerCase().includes(q)
+      );
+    });
+  }, [tools, query, groupFilter]);
+
+  const roCount = tools.filter((t) => t.availableOnRo).length;
+  const writeCount = tools.filter((t) => t.group === "Files (Write)").length;
+  const shellCount = tools.filter((t) => t.group === "Shell").length;
+
+  const toggle = (name: string) => {
+    setExpanded((prev) => ({ ...prev, [name]: !prev[name] }));
+  };
+
+  return (
+    <div className="p-6 max-w-6xl mx-auto space-y-5">
+      <div className="flex items-start justify-between gap-4 flex-wrap">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">MCP Tools</h1>
+          <p className="text-xs text-muted-foreground mt-0.5">
+            Live tool catalog read directly from the MCP server (<code>tools/list</code>) — never hardcoded.
+          </p>
+        </div>
+        <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          Refresh
+        </Button>
+      </div>
+
+      {/* KPI Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <Card>
+          <CardHeader className="pb-1">
+            <CardDescription>Total Tools</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold">{tools.length}</div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="pb-1">
+            <CardDescription>Read-Only (/ro)</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold text-success">{roCount}</div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="pb-1">
+            <CardDescription>Write &amp; Edit</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold text-warning">{writeCount}</div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="pb-1">
+            <CardDescription>Shell Execution</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold">{shellCount}</div>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Filters */}
+      <div className="flex flex-col sm:flex-row gap-2">
+        <div className="relative flex-1">
+          <Search className="h-3.5 w-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search tool name, group, or description..."
+            className="pl-8 text-xs"
+          />
+        </div>
+        <Select value={groupFilter} onChange={(e) => setGroupFilter(e.target.value)} className="sm:w-48 text-xs">
+          <option value="">All groups ({tools.length})</option>
+          {groups.map((g) => (
+            <option key={g} value={g}>
+              {g} ({tools.filter((t) => t.group === g).length})
+            </option>
+          ))}
+        </Select>
+      </div>
+
+      {/* Tool Cards */}
+      {filteredTools.length === 0 ? (
+        <Card className="p-8 text-center text-xs text-muted-foreground">
+          {loading ? "Loading MCP tool catalog..." : "No matching MCP tools found."}
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {filteredTools.map((tool) => {
+            const Icon = groupIcon(tool.group);
+            const params = extractSchemaParams(tool.inputSchema);
+            const isOpen = !!expanded[tool.name];
+            return (
+              <Card key={tool.name} className="p-4 space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <div className="flex h-7 w-7 items-center justify-center rounded-md border border-border bg-secondary shrink-0">
+                      <Icon className="h-3.5 w-3.5 text-foreground" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <code className="font-mono text-xs font-semibold">{tool.name}</code>
+                        <button
+                          onClick={() => {
+                            void navigator.clipboard.writeText(tool.name);
+                            toast.success(`Copied ${tool.name}`);
+                          }}
+                          className="text-muted-foreground hover:text-foreground cursor-pointer"
+                          title="Copy tool name"
+                        >
+                          <Copy className="h-3 w-3" />
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                        <Badge variant="outline" className="text-[10px]">
+                          {tool.group}
+                        </Badge>
+                        {tool.availableOnRo ? (
+                          <Badge variant="success" className="text-[10px]">
+                            /ro
+                          </Badge>
+                        ) : (
+                          <Badge variant="warning" className="text-[10px]">
+                            write/mutating
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  {tool.description || "No description provided."}
+                </p>
+
+                <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+                  <span className="text-muted-foreground">Enabled on:</span>
+                  {tool.enabledRepos.length === 0 ? (
+                    <span className="text-muted-foreground italic">no repos</span>
+                  ) : (
+                    tool.enabledRepos.map((r) => (
+                      <Link key={r.id} href={`/admin/repos/${encodeURIComponent(r.id)}`}>
+                        <Badge variant="secondary" className="hover:bg-accent cursor-pointer text-[10px]">
+                          {r.name}
+                        </Badge>
+                      </Link>
+                    ))
+                  )}
+                </div>
+
+                <div className="pt-1 border-t border-border/60">
+                  <button
+                    onClick={() => toggle(tool.name)}
+                    className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                  >
+                    {isOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                    Parameters ({params.length})
+                  </button>
+                  {isOpen ? (
+                    <div className="mt-2">
+                      <ToolParamsList inputSchema={tool.inputSchema} />
+                    </div>
+                  ) : null}
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Repo x Tool Matrix */}
+      {repos.length > 0 && tools.length > 0 ? (
+        <Card className="overflow-hidden">
+          <CardHeader className="pb-2">
+            <CardTitle>Repository Tool Matrix</CardTitle>
+            <CardDescription>Effective tool access per repository on its main /mcp/:repoId route</CardDescription>
+          </CardHeader>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="border-y border-border bg-secondary/40 text-left text-muted-foreground">
+                  <th className="px-4 py-2 font-medium sticky left-0 bg-secondary/40">Repository</th>
+                  <th className="px-3 py-2 font-medium">Count</th>
+                  {tools.map((t) => (
+                    <th key={t.name} className="px-2 py-2 font-mono text-[10px] font-medium text-center whitespace-nowrap">
+                      {t.name}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/60">
+                {repos.map((r) => (
+                  <tr key={r.id} className="hover:bg-accent/30 transition-colors">
+                    <td className="px-4 py-2 sticky left-0 bg-card whitespace-nowrap">
+                      <Link href={`/admin/repos/${encodeURIComponent(r.id)}`} className="font-medium hover:underline">
+                        {r.name}
+                      </Link>
+                      {r.pausedWrites ? (
+                        <Badge variant="warning" className="ml-1.5 text-[9px]">
+                          paused
+                        </Badge>
+                      ) : null}
+                      {!r.enabled ? (
+                        <Badge variant="outline" className="ml-1.5 text-[9px]">
+                          disabled
+                        </Badge>
+                      ) : null}
+                    </td>
+                    <td className="px-3 py-2 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
+                      {r.activeCount}/{r.totalCount}
+                    </td>
+                    {tools.map((t) => {
+                      const on = r.enabledTools.includes(t.name);
+                      return (
+                        <td key={t.name} className="px-2 py-2 text-center">
+                          {on ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-success mx-auto" />
+                          ) : (
+                            <Minus className="h-3.5 w-3.5 text-muted-foreground/40 mx-auto" />
+                          )}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      ) : null}
+    </div>
+  );
+}

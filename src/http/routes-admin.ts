@@ -114,6 +114,7 @@ function redactConfig(config: AppConfig) {
     adminLocalOnly: config.adminLocalOnly,
     defaultProfile: config.defaultProfile,
     mcpTransportMode: config.mcpTransportMode,
+    localAuthMode: config.localAuthMode,
     allowedRedirectHosts: config.allowedRedirectHosts,
     allowedCorsOrigins: config.allowedCorsOrigins,
     limits: config.limits,
@@ -135,6 +136,7 @@ const configUpdateSchema = z.object({
   publicBaseUrl: z.string().optional(),
   defaultProfile: z.enum(["readonly", "standard", "power"]).optional(),
   mcpTransportMode: z.enum(["stateless", "stateful"]).optional(),
+  localAuthMode: z.enum(["loopback_open", "require_token"]).optional(),
   allowedRedirectHosts: z.array(z.string().min(1)).optional(),
   allowedCorsOrigins: z.array(z.string().min(1)).optional(),
   limits: z
@@ -270,6 +272,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         ...(patch.publicBaseUrl !== undefined ? { publicBaseUrl: patch.publicBaseUrl } : {}),
         ...(patch.defaultProfile !== undefined ? { defaultProfile: patch.defaultProfile } : {}),
         ...(patch.mcpTransportMode !== undefined ? { mcpTransportMode: patch.mcpTransportMode } : {}),
+        ...(patch.localAuthMode !== undefined ? { localAuthMode: patch.localAuthMode } : {}),
         ...(patch.allowedRedirectHosts !== undefined
           ? { allowedRedirectHosts: patch.allowedRedirectHosts.map((h) => h.trim().toLowerCase()).filter(Boolean) }
           : {}),
@@ -289,6 +292,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     deps.config.publicBaseUrl = saved.publicBaseUrl;
     deps.config.defaultProfile = saved.defaultProfile;
     deps.config.mcpTransportMode = saved.mcpTransportMode;
+    deps.config.localAuthMode = saved.localAuthMode;
     deps.config.allowedRedirectHosts = [...saved.allowedRedirectHosts];
     deps.config.allowedCorsOrigins = [...saved.allowedCorsOrigins];
     deps.config.limits = { ...saved.limits };
