@@ -12,9 +12,16 @@ function getGitBin(): string | null {
 
 const SAFE_RANGE_RE = /^[A-Za-z0-9._/~^@:+-]+$/;
 
-function validateGitRange(range: string): string | null {
+export function validateGitRange(range: string): string | null {
   const trimmed = range.trim();
   if (!trimmed || trimmed.startsWith("-")) return null;
+  if (!SAFE_RANGE_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+export function validateGitRef(ref: string): string | null {
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed.startsWith("-") || trimmed.includes("..")) return null;
   if (!SAFE_RANGE_RE.test(trimmed)) return null;
   return trimmed;
 }

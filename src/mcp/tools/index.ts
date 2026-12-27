@@ -4,6 +4,7 @@ import type { AuditLog } from "../../security/audit.ts";
 import type { RepoEventBus } from "../events.ts";
 import type { SnapshotStore } from "../../store/snapshots.ts";
 import type { GoalsStore } from "../../store/goals.ts";
+import type { SteerStore } from "../../store/steer.ts";
 import { registerFsTools, registerFsWriteTools } from "./fs.ts";
 import { registerSearchTools } from "./search.ts";
 import { registerCmdTools } from "./cmd.ts";
@@ -12,6 +13,7 @@ import { registerWorkspaceTools } from "./workspace.ts";
 import { registerOutlineTools } from "./outline.ts";
 import { registerCheckpointTools } from "./checkpoint.ts";
 import { registerGoalReadTools, registerGoalWriteTools } from "./goals.ts";
+import { registerSteerTools } from "./steer.ts";
 import { registerProcManageTools } from "./proc.ts";
 import { registerOpenFileTool, registerPanelReadTools, registerShowInPanelTool } from "./panel.ts";
 import { registerMediaTools } from "./media.ts";
@@ -23,6 +25,7 @@ export interface ToolExecContext {
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
   goals?: GoalsStore;
+  steer?: SteerStore;
 }
 
 export function registerRepoTools(
@@ -39,6 +42,7 @@ export function registerRepoTools(
   registerGitTools(server, ctx, limits, exec);
   registerCheckpointTools(server, ctx, exec);
   registerGoalReadTools(server, ctx, exec);
+  registerSteerTools(server, ctx, exec);
   registerPanelReadTools(server, ctx, exec);
   registerMediaTools(server, ctx, limits, exec);
 

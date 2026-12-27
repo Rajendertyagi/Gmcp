@@ -11,6 +11,7 @@ import type { AuditLog } from "../security/audit.ts";
 import type { RepoEventBus, LiveRepoMessage } from "../mcp/events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
+import type { SteerStore } from "../store/steer.ts";
 import { PathAccessError, resolveRepoPath, toRepoRelative } from "../security/paths.ts";
 import { atomicWriteFile } from "../store/fs-durable.ts";
 import { sha256Hex } from "../mcp/tools/shared.ts";
@@ -26,6 +27,7 @@ import type { TailscaleHttpsPort } from "../types.ts";
 import { getAutostartStatus, setAutostartEnabled, scheduleSelfRestart } from "../ops/autostart.ts";
 import { resolveGitBin, resolveRgBin, resolveShell } from "../ops/binaries.ts";
 import { runOneShotCommand } from "../mcp/tools/proc.ts";
+import { validateGitRange, validateGitRef } from "../mcp/tools/git.ts";
 import { guardAdminRequest } from "./routes-admin.ts";
 
 type BunServer = {
@@ -42,6 +44,7 @@ export interface AdminV2Deps {
   events: RepoEventBus;
   snapshots: SnapshotStore;
   goals?: GoalsStore;
+  steer?: SteerStore;
   watchdog?: TunnelWatchdog;
   tailscale?: TailscaleFunnelController;
   version: string;
@@ -107,6 +110,7 @@ function classifyToolGroup(name: string, availableOnRo: boolean): string {
   if (name === "repo_info" || name === "repo_guide" || name === "list_repos") return "Workspace";
   if (name === "checkpoint_undo") return "Checkpoints";
   if (name.endsWith("_goal") || name.endsWith("_goals")) return "Goals";
+  if (name === "check_notes") return "Notes";
   if (name === "show_in_panel" || name === "get_panel_state") return "Panel";
   if (name === "open_file") return "OS";
   if (
@@ -1101,6 +1105,54 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     return json(res, res.ok ? 200 : 404);
   };
 
+  const repoSteerGet = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    if (!(await deps.repos.getById(repoId))) return json({ ok: false, error: "Repo not found" }, 404);
+    if (!deps.steer) return json({ ok: true, repoId, notes: [], queuedCount: 0, deliveredCount: 0 });
+    const res = await deps.steer.list(repoId);
+    return json({ ok: true, repoId, ...res });
+  };
+
+  const repoSteerPost = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    if (!(await deps.repos.getById(repoId))) return json({ ok: false, error: "Repo not found" }, 404);
+    if (!deps.steer) return json({ ok: false, error: "Steer store not available" }, 501);
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return json({ ok: false, error: "Invalid JSON body" }, 400);
+    }
+    const schema = z.discriminatedUnion("action", [
+      z.object({ action: z.literal("add"), text: z.string().trim().min(1).max(2000) }),
+      z.object({ action: z.literal("delete"), id: z.string().min(1) }),
+      z.object({ action: z.literal("clear"), scope: z.enum(["all", "queued", "delivered"]).optional() }),
+    ]);
+    const parsed = schema.safeParse(body);
+    if (!parsed.success) return json({ ok: false, error: "Invalid steer action payload" }, 400);
+
+    const d = parsed.data;
+    if (d.action === "add") {
+      const res = await deps.steer.add(repoId, d.text);
+      if (res.ok) deps.events.notifySteerChanged(repoId);
+      return json(res, res.ok ? 200 : 400);
+    }
+    if (d.action === "delete") {
+      const res = await deps.steer.remove(repoId, d.id);
+      if (res.ok) deps.events.notifySteerChanged(repoId);
+      return json(res, res.ok ? 200 : 404);
+    }
+    const res = await deps.steer.clear(repoId, d.scope ?? "all");
+    deps.events.notifySteerChanged(repoId);
+    return json(res);
+  };
+
   const repoPanelClear = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
@@ -1365,6 +1417,285 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     });
   };
 
+function normalizeRepoRelPath(raw: string): string | null {
+  const normalized = raw.trim().replaceAll("\\", "/").replace(/^\.\//, "");
+  if (
+    !normalized ||
+    normalized.includes("\0") ||
+    normalized.startsWith("/") ||
+    /^[a-zA-Z]:/.test(normalized) ||
+    normalized.split("/").some((seg) => seg === "..")
+  ) {
+    return null;
+  }
+  return normalized;
+}
+
+function parseNumstatMap(raw: string): { addMap: Map<string, number>; delMap: Map<string, number> } {
+  const addMap = new Map<string, number>();
+  const delMap = new Map<string, number>();
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const a = parts[0] === "-" ? 0 : Number.parseInt(parts[0]!, 10) || 0;
+    const d = parts[1] === "-" ? 0 : Number.parseInt(parts[1]!, 10) || 0;
+    const p = parts.slice(2).join("\t").replaceAll("\\", "/");
+    addMap.set(p, (addMap.get(p) ?? 0) + a);
+    delMap.set(p, (delMap.get(p) ?? 0) + d);
+  }
+  return { addMap, delMap };
+}
+
+  const repoGitLog = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    const repo = await deps.repos.getById(repoId);
+    if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+
+    const url = new URL(req.url);
+    const limitRaw = Number(url.searchParams.get("limit") ?? "25");
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 100) : 25;
+    const cursorRaw = Number(url.searchParams.get("cursor") ?? "0");
+    const offset = Number.isFinite(cursorRaw) && cursorRaw > 0 ? Math.floor(cursorRaw) : 0;
+    const rawRange = url.searchParams.get("range")?.trim() ?? "";
+    const rawRel = url.searchParams.get("path")?.trim() ?? "";
+
+    let safeRange = "";
+    if (rawRange) {
+      const checked = validateGitRange(rawRange);
+      if (!checked) return json({ ok: false, error: `Invalid git range: ${rawRange}` }, 400);
+      safeRange = checked;
+    }
+
+    let relClean = "";
+    if (rawRel) {
+      const checked = normalizeRepoRelPath(rawRel);
+      if (!checked) return json({ ok: false, error: "Invalid path" }, 403);
+      relClean = checked;
+    }
+
+    const gitBin = resolveGitBin();
+    if (!gitBin) return json({ ok: true, isGit: false, count: 0, truncated: false, commits: [] });
+
+    const args = [
+      gitBin,
+      "-c",
+      "core.pager=cat",
+      "log",
+      `--max-count=${limit + 1}`,
+      `--skip=${offset}`,
+      "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%D%x00",
+    ];
+    if (safeRange) args.push(safeRange);
+    if (relClean) args.push("--", relClean);
+
+    const res = await runOneShotCommand({
+      cmd: args,
+      cwd: repo.path,
+      timeoutMs: 8_000,
+      maxStdoutBytes: 262_144,
+      maxStderrBytes: 16_384,
+    });
+    if (res.exitCode !== 0 && !res.timedOut) {
+      const low = res.stderr.toLowerCase();
+      if (low.includes("not a git repository")) {
+        return json({ ok: true, isGit: false, count: 0, truncated: false, commits: [] });
+      }
+      if (low.includes("does not have any commits yet")) {
+        return json({ ok: true, isGit: true, count: 0, truncated: false, commits: [] });
+      }
+      return json({ ok: false, error: res.stderr.trim() || `git exited ${res.exitCode}` }, 400);
+    }
+    if (res.timedOut) return json({ ok: false, error: "git log timed out" }, 504);
+
+    const commits: Array<{
+      hash: string;
+      shortHash: string;
+      author: string;
+      date: string;
+      subject: string;
+      refs?: string;
+    }> = [];
+    for (const rec of res.stdout.split("\0")) {
+      const trimmed = rec.replace(/^\r?\n/, "");
+      if (!trimmed) continue;
+      const [hash, shortHash, author, date, subject, refs] = trimmed.split("\x1f");
+      if (!hash) continue;
+      commits.push({
+        hash,
+        shortHash: shortHash ?? hash.slice(0, 7),
+        author: author ?? "",
+        date: date ?? "",
+        subject: subject ?? "",
+        ...(refs ? { refs } : {}),
+      });
+    }
+    const hasMore = commits.length > limit;
+    const page = hasMore ? commits.slice(0, limit) : commits;
+    return json({
+      ok: true,
+      isGit: true,
+      count: page.length,
+      truncated: hasMore,
+      ...(hasMore ? { nextCursor: String(offset + page.length) } : {}),
+      commits: page,
+    });
+  };
+
+  const repoGitCommit = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    const repo = await deps.repos.getById(repoId);
+    if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+
+    const url = new URL(req.url);
+    const rawSha = url.searchParams.get("sha")?.trim() ?? "";
+    const safeSha = validateGitRef(rawSha);
+    if (!safeSha) return json({ ok: false, error: "Missing or invalid sha" }, 400);
+
+    const gitBin = resolveGitBin();
+    if (!gitBin) return json({ ok: false, error: "git binary not found" }, 500);
+
+    const [metaRes, numstatRes, statusRes] = await Promise.all([
+      runOneShotCommand({
+        cmd: [gitBin, "-c", "core.pager=cat", "show", "--no-patch", "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%P", safeSha],
+        cwd: repo.path,
+        timeoutMs: 6_000,
+        maxStdoutBytes: 32_768,
+        maxStderrBytes: 16_384,
+      }),
+      runOneShotCommand({
+        cmd: [gitBin, "-c", "core.pager=cat", "diff-tree", "--root", "--no-commit-id", "--numstat", "-r", "-m", "--first-parent", safeSha],
+        cwd: repo.path,
+        timeoutMs: 8_000,
+        maxStdoutBytes: 262_144,
+        maxStderrBytes: 16_384,
+      }),
+      runOneShotCommand({
+        cmd: [gitBin, "-c", "core.pager=cat", "diff-tree", "--root", "--no-commit-id", "--name-status", "-r", "-m", "--first-parent", safeSha],
+        cwd: repo.path,
+        timeoutMs: 8_000,
+        maxStdoutBytes: 262_144,
+        maxStderrBytes: 16_384,
+      }),
+    ]);
+
+    if (metaRes.timedOut || metaRes.exitCode !== 0) {
+      return json({ ok: false, error: metaRes.stderr.trim() || `Commit not found: ${safeSha}` }, 404);
+    }
+
+    const [hash, shortHash, author, date, subject, parentsRaw] = metaRes.stdout.trim().split("\x1f");
+    const parents = (parentsRaw ?? "").trim() ? (parentsRaw ?? "").trim().split(/\s+/) : [];
+
+    const { addMap, delMap } = numstatRes.exitCode === 0
+      ? parseNumstatMap(numstatRes.stdout)
+      : { addMap: new Map<string, number>(), delMap: new Map<string, number>() };
+
+    const files: Array<{ path: string; status: "M" | "A" | "D" | "R" | "C"; additions: number; deletions: number }> = [];
+    if (statusRes.exitCode === 0) {
+      for (const line of statusRes.stdout.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        const parts = line.split("\t");
+        const code = (parts[0] ?? "M")[0] as "M" | "A" | "D" | "R" | "C";
+        const filePath = (parts.length >= 3 ? (parts[2] ?? "") : (parts[1] ?? "")).replaceAll("\\", "/");
+        if (!filePath) continue;
+        files.push({
+          path: filePath,
+          status: code === "A" || code === "D" || code === "R" || code === "C" ? code : "M",
+          additions: addMap.get(filePath) ?? 0,
+          deletions: delMap.get(filePath) ?? 0,
+        });
+      }
+    }
+
+    return json({
+      ok: true,
+      commit: {
+        hash: hash ?? safeSha,
+        shortHash: shortHash ?? safeSha.slice(0, 7),
+        author: author ?? "",
+        date: date ?? "",
+        subject: subject ?? "",
+        parents,
+      },
+      files,
+    });
+  };
+
+  const repoGitRangeDiff = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    const repo = await deps.repos.getById(repoId);
+    if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+
+    const url = new URL(req.url);
+    const rawSha = url.searchParams.get("sha")?.trim() ?? "";
+    const rawBase = url.searchParams.get("base")?.trim() ?? "";
+    const rawHead = url.searchParams.get("head")?.trim() ?? "";
+    const rawRel = url.searchParams.get("path")?.trim() ?? "";
+    const fullContext = url.searchParams.get("context")?.trim() === "full";
+    const contextArgs = fullContext ? ["-U99999"] : [];
+
+    let relClean = "";
+    if (rawRel) {
+      const checked = normalizeRepoRelPath(rawRel);
+      if (!checked) return json({ ok: false, error: "Invalid path" }, 403);
+      relClean = checked;
+    }
+
+    const gitBin = resolveGitBin();
+    if (!gitBin) return json({ ok: true, path: relClean, diff: "", truncated: false });
+
+    const MAX_DIFF_BYTES = 512 * 1024;
+    const pathArgs = relClean ? ["--", relClean] : [];
+    let cmd: string[];
+    let meta: { sha?: string; base?: string; head?: string };
+
+    if (rawSha) {
+      const safeSha = validateGitRef(rawSha);
+      if (!safeSha) return json({ ok: false, error: `Invalid git ref: ${rawSha}` }, 400);
+      cmd = [gitBin, "-c", "core.pager=cat", "show", "--no-color", "--no-ext-diff", "--format=", "--root", "--first-parent", ...contextArgs, safeSha, ...pathArgs];
+      meta = { sha: safeSha };
+    } else if (rawBase && rawHead) {
+      const safeBase = validateGitRef(rawBase);
+      const safeHead = validateGitRef(rawHead);
+      if (!safeBase || !safeHead) {
+        return json({ ok: false, error: "Invalid base or head git ref" }, 400);
+      }
+      cmd = [gitBin, "-c", "core.pager=cat", "diff", "--no-color", "--no-ext-diff", ...contextArgs, `${safeBase}..${safeHead}`, ...pathArgs];
+      meta = { base: safeBase, head: safeHead };
+    } else {
+      return json({ ok: false, error: "Provide either sha or both base and head refs" }, 400);
+    }
+
+    const res = await runOneShotCommand({
+      cmd,
+      cwd: repo.path,
+      timeoutMs: 8_000,
+      maxStdoutBytes: MAX_DIFF_BYTES,
+      maxStderrBytes: 16_384,
+    });
+    if (res.timedOut) return json({ ok: false, error: "git diff timed out" }, 504);
+    if (res.exitCode !== 0) {
+      return json({ ok: false, error: res.stderr.trim() || `git exited ${res.exitCode}` }, 400);
+    }
+
+    return json({
+      ok: true,
+      ...meta,
+      path: relClean,
+      diff: res.stdout,
+      truncated: res.stdoutTruncated,
+    });
+  };
+
   return {
     "/api/admin/activity": { GET: activity },
     "/api/admin/tools": { GET: globalTools },
@@ -1374,9 +1705,13 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     "/api/admin/repos/:repoId/file": { GET: repoFilePreview, POST: repoFileSave },
     "/api/admin/repos/:repoId/git/changes": { GET: repoGitChanges },
     "/api/admin/repos/:repoId/git/diff": { GET: repoGitDiff },
+    "/api/admin/repos/:repoId/git/log": { GET: repoGitLog },
+    "/api/admin/repos/:repoId/git/commit": { GET: repoGitCommit },
+    "/api/admin/repos/:repoId/git/range-diff": { GET: repoGitRangeDiff },
     "/api/admin/repos/:repoId/events": { GET: repoEvents },
     "/api/admin/repos/:repoId/tools": { GET: repoTools },
     "/api/admin/repos/:repoId/goals": { GET: repoGoalsGet, POST: repoGoalsPost },
+    "/api/admin/repos/:repoId/steer": { GET: repoSteerGet, POST: repoSteerPost },
     "/api/admin/repos/:repoId/panel/clear": { POST: repoPanelClear },
     "/api/admin/repos/:repoId/cmd/kill": { POST: repoKillCmd },
     "/api/admin/repos/:repoId/pause-writes": { POST: repoPauseWrites },

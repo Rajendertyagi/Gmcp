@@ -5,6 +5,7 @@ import type { AuditLog } from "../security/audit.ts";
 import type { RepoEventBus } from "./events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
+import type { SteerStore } from "../store/steer.ts";
 import { createRepoMcpServer, type UniversalRepoSummary } from "./server-factory.ts";
 
 export interface McpHandleOptions {
@@ -18,6 +19,7 @@ export interface McpHandleOptions {
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
   goals?: GoalsStore;
+  steer?: SteerStore;
   universalMode?: boolean;
   universalRepos?: UniversalRepoSummary[];
   activeRepoId?: string | null;
@@ -87,6 +89,7 @@ async function createConnected(
     ...(options.events ? { events: options.events } : {}),
     ...(options.snapshots ? { snapshots: options.snapshots } : {}),
     ...(options.goals ? { goals: options.goals } : {}),
+    ...(options.steer ? { steer: options.steer } : {}),
     ...(options.universalMode !== undefined ? { universalMode: options.universalMode } : {}),
     ...(options.universalRepos ? { universalRepos: options.universalRepos } : {}),
     ...(options.activeRepoId !== undefined ? { activeRepoId: options.activeRepoId } : {}),

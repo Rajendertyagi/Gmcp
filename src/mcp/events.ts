@@ -68,6 +68,7 @@ export type LiveRepoMessage =
   | { type: "output"; item: OutputEvent }
   | { type: "diff"; item: DiffEvent }
   | { type: "goals" }
+  | { type: "steer" }
   | { type: "panel"; panel: PanelState | null };
 
 export interface RepoEventsSnapshot {
@@ -261,6 +262,10 @@ export class RepoEventBus {
 
   notifyGoalsChanged(repoId: string): void {
     this.emit(repoId, { type: "goals" });
+  }
+
+  notifySteerChanged(repoId: string): void {
+    this.emit(repoId, { type: "steer" });
   }
 
   getGlobalRecentTools(limit = 10): ToolEvent[] {

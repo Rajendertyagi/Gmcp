@@ -235,4 +235,140 @@ describe("Pass 3: Read-only Git admin endpoints", () => {
     });
     expect(pausedRes.status).toBe(403);
   });
+
+  test("git/log, git/commit, and git/range-diff inspect pushed/root commits, ref ranges, and reject invalid input", async () => {
+    const dir = await makeTempDir();
+    const dataDir = path.join(dir, "data");
+    const gitRepo = path.join(dir, "gitrepo");
+    const plainRepo = path.join(dir, "plainrepo");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(gitRepo, { recursive: true });
+    await mkdir(plainRepo, { recursive: true });
+
+    const gitBin = resolveGitBin()!;
+    await runOneShotCommand({ cmd: [gitBin, "init"], cwd: gitRepo, timeoutMs: 5_000 });
+    await runOneShotCommand({ cmd: [gitBin, "config", "user.email", "t@t.local"], cwd: gitRepo, timeoutMs: 5_000 });
+    await runOneShotCommand({ cmd: [gitBin, "config", "user.name", "T"], cwd: gitRepo, timeoutMs: 5_000 });
+
+    // Root commit
+    await writeFile(path.join(gitRepo, "app.ts"), "export const v = 1;\n");
+    await runOneShotCommand({ cmd: [gitBin, "add", "app.ts"], cwd: gitRepo, timeoutMs: 5_000 });
+    await runOneShotCommand({ cmd: [gitBin, "commit", "-m", "root commit"], cwd: gitRepo, timeoutMs: 5_000 });
+
+    // Second commit
+    await writeFile(path.join(gitRepo, "app.ts"), "export const v = 2;\n");
+    await writeFile(path.join(gitRepo, "extra.ts"), "export const e = true;\n");
+    await runOneShotCommand({ cmd: [gitBin, "add", "."], cwd: gitRepo, timeoutMs: 5_000 });
+    await runOneShotCommand({ cmd: [gitBin, "commit", "-m", "second commit"], cwd: gitRepo, timeoutMs: 5_000 });
+
+    const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+    const tokens = new TokenStore(dataDir);
+    await tokens.load();
+    const adminToken = await tokens.getAdminToken();
+    const repos = new RepoRegistryStore(dataDir, tokens);
+    await repos.load();
+    await repos.upsertRepo({ id: "gitr", name: "GitR", path: gitRepo, enabled: true, profile: "power", allowWrite: true, allowShell: true });
+    await repos.upsertRepo({ id: "plain", name: "Plain", path: plainRepo, enabled: true, profile: "standard", allowWrite: true, allowShell: false });
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      routes: {
+        ...createAdminV2Routes({
+          config,
+          configStore,
+          repos,
+          tokens,
+          audit: new AuditLog(dataDir, () => config.limits.maxAuditFileBytes),
+          events: new RepoEventBus(),
+          snapshots: new SnapshotStore(dataDir),
+          version: "test",
+          serverName: "gmcp",
+          instanceId: Bun.randomUUIDv7(),
+          dataDir,
+          getPublicBaseUrl: () => "",
+        }),
+      },
+      fetch() {
+        return new Response("no", { status: 404 });
+      },
+    });
+    servers.push(server);
+    const base = server.url.toString().replace(/\/$/, "");
+    const headers = { authorization: `Bearer ${adminToken}` };
+
+    // Non-Git repo returns isGit: false cleanly
+    const plainRes = (await (await fetch(`${base}/api/admin/repos/plain/git/log`, { headers })).json()) as {
+      ok: boolean;
+      isGit: boolean;
+      commits: unknown[];
+    };
+    expect(plainRes.ok).toBe(true);
+    expect(plainRes.isGit).toBe(false);
+    expect(plainRes.commits.length).toBe(0);
+
+    // Log returns 2 commits newest first
+    const logRes = (await (await fetch(`${base}/api/admin/repos/gitr/git/log?limit=1`, { headers })).json()) as {
+      ok: boolean;
+      isGit: boolean;
+      count: number;
+      truncated: boolean;
+      nextCursor?: string;
+      commits: Array<{ hash: string; subject: string }>;
+    };
+    expect(logRes.ok).toBe(true);
+    expect(logRes.isGit).toBe(true);
+    expect(logRes.count).toBe(1);
+    expect(logRes.truncated).toBe(true);
+    expect(logRes.nextCursor).toBe("1");
+    expect(logRes.commits[0]?.subject).toBe("second commit");
+    const secondSha = logRes.commits[0]!.hash;
+
+    // Next page gives root commit
+    const page2 = (await (await fetch(`${base}/api/admin/repos/gitr/git/log?limit=1&cursor=1`, { headers })).json()) as {
+      commits: Array<{ hash: string; subject: string }>;
+    };
+    expect(page2.commits[0]?.subject).toBe("root commit");
+    const rootSha = page2.commits[0]!.hash;
+
+    // Commit detail handles root commit
+    const rootDetail = (await (await fetch(`${base}/api/admin/repos/gitr/git/commit?sha=${rootSha}`, { headers })).json()) as {
+      ok: boolean;
+      commit: { parents: string[] };
+      files: Array<{ path: string; status: string; additions: number }>;
+    };
+    expect(rootDetail.ok).toBe(true);
+    expect(rootDetail.commit.parents.length).toBe(0);
+    expect(rootDetail.files.length).toBe(1);
+    expect(rootDetail.files[0]?.path).toBe("app.ts");
+    expect(rootDetail.files[0]?.status).toBe("A");
+    expect(rootDetail.files[0]?.additions).toBe(1);
+
+    // Single-commit diff via range-diff?sha=
+    const singleDiff = (await (await fetch(`${base}/api/admin/repos/gitr/git/range-diff?sha=${secondSha}&path=app.ts`, { headers })).json()) as {
+      ok: boolean;
+      diff: string;
+    };
+    expect(singleDiff.ok).toBe(true);
+    expect(singleDiff.diff).toContain("-export const v = 1;");
+    expect(singleDiff.diff).toContain("+export const v = 2;");
+
+    // Range diff via base & head
+    const rangeDiff = (await (await fetch(`${base}/api/admin/repos/gitr/git/range-diff?base=${rootSha}&head=${secondSha}&path=extra.ts`, { headers })).json()) as {
+      ok: boolean;
+      diff: string;
+    };
+    expect(rangeDiff.ok).toBe(true);
+    expect(rangeDiff.diff).toContain("+export const e = true;");
+
+    // Invalid ref/range rejected with 400
+    const badRange = await fetch(`${base}/api/admin/repos/gitr/git/log?range=--evil`, { headers });
+    expect(badRange.status).toBe(400);
+    const badSha = await fetch(`${base}/api/admin/repos/gitr/git/range-diff?sha=abc..def`, { headers });
+    expect(badSha.status).toBe(400);
+
+    // Path traversal rejected with 403
+    const trav = await fetch(`${base}/api/admin/repos/gitr/git/range-diff?sha=${secondSha}&path=../secret.txt`, { headers });
+    expect(trav.status).toBe(403);
+  });
 });

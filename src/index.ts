@@ -13,6 +13,7 @@ import { killActiveCommands } from "./mcp/tools/cmd.ts";
 import { AuditLog } from "./security/audit.ts";
 import { SnapshotStore } from "./store/snapshots.ts";
 import { GoalsStore } from "./store/goals.ts";
+import { SteerStore } from "./store/steer.ts";
 import { RepoRegistryStore } from "./repos/registry.ts";
 import { TailscaleFunnelController } from "./tunnel/tailscale.ts";
 import { TunnelWatchdog } from "./tunnel/watchdog.ts";
@@ -77,6 +78,8 @@ async function main(): Promise<void> {
   const snapshots = new SnapshotStore(dataDir);
   const goals = new GoalsStore(dataDir);
   await goals.load();
+  const steer = new SteerStore(dataDir);
+  await steer.load();
 
   const repos = new RepoRegistryStore(dataDir, tokenStore);
   await repos.load();
@@ -158,6 +161,7 @@ async function main(): Promise<void> {
     events,
     snapshots,
     goals,
+    steer,
     watchdog,
     tailscale,
     version: VERSION,

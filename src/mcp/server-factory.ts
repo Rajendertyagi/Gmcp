@@ -5,6 +5,7 @@ import type { AuditLog } from "../security/audit.ts";
 import type { RepoEventBus } from "./events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
+import { formatSteerBlock, type SteerStore } from "../store/steer.ts";
 import { registerRepoTools } from "./tools/index.ts";
 
 export interface UniversalRepoSummary {
@@ -25,6 +26,7 @@ export interface ServerBuildOptions {
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
   goals?: GoalsStore;
+  steer?: SteerStore;
   serverPort?: number;
   universalMode?: boolean;
   universalRepos?: UniversalRepoSummary[];
@@ -82,8 +84,11 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
     if (options.hasResolvedRepo === false) {
       return server;
     }
+  }
 
-    // Wrap registerTool so every ZodObject repo tool accepts optional `repo` and strips it before handler runs.
+  // Wrap registerTool once to apply optional universal `repo` param stripping
+  // and automatic mid-run steer-note piggybacking on tool responses.
+  if (options.universalMode || options.steer) {
     const origRegisterTool = server.registerTool.bind(server) as (
       name: string,
       config: Record<string, unknown>,
@@ -96,14 +101,31 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
       }
       const schema = config.inputSchema;
       const wrappedSchema =
-        schema instanceof z.ZodObject ? schema.extend({ repo: repoArgField }) : schema;
-      const wrappedConfig = { ...config, inputSchema: wrappedSchema };
-      const wrappedCb = (args: Record<string, unknown>, extra: unknown) => {
-        if (args && typeof args === "object" && "repo" in args) {
-          const { repo: _repo, ...rest } = args;
-          return cb(rest, extra);
+        options.universalMode && schema instanceof z.ZodObject ? schema.extend({ repo: repoArgField }) : schema;
+      const wrappedConfig = options.universalMode ? { ...config, inputSchema: wrappedSchema } : config;
+      const shouldPiggyback = Boolean(options.steer) && name !== "check_notes";
+      const wrappedCb = async (args: Record<string, unknown>, extra: unknown) => {
+        const cleanArgs =
+          options.universalMode && args && typeof args === "object" && "repo" in args
+            ? (() => {
+                const { repo: _repo, ...rest } = args;
+                return rest;
+              })()
+            : args;
+        const result = await cb(cleanArgs, extra);
+        if (!shouldPiggyback || !options.steer) return result;
+        const notes = await options.steer.drainUnread(options.repo.repoId, name);
+        if (notes.length === 0) return result;
+        options.events?.notifySteerChanged(options.repo.repoId);
+        const block = formatSteerBlock(notes);
+        if (result && typeof result === "object" && Array.isArray((result as { content?: unknown[] }).content)) {
+          const r = result as { content: Array<Record<string, unknown>>; [k: string]: unknown };
+          return {
+            ...r,
+            content: [...r.content, { type: "text", text: block }],
+          };
         }
-        return cb(args, extra);
+        return result;
       };
       return origRegisterTool(name, wrappedConfig, wrappedCb);
     };
@@ -116,6 +138,7 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
     ...(options.events ? { events: options.events } : {}),
     ...(options.snapshots ? { snapshots: options.snapshots } : {}),
     ...(options.goals ? { goals: options.goals } : {}),
+    ...(options.steer ? { steer: options.steer } : {}),
   });
   return server;
 }

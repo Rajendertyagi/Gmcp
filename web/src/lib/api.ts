@@ -273,6 +273,16 @@ export interface GoalItem {
   completedAt?: string;
 }
 
+export interface SteerNote {
+  id: string;
+  repoId: string;
+  text: string;
+  status: "queued" | "delivered";
+  createdAt: string;
+  deliveredAt?: string;
+  deliveredVia?: string;
+}
+
 export interface RepoToolsResponse {
   ok: boolean;
   repoId: string;
@@ -359,6 +369,7 @@ export type LiveRepoEvent =
   | { type: "output"; item: OutputEvent }
   | { type: "diff"; item: DiffEvent }
   | { type: "goals" }
+  | { type: "steer" }
   | { type: "panel"; panel: PanelState | null };
 
 const SSE_STALL_TIMEOUT_MS = 45_000;

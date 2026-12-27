@@ -6,6 +6,7 @@ import type { AuditLog } from "../security/audit.ts";
 import type { RepoEventBus } from "../mcp/events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
+import type { SteerStore } from "../store/steer.ts";
 import { handleMcpRequest } from "../mcp/transport.ts";
 import { isDirectLoopback } from "./loopback.ts";
 
@@ -24,6 +25,7 @@ export interface McpRouteDeps {
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
   goals?: GoalsStore;
+  steer?: SteerStore;
 }
 
 function jsonError(
@@ -271,6 +273,7 @@ async function handleRepoMcpRequest(
           ...(deps.events ? { events: deps.events } : {}),
           ...(deps.snapshots ? { snapshots: deps.snapshots } : {}),
           ...(deps.goals ? { goals: deps.goals } : {}),
+          ...(deps.steer ? { steer: deps.steer } : {}),
         }),
     );
     return withCors(await maybeCompressResponse(req, res), origin);
@@ -415,6 +418,7 @@ async function handleUniversalMcpRequest(
           ...(deps.events ? { events: deps.events } : {}),
           ...(deps.snapshots ? { snapshots: deps.snapshots } : {}),
           ...(deps.goals ? { goals: deps.goals } : {}),
+          ...(deps.steer ? { steer: deps.steer } : {}),
         }),
     );
     return withCors(await maybeCompressResponse(req, res), origin);
