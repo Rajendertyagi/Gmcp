@@ -13,12 +13,16 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Terminal,
+  RotateCw,
+  Power,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
+import { toast } from "sonner";
 import { useTheme } from "@/lib/theme";
-import type { AdminState, TunnelHealth } from "@/lib/api";
+import { api, type AdminState, type TunnelHealth } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/dialog";
 
 const NAV_ITEMS = [
   { href: "/admin", label: "Overview", icon: LayoutDashboard, exact: true },
@@ -46,6 +50,67 @@ export function AppShell({
   const [location] = useLocation();
   const { theme, toggle } = useTheme();
   const [collapsed, setCollapsed] = useState(false);
+  const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
+  const [powerBusy, setPowerBusy] = useState<"restart" | "stop" | null>(null);
+
+  const waitForRestart = async (previousInstanceId: string | null) => {
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 600));
+      try {
+        const res = await fetch("/health", { cache: "no-store" });
+        if (!res.ok) continue;
+        const data = (await res.json()) as { ok?: boolean; instanceId?: string };
+        if (data.ok && (!previousInstanceId || data.instanceId !== previousInstanceId)) {
+          toast.success("GMcp is back online");
+          onRefresh();
+          return;
+        }
+      } catch {
+        // server restarting
+      }
+    }
+    toast.error("Restart timed out — refresh this page once GMcp starts.");
+  };
+
+  const restartServer = async () => {
+    if (powerBusy) return;
+    setPowerBusy("restart");
+    try {
+      let prevId: string | null = null;
+      try {
+        const h = await fetch("/health", { cache: "no-store" });
+        if (h.ok) {
+          const data = (await h.json()) as { instanceId?: string };
+          prevId = data.instanceId ?? null;
+        }
+      } catch {
+        // ignore
+      }
+      const res = await api<{ message: string; scheduled?: boolean }>("/api/admin/server/restart", { method: "POST" });
+      toast.success(res.message);
+      if (res.scheduled !== false) {
+        await waitForRestart(prevId);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Restart failed");
+    } finally {
+      setPowerBusy(null);
+    }
+  };
+
+  const stopServer = async () => {
+    if (powerBusy) return;
+    setPowerBusy("stop");
+    try {
+      const res = await api<{ message: string }>("/api/admin/server/stop", { method: "POST" });
+      toast.success(res.message);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Stop failed");
+    } finally {
+      setPowerBusy(null);
+    }
+  };
 
   const enabledRepos = state?.repos.filter((r) => r.enabled) ?? [];
   const degradedCount = enabledRepos.filter((r) => !r.available).length;
@@ -196,6 +261,29 @@ export function AppShell({
           </div>
 
           <div className="flex items-center gap-1.5">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 gap-1 px-2 text-xs"
+              disabled={powerBusy !== null}
+              onClick={() => void restartServer()}
+              title="Restart GMcp server"
+            >
+              <RotateCw className={cn("h-3.5 w-3.5", powerBusy === "restart" && "animate-spin")} />
+              <span className="hidden sm:inline">{powerBusy === "restart" ? "Restarting..." : "Restart"}</span>
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 gap-1 px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+              disabled={powerBusy !== null}
+              onClick={() => setStopConfirmOpen(true)}
+              title="Stop GMcp server"
+            >
+              <Power className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{powerBusy === "stop" ? "Stopping..." : "Stop"}</span>
+            </Button>
+            <span className="mx-0.5 h-4 w-px bg-border" />
             <Button variant="ghost" size="icon" onClick={onRefresh} title="Refresh state">
               <RefreshCw className="h-3.5 w-3.5" />
             </Button>
@@ -206,13 +294,35 @@ export function AppShell({
         </header>
 
         {restartRequired ? (
-          <div className="border-b border-warning/30 bg-warning/10 px-4 py-1.5 text-xs text-warning">
-            Port or bind host changed in <code>data/config.json</code>. Restart <code>gmcp.exe</code> for the new listener address to take effect.
+          <div className="flex items-center justify-between gap-3 border-b border-warning/30 bg-warning/10 px-4 py-1.5 text-xs text-warning">
+            <span>
+              Port or bind host changed in <code>data/config.json</code>. Restart <code>gmcp.exe</code> for the new listener address to take effect.
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-6 gap-1 border-warning/40 px-2 text-xs text-warning hover:bg-warning/20"
+              disabled={powerBusy !== null}
+              onClick={() => void restartServer()}
+            >
+              <RotateCw className={cn("h-3 w-3", powerBusy === "restart" && "animate-spin")} />
+              Restart now
+            </Button>
           </div>
         ) : null}
 
         <main className="flex-1 overflow-auto min-h-0">{children}</main>
       </div>
+
+      <ConfirmDialog
+        open={stopConfirmOpen}
+        title="Stop GMcp server?"
+        description="This shuts down gmcp.exe cleanly. Connected MCP clients will disconnect until you start it again."
+        confirmLabel="Stop GMcp"
+        destructive
+        onClose={() => setStopConfirmOpen(false)}
+        onConfirm={stopServer}
+      />
     </div>
   );
 }

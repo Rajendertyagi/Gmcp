@@ -295,7 +295,7 @@ export class TailscaleFunnelController {
     return run;
   }
 
-  private async killManagedProc(): Promise<boolean> {
+  private async killManagedProc(graceMs = 2_500): Promise<boolean> {
     const p = this.proc;
     this.proc = null;
     this.running = false;
@@ -307,7 +307,7 @@ export class TailscaleFunnelController {
     }
     const exitedInTime = await Promise.race([
       p.exited.then(() => true, () => true),
-      Bun.sleep(2_500).then(() => false),
+      Bun.sleep(graceMs).then(() => false),
     ]);
     if (!exitedInTime && p.pid !== undefined) {
       await killPidTreeSafe(p.pid);
@@ -604,14 +604,15 @@ export class TailscaleFunnelController {
     });
   }
 
-  async stop(): Promise<TailscaleStopResult> {
+  async stop(opts?: { skipStatus?: boolean }): Promise<TailscaleStopResult> {
     return this.withLock(async () => {
-      const stopped = await this.killManagedProc();
+      const skipStatus = opts?.skipStatus === true;
+      const stopped = await this.killManagedProc(skipStatus ? 1_000 : 2_500);
       this.wantRunning = false;
       this.lastManagedUrl = null;
       this.publicUrl = undefined;
       this.clearErrorState();
-      const status = await this.getStatus();
+      const status = skipStatus ? this.getCachedStatus() : await this.getStatus();
       return { ok: true, stopped, status };
     });
   }

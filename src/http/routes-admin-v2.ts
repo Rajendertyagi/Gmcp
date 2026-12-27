@@ -53,6 +53,8 @@ export interface AdminV2Deps {
   instanceId: string;
   dataDir: string;
   getPublicBaseUrl: () => string;
+  shutdownSignal?: AbortSignal;
+  requestShutdown?: (reason: string, exitCode?: number) => void;
 }
 
 function json(data: unknown, status = 200): Response {
@@ -472,10 +474,21 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     const encoder = new TextEncoder();
     let unsubscribe: (() => void) | undefined;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
     let cleaned = false;
+    const onAbort = () => {
+      cleanup();
+      try {
+        streamController?.close();
+      } catch {
+        // stream already closed
+      }
+    };
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
+      req.signal.removeEventListener("abort", onAbort);
+      deps.shutdownSignal?.removeEventListener("abort", onAbort);
       unsubscribe?.();
       unsubscribe = undefined;
       if (heartbeat) {
@@ -486,6 +499,13 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
 
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
+        streamController = controller;
+        if (req.signal.aborted || deps.shutdownSignal?.aborted) {
+          onAbort();
+          return;
+        }
+        req.signal.addEventListener("abort", onAbort, { once: true });
+        deps.shutdownSignal?.addEventListener("abort", onAbort, { once: true });
         const send = (payload: unknown) => {
           if (cleaned) return;
           try {
@@ -1043,8 +1063,9 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     if (denied) return denied;
     const scheduled = scheduleSelfRestart();
     setTimeout(() => {
-      process.emit("SIGTERM", "SIGTERM");
-    }, 250);
+      if (deps.requestShutdown) deps.requestShutdown("restart", 0);
+      else process.emit("SIGTERM", "SIGTERM");
+    }, 250).unref();
     return json({ ok: true, scheduled, message: scheduled ? "Restarting GMcp..." : "Stopping GMcp (manual restart needed)" });
   };
 
@@ -1256,8 +1277,9 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     const denied = await guard(req);
     if (denied) return denied;
     setTimeout(() => {
-      process.emit("SIGTERM", "SIGTERM");
-    }, 250);
+      if (deps.requestShutdown) deps.requestShutdown("stop", 0);
+      else process.emit("SIGTERM", "SIGTERM");
+    }, 250).unref();
     return json({ ok: true, message: "Stopping GMcp..." });
   };
 

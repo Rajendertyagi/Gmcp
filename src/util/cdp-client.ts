@@ -615,7 +615,10 @@ export class CdpBrowserSession {
     if (this.profileDir) {
       const dir = this.profileDir;
       this.profileDir = null;
-      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 }).catch(() => {});
+      await Promise.race([
+        rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 }).catch(() => {}),
+        Bun.sleep(1_000),
+      ]);
     }
     if (activeSession === this) {
       activeSession = null;

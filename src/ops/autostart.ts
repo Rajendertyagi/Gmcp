@@ -100,15 +100,16 @@ export function scheduleSelfRestart(): boolean {
   const workDir = path.dirname(targetPath);
   const escapedExe = targetPath.replaceAll("'", "''");
   const escapedDir = workDir.replaceAll("'", "''");
-  // Wait 1.2s for this process to free the port, then launch detached via WMI so it survives exit.
-  const psScript = `Start-Sleep -Milliseconds 1200; Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '"${escapedExe}"'; CurrentDirectory = '${escapedDir}' } | Out-Null`;
+  // Wait 2.0s for this process to finish teardown & free the port, then launch detached via WMI so it survives exit.
+  const psScript = `Start-Sleep -Milliseconds 2000; Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '"${escapedExe}"'; CurrentDirectory = '${escapedDir}' } | Out-Null`;
   try {
-    Bun.spawn(["powershell", "-NoProfile", "-Command", psScript], {
+    const proc = Bun.spawn(["powershell", "-NoProfile", "-Command", psScript], {
       stdout: "ignore",
       stderr: "ignore",
       stdin: "ignore",
       windowsHide: true,
     });
+    proc.unref();
     return true;
   } catch {
     return false;

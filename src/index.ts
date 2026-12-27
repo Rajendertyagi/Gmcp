@@ -43,12 +43,13 @@ async function checkAlreadyRunning(bindHost: string, port: number): Promise<bool
 function openBrowser(url: string): void {
   if (process.platform !== "win32") return;
   try {
-    Bun.spawn(["cmd", "/c", "start", "", url], {
+    const proc = Bun.spawn(["cmd", "/c", "start", "", url], {
       stdout: "ignore",
       stderr: "ignore",
       stdin: "ignore",
       windowsHide: true,
     });
+    proc.unref();
   } catch {
     // ignore
   }
@@ -153,6 +154,11 @@ async function main(): Promise<void> {
     getPublicBaseUrl,
   });
 
+  const shutdownAbort = new AbortController();
+  let triggerShutdown: (reason: string, exitCode?: number) => void = () => {
+    process.exit(0);
+  };
+
   const adminV2Routes = createAdminV2Routes({
     config,
     configStore,
@@ -171,6 +177,8 @@ async function main(): Promise<void> {
     instanceId,
     dataDir,
     getPublicBaseUrl,
+    shutdownSignal: shutdownAbort.signal,
+    requestShutdown: (reason, exitCode = 0) => triggerShutdown(reason, exitCode),
   });
 
   const serveAdminPage = async (req: Request): Promise<Response> => {
@@ -239,43 +247,74 @@ async function main(): Promise<void> {
     })();
   }
 
+  const withTimeout = <T>(promise: Promise<T>, ms: number, label: string): Promise<void> =>
+    Promise.race([
+      promise.then(
+        () => undefined,
+        (err) => {
+          console.warn(`[gmcp] shutdown step "${label}" error`, err);
+        },
+      ),
+      Bun.sleep(ms).then(() => {
+        console.warn(`[gmcp] shutdown step "${label}" timed out after ${ms}ms`);
+      }),
+    ]);
+
   let stopping = false;
-  const shutdown = (signal: string) => {
-    if (stopping) return;
+  let exitCodeOnForce = 130;
+  const requestShutdown = (reason: string, exitCode = 0) => {
+    if (stopping) {
+      if (reason === "SIGINT") {
+        console.warn("[gmcp] second SIGINT received, forcing immediate exit");
+        process.exit(exitCodeOnForce);
+      }
+      return;
+    }
     stopping = true;
+    exitCodeOnForce = exitCode || 130;
     watchdog.stop();
-    console.log(`[gmcp] received ${signal}, shutting down`);
+    shutdownAbort.abort();
+    try {
+      server.closeIdleConnections();
+    } catch {
+      // ignore
+    }
+    console.log(`[gmcp] received ${reason}, shutting down`);
+
+    const hardTimer = setTimeout(() => {
+      console.warn(`[gmcp] shutdown deadline reached (4000ms), forcing exit(${exitCode})`);
+      try {
+        void server.stop(true);
+      } catch {
+        // ignore
+      }
+      process.exit(exitCode);
+    }, 4_000);
+    hardTimer.unref();
+
     void (async () => {
-      await tailscale.stop();
-      await killActiveCommands();
-      await closeWebDebugSession();
-      await closeAllSessions();
-      await events.flushPersistence();
-      await audit.flush();
-      await server.stop();
-      process.exit(0);
+      await Promise.all([
+        withTimeout(tailscale.stop({ skipStatus: true }), 2_000, "tailscale"),
+        withTimeout(killActiveCommands(), 2_000, "commands"),
+        withTimeout(closeWebDebugSession(), 2_000, "web_debug"),
+        withTimeout(closeAllSessions(), 1_500, "mcp_sessions"),
+        withTimeout(events.flushPersistence(), 1_500, "events"),
+        withTimeout(audit.flush(), 1_500, "audit"),
+      ]);
+      await withTimeout(server.stop(true), 1_000, "http_server");
+      clearTimeout(hardTimer);
+      process.exit(exitCode);
     })();
   };
+  triggerShutdown = requestShutdown;
 
   const fatalShutdown = (label: string, err: unknown) => {
     console.error(`[gmcp] ${label}`, err);
-    if (stopping) return;
-    stopping = true;
-    watchdog.stop();
-    void (async () => {
-      await tailscale.stop();
-      await killActiveCommands();
-      await closeWebDebugSession();
-      await closeAllSessions();
-      await events.flushPersistence();
-      await audit.flush();
-      await server.stop(true);
-      process.exit(1);
-    })();
+    requestShutdown(label, 1);
   };
 
-  process.on("SIGINT", () => shutdown("SIGINT"));
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => requestShutdown("SIGINT", 0));
+  process.on("SIGTERM", () => requestShutdown("SIGTERM", 0));
   process.on("uncaughtException", (err) => fatalShutdown("uncaughtException", err));
   process.on("unhandledRejection", (reason) => fatalShutdown("unhandledRejection", reason));
 }
