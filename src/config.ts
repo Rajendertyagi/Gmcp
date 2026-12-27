@@ -97,7 +97,15 @@ export async function loadConfig(
   const loaded = await store.load();
 
   // Normalize/persist defaults using file content only (never env overrides).
-  const fileConfig = parseConfigFile(loaded);
+  const parsed = parseConfigFile(loaded);
+  const existingHosts = new Set(parsed.allowedRedirectHosts.map((h) => h.trim().toLowerCase()));
+  const missingDefaults = DEFAULT_ALLOWED_REDIRECT_HOSTS.filter(
+    (h) => !existingHosts.has(h.toLowerCase()),
+  );
+  const fileConfig: AppConfig =
+    missingDefaults.length > 0
+      ? { ...parsed, allowedRedirectHosts: [...parsed.allowedRedirectHosts, ...missingDefaults] }
+      : parsed;
   if (!exists || JSON.stringify(loaded) !== JSON.stringify(fileConfig)) {
     await store.replace(fileConfig);
   }
