@@ -467,20 +467,31 @@ describe("OAuth", () => {
     }
     const limited = await fetch(`${base}/oauth/authorize`, {
       method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "x-forwarded-for": "203.0.113.10", // spoofing X-Forwarded-For must NOT bypass per-clientId limit
+      },
       body: new URLSearchParams({ ...formBase, auth_pin: pin }).toString(),
     });
     expect(limited.status).toBe(429);
     expect(await limited.text()).toContain("Too many invalid PIN attempts");
 
-    // Different client IP hop bypasses the rate limit bucket for valid approval
+    // A second registered public PKCE client proceeds normally through register -> authorize -> token -> refresh
+    const reg2 = (await (
+      await fetch(`${base}/oauth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          client_name: "Public Client 2",
+          token_endpoint_auth_method: "none",
+          redirect_uris: ["https://gemini.google.com/oauth/callback"],
+        }),
+      })
+    ).json()) as { client_id: string };
     const approve = await fetch(`${base}/oauth/authorize`, {
       method: "POST",
-      headers: {
-        "content-type": "application/x-www-form-urlencoded",
-        "x-forwarded-for": "203.0.113.10",
-      },
-      body: new URLSearchParams({ ...formBase, auth_pin: pin }).toString(),
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...formBase, client_id: reg2.client_id, auth_pin: pin }).toString(),
       redirect: "manual",
     });
     expect(approve.status).toBe(303);
@@ -494,7 +505,7 @@ describe("OAuth", () => {
         grant_type: "authorization_code",
         code,
         redirect_uri: "https://gemini.google.com/oauth/callback",
-        client_id: reg.client_id,
+        client_id: reg2.client_id,
         code_verifier: pkce.verifier,
       }).toString(),
     });
@@ -509,7 +520,7 @@ describe("OAuth", () => {
       body: new URLSearchParams({
         grant_type: "refresh_token",
         refresh_token: tok.refresh_token,
-        client_id: reg.client_id,
+        client_id: reg2.client_id,
       }).toString(),
     });
     expect(refRes.status).toBe(200);

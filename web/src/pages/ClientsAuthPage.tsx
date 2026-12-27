@@ -89,8 +89,10 @@ export function ClientsAuthPage({ state, tunnel }: { state: AdminState | null; t
   }, [pairing]);
 
   const copy = (text: string, label = "Copied") => {
-    void navigator.clipboard.writeText(text);
-    toast.success(label);
+    void navigator.clipboard.writeText(text).then(
+      () => toast.success(label),
+      () => toast.error("Clipboard unavailable"),
+    );
   };
 
   const revealPin = async () => {
@@ -118,8 +120,7 @@ export function ClientsAuthPage({ state, tunnel }: { state: AdminState | null; t
       setPairing(res);
       setNowMs(Date.now());
       if (autoCopy) {
-        void navigator.clipboard.writeText(res.code);
-        toast.success(`Pairing code ${res.code} copied (valid 2m)`);
+        copy(res.code, `Pairing code ${res.code} copied (valid 2m)`);
       } else {
         toast.success("2-minute pairing code generated");
       }

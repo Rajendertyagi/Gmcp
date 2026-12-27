@@ -125,11 +125,10 @@ function getRepoIdFromPath(req: Request): string | undefined {
 
 const MAX_PIN_FAILURES = 5;
 const PIN_WINDOW_MS = 5 * 60 * 1000;
+const MAX_PIN_TRACKED_KEYS = 500;
 
-function getRateLimitKey(req: Request, clientId: string): string {
-  const fwd = req.headers.get("x-forwarded-for") ?? "";
-  const firstHop = fwd.split(",")[0]?.trim() || "local";
-  return `${firstHop}::${clientId}`;
+function getRateLimitKey(clientId: string): string {
+  return clientId;
 }
 
 function renderAuthorizePage(params: {
@@ -188,6 +187,20 @@ ${params.errorMessage ? `<div class="err" role="alert">${escapeHtml(params.error
 
 export function createOAuthRoutes(deps: OAuthRouteDeps) {
   const pinFailures = new Map<string, number[]>();
+
+  const pruneFailures = () => {
+    const cutoff = Date.now() - PIN_WINDOW_MS;
+    for (const [k, v] of pinFailures) {
+      const active = v.filter((ts) => ts > cutoff);
+      if (active.length === 0) pinFailures.delete(k);
+      else pinFailures.set(k, active);
+    }
+    while (pinFailures.size > MAX_PIN_TRACKED_KEYS) {
+      const oldest = pinFailures.keys().next().value;
+      if (oldest === undefined) break;
+      pinFailures.delete(oldest);
+    }
+  };
 
   const getRecentFailures = (key: string): number[] => {
     const cutoff = Date.now() - PIN_WINDOW_MS;
@@ -295,7 +308,8 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
       boundResource = binding.resource;
     }
 
-    const rlKey = getRateLimitKey(req, clientId);
+    const rlKey = getRateLimitKey(clientId);
+    pruneFailures();
     const recent = getRecentFailures(rlKey);
     if (recent.length >= MAX_PIN_FAILURES) {
       return html(
@@ -445,9 +459,8 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
       if (!client || (clientId && clientId !== rec.clientId)) {
         return oauthError(401, "invalid_client");
       }
-      if (client.tokenEndpointAuthMethod !== "none") {
-        const ok = await deps.oauth.verifyClientSecret(rec.clientId, clientSecret);
-        if (!ok) return oauthError(401, "invalid_client");
+      if (client.tokenEndpointAuthMethod !== "none" && !secretEquals(clientSecret, client.secret)) {
+        return oauthError(401, "invalid_client");
       }
       const issued = await deps.tokens.refreshAccessToken(refreshToken, {
         clientId: rec.clientId,
@@ -484,9 +497,8 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
     if (rec.clientId !== clientId) return oauthError(400, "invalid_grant");
     const client = await deps.oauth.getClient(clientId);
     if (!client) return oauthError(401, "invalid_client");
-    if (client.tokenEndpointAuthMethod !== "none") {
-      const ok = await deps.oauth.verifyClientSecret(clientId, clientSecret);
-      if (!ok) return oauthError(401, "invalid_client");
+    if (client.tokenEndpointAuthMethod !== "none" && !secretEquals(clientSecret, client.secret)) {
+      return oauthError(401, "invalid_client");
     }
     if (!pkceS256Matches(codeVerifier, rec.codeChallenge)) {
       return oauthError(400, "invalid_grant", "PKCE verification failed");

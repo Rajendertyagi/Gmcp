@@ -182,8 +182,10 @@ export function TunnelPage({
   };
 
   const copyText = (text: string, label = "Copied") => {
-    void navigator.clipboard.writeText(text);
-    toast.success(label);
+    void navigator.clipboard.writeText(text).then(
+      () => toast.success(label),
+      () => toast.error("Clipboard unavailable"),
+    );
   };
 
   const localTarget = state ? `http://${state.config.bindHost}:${state.config.port}` : "http://127.0.0.1:8788";
@@ -523,8 +525,7 @@ export function TunnelPage({
                     const res = await api<{ code: string; expiresAt: number }>("/api/admin/pin/pairing-code", {
                       method: "POST",
                     });
-                    void navigator.clipboard.writeText(res.code);
-                    toast.success(`Pairing code ${res.code} copied (valid 2m)`);
+                    copyText(res.code, `Pairing code ${res.code} copied (valid 2m)`);
                   } catch (err) {
                     toast.error(err instanceof Error ? err.message : "Failed to create pairing code");
                   }
