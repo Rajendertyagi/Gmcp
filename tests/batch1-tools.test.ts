@@ -382,4 +382,64 @@ describe("Batch 1 MCP tools", () => {
     const allMissing = await mcpCall(base, "/mcp/demo/ro", "fs_read_batch", { paths: ["does-not-exist.txt"] });
     expect(allMissing.isError).toBe(true);
   });
+
+  test("UTF-16 LE BOM round-trip preservation and binary file rejection", async () => {
+    const { base, repoDir } = await startEnv();
+
+    // Write UTF-16 LE BOM file
+    const text = "hello utf16\r\nsecond line\r\n";
+    const u16 = new Uint8Array(2 + text.length * 2);
+    u16[0] = 0xff;
+    u16[1] = 0xfe;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      u16[2 + i * 2] = code & 0xff;
+      u16[2 + i * 2 + 1] = (code >>> 8) & 0xff;
+    }
+    await writeFile(path.join(repoDir, "utf16.txt"), u16);
+
+    const readRes = await mcpCall(base, "/mcp/demo/ro", "fs_read_batch", {
+      paths: ["utf16.txt"],
+      includeLineIds: false,
+    });
+    expect(readRes.isError).toBe(false);
+    const rf = (readRes.json as { results: Array<{ ok: boolean; encoding: string; hasBom: boolean; eol: string; content: string }> }).results[0]!;
+    expect(rf.ok).toBe(true);
+    expect(rf.encoding).toBe("utf-16le");
+    expect(rf.hasBom).toBe(true);
+    expect(rf.eol).toBe("\r\n");
+    expect(rf.content).toContain("hello utf16");
+
+    const editRes = await mcpCall(base, "/mcp/demo", "fs_edit_file", {
+      path: "utf16.txt",
+      target: "second line",
+      replacement: "updated line",
+    });
+    expect(editRes.isError).toBe(false);
+    const ej = editRes.json as { encoding: string; hasBom: boolean; eol: string };
+    expect(ej.encoding).toBe("utf-16le");
+    expect(ej.hasBom).toBe(true);
+    expect(ej.eol).toBe("\r\n");
+
+    const savedBytes = new Uint8Array(await Bun.file(path.join(repoDir, "utf16.txt")).arrayBuffer());
+    expect(savedBytes[0]).toBe(0xff);
+    expect(savedBytes[1]).toBe(0xfe);
+    const decoded = new TextDecoder("utf-16le", { ignoreBOM: true }).decode(savedBytes.subarray(2));
+    expect(decoded).toBe("hello utf16\r\nupdated line\r\n");
+
+    // Binary file with NUL bytes rejected cleanly by both fs_read_batch and fs_edit_file
+    await writeFile(path.join(repoDir, "blob.bin"), new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00, 0x01, 0x02]));
+    const binRead = await mcpCall(base, "/mcp/demo/ro", "fs_read_batch", { paths: ["blob.bin"] });
+    expect(binRead.isError).toBe(true);
+    expect((binRead.json as { results: Array<{ ok: boolean; error: string }> }).results[0]!.error).toBe(
+      "Binary file cannot be read/edited as text",
+    );
+    const binEdit = await mcpCall(base, "/mcp/demo", "fs_edit_file", {
+      path: "blob.bin",
+      target: "PNG",
+      replacement: "JPG",
+    });
+    expect(binEdit.isError).toBe(true);
+    expect(binEdit.text).toBe("Binary file cannot be read/edited as text");
+  });
 });

@@ -4,18 +4,18 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
-import { redactString } from "../../security/redact.ts";
+import { atomicWriteFile, withWindowsRetry } from "../../store/fs-durable.ts";
 import type { ToolExecContext } from "./index.ts";
-import { killPidTree, trackActivePid, untrackActivePid } from "./cmd.ts";
-import { buildShellArgv, detectShell } from "./proc.ts";
+import { trackActivePid, untrackActivePid } from "./cmd.ts";
+import { buildShellArgv, detectShell, runOneShotCommand } from "./proc.ts";
 import {
   asErrorMessage,
   auditTool,
-  detectBomAndEol,
+  decodeTextFile,
+  encodeTextFile,
   formatLineId,
+  isLikelyBinaryBytes,
   lineHash2,
-  readTextPreserveBom,
-  restoreBomAndEol,
   sha256Hex,
   textResult,
 } from "./shared.ts";
@@ -205,11 +205,15 @@ async function readOneFile(
       };
     }
 
-    const raw = await readTextPreserveBom(abs);
-    const { hasBom, eol, content: normalized } = detectBomAndEol(raw);
+    const rawBytes = new Uint8Array(await Bun.file(abs).arrayBuffer());
+    const decoded = decodeTextFile(rawBytes);
+    if (!decoded.ok) {
+      return { path: relativePath, ok: false, error: decoded.error, size: st.size };
+    }
+    const { encoding, hasBom, eol, content: normalized } = decoded.data;
     const allLines = normalized.split("\n");
     const totalLines = allLines.length;
-    const sha256 = sha256Hex(raw);
+    const sha256 = sha256Hex(rawBytes.byteLength > 0 && encoding === "utf-8" ? (hasBom ? `\uFEFF${normalized}` : normalized) : normalized);
 
     let sLine = 1;
     let eLine = totalLines;
@@ -240,6 +244,7 @@ async function readOneFile(
         size: st.size,
         totalLines,
         sha256,
+        encoding,
         hasBom,
         eol,
         startLine: sLine,
@@ -275,6 +280,7 @@ async function readOneFile(
       size: st.size,
       totalLines,
       sha256,
+      encoding,
       hasBom,
       eol,
       startLine: sLine,
@@ -302,135 +308,6 @@ function isSameOrInside(parent: string, child: string): boolean {
   if (p === c) return true;
   const sep = path.sep;
   return c.startsWith(p.endsWith(sep) ? p : p + sep);
-}
-
-function isLikelyBinaryBytes(bytes: Uint8Array): boolean {
-  const len = Math.min(bytes.byteLength, 8192);
-  for (let i = 0; i < len; i++) {
-    if (bytes[i] === 0) return true;
-  }
-  return false;
-}
-
-async function runBoundedProc(
-  cmd: string[],
-  opts: { env?: Record<string, string | undefined>; timeoutMs: number; maxStdoutBytes: number; maxStderrBytes: number },
-): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean; stdoutOverflow: boolean }> {
-  const proc = Bun.spawn(cmd, {
-    ...(opts.env ? { env: opts.env } : {}),
-    stdout: "pipe",
-    stderr: "pipe",
-    stdin: "ignore",
-  });
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    void killPidTree(proc.pid);
-  }, opts.timeoutMs);
-
-  const readCapped = async (stream: ReadableStream<Uint8Array> | null, cap: number): Promise<{ text: string; overflow: boolean }> => {
-    if (!stream) return { text: "", overflow: false };
-    const reader = stream.getReader();
-    const chunks: Uint8Array[] = [];
-    let used = 0;
-    let overflow = false;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-        if (used < cap) {
-          const remain = cap - used;
-          const slice = value.byteLength > remain ? value.subarray(0, remain) : value;
-          chunks.push(slice);
-          used += slice.byteLength;
-          if (value.byteLength > remain) overflow = true;
-        } else {
-          overflow = true;
-        }
-      }
-    } catch {
-      // stream aborted/cancelled
-    }
-    return {
-      text: new TextDecoder("utf-8", { fatal: false }).decode(Buffer.concat(chunks)),
-      overflow,
-    };
-  };
-
-  try {
-    const [out, err, exitCode] = await Promise.all([
-      readCapped(proc.stdout, opts.maxStdoutBytes),
-      readCapped(proc.stderr, opts.maxStderrBytes),
-      proc.exited.catch(() => -1),
-    ]);
-    return { exitCode, stdout: out.text, stderr: err.text, timedOut, stdoutOverflow: out.overflow };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function runVerifyCommand(
-  cmd: string[],
-  cwd: string,
-  repoId: string,
-  timeoutMs: number,
-  maxBytes: number,
-): Promise<{ ok: boolean; exitCode: number | null; timedOut: boolean; output: string }> {
-  const proc = Bun.spawn(cmd, {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  trackActivePid(proc.pid, repoId);
-  let timedOut = false;
-  let totalBytes = 0;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    void killPidTree(proc.pid);
-  }, timeoutMs);
-
-  const readCapped = async (stream: ReadableStream<Uint8Array> | null): Promise<string> => {
-    if (!stream) return "";
-    const reader = stream.getReader();
-    const chunks: Uint8Array[] = [];
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-        const remain = Math.max(0, maxBytes - totalBytes);
-        if (remain <= 0) {
-          await reader.cancel().catch(() => {});
-          break;
-        }
-        const slice = value.byteLength > remain ? value.subarray(0, remain) : value;
-        chunks.push(slice);
-        totalBytes += slice.byteLength;
-      }
-    } catch {
-      // stream aborted/cancelled
-    }
-    return new TextDecoder("utf-8", { fatal: false }).decode(Buffer.concat(chunks));
-  };
-
-  try {
-    const [out, err, exitCode] = await Promise.all([
-      readCapped(proc.stdout),
-      readCapped(proc.stderr),
-      proc.exited,
-    ]);
-    const combined = redactString([out, err].filter(Boolean).join("\n").trim());
-    return {
-      ok: !timedOut && exitCode === 0,
-      exitCode,
-      timedOut,
-      output: combined,
-    };
-  } finally {
-    clearTimeout(timer);
-    untrackActivePid(proc.pid);
-  }
 }
 
 export function registerFsTools(server: McpServer, ctx: RepoContext, limits: AppLimits, exec: ToolExecContext): void {
@@ -534,8 +411,17 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             if (existed) {
               try {
                 if (existingFile.size <= limits.maxFileReadBytes) {
-                  originalContent = await readTextPreserveBom(abs);
-                  originalLoaded = true;
+                  const existingBytes = new Uint8Array(await existingFile.arrayBuffer());
+                  const dec = decodeTextFile(existingBytes);
+                  if (dec.ok) {
+                    const { hasBom, eol, content } = dec.data;
+                    const withEol = eol === "\r\n" ? content.replaceAll("\n", "\r\n") : content;
+                    originalContent = hasBom && dec.data.encoding === "utf-8" ? `\uFEFF${withEol}` : withEol;
+                    originalLoaded = true;
+                  } else if (file.expectedSha256 || file.mode === "append") {
+                    results.push({ path: relClean, ok: false, error: dec.error });
+                    continue;
+                  }
                 } else if (file.expectedSha256 || file.mode === "append") {
                   results.push({ path: relClean, ok: false, error: `Existing file too large (${existingFile.size} bytes)` });
                   continue;
@@ -575,7 +461,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             const snap = exec.snapshots && originalLoaded
               ? await exec.snapshots.save({ repoId: ctx.repoId, relPath: relClean, existed, originalContent })
               : undefined;
-            await Bun.write(abs, nextContent);
+            await atomicWriteFile(abs, nextContent);
             if (exec.events && originalLoaded) {
               let diff = "";
               try {
@@ -675,7 +561,19 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
           return textResult(msg, true);
         }
 
-        const originalRaw = await readTextPreserveBom(abs);
+        const originalRawBytes = new Uint8Array(await Bun.file(abs).arrayBuffer());
+        const decodedOriginal = decodeTextFile(originalRawBytes);
+        if (!decodedOriginal.ok) {
+          await auditTool(exec, ctx, "fs_edit_file", started, false, summary, decodedOriginal.error);
+          return textResult(decodedOriginal.error, true);
+        }
+        const { encoding, hasBom, eol, content: originalLf } = decodedOriginal.data;
+        const originalRaw =
+          encoding === "utf-8" && hasBom
+            ? `\uFEFF${eol === "\r\n" ? originalLf.replaceAll("\n", "\r\n") : originalLf}`
+            : eol === "\r\n"
+              ? originalLf.replaceAll("\n", "\r\n")
+              : originalLf;
         if (expectedSha256) {
           const actualHash = sha256Hex(originalRaw);
           if (actualHash.toLowerCase() !== expectedSha256.trim().toLowerCase()) {
@@ -684,8 +582,6 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             return textResult(msg, true);
           }
         }
-
-        const { hasBom, eol, content: originalLf } = detectBomAndEol(originalRaw);
 
         const lineOps = ops.filter((o) => o.startLineId !== undefined);
         const textOps = ops.filter((o) => o.startLineId === undefined);
@@ -776,8 +672,14 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
           }
         }
 
-        const nextRaw = restoreBomAndEol(nextLf, hasBom, eol);
-        const nextBytes = Buffer.byteLength(nextRaw, "utf8");
+        const nextRawBytes = encodeTextFile(nextLf, { encoding, hasBom, eol });
+        const nextBytes = nextRawBytes.byteLength;
+        const nextRawForHash =
+          encoding === "utf-8" && hasBom
+            ? `\uFEFF${eol === "\r\n" ? nextLf.replaceAll("\n", "\r\n") : nextLf}`
+            : eol === "\r\n"
+              ? nextLf.replaceAll("\n", "\r\n")
+              : nextLf;
         if (nextBytes > limits.maxFileWriteBytes) {
           const msg = `Edited content too large (${nextBytes} bytes > max ${limits.maxFileWriteBytes})`;
           await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
@@ -801,11 +703,12 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
                 dryRun: true,
                 path: relClean,
                 bytes: nextBytes,
+                encoding,
                 hasBom,
                 eol,
                 matchCount: lastMatchCount,
                 replacements: totalReplacements,
-                sha256: sha256Hex(nextRaw),
+                sha256: sha256Hex(nextRawForHash),
                 ...(warnings.length > 0 ? { warning: warnings.join(" ") } : {}),
                 ...(diff ? { diff } : {}),
               },
@@ -818,7 +721,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
         const snap = exec.snapshots
           ? await exec.snapshots.save({ repoId: ctx.repoId, relPath: relClean, existed: true, originalContent: originalRaw })
           : undefined;
-        await Bun.write(abs, nextRaw);
+        await atomicWriteFile(abs, nextRawBytes);
 
         let verifyResult: { ok: boolean; exitCode: number | null; timedOut: boolean; output: string } | undefined;
         let rolledBack = false;
@@ -833,7 +736,22 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
               if (!shell) throw new Error("No supported shell (pwsh/powershell/cmd/sh) found in PATH");
               verifyArgv = buildShellArgv(shell, verify.command!);
             }
-            verifyResult = await runVerifyCommand(verifyArgv, path.resolve(ctx.root), ctx.repoId, tMs, limits.maxCmdOutputBytes);
+            const vr = await runOneShotCommand({
+              cmd: verifyArgv,
+              cwd: path.resolve(ctx.root),
+              timeoutMs: tMs,
+              maxStdoutBytes: limits.maxCmdOutputBytes,
+              maxStderrBytes: limits.maxCmdOutputBytes,
+              redact: true,
+              onSpawn: (pid) => trackActivePid(pid, ctx.repoId),
+              onExit: (pid) => untrackActivePid(pid),
+            });
+            verifyResult = {
+              ok: !vr.timedOut && vr.exitCode === 0,
+              exitCode: vr.exitCode,
+              timedOut: vr.timedOut,
+              output: vr.combined,
+            };
           } catch (err) {
             const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
             const baseMsg = asErrorMessage(err, verify.cmd?.[0] ?? "verify");
@@ -849,7 +767,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             };
           }
           if (!verifyResult.ok && rollbackOnFail) {
-            await Bun.write(abs, originalRaw);
+            await atomicWriteFile(abs, originalRawBytes);
             rolledBack = true;
           }
         }
@@ -873,12 +791,13 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             {
               ok,
               path: relClean,
-              bytes: rolledBack ? Buffer.byteLength(originalRaw, "utf8") : nextBytes,
+              bytes: rolledBack ? originalRawBytes.byteLength : nextBytes,
+              encoding,
               hasBom,
               eol,
               matchCount: lastMatchCount,
               replacements: totalReplacements,
-              sha256: sha256Hex(rolledBack ? originalRaw : nextRaw),
+              sha256: sha256Hex(rolledBack ? originalRaw : nextRawForHash),
               ...(snap ? { snapshotId: snap.id } : {}),
               ...(rolledBack ? { rolledBack: true } : {}),
               ...(verifyResult ? { verify: verifyResult } : {}),
@@ -989,7 +908,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             return textResult(msg, true);
           }
           await mkdir(path.dirname(destAbs), { recursive: true });
-          await rename(abs, destAbs);
+          await withWindowsRetry(() => rename(abs, destAbs));
           await auditTool(exec, ctx, "fs_manage", started, true, summary);
           return textResult(JSON.stringify({ ok: true, action, from: relClean, to: destRel }, null, 2));
         }
@@ -1025,7 +944,8 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             safeInputs.push(toRepoRelative(ctx.root, inAbs).replaceAll("\\", "/"));
           }
           await mkdir(path.dirname(outAbs), { recursive: true });
-          const zRes = await runBoundedProc([tarBin, "-a", "-cf", outAbs, "-C", path.resolve(ctx.root), ...safeInputs], {
+          const zRes = await runOneShotCommand({
+            cmd: [tarBin, "-a", "-cf", outAbs, "-C", path.resolve(ctx.root), ...safeInputs],
             timeoutMs: limits.cmdTimeoutMs,
             maxStdoutBytes: 16_384,
             maxStderrBytes: 16_384,
@@ -1056,15 +976,16 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
           const destAbs = await resolveRepoPath(ctx.root, newPath);
           const destRel = toRepoRelative(ctx.root, destAbs).replaceAll("\\", "/");
           // Inspect archive entries first to block zip-slip, ADS, drive letters, symlinks/hardlinks, and zip bombs.
-          const listRes = await runBoundedProc([tarBin, "-tvf", abs], {
+          const listRes = await runOneShotCommand({
+            cmd: [tarBin, "-tvf", abs],
             timeoutMs: limits.cmdTimeoutMs,
             maxStdoutBytes: ZIP_MAX_LIST_BYTES,
             maxStderrBytes: 16_384,
           });
-          if (listRes.timedOut || listRes.stdoutOverflow || listRes.exitCode !== 0) {
+          if (listRes.timedOut || listRes.stdoutTruncated || listRes.exitCode !== 0) {
             const msg = listRes.timedOut
               ? "tar -tvf timed out"
-              : listRes.stdoutOverflow
+              : listRes.stdoutTruncated
                 ? "Archive listing exceeded safety cap"
                 : (listRes.stderr.trim() || `tar -tvf exited ${listRes.exitCode}`);
             await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
@@ -1115,7 +1036,8 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             return textResult(msg, true);
           }
           await mkdir(destAbs, { recursive: true });
-          const exRes = await runBoundedProc([tarBin, "-xf", abs, "-C", destAbs], {
+          const exRes = await runOneShotCommand({
+            cmd: [tarBin, "-xf", abs, "-C", destAbs],
             timeoutMs: limits.cmdTimeoutMs,
             maxStdoutBytes: 16_384,
             maxStderrBytes: 16_384,
@@ -1173,7 +1095,8 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
               "Add-Type -AssemblyName Microsoft.VisualBasic",
               `[Microsoft.VisualBasic.FileIO.FileSystem]::${method}($env:GMCP_RECYCLE_PATH, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin, [Microsoft.VisualBasic.FileIO.UICancelOption]::ThrowException)`,
             ].join("; ");
-            const psRes = await runBoundedProc([ps, "-NoProfile", "-NonInteractive", "-Command", script], {
+            const psRes = await runOneShotCommand({
+              cmd: [ps, "-NoProfile", "-NonInteractive", "-Command", script],
               env: { ...process.env, GMCP_RECYCLE_PATH: abs },
               timeoutMs: limits.cmdTimeoutMs,
               maxStdoutBytes: 8192,

@@ -61,6 +61,80 @@ export function formatLineId(lineNumber1Based: number, lineText: string): string
 }
 
 const utf8PreserveBom = new TextDecoder("utf-8", { ignoreBOM: true });
+const utf16leDecoder = new TextDecoder("utf-16le", { ignoreBOM: true });
+const utf8Encoder = new TextEncoder();
+
+export type TextFileEncoding = "utf-8" | "utf-16le";
+
+export interface DecodedTextFile {
+  encoding: TextFileEncoding;
+  hasBom: boolean;
+  eol: "\r\n" | "\n";
+  content: string;
+}
+
+export function isLikelyBinaryBytes(bytes: Uint8Array): boolean {
+  const probeLen = Math.min(bytes.byteLength, 8192);
+  for (let i = 0; i < probeLen; i++) {
+    if (bytes[i] === 0) return true;
+  }
+  return false;
+}
+
+export function decodeTextFile(
+  bytes: Uint8Array,
+): { ok: true; data: DecodedTextFile } | { ok: false; error: string } {
+  let encoding: TextFileEncoding = "utf-8";
+  let hasBom = false;
+  let decoded: string;
+
+  if (bytes.byteLength >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    encoding = "utf-16le";
+    hasBom = true;
+    decoded = utf16leDecoder.decode(bytes.subarray(2));
+  } else if (bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    encoding = "utf-8";
+    hasBom = true;
+    if (isLikelyBinaryBytes(bytes.subarray(3))) {
+      return { ok: false, error: "Binary file cannot be read/edited as text" };
+    }
+    decoded = utf8PreserveBom.decode(bytes.subarray(3));
+  } else {
+    if (isLikelyBinaryBytes(bytes)) {
+      return { ok: false, error: "Binary file cannot be read/edited as text" };
+    }
+    decoded = utf8PreserveBom.decode(bytes);
+  }
+
+  const crlfCount = (decoded.match(/\r\n/g) ?? []).length;
+  const lfCount = (decoded.match(/(?<!\r)\n/g) ?? []).length;
+  const eol: "\r\n" | "\n" = crlfCount > 0 && crlfCount >= lfCount ? "\r\n" : "\n";
+  const content = decoded.replaceAll("\r\n", "\n");
+  return { ok: true, data: { encoding, hasBom, eol, content } };
+}
+
+export function encodeTextFile(
+  normalizedLf: string,
+  meta: { encoding: TextFileEncoding; hasBom: boolean; eol: "\r\n" | "\n" },
+): Uint8Array {
+  const withEol = meta.eol === "\r\n" ? normalizedLf.replaceAll("\n", "\r\n") : normalizedLf;
+  if (meta.encoding === "utf-16le") {
+    const offset = meta.hasBom ? 2 : 0;
+    const out = new Uint8Array(offset + withEol.length * 2);
+    if (meta.hasBom) {
+      out[0] = 0xff;
+      out[1] = 0xfe;
+    }
+    for (let i = 0; i < withEol.length; i++) {
+      const code = withEol.charCodeAt(i);
+      out[offset + i * 2] = code & 0xff;
+      out[offset + i * 2 + 1] = (code >>> 8) & 0xff;
+    }
+    return out;
+  }
+  const body = meta.hasBom ? `\uFEFF${withEol}` : withEol;
+  return utf8Encoder.encode(body);
+}
 
 /** Read UTF-8 text without stripping a leading BOM (unlike Bun.file().text()). */
 export async function readTextPreserveBom(absPath: string): Promise<string> {

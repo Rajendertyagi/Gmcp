@@ -25,6 +25,7 @@ async function runCmd(args: string[], timeoutMs = 8000): Promise<{ exitCode: num
     stdout: "pipe",
     stderr: "pipe",
     stdin: "ignore",
+    windowsHide: true,
   });
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -106,6 +107,7 @@ export function scheduleSelfRestart(): boolean {
       stdout: "ignore",
       stderr: "ignore",
       stdin: "ignore",
+      windowsHide: true,
     });
     return true;
   } catch {

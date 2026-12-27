@@ -231,6 +231,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
         stdout: "pipe",
         stderr: "pipe",
         stdin: "ignore",
+        windowsHide: true,
       });
       const timer = setTimeout(() => {
         try {

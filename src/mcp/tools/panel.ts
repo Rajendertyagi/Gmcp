@@ -247,6 +247,7 @@ export function registerOpenFileTool(
             env: { ...process.env, GMCP_OPEN_PATH: abs },
             stdout: "ignore",
             stderr: "pipe",
+            windowsHide: true,
           });
           let timedOut = false;
           const timer = setTimeout(() => {

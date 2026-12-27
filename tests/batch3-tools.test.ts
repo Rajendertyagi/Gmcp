@@ -7,7 +7,7 @@ import { TokenStore } from "../src/auth/tokens.ts";
 import { AuditLog } from "../src/security/audit.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
 import { RepoEventBus } from "../src/mcp/events.ts";
-import { TailBuffer, killAllManagedProcesses } from "../src/mcp/tools/proc.ts";
+import { TailBuffer, buildShellArgv, killAllManagedProcesses } from "../src/mcp/tools/proc.ts";
 import { SnapshotStore } from "../src/store/snapshots.ts";
 import { RepoRegistryStore } from "../src/repos/registry.ts";
 
@@ -298,5 +298,19 @@ describe("Batch 3 MCP tools", () => {
     expect(miss.isError).toBe(true);
     expect(miss.text).toContain("Not found: nope.txt");
     expect(miss.text).not.toContain("ENOENT:");
+  });
+
+  test("buildShellArgv injects UTF-8 preamble for PowerShell and CMD", () => {
+    const pwsh = buildShellArgv({ kind: "pwsh", bin: "pwsh.exe" }, "echo hi");
+    expect(pwsh[0]).toBe("pwsh.exe");
+    expect(pwsh[pwsh.length - 1]).toContain("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8");
+    expect(pwsh[pwsh.length - 1]).toContain("$OutputEncoding = [System.Text.Encoding]::UTF8");
+    expect(pwsh[pwsh.length - 1]).toContain("echo hi");
+
+    const ps = buildShellArgv({ kind: "powershell", bin: "powershell.exe" }, "Get-Date");
+    expect(ps[ps.length - 1]).toContain("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8");
+
+    const cmd = buildShellArgv({ kind: "cmd", bin: "cmd.exe" }, "echo hi");
+    expect(cmd[cmd.length - 1]).toBe("chcp 65001 > nul && echo hi");
   });
 });

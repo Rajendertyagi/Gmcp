@@ -127,10 +127,11 @@ export function detectShell(): { kind: ShellKind; bin: string } | null {
 
 export function buildShellArgv(shell: { kind: ShellKind; bin: string }, command: string): string[] {
   if (shell.kind === "pwsh" || shell.kind === "powershell") {
-    return [shell.bin, "-NoProfile", "-NonInteractive", "-Command", command];
+    const wrapped = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; ${command}`;
+    return [shell.bin, "-NoProfile", "-NonInteractive", "-Command", wrapped];
   }
   if (shell.kind === "cmd") {
-    return [shell.bin, "/d", "/s", "/c", command];
+    return [shell.bin, "/d", "/s", "/c", `chcp 65001 > nul && ${command}`];
   }
   return [shell.bin, "-c", command];
 }
@@ -142,6 +143,7 @@ export async function killPidTreeSafe(pid: number): Promise<void> {
       const killer = Bun.spawn(["taskkill", "/T", "/F", "/PID", String(pid)], {
         stdout: "ignore",
         stderr: "ignore",
+        windowsHide: true,
       });
       await killer.exited;
     } catch {
@@ -157,6 +159,95 @@ export async function killPidTreeSafe(pid: number): Promise<void> {
     } catch {
       // best effort
     }
+  }
+}
+
+export interface OneShotOptions {
+  cmd?: string[];
+  command?: string;
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+  timeoutMs: number;
+  maxStdoutBytes?: number;
+  maxStderrBytes?: number;
+  redact?: boolean;
+  onSpawn?: (pid: number) => void;
+  onExit?: (pid: number) => void;
+}
+
+export interface OneShotResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  combined: string;
+  timedOut: boolean;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+}
+
+function makeTailBufferForCap(maxBytes: number): TailBuffer {
+  const cap = Math.max(1024, maxBytes);
+  const headCap = Math.min(HEAD_BYTES, Math.floor(cap / 4));
+  const tailCap = Math.max(512, cap - headCap);
+  return new TailBuffer(headCap, tailCap);
+}
+
+/** Shared one-shot subprocess runner with Windows UTF-8, windowsHide, bounded TailBuffer, and timeout tree-kill. */
+export async function runOneShotCommand(opts: OneShotOptions): Promise<OneShotResult> {
+  let argv: string[];
+  if (opts.cmd && opts.cmd.length > 0) {
+    argv = opts.cmd;
+  } else if (opts.command) {
+    const shell = detectShell();
+    if (!shell) throw new Error("No supported shell (pwsh/powershell/cmd/sh) found in PATH");
+    argv = buildShellArgv(shell, opts.command);
+  } else {
+    throw new Error("runOneShotCommand requires either `cmd` or `command`");
+  }
+
+  const baseEnv = opts.env ? opts.env : process.env;
+  const proc = Bun.spawn(argv, {
+    ...(opts.cwd ? { cwd: opts.cwd } : {}),
+    env: { ...baseEnv, PYTHONUTF8: "1" },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    windowsHide: true,
+  });
+
+  opts.onSpawn?.(proc.pid);
+  const outBuf = makeTailBufferForCap(opts.maxStdoutBytes ?? DEFAULT_OUTPUT_BYTES);
+  const errBuf = makeTailBufferForCap(opts.maxStderrBytes ?? DEFAULT_OUTPUT_BYTES);
+
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    void killPidTreeSafe(proc.pid);
+  }, opts.timeoutMs);
+
+  try {
+    const [, , exitCode] = await Promise.all([
+      drainIntoBuffer(proc.stdout, outBuf),
+      drainIntoBuffer(proc.stderr, errBuf),
+      proc.exited.catch(() => -1),
+    ]);
+    const rawOut = outBuf.toString();
+    const rawErr = errBuf.toString();
+    const stdout = opts.redact ? redactString(rawOut) : rawOut;
+    const stderr = opts.redact ? redactString(rawErr) : rawErr;
+    const combined = [stdout, stderr].filter(Boolean).join("\n").trim();
+    return {
+      exitCode: typeof exitCode === "number" ? exitCode : -1,
+      stdout,
+      stderr,
+      combined,
+      timedOut,
+      stdoutTruncated: outBuf.truncated,
+      stderrTruncated: errBuf.truncated,
+    };
+  } finally {
+    clearTimeout(timer);
+    opts.onExit?.(proc.pid);
   }
 }
 
@@ -256,7 +347,8 @@ export function spawnManagedProcess(params: {
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
-    env: process.env,
+    env: { ...process.env, PYTHONUTF8: "1" },
+    windowsHide: true,
   });
 
   const entry: ManagedProcess = {

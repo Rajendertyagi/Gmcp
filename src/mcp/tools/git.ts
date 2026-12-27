@@ -110,6 +110,7 @@ async function runGit(
     stdout: "pipe",
     stderr: "pipe",
     stdin: "ignore",
+    windowsHide: true,
   });
 
   let timedOut = false;

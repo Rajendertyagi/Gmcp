@@ -120,6 +120,7 @@ async function searchContentWithRg(
     cwd: baseAbs,
     stdout: "pipe",
     stderr: "pipe",
+    windowsHide: true,
   });
 
   // Always drain stderr concurrently so pipe buffer can never fill and deadlock rg.

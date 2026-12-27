@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { resolveRepoPath } from "../security/paths.ts";
+import { atomicWriteFile } from "./fs-durable.ts";
 
 export interface SnapshotRecord {
   id: string;
@@ -62,7 +63,7 @@ export class SnapshotStore {
     };
     const dir = this.repoDir(params.repoId);
     await mkdir(dir, { recursive: true });
-    await Bun.write(path.join(dir, `${id}.json`), JSON.stringify(record));
+    await atomicWriteFile(path.join(dir, `${id}.json`), JSON.stringify(record));
     await this.prune(params.repoId);
     return record;
   }
@@ -160,10 +161,10 @@ export class SnapshotStore {
       }
     }
     if (record.existed) {
-      await Bun.write(abs, record.originalContent);
+      await atomicWriteFile(abs, record.originalContent);
       return { ok: true, path: record.relPath, restoredSha256: sha256Hex(record.originalContent) };
     } else {
-      await rm(abs, { force: true });
+      await rm(abs, { force: true, maxRetries: 4, retryDelay: 50 });
       return { ok: true, path: record.relPath };
     }
   }

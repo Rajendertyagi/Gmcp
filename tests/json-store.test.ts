@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { JsonStore } from "../src/store/json-store.ts";
@@ -77,5 +77,37 @@ describe("JsonStore", () => {
     const value = await store.load();
     expect(value).toEqual({ ok: true });
     expect(store.get()).toEqual({ ok: true });
+  });
+
+  test("load recovers from .bak when primary JSON is corrupted and preserves .corrupt.* with no .tmp left behind", async () => {
+    const dir = await makeTempDir();
+    const file = path.join(dir, "state.json");
+    const store = new JsonStore<{ schemaVersion: number; name: string }>(file, {
+      schemaVersion: 1,
+      name: "default",
+    });
+
+    await store.load();
+    await store.replace({ schemaVersion: 1, name: "v1" });
+    await store.replace({ schemaVersion: 1, name: "v2" });
+    // Corrupt primary file (truncated invalid JSON)
+    await Bun.write(file, '{"schemaVersion":1,"name":"BROK');
+
+    const recovered = new JsonStore<{ schemaVersion: number; name: string }>(file, {
+      schemaVersion: 1,
+      name: "default",
+    });
+    const loaded = await recovered.load();
+    expect(loaded).toEqual({ schemaVersion: 1, name: "v1" });
+    expect(recovered.get()).toEqual({ schemaVersion: 1, name: "v1" });
+
+    // Primary restored on disk
+    const onDisk = (await Bun.file(file).json()) as { schemaVersion: number; name: string };
+    expect(onDisk).toEqual({ schemaVersion: 1, name: "v1" });
+
+    // Corrupt file preserved and no .tmp files left behind
+    const entries = await readdir(dir);
+    expect(entries.some((e) => e.startsWith("state.json.corrupt."))).toBe(true);
+    expect(entries.some((e) => e.endsWith(".tmp"))).toBe(false);
   });
 });
