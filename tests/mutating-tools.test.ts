@@ -147,7 +147,7 @@ describe("Phase 4 mutating tools", () => {
     const listed = await mcpList(base, "/mcp/demo/ro", roToken);
     expect(listed.status).toBe(200);
     const names = listed.tools.map((t: any) => t.name).sort();
-    expect(names).toEqual(["checkpoint_undo", "fs_manage", "fs_outline", "fs_read_batch", "git_diff", "git_log", "git_status", "list_goals", "search_files", "sidecar_guide", "workspace_spec"]);
+    expect(names).toEqual(["checkpoint_undo", "fs_manage", "fs_outline", "fs_read_batch", "get_panel_state", "git_diff", "git_log", "git_status", "list_goals", "search_files", "sidecar_guide", "workspace_spec"]);
     expect(names).not.toContain("fs_write_batch");
     expect(names).not.toContain("fs_edit_file");
     expect(names).not.toContain("fs_manage_write");
@@ -170,15 +170,20 @@ describe("Phase 4 mutating tools", () => {
     expect(names).not.toContain("run_cmd");
   });
 
-  test("run_cmd enforces stdout byte cap and kills a long-running child on timeout", async () => {
+  test("run_cmd enforces tail-protected byte cap and kills a long-running child when autoHandoff:false", async () => {
     const { base, token } = await startServer({ maxCmdOutputBytes: 64, cmdTimeoutMs: 200, allowShell: true });
 
     const capped = await mcpCall(base, "/mcp/demo", token, "run_cmd", { cmd: [process.execPath, "-e", "process.stdout.write('A'.repeat(10000))"] });
     const cappedJson = JSON.parse(capped.msg.result.content[0].text);
-    expect(cappedJson.ok).toBe(false);
     expect(cappedJson.overflow).toBe(true);
+    expect(cappedJson.outputTruncated).toBe(true);
+    expect(String(cappedJson.stdout)).toContain("omitted");
 
-    const timed = await mcpCall(base, "/mcp/demo", token, "run_cmd", { cmd: [process.execPath, "-e", "setTimeout(() => {}, 60000)"], timeoutMs: 100 });
+    const timed = await mcpCall(base, "/mcp/demo", token, "run_cmd", {
+      cmd: [process.execPath, "-e", "setTimeout(() => {}, 60000)"],
+      timeoutMs: 100,
+      autoHandoff: false,
+    });
     const timedJson = JSON.parse(timed.msg.result.content[0].text);
     expect(timedJson.ok).toBe(false);
     expect(timedJson.timedOut).toBe(true);

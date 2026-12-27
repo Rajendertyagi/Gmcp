@@ -100,9 +100,11 @@ function classifyToolGroup(name: string, availableOnRo: boolean): string {
   if (name === "workspace_spec" || name === "sidecar_guide") return "Workspace";
   if (name === "checkpoint_undo") return "Checkpoints";
   if (name.endsWith("_goal") || name.endsWith("_goals")) return "Goals";
+  if (name === "show_in_panel" || name === "get_panel_state") return "Panel";
+  if (name === "open_file") return "OS";
+  if (name === "run_cmd" || name === "proc_manage") return "Shell";
   if (name.startsWith("git_")) return "Git";
   if (name.startsWith("search_")) return "Search";
-  if (name === "run_cmd") return "Shell";
   if (name.startsWith("fs_")) return availableOnRo ? "Files (Read)" : "Files (Write)";
   return "Other";
 }
@@ -115,7 +117,9 @@ function gateReason(
 ): string | undefined {
   if (enabled) return undefined;
   if (repo.pausedWrites && !availableOnRo) return "Writes paused on this repo";
-  if (name === "run_cmd" && !repo.allowShell) return "Shell disabled (allowShell is off)";
+  if ((name === "run_cmd" || name === "proc_manage" || name === "open_file") && !repo.allowShell) {
+    return "Shell disabled (allowShell is off)";
+  }
   if (!repo.allowWrite && !availableOnRo) return "Write disabled (allowWrite is off)";
   return "Disabled by repo policy";
 }
@@ -874,6 +878,16 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     return json(res, res.ok ? 200 : 404);
   };
 
+  const repoPanelClear = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    if (!(await deps.repos.getById(repoId))) return json({ ok: false, error: "Repo not found" }, 404);
+    deps.events.setPanelState(repoId, null);
+    return json({ ok: true, repoId, active: false });
+  };
+
   const stopServer = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
@@ -893,6 +907,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     "/api/admin/repos/:repoId/events": { GET: repoEvents },
     "/api/admin/repos/:repoId/tools": { GET: repoTools },
     "/api/admin/repos/:repoId/goals": { GET: repoGoalsGet, POST: repoGoalsPost },
+    "/api/admin/repos/:repoId/panel/clear": { POST: repoPanelClear },
     "/api/admin/repos/:repoId/cmd/kill": { POST: repoKillCmd },
     "/api/admin/repos/:repoId/pause-writes": { POST: repoPauseWrites },
     "/api/admin/repos/:repoId/snapshots/:id/revert": { POST: repoSnapshotRevert },

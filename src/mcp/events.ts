@@ -48,18 +48,30 @@ export interface DiffEvent {
   ts: string;
 }
 
+export interface PanelState {
+  repoId: string;
+  mode: "file" | "url";
+  path?: string;
+  url?: string;
+  title: string;
+  note?: string;
+  updatedAt: string;
+}
+
 export type LiveRepoMessage =
   | { type: "active"; active: ActiveCall[] }
   | { type: "tool"; item: ToolEvent }
   | { type: "output"; item: OutputEvent }
   | { type: "diff"; item: DiffEvent }
-  | { type: "goals" };
+  | { type: "goals" }
+  | { type: "panel"; panel: PanelState | null };
 
 export interface RepoEventsSnapshot {
   active: ActiveCall[];
   tools: ToolEvent[];
   outputs: OutputEvent[];
   diffs: DiffEvent[];
+  panel: PanelState | null;
 }
 
 const MAX_TOOLS = 200;
@@ -84,6 +96,7 @@ export class RepoEventBus {
   private readonly toolsByRepo = new Map<string, ToolEvent[]>();
   private readonly outputsByRepo = new Map<string, OutputEvent[]>();
   private readonly diffsByRepo = new Map<string, DiffEvent[]>();
+  private readonly panelByRepo = new Map<string, PanelState>();
   private readonly listeners = new Map<string, Set<(msg: LiveRepoMessage) => void>>();
 
   private emit(repoId: string, msg: LiveRepoMessage): void {
@@ -206,7 +219,18 @@ export class RepoEventBus {
       tools: [...(this.toolsByRepo.get(repoId) ?? [])],
       outputs: [...(this.outputsByRepo.get(repoId) ?? [])],
       diffs: [...(this.diffsByRepo.get(repoId) ?? [])],
+      panel: this.panelByRepo.get(repoId) ?? null,
     };
+  }
+
+  setPanelState(repoId: string, panel: PanelState | null): void {
+    if (panel) this.panelByRepo.set(repoId, panel);
+    else this.panelByRepo.delete(repoId);
+    this.emit(repoId, { type: "panel", panel });
+  }
+
+  getPanelState(repoId: string): PanelState | null {
+    return this.panelByRepo.get(repoId) ?? null;
   }
 
   notifyGoalsChanged(repoId: string): void {

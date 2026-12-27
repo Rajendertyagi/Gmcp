@@ -12,9 +12,12 @@ import { registerWorkspaceTools } from "./workspace.ts";
 import { registerOutlineTools } from "./outline.ts";
 import { registerCheckpointTools } from "./checkpoint.ts";
 import { registerGoalReadTools, registerGoalWriteTools } from "./goals.ts";
+import { registerProcManageTools } from "./proc.ts";
+import { registerOpenFileTool, registerPanelReadTools, registerShowInPanelTool } from "./panel.ts";
 
 export interface ToolExecContext {
   requestId: string;
+  serverPort?: number;
   audit?: AuditLog;
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
@@ -35,6 +38,12 @@ export function registerRepoTools(
   registerGitTools(server, ctx, limits, exec);
   registerCheckpointTools(server, ctx, exec);
   registerGoalReadTools(server, ctx, exec);
+  registerPanelReadTools(server, ctx, exec);
+
+  // Panel display available on writable (non-/ro) routes.
+  if (!ctx.readOnly && !ctx.pausedWrites) {
+    registerShowInPanelTool(server, ctx, exec);
+  }
 
   // Mutating tools are hard-gated.
   if (!ctx.readOnly && ctx.allowWrite) {
@@ -44,5 +53,7 @@ export function registerRepoTools(
   }
   if (!ctx.readOnly && ctx.allowShell) {
     registerCmdTools(server, ctx, limits, exec);
+    registerProcManageTools(server, ctx, limits, exec);
+    registerOpenFileTool(server, ctx, exec);
   }
 }

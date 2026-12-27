@@ -102,11 +102,22 @@ export interface DiffEvent {
   ts: string;
 }
 
+export interface PanelState {
+  repoId: string;
+  mode: "file" | "url";
+  path?: string;
+  url?: string;
+  title: string;
+  note?: string;
+  updatedAt: string;
+}
+
 export interface RepoEventsSnapshot {
   active: ActiveCall[];
   tools: ToolEvent[];
   outputs: OutputEvent[];
   diffs: DiffEvent[];
+  panel?: PanelState | null;
 }
 
 export interface AuditItem {
@@ -297,7 +308,8 @@ export type LiveRepoEvent =
   | { type: "tool"; item: ToolEvent }
   | { type: "output"; item: OutputEvent }
   | { type: "diff"; item: DiffEvent }
-  | { type: "goals" };
+  | { type: "goals" }
+  | { type: "panel"; panel: PanelState | null };
 
 export function subscribeRepoEvents(
   repoId: string,

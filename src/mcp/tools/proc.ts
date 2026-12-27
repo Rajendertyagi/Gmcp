@@ -1,0 +1,517 @@
+import { stat } from "node:fs/promises";
+import { z } from "zod";
+import type { McpServer } from "@modelcontextprotocol/server";
+import type { AppLimits, RepoContext } from "../../types.ts";
+import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
+import { redactString } from "../../security/redact.ts";
+import type { ToolExecContext } from "./index.ts";
+import { asErrorMessage, auditTool, textResult } from "./shared.ts";
+
+export const DEFAULT_RUN_WAIT_MS = 10_000;
+export const MAX_RUN_WAIT_MS = 50_000;
+export const DEFAULT_OUTPUT_BYTES = 48 * 1024; // 48 KiB tail-protected buffer
+const HEAD_BYTES = 8 * 1024; // 8 KiB head
+const TAIL_BYTES = 40 * 1024; // 40 KiB tail
+const MAX_MANAGED_PER_REPO = 8;
+const MAX_MANAGED_TOTAL = 24;
+
+export class TailBuffer {
+  private readonly headCap: number;
+  private readonly tailCap: number;
+  private head: Uint8Array = new Uint8Array(0);
+  private tail: Uint8Array = new Uint8Array(0);
+  private totalBytes = 0;
+  private overflowed = false;
+
+  constructor(headCap = HEAD_BYTES, tailCap = TAIL_BYTES) {
+    this.headCap = headCap;
+    this.tailCap = tailCap;
+  }
+
+  push(chunk: Uint8Array): void {
+    if (chunk.byteLength === 0) return;
+    this.totalBytes += chunk.byteLength;
+
+    if (!this.overflowed && this.head.byteLength + chunk.byteLength <= this.headCap) {
+      const merged = new Uint8Array(this.head.byteLength + chunk.byteLength);
+      merged.set(this.head, 0);
+      merged.set(chunk, this.head.byteLength);
+      this.head = merged;
+      return;
+    }
+
+    let rest = chunk;
+    if (this.head.byteLength < this.headCap) {
+      const need = this.headCap - this.head.byteLength;
+      const merged = new Uint8Array(this.headCap);
+      merged.set(this.head, 0);
+      merged.set(chunk.subarray(0, need), this.head.byteLength);
+      this.head = merged;
+      rest = chunk.subarray(need);
+    }
+
+    if (rest.byteLength === 0) return;
+
+    if (this.tail.byteLength + rest.byteLength <= this.tailCap) {
+      const merged = new Uint8Array(this.tail.byteLength + rest.byteLength);
+      merged.set(this.tail, 0);
+      merged.set(rest, this.tail.byteLength);
+      this.tail = merged;
+      return;
+    }
+
+    this.overflowed = true;
+    const combinedLen = this.tail.byteLength + rest.byteLength;
+    if (rest.byteLength >= this.tailCap) {
+      this.tail = rest.slice(rest.byteLength - this.tailCap);
+    } else {
+      const drop = combinedLen - this.tailCap;
+      const merged = new Uint8Array(this.tailCap);
+      const keepFromTail = this.tail.byteLength - drop;
+      merged.set(this.tail.subarray(drop), 0);
+      merged.set(rest, keepFromTail);
+      this.tail = merged;
+    }
+  }
+
+  get bytesSeen(): number {
+    return this.totalBytes;
+  }
+
+  get truncated(): boolean {
+    return this.overflowed;
+  }
+
+  toString(): string {
+    const decoder = new TextDecoder("utf-8", { fatal: false });
+    if (!this.overflowed) {
+      if (this.tail.byteLength === 0) return decoder.decode(this.head);
+      const merged = new Uint8Array(this.head.byteLength + this.tail.byteLength);
+      merged.set(this.head, 0);
+      merged.set(this.tail, this.head.byteLength);
+      return decoder.decode(merged);
+    }
+    const omitted = Math.max(0, this.totalBytes - this.head.byteLength - this.tail.byteLength);
+    return `${decoder.decode(this.head)}\n...[omitted ${omitted} bytes]...\n${decoder.decode(this.tail)}`;
+  }
+}
+
+export type ShellKind = "pwsh" | "powershell" | "cmd" | "sh";
+
+let cachedShell: { kind: ShellKind; bin: string } | null | undefined;
+export function detectShell(): { kind: ShellKind; bin: string } | null {
+  if (cachedShell !== undefined) return cachedShell;
+  if (process.platform === "win32") {
+    const pwsh = Bun.which("pwsh");
+    if (pwsh) {
+      cachedShell = { kind: "pwsh", bin: pwsh };
+      return cachedShell;
+    }
+    const ps = Bun.which("powershell");
+    if (ps) {
+      cachedShell = { kind: "powershell", bin: ps };
+      return cachedShell;
+    }
+    const cmd = Bun.which("cmd");
+    if (cmd) {
+      cachedShell = { kind: "cmd", bin: cmd };
+      return cachedShell;
+    }
+    cachedShell = null;
+    return null;
+  }
+  const sh = Bun.which("bash") ?? Bun.which("sh");
+  cachedShell = sh ? { kind: "sh", bin: sh } : null;
+  return cachedShell;
+}
+
+export function buildShellArgv(shell: { kind: ShellKind; bin: string }, command: string): string[] {
+  if (shell.kind === "pwsh" || shell.kind === "powershell") {
+    return [shell.bin, "-NoProfile", "-NonInteractive", "-Command", command];
+  }
+  if (shell.kind === "cmd") {
+    return [shell.bin, "/d", "/s", "/c", command];
+  }
+  return [shell.bin, "-c", command];
+}
+
+export async function killPidTreeSafe(pid: number): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === "win32") {
+    try {
+      const killer = Bun.spawn(["taskkill", "/T", "/F", "/PID", String(pid)], {
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      await killer.exited;
+    } catch {
+      // best effort
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // best effort
+    }
+  }
+}
+
+export interface ManagedProcess {
+  id: string;
+  repoId: string;
+  label: string;
+  argv: string[];
+  cwdAbs: string;
+  cwdRel: string;
+  shell: ShellKind | null;
+  pid: number;
+  status: "running" | "exited";
+  exitCode: number | null;
+  startedAt: number;
+  endedAt?: number;
+  stdinOpen: boolean;
+  stdout: TailBuffer;
+  stderr: TailBuffer;
+  proc: ReturnType<typeof Bun.spawn<"pipe", "pipe", "pipe">>;
+  drainPromise: Promise<void>;
+}
+
+const managed = new Map<string, ManagedProcess>();
+
+function pruneExited(): void {
+  const exited = [...managed.values()]
+    .filter((p) => p.status === "exited")
+    .sort((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0));
+  while (managed.size > MAX_MANAGED_TOTAL && exited.length > 0) {
+    const old = exited.shift()!;
+    managed.delete(old.id);
+  }
+}
+
+async function drainIntoBuffer(stream: ReadableStream<Uint8Array> | null, buf: TailBuffer): Promise<void> {
+  if (!stream) return;
+  const reader = stream.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) buf.push(value);
+    }
+  } catch {
+    // stream closed/aborted
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function serializeProcess(p: ManagedProcess) {
+  return {
+    processId: p.id,
+    repoId: p.repoId,
+    pid: p.pid,
+    label: redactString(p.label),
+    cwd: p.cwdRel,
+    shell: p.shell,
+    status: p.status,
+    exitCode: p.exitCode,
+    startedAt: new Date(p.startedAt).toISOString(),
+    ...(p.endedAt ? { endedAt: new Date(p.endedAt).toISOString() } : {}),
+    durationMs: (p.endedAt ?? Date.now()) - p.startedAt,
+    stdinOpen: p.stdinOpen,
+    stdoutBytes: p.stdout.bytesSeen,
+    stderrBytes: p.stderr.bytesSeen,
+    truncated: p.stdout.truncated || p.stderr.truncated,
+  };
+}
+
+export function spawnManagedProcess(params: {
+  repoId: string;
+  label: string;
+  argv: string[];
+  cwdAbs: string;
+  cwdRel: string;
+  shell: ShellKind | null;
+  stdout?: TailBuffer;
+  stderr?: TailBuffer;
+}): ManagedProcess {
+  pruneExited();
+  const runningForRepo = [...managed.values()].filter((p) => p.repoId === params.repoId && p.status === "running").length;
+  if (runningForRepo >= MAX_MANAGED_PER_REPO) {
+    throw new Error(`Managed process limit reached for repo (${MAX_MANAGED_PER_REPO})`);
+  }
+
+  const id = `proc_${Bun.randomUUIDv7().replace(/-/g, "").slice(0, 12)}`;
+  const stdout = params.stdout ?? new TailBuffer();
+  const stderr = params.stderr ?? new TailBuffer();
+  const proc = Bun.spawn(params.argv, {
+    cwd: params.cwdAbs,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+    env: process.env,
+  });
+
+  const entry: ManagedProcess = {
+    id,
+    repoId: params.repoId,
+    label: params.label,
+    argv: params.argv,
+    cwdAbs: params.cwdAbs,
+    cwdRel: params.cwdRel,
+    shell: params.shell,
+    pid: proc.pid,
+    status: "running",
+    exitCode: null,
+    startedAt: Date.now(),
+    stdinOpen: true,
+    stdout,
+    stderr,
+    proc,
+    drainPromise: Promise.resolve(),
+  };
+
+  entry.drainPromise = Promise.all([
+    drainIntoBuffer(proc.stdout, stdout),
+    drainIntoBuffer(proc.stderr, stderr),
+    proc.exited.catch(() => -1),
+  ]).then(([, , code]) => {
+    entry.exitCode = typeof code === "number" ? code : -1;
+    entry.status = "exited";
+    entry.endedAt = Date.now();
+    entry.stdinOpen = false;
+  });
+
+  managed.set(id, entry);
+  return entry;
+}
+
+export function getManagedProcess(repoId: string, processId: string): ManagedProcess | undefined {
+  const entry = managed.get(processId);
+  if (!entry || entry.repoId !== repoId) return undefined;
+  return entry;
+}
+
+export function listManagedProcesses(repoId: string): ManagedProcess[] {
+  return [...managed.values()]
+    .filter((p) => p.repoId === repoId)
+    .sort((a, b) => b.startedAt - a.startedAt);
+}
+
+export async function stopManagedProcess(entry: ManagedProcess): Promise<void> {
+  if (entry.status === "running") {
+    try {
+      if (entry.stdinOpen) {
+        entry.stdinOpen = false;
+        await entry.proc.stdin.end();
+      }
+    } catch {
+      // ignore
+    }
+    await killPidTreeSafe(entry.pid);
+    await Promise.race([entry.drainPromise, Bun.sleep(2000)]);
+  }
+}
+
+export async function killAllManagedProcesses(): Promise<void> {
+  const running = [...managed.values()].filter((p) => p.status === "running");
+  await Promise.all(running.map((p) => stopManagedProcess(p)));
+}
+
+export async function killManagedPid(repoId: string, pid: number): Promise<boolean> {
+  const entry = [...managed.values()].find((p) => p.repoId === repoId && p.pid === pid && p.status === "running");
+  if (!entry) return false;
+  await stopManagedProcess(entry);
+  return true;
+}
+
+const procManageSchema = z.object({
+  action: z
+    .enum(["start", "restart", "list", "logs", "input", "close_stdin", "stop"])
+    .describe("Process management action"),
+  processId: z.string().min(1).optional().describe("Process ID returned by start or run_cmd handoff"),
+  cmd: z.array(z.string().min(1)).min(1).max(64).optional().describe("Arg-array command for start"),
+  command: z.string().min(1).max(8000).optional().describe("Shell command string for start (auto-detects pwsh -> powershell -> cmd)"),
+  cwd: z.string().optional().describe("Repo-relative working directory (defaults to repo root)"),
+  input: z.string().max(65_536).optional().describe("Text to write to stdin for action=input"),
+  appendNewline: z.boolean().default(false).describe("Append newline when writing stdin"),
+});
+
+export function registerProcManageTools(
+  server: McpServer,
+  ctx: RepoContext,
+  _limits: AppLimits,
+  exec: ToolExecContext,
+): void {
+  server.registerTool(
+    "proc_manage",
+    {
+      description:
+        "Manage long-running repo processes: start, restart, list, logs (48 KiB tail-protected), piped input, close_stdin, stop. Requires allowShell; unavailable on /ro.",
+      inputSchema: procManageSchema,
+    },
+    async ({ action, processId, cmd, command, cwd, input, appendNewline }) => {
+      const started = Date.now();
+      const summary = `proc_manage ${action}${processId ? ` ${processId}` : ""}`;
+      const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "proc_manage", summary });
+      try {
+        if (action === "list") {
+          const list = listManagedProcesses(ctx.repoId).map(serializeProcess);
+          await auditTool(exec, ctx, "proc_manage", started, true, summary);
+          return textResult(JSON.stringify({ ok: true, count: list.length, processes: list }, null, 2));
+        }
+
+        if (action === "start") {
+          if (!cmd && !command) {
+            const msg = "Provide either `cmd` (arg array) or `command` (shell string) for action=start";
+            await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
+            return textResult(msg, true);
+          }
+          const cwdAbs = cwd ? await resolveRepoPath(ctx.root, cwd) : ctx.root;
+          const st = await stat(cwdAbs);
+          if (!st.isDirectory()) {
+            const msg = "cwd is not a directory";
+            await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
+            return textResult(msg, true);
+          }
+          let argv: string[];
+          let shell: ShellKind | null = null;
+          let label: string;
+          if (cmd) {
+            argv = cmd;
+            label = cmd.join(" ");
+          } else {
+            const detected = detectShell();
+            if (!detected) {
+              const msg = "No supported shell (pwsh/powershell/cmd/sh) found in PATH";
+              await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
+              return textResult(msg, true);
+            }
+            argv = buildShellArgv(detected, command!);
+            shell = detected.kind;
+            label = command!;
+          }
+          const cwdRel = toRepoRelative(ctx.root, cwdAbs).replaceAll("\\", "/");
+          const entry = spawnManagedProcess({
+            repoId: ctx.repoId,
+            label,
+            argv,
+            cwdAbs,
+            cwdRel,
+            shell,
+          });
+          if (callId) exec.events?.attachPid(callId, entry.pid);
+          await auditTool(exec, ctx, "proc_manage", started, true, summary);
+          return textResult(JSON.stringify({ ok: true, ...serializeProcess(entry) }, null, 2));
+        }
+
+        if (!processId) {
+          const msg = `processId is required for action=${action}`;
+          await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
+          return textResult(msg, true);
+        }
+
+        const entry = getManagedProcess(ctx.repoId, processId);
+        if (!entry) {
+          const msg = `Process not found in repo: ${processId}`;
+          await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
+          return textResult(msg, true);
+        }
+
+        if (action === "logs") {
+          await auditTool(exec, ctx, "proc_manage", started, true, summary);
+          return textResult(
+            JSON.stringify(
+              {
+                ok: true,
+                ...serializeProcess(entry),
+                stdout: redactString(entry.stdout.toString()),
+                stderr: redactString(entry.stderr.toString()),
+              },
+              null,
+              2,
+            ),
+          );
+        }
+
+        if (action === "input") {
+          if (input === undefined) {
+            const msg = "`input` string is required for action=input";
+            await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
+            return textResult(msg, true);
+          }
+          if (entry.status !== "running" || !entry.stdinOpen) {
+            const msg = `Process stdin is closed (status=${entry.status})`;
+            await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
+            return textResult(msg, true);
+          }
+          const payload = appendNewline ? `${input}\n` : input;
+          try {
+            entry.proc.stdin.write(payload);
+            await entry.proc.stdin.flush();
+          } catch (err) {
+            entry.stdinOpen = false;
+            const msg = `Failed to write stdin (pipe closed): ${asErrorMessage(err)}`;
+            await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
+            return textResult(msg, true);
+          }
+          await auditTool(exec, ctx, "proc_manage", started, true, summary);
+          return textResult(JSON.stringify({ ok: true, processId: entry.id, bytesWritten: Buffer.byteLength(payload, "utf8") }, null, 2));
+        }
+
+        if (action === "close_stdin") {
+          if (entry.stdinOpen) {
+            entry.stdinOpen = false;
+            await entry.proc.stdin.end();
+          }
+          await auditTool(exec, ctx, "proc_manage", started, true, summary);
+          return textResult(JSON.stringify({ ok: true, processId: entry.id, stdinOpen: false }, null, 2));
+        }
+
+        if (action === "stop") {
+          await stopManagedProcess(entry);
+          exec.events?.recordOutput({
+            requestId: exec.requestId,
+            repoId: ctx.repoId,
+            command: entry.label,
+            cwd: entry.cwdRel,
+            exitCode: entry.exitCode,
+            timedOut: false,
+            overflow: entry.stdout.truncated || entry.stderr.truncated,
+            stdout: entry.stdout.toString(),
+            stderr: entry.stderr.toString(),
+            durationMs: (entry.endedAt ?? Date.now()) - entry.startedAt,
+          });
+          await auditTool(exec, ctx, "proc_manage", started, true, summary);
+          return textResult(JSON.stringify({ ok: true, ...serializeProcess(entry) }, null, 2));
+        }
+
+        // restart
+        await stopManagedProcess(entry);
+        const restarted = spawnManagedProcess({
+          repoId: ctx.repoId,
+          label: entry.label,
+          argv: entry.argv,
+          cwdAbs: entry.cwdAbs,
+          cwdRel: entry.cwdRel,
+          shell: entry.shell,
+        });
+        await auditTool(exec, ctx, "proc_manage", started, true, summary);
+        return textResult(JSON.stringify({ ok: true, stoppedProcessId: entry.id, ...serializeProcess(restarted) }, null, 2));
+      } catch (err) {
+        const msg = asErrorMessage(err);
+        await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
+        return textResult(msg, true);
+      } finally {
+        if (callId) exec.events?.endCall(callId);
+      }
+    },
+  );
+}

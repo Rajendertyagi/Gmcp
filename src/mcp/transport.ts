@@ -77,6 +77,7 @@ async function createConnected(
     repo: options.repo,
     limits: options.config.limits,
     requestId: options.requestId,
+    serverPort: options.config.port,
     ...(options.audit ? { audit: options.audit } : {}),
     ...(options.events ? { events: options.events } : {}),
     ...(options.snapshots ? { snapshots: options.snapshots } : {}),

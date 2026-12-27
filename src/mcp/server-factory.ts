@@ -16,6 +16,7 @@ export interface ServerBuildOptions {
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
   goals?: GoalsStore;
+  serverPort?: number;
 }
 
 export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
@@ -25,6 +26,7 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
   );
   registerRepoTools(server, options.repo, options.limits, {
     requestId: options.requestId,
+    ...(options.serverPort !== undefined ? { serverPort: options.serverPort } : {}),
     ...(options.audit ? { audit: options.audit } : {}),
     ...(options.events ? { events: options.events } : {}),
     ...(options.snapshots ? { snapshots: options.snapshots } : {}),

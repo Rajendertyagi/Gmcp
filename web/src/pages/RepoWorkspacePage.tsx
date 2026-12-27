@@ -24,6 +24,9 @@ import {
   Wrench,
   Plus,
   Trash2,
+  ExternalLink,
+  Eye,
+  X,
 } from "lucide-react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { toast } from "sonner";
@@ -36,6 +39,7 @@ import {
   type FileEntry,
   type GoalItem,
   type OutputEvent,
+  type PanelState,
   type RepoToolsResponse,
   type ToolEvent,
 } from "@/lib/api";
@@ -48,7 +52,7 @@ import { ConnectClientModal } from "@/components/connect-client-modal";
 import { ToolParamsList, extractSchemaParams } from "@/components/tool-schema";
 import { cn, fmtBytes, fmtDuration, fmtTime } from "@/lib/utils";
 
-type InspectorTab = "tools" | "active" | "outputs" | "diffs" | "goals";
+type InspectorTab = "tools" | "active" | "outputs" | "diffs" | "goals" | "preview";
 
 function toolIcon(tool: string) {
   if (tool === "run_cmd") return Terminal;
@@ -88,6 +92,8 @@ export function RepoWorkspacePage({
   const [goals, setGoals] = useState<GoalItem[]>([]);
   const [goalTitle, setGoalTitle] = useState("");
   const [goalNote, setGoalNote] = useState("");
+  const [panelState, setPanelState] = useState<PanelState | null>(null);
+  const [panelFileContent, setPanelFileContent] = useState<string>("");
   const [expandedTool, setExpandedTool] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -135,6 +141,47 @@ export function RepoWorkspacePage({
     void loadToolsCatalog();
   }, [loadToolsCatalog, repo?.allowWrite, repo?.allowShell, repo?.pausedWrites]);
 
+  const BINARY_PREVIEW_EXTS = new Set([
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico",
+    ".pdf", ".docx", ".xlsx", ".pptx", ".zip", ".tar", ".gz",
+    ".mp3", ".wav", ".mp4", ".webm", ".exe", ".dll",
+  ]);
+
+  const isBinaryPreviewPath = (p?: string): boolean => {
+    if (!p) return false;
+    const idx = p.lastIndexOf(".");
+    if (idx === -1) return false;
+    return BINARY_PREVIEW_EXTS.has(p.slice(idx).toLowerCase());
+  };
+
+  const loadPanelFile = useCallback(
+    async (rel: string) => {
+      if (isBinaryPreviewPath(rel)) {
+        setPanelFileContent("");
+        return;
+      }
+      try {
+        const res = await api<{ content: string }>(
+          `/api/admin/repos/${encodeURIComponent(repoId)}/file?path=${encodeURIComponent(rel)}`,
+        );
+        setPanelFileContent(res.content);
+      } catch (err) {
+        setPanelFileContent(err instanceof Error ? err.message : "Failed to load preview");
+      }
+    },
+    [repoId],
+  );
+
+  const clearPanel = async () => {
+    try {
+      await api(`/api/admin/repos/${encodeURIComponent(repoId)}/panel/clear`, { method: "POST" });
+      setPanelState(null);
+      setPanelFileContent("");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to clear preview");
+    }
+  };
+
   useEffect(() => {
     setCurrentPath(".");
     setFileFilter("");
@@ -145,6 +192,8 @@ export function RepoWorkspacePage({
     setGoals([]);
     setGoalTitle("");
     setGoalNote("");
+    setPanelState(null);
+    setPanelFileContent("");
     setExpandedTool(null);
     setExpandedCatalog({});
     setPreview(null);
@@ -158,6 +207,8 @@ export function RepoWorkspacePage({
           setTools(evt.tools);
           setOutputs(evt.outputs);
           setDiffs(evt.diffs);
+          setPanelState(evt.panel ?? null);
+          if (evt.panel?.mode === "file" && evt.panel.path) void loadPanelFile(evt.panel.path);
         } else if (evt.type === "active") {
           setActive(evt.active);
         } else if (evt.type === "tool") {
@@ -168,11 +219,15 @@ export function RepoWorkspacePage({
           setDiffs((prev) => [evt.item, ...prev].slice(0, 50));
         } else if (evt.type === "goals") {
           void loadGoals();
+        } else if (evt.type === "panel") {
+          setPanelState(evt.panel);
+          if (evt.panel?.mode === "file" && evt.panel.path) void loadPanelFile(evt.panel.path);
+          else setPanelFileContent("");
         }
       },
       setConnected,
     );
-  }, [repoId, loadFiles, loadGoals]);
+  }, [repoId, loadFiles, loadGoals, loadPanelFile]);
 
   const filteredFiles = useMemo(() => {
     const q = fileFilter.trim().toLowerCase();
@@ -441,6 +496,7 @@ export function RepoWorkspacePage({
                 { id: "outputs", label: "Outputs", count: outputs.length },
                 { id: "diffs", label: "Diffs", count: diffs.length },
                 { id: "goals", label: "Goals", count: goals.filter((g) => g.status === "open").length },
+                { id: "preview", label: "Preview", count: panelState ? 1 : 0 },
               ] as Array<{ id: InspectorTab; label: string; count: number }>
             ).map((t) => (
               <button
@@ -769,6 +825,72 @@ export function RepoWorkspacePage({
                       <DiffViewer diff={d.diff} className="max-h-72" />
                     </div>
                   ))}
+                </div>
+              )
+            ) : null}
+
+            {/* PREVIEW */}
+            {tab === "preview" ? (
+              !panelState ? (
+                <div className="flex h-full flex-col items-center justify-center text-center gap-2 px-6">
+                  <Eye className="h-6 w-6 text-muted-foreground" />
+                  <div className="text-sm font-medium">Nothing pinned to Preview</div>
+                  <p className="text-xs text-muted-foreground max-w-xs">
+                    MCP clients can call <code>show_in_panel</code> with a workspace file or approved <code>localhost</code> URL to display it live here.
+                  </p>
+                </div>
+              ) : (
+                <div className="flex flex-col h-full gap-2">
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2 shrink-0 flex-wrap">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <Badge variant="outline">{panelState.mode}</Badge>
+                        <span className="text-xs font-medium truncate">{panelState.title}</span>
+                      </div>
+                      {panelState.note ? (
+                        <p className="text-[11px] text-muted-foreground mt-0.5 truncate">{panelState.note}</p>
+                      ) : null}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {panelState.mode === "url" && panelState.url ? (
+                        <a href={panelState.url} target="_blank" rel="noreferrer">
+                          <Button variant="outline" size="sm" className="h-7 text-[11px]">
+                            <ExternalLink className="h-3 w-3" /> Open
+                          </Button>
+                        </a>
+                      ) : null}
+                      <Button variant="ghost" size="sm" className="h-7 text-[11px]" onClick={() => void clearPanel()}>
+                        <X className="h-3 w-3" /> Clear
+                      </Button>
+                    </div>
+                  </div>
+                  {panelState.mode === "url" && panelState.url ? (
+                    <iframe
+                      src={panelState.url}
+                      title={panelState.title}
+                      sandbox="allow-scripts allow-same-origin allow-forms"
+                      className="flex-1 w-full rounded-lg border border-border bg-background min-h-[360px]"
+                    />
+                  ) : isBinaryPreviewPath(panelState.path) ? (
+                    <div className="flex flex-1 flex-col items-center justify-center rounded-lg border border-border bg-background p-6 text-center gap-2 min-h-[240px]">
+                      <Eye className="h-5 w-5 text-muted-foreground" />
+                      <div className="text-xs font-medium">{panelState.path}</div>
+                      <p className="text-[11px] text-muted-foreground max-w-xs">
+                        Binary or media file cannot be rendered as text. Use <code>open_file</code> to view it in your OS app.
+                      </p>
+                    </div>
+                  ) : panelState.path?.toLowerCase().endsWith(".html") || panelState.path?.toLowerCase().endsWith(".htm") ? (
+                    <iframe
+                      srcDoc={panelFileContent}
+                      title={panelState.title}
+                      sandbox="allow-scripts"
+                      className="flex-1 w-full rounded-lg border border-border bg-background min-h-[360px]"
+                    />
+                  ) : (
+                    <pre className="flex-1 overflow-auto rounded-lg border border-border bg-background p-3 text-xs font-mono leading-5 whitespace-pre">
+                      {panelFileContent}
+                    </pre>
+                  )}
                 </div>
               )
             ) : null}
