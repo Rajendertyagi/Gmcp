@@ -345,4 +345,56 @@ describe("Batch 2 MCP tools", () => {
     const wsGoal = await mcpCall(base, "/mcp/demo", "add_goal", { title: "   " });
     expect(wsGoal.isError).toBe(true);
   });
+
+  test("stress-test polish: clean Not found errors, non-git diff/log, zip aliases, delete_goal", async () => {
+    const { base, repoDir } = await startEnv();
+
+    // 1. Clean Not found errors (no raw ENOENT or absolute host path leak)
+    for (const [tool, args] of [
+      ["workspace_spec", { path: "missing-dir" }],
+      ["fs_outline", { path: "missing.ts" }],
+      ["fs_manage", { action: "stat", path: "missing.txt" }],
+    ] as Array<[string, Record<string, unknown>]>) {
+      const res = await mcpCall(base, "/mcp/demo/ro", tool, args);
+      expect(res.isError).toBe(true);
+      expect(res.text).toContain("Not found:");
+      expect(res.text).not.toContain("ENOENT:");
+      expect(res.text).not.toContain(repoDir);
+    }
+
+    // 2. Non-git git_diff and git_log return clean isGit:false
+    if (Bun.which("git")) {
+      const gd = await mcpCall(base, "/mcp/demo/ro", "git_diff", {});
+      expect(gd.isError).toBe(false);
+      expect((gd.json as { isGit: boolean }).isGit).toBe(false);
+      const gl = await mcpCall(base, "/mcp/demo/ro", "git_log", {});
+      expect(gl.isError).toBe(false);
+      expect((gl.json as { isGit: boolean }).isGit).toBe(false);
+    }
+
+    // 3. zip_create / zip_extract aliases (sources, archivePath, destination)
+    if (Bun.which("tar")) {
+      const zc = await mcpCall(base, "/mcp/demo", "fs_manage_write", {
+        action: "zip_create",
+        sources: ["a.txt"],
+        archivePath: "aliased.zip",
+      });
+      expect(zc.isError).toBe(false);
+      const zx = await mcpCall(base, "/mcp/demo", "fs_manage_write", {
+        action: "zip_extract",
+        archivePath: "aliased.zip",
+        destination: "aliased-out",
+      });
+      expect(zx.isError).toBe(false);
+      expect(await Bun.file(path.join(repoDir, "aliased-out", "a.txt")).text()).toBe("hello world\n");
+    }
+
+    // 4. delete_goal cleans up goals
+    const created = await mcpCall(base, "/mcp/demo", "add_goal", { title: "Temp goal" });
+    const gid = (created.json as { goal: { id: string } }).goal.id;
+    const delOk = await mcpCall(base, "/mcp/demo", "delete_goal", { id: gid });
+    expect(delOk.isError).toBe(false);
+    const delMiss = await mcpCall(base, "/mcp/demo", "delete_goal", { id: gid });
+    expect(delMiss.isError).toBe(true);
+  });
 });

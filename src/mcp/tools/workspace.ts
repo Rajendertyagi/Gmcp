@@ -227,7 +227,7 @@ export function registerWorkspaceTools(
         await auditTool(exec, ctx, "workspace_spec", started, true, summary);
         return textResult(JSON.stringify(payload, null, 2));
       } catch (err) {
-        const msg = asErrorMessage(err);
+        const msg = asErrorMessage(err, targetPath);
         await auditTool(exec, ctx, "workspace_spec", started, false, summary, msg);
         return textResult(msg, true);
       } finally {

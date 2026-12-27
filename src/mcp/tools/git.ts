@@ -141,6 +141,10 @@ async function runGit(
   };
 }
 
+function isNotGitError(res: { exitCode: number; stderr: string }): boolean {
+  return (res.exitCode === 128 || res.exitCode === 129) && res.stderr.toLowerCase().includes("not a git repository");
+}
+
 function parsePorcelainV2Z(raw: string): {
   branch: string | null;
   oid: string | null;
@@ -228,7 +232,7 @@ export function registerGitTools(server: McpServer, ctx: RepoContext, limits: Ap
           Math.max(limits.maxCmdOutputBytes, 65_536),
           limits.cmdTimeoutMs,
         );
-        if (!res.ok && res.exitCode === 128 && res.stderr.toLowerCase().includes("not a git repository")) {
+        if (!res.ok && isNotGitError(res)) {
           await auditTool(exec, ctx, "git_status", started, true, summary);
           return textResult(JSON.stringify({ ok: true, isGit: false, message: "Not a git repository" }, null, 2));
         }
@@ -307,6 +311,10 @@ export function registerGitTools(server: McpServer, ctx: RepoContext, limits: Ap
         const fetchCap = Math.min(Math.max(offset + pageBytes + 1, pageBytes), DIFF_HARD_CAP);
         const res = await runGit(ctx.root, args, fetchCap, limits.cmdTimeoutMs);
         if (res.exitCode !== 0 && !res.truncated) {
+          if (isNotGitError(res)) {
+            await auditTool(exec, ctx, "git_diff", started, true, summary);
+            return textResult(JSON.stringify({ ok: true, isGit: false, message: "Not a git repository" }, null, 2));
+          }
           await auditTool(exec, ctx, "git_diff", started, false, summary, res.stderr || `exit_${res.exitCode}`);
           return textResult(JSON.stringify({ ok: false, error: res.stderr.trim() || `git exited ${res.exitCode}` }, null, 2), true);
         }
@@ -383,6 +391,10 @@ export function registerGitTools(server: McpServer, ctx: RepoContext, limits: Ap
 
         const res = await runGit(ctx.root, args, Math.max(limits.maxCmdOutputBytes, 65_536), limits.cmdTimeoutMs);
         if (!res.ok) {
+          if (isNotGitError(res)) {
+            await auditTool(exec, ctx, "git_log", started, true, summary);
+            return textResult(JSON.stringify({ ok: true, isGit: false, message: "Not a git repository" }, null, 2));
+          }
           if (res.exitCode === 128 && res.stderr.toLowerCase().includes("does not have any commits yet")) {
             await auditTool(exec, ctx, "git_log", started, true, summary);
             return textResult(JSON.stringify({ ok: true, count: 0, truncated: false, commits: [] }, null, 2));
@@ -472,6 +484,10 @@ export function registerGitWriteTools(server: McpServer, ctx: RepoContext, limit
 
         const addRes = await runGit(ctx.root, ["add", "--", ...safePaths], 65_536, limits.cmdTimeoutMs);
         if (!addRes.ok) {
+          if (isNotGitError(addRes)) {
+            await auditTool(exec, ctx, "git_commit", started, false, summary, "Not a git repository");
+            return textResult(JSON.stringify({ ok: false, isGit: false, error: "Not a git repository" }, null, 2), true);
+          }
           const err = addRes.stderr.trim() || `git add exited ${addRes.exitCode}`;
           await auditTool(exec, ctx, "git_commit", started, false, summary, err);
           return textResult(JSON.stringify({ ok: false, stage: "add", error: err }, null, 2), true);

@@ -244,7 +244,7 @@ export function registerOutlineTools(
           ),
         );
       } catch (err) {
-        const msg = asErrorMessage(err);
+        const msg = asErrorMessage(err, relPath);
         await auditTool(exec, ctx, "fs_outline", started, false, summary, msg);
         return textResult(msg, true);
       } finally {

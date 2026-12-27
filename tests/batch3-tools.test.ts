@@ -265,4 +265,34 @@ describe("Batch 3 MCP tools", () => {
     expect(j.label).toContain("[REDACTED]");
     await mcpCall(base, "/mcp/demo", "proc_manage", { action: "stop", processId: j.processId });
   });
+
+  test("stress-test polish: fs_edit_file verify.command shell string and ENOENT hint, open_file clean Not found", async () => {
+    const { base, repoDir } = await startEnv();
+    await writeFile(path.join(repoDir, "v.txt"), "hello\n");
+
+    const ok = await mcpCall(base, "/mcp/demo", "fs_edit_file", {
+      path: "v.txt",
+      target: "hello",
+      replacement: "world",
+      verify: { command: "echo VERIFY_SHELL_OK" },
+    });
+    expect(ok.isError).toBe(false);
+    expect((ok.json as { verify: { output: string } }).verify.output).toContain("VERIFY_SHELL_OK");
+
+    const bad = await mcpCall(base, "/mcp/demo", "fs_edit_file", {
+      path: "v.txt",
+      target: "world",
+      replacement: "broken",
+      verify: { cmd: ["__missing_verify_bin__"] },
+      rollbackOnFail: true,
+    });
+    expect(bad.isError).toBe(true);
+    expect((bad.json as { rolledBack: boolean; verify: { output: string } }).rolledBack).toBe(true);
+    expect((bad.json as { verify: { output: string } }).verify.output).toContain("verify.command");
+
+    const miss = await mcpCall(base, "/mcp/demo", "open_file", { path: "nope.txt", action: "reveal" });
+    expect(miss.isError).toBe(true);
+    expect(miss.text).toContain("Not found: nope.txt");
+    expect(miss.text).not.toContain("ENOENT:");
+  });
 });

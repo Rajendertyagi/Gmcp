@@ -277,7 +277,7 @@ export function registerOpenFileTool(
         await auditTool(exec, ctx, "open_file", started, true, summary);
         return textResult(JSON.stringify({ ok: true, action, path: relClean }, null, 2));
       } catch (err) {
-        const msg = asErrorMessage(err);
+        const msg = asErrorMessage(err, relPath);
         await auditTool(exec, ctx, "open_file", started, false, summary, msg);
         return textResult(msg, true);
       } finally {

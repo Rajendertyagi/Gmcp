@@ -27,11 +27,17 @@ export function textResult(text: string, isError = false): ToolResult {
   return { content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) };
 }
 
-export function asErrorMessage(err: unknown): string {
-  const raw =
-    err instanceof PathAccessError ? err.message :
-    err instanceof Error ? err.message :
-    String(err);
+export function asErrorMessage(err: unknown, relPath?: string): string {
+  if (err instanceof PathAccessError) return redactString(err.message);
+  if (err && typeof err === "object" && "code" in err) {
+    const code = String((err as { code?: unknown }).code ?? "");
+    const label = relPath ? redactString(relPath.replaceAll("\\", "/")) : "path";
+    if (code === "ENOENT") return `Not found: ${label}`;
+    if (code === "ENOTDIR") return `Not a directory: ${label}`;
+    if (code === "EISDIR") return `Is a directory: ${label}`;
+    if (code === "EACCES" || code === "EPERM") return `Permission denied: ${label}`;
+  }
+  const raw = err instanceof Error ? err.message : String(err);
   return redactString(raw);
 }
 

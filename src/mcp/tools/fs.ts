@@ -7,6 +7,7 @@ import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import { redactString } from "../../security/redact.ts";
 import type { ToolExecContext } from "./index.ts";
 import { killPidTree, trackActivePid, untrackActivePid } from "./cmd.ts";
+import { buildShellArgv, detectShell } from "./proc.ts";
 import {
   DEFAULT_IGNORED_SEGMENTS,
   asErrorMessage,
@@ -73,9 +74,12 @@ const manageWriteInputSchema = z.object({
   action: z
     .enum(["mkdir", "copy", "rename", "delete", "zip_create", "zip_extract"])
     .describe("Mutating filesystem action"),
-  path: z.string().min(1).describe("Repo-relative source/target path (for zip_extract, path to the .zip archive)"),
-  newPath: z.string().optional().describe("Destination repo-relative path for copy, rename, zip_create (archive path), or zip_extract (destination dir)"),
-  paths: z.array(z.string().min(1)).min(1).max(200).optional().describe("Optional multiple repo-relative paths for zip_create"),
+  path: z.string().min(1).optional().describe("Repo-relative source/target path (or archive path for zip_extract)"),
+  newPath: z.string().optional().describe("Destination repo-relative path (alias for destination / archivePath)"),
+  destination: z.string().optional().describe("Preferred destination path for copy, rename, or zip_extract"),
+  archivePath: z.string().optional().describe("Preferred .zip archive path for zip_create (output) or zip_extract (input)"),
+  paths: z.array(z.string().min(1)).min(1).max(200).optional().describe("Multiple repo-relative source paths for zip_create (alias for sources)"),
+  sources: z.array(z.string().min(1)).min(1).max(200).optional().describe("Preferred multiple repo-relative source paths for zip_create"),
   recursive: z.boolean().default(false).describe("Allow recursive copy/delete for directories"),
   permanent: z.boolean().default(false).describe("For delete: permanently delete instead of sending to Windows Recycle Bin"),
 });
@@ -115,7 +119,8 @@ const editFileInputSchema = z.object({
   dryRun: z.boolean().default(false).describe("Preview patch and validation without writing to disk"),
   verify: z
     .object({
-      cmd: z.array(z.string().min(1)).min(1).max(64).describe("Arg-array command to verify the edit (requires allowShell)"),
+      cmd: z.array(z.string().min(1)).min(1).max(64).optional().describe("Arg-array command to verify the edit (requires allowShell)"),
+      command: z.string().min(1).max(8000).optional().describe("Shell command string to verify the edit (auto-detects pwsh -> powershell -> cmd; requires allowShell)"),
       timeoutMs: z.number().int().positive().max(120_000).optional().describe("Optional timeout in ms"),
     })
     .optional()
@@ -290,7 +295,7 @@ async function readOneFile(
       content: outLines.join("\n"),
     };
   } catch (err) {
-    return { path: relativePath, ok: false, error: asErrorMessage(err) };
+    return { path: relativePath, ok: false, error: asErrorMessage(err, relativePath) };
   }
 }
 
@@ -589,7 +594,7 @@ export function registerFsTools(server: McpServer, ctx: RepoContext, limits: App
         await auditTool(exec, ctx, "fs_manage", started, !result.isError, summary);
         return result;
       } catch (err) {
-        const msg = asErrorMessage(err);
+        const msg = asErrorMessage(err, targetPath);
         await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
         return textResult(msg, true);
       } finally {
@@ -716,7 +721,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
               ...(!originalLoaded ? { warning: "Existing file exceeded maxFileReadBytes; snapshot and diff skipped." } : {}),
             });
           } catch (err) {
-            results.push({ path: file.path, ok: false, error: asErrorMessage(err) });
+            results.push({ path: file.path, ok: false, error: asErrorMessage(err, file.path) });
           }
         }
 
@@ -750,6 +755,12 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
       try {
         if (verify && (!ctx.allowShell || ctx.readOnly || ctx.pausedWrites)) {
           const msg = "verify command requires allowShell and active write permissions";
+          await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
+          return textResult(msg, true);
+        }
+
+        if (verify && !verify.cmd && !verify.command) {
+          const msg = "verify requires either `cmd` (arg array) or `command` (shell string)";
           await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
           return textResult(msg, true);
         }
@@ -925,13 +936,27 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
         if (verify) {
           const tMs = Math.min(verify.timeoutMs ?? limits.cmdTimeoutMs, limits.cmdTimeoutMs);
           try {
-            verifyResult = await runVerifyCommand(verify.cmd, path.resolve(ctx.root), ctx.repoId, tMs, limits.maxCmdOutputBytes);
+            let verifyArgv: string[];
+            if (verify.cmd) {
+              verifyArgv = verify.cmd;
+            } else {
+              const shell = detectShell();
+              if (!shell) throw new Error("No supported shell (pwsh/powershell/cmd/sh) found in PATH");
+              verifyArgv = buildShellArgv(shell, verify.command!);
+            }
+            verifyResult = await runVerifyCommand(verifyArgv, path.resolve(ctx.root), ctx.repoId, tMs, limits.maxCmdOutputBytes);
           } catch (err) {
+            const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+            const baseMsg = asErrorMessage(err, verify.cmd?.[0] ?? "verify");
+            const hint =
+              code === "ENOENT" && verify.cmd
+                ? " (binary not found in PATH — pass `verify.command` instead if using shell syntax)"
+                : "";
             verifyResult = {
               ok: false,
               exitCode: null,
               timedOut: false,
-              output: asErrorMessage(err),
+              output: `${baseMsg}${hint}`,
             };
           }
           if (!verifyResult.ok && rollbackOnFail) {
@@ -977,7 +1002,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
           !ok,
         );
       } catch (err) {
-        const msg = asErrorMessage(err);
+        const msg = asErrorMessage(err, relPath);
         await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
         return textResult(msg, true);
       } finally {
@@ -990,15 +1015,28 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
     "fs_manage_write",
     {
       description:
-        "Mutating filesystem operations: mkdir, copy, rename/move, delete (Windows Recycle Bin by default; permanent:true to skip), zip_create, and zip_extract (zip-slip safe). Unavailable on read-only routes.",
+        "Mutating filesystem operations: mkdir, copy, rename/move, delete (Windows Recycle Bin by default; permanent:true to skip), zip_create (use archivePath + sources/path), and zip_extract (use archivePath/path + destination/newPath; zip-slip & ADS safe). Unavailable on /ro.",
       inputSchema: manageWriteInputSchema,
     },
-    async ({ action, path: targetPath, newPath, paths: multiPaths, recursive, permanent }) => {
+    async ({ action, path: rawTargetPath, newPath: rawNewPath, destination, archivePath, paths: rawMultiPaths, sources, recursive, permanent }) => {
       const started = Date.now();
-      const summary = `${action} ${targetPath}${newPath ? ` -> ${newPath}` : ""}`;
+      const targetPath = action === "zip_extract" ? (archivePath ?? rawTargetPath) : rawTargetPath;
+      const newPath = action === "zip_create" ? (archivePath ?? rawNewPath) : (destination ?? rawNewPath);
+      const multiPaths = sources ?? rawMultiPaths;
+      const primarySource = targetPath ?? multiPaths?.[0];
+      const summary = `${action} ${primarySource ?? ""}${newPath ? ` -> ${newPath}` : ""}`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "fs_manage_write", summary });
       try {
-        const abs = await resolveRepoPath(ctx.root, targetPath);
+        if (!primarySource) {
+          const msg = action === "zip_create"
+            ? "Provide `sources[]` (or `path`) and `archivePath` (or `newPath`) ending in .zip"
+            : action === "zip_extract"
+              ? "Provide `archivePath` (or `path`) and `destination` (or `newPath`)"
+              : "`path` is required";
+          await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+          return textResult(msg, true);
+        }
+        const abs = await resolveRepoPath(ctx.root, primarySource);
         const relClean = toRepoRelative(ctx.root, abs).replaceAll("\\", "/");
         if (relClean === "." && (action === "rename" || action === "delete" || action === "copy")) {
           const msg = `Cannot ${action} repo root`;
@@ -1080,7 +1118,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
             return textResult(msg, true);
           }
-          const inputs = multiPaths ?? [targetPath];
+          const inputs = multiPaths ?? [primarySource];
           const safeInputs: string[] = [];
           for (const p of inputs) {
             const inAbs = await resolveRepoPath(ctx.root, p);
@@ -1263,7 +1301,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
         await auditTool(exec, ctx, "fs_manage_write", started, true, summary);
         return textResult(JSON.stringify({ ok: true, action, path: relClean, recycled, ...(snapId ? { snapshotId: snapId } : {}) }, null, 2));
       } catch (err) {
-        const msg = asErrorMessage(err);
+        const msg = asErrorMessage(err, rawTargetPath ?? archivePath ?? rawMultiPaths?.[0] ?? sources?.[0]);
         await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
         return textResult(msg, true);
       } finally {

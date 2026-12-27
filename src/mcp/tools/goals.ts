@@ -28,6 +28,10 @@ const completeGoalSchema = z.object({
   title: z.string().min(1).optional().describe("Goal title keyword (used if id is omitted)"),
 });
 
+const deleteGoalSchema = z.object({
+  id: z.string().trim().min(1).describe("Goal ID to delete"),
+});
+
 export function registerGoalReadTools(
   server: McpServer,
   ctx: RepoContext,
@@ -151,6 +155,36 @@ export function registerGoalWriteTools(
       } catch (err) {
         const msg = asErrorMessage(err);
         await auditTool(exec, ctx, "complete_goal", started, false, summary, msg);
+        return textResult(msg, true);
+      } finally {
+        if (callId) exec.events?.endCall(callId);
+      }
+    },
+  );
+
+  server.registerTool(
+    "delete_goal",
+    {
+      description: "Delete a workspace goal by `id`. Mutating; unavailable on read-only routes.",
+      inputSchema: deleteGoalSchema,
+    },
+    async ({ id }) => {
+      const started = Date.now();
+      const summary = `delete_goal ${id}`;
+      const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "delete_goal", summary });
+      try {
+        if (!exec.goals) {
+          const msg = "Goals store is not available";
+          await auditTool(exec, ctx, "delete_goal", started, false, summary, msg);
+          return textResult(msg, true);
+        }
+        const res = await exec.goals.remove(ctx.repoId, id);
+        if (res.ok) exec.events?.notifyGoalsChanged(ctx.repoId);
+        await auditTool(exec, ctx, "delete_goal", started, res.ok, summary, res.error);
+        return textResult(JSON.stringify(res, null, 2), !res.ok);
+      } catch (err) {
+        const msg = asErrorMessage(err);
+        await auditTool(exec, ctx, "delete_goal", started, false, summary, msg);
         return textResult(msg, true);
       } finally {
         if (callId) exec.events?.endCall(callId);
