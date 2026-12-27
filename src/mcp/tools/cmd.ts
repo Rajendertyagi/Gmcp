@@ -27,7 +27,7 @@ const runCmdInputSchema = z.object({
   cmd: z.array(z.string().min(1)).min(1).optional().describe("Arg-array command (no shell wrapper)"),
   command: z.string().min(1).max(16_000).optional().describe("Shell command string (auto-detects pwsh -> powershell -> cmd)"),
   cwd: z.string().optional().describe("Repo-relative working directory (defaults to repo root)"),
-  waitMs: z.number().int().positive().max(MAX_RUN_WAIT_MS).optional().describe("Max wait time before auto-handoff to proc_manage (default 10000ms, max 50000ms)"),
+  waitMs: z.number().int().positive().max(MAX_RUN_WAIT_MS).optional().describe("Max wait time before auto-handoff to proc_manage (default 10000ms, max 20000ms)"),
   timeoutMs: z.number().int().positive().optional().describe("Legacy timeout alias (used as hard kill timeout when autoHandoff:false, or capped waitMs)"),
   autoHandoff: z.boolean().default(true).describe("If still running after waitMs, promote cleanly to proc_manage instead of killing"),
 });
@@ -83,7 +83,7 @@ export function registerCmdTools(server: McpServer, ctx: RepoContext, limits: Ap
     "run_cmd",
     {
       description:
-        "Run an arg-array (`cmd`) or shell command (`command`, auto-detects pwsh -> powershell -> cmd) in the repo. Waits up to 10s by default (max 50s) with 48 KiB tail-protected output; if still running, auto-hands off to `proc_manage`. Requires allowShell.",
+        "Run an arg-array (`cmd`) or shell command (`command`, auto-detects pwsh -> powershell -> cmd) in the repo. Waits up to 10s by default (max 20s) with 48 KiB tail-protected output; if still running, auto-hands off to `proc_manage`. Requires allowShell.",
       inputSchema: runCmdInputSchema,
       annotations: {
         readOnlyHint: false,

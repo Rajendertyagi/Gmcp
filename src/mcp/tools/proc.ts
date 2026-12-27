@@ -10,7 +10,7 @@ import { resolveShell, type ShellKind } from "../../ops/binaries.ts";
 import { asErrorMessage, auditTool, textResult } from "./shared.ts";
 
 export const DEFAULT_RUN_WAIT_MS = 10_000;
-export const MAX_RUN_WAIT_MS = 50_000;
+export const MAX_RUN_WAIT_MS = 20_000;
 export const DEFAULT_OUTPUT_BYTES = 48 * 1024; // 48 KiB tail-protected buffer
 const HEAD_BYTES = 8 * 1024; // 8 KiB head
 const TAIL_BYTES = 40 * 1024; // 40 KiB tail
