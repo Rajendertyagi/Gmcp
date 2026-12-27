@@ -1,0 +1,293 @@
+import { useEffect, useState } from "react";
+import { Link } from "wouter";
+import { ArrowRight, CheckCircle2, XCircle, Globe, FolderGit2, Activity, Zap, AlertTriangle } from "lucide-react";
+import { api, type AdminState, type AuditItem, type TunnelHealth } from "@/lib/api";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { fmtDuration, fmtTime } from "@/lib/utils";
+
+function TrendChart({ items }: { items: AuditItem[] }) {
+  const days: Array<{ key: string; label: string; ok: number; fail: number }> = [];
+  const now = new Date();
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(now);
+    d.setDate(now.getDate() - i);
+    const key = d.toISOString().slice(0, 10);
+    const label = d.toLocaleDateString([], { weekday: "short" });
+    let ok = 0;
+    let fail = 0;
+    for (const it of items) {
+      if (it.ts.startsWith(key)) {
+        if (it.ok) ok++;
+        else fail++;
+      }
+    }
+    days.push({ key, label, ok, fail });
+  }
+  const max = Math.max(1, ...days.map((d) => d.ok + d.fail));
+
+  return (
+    <div className="flex items-end justify-between gap-2 h-24 pt-2">
+      {days.map((d) => {
+        const total = d.ok + d.fail;
+        const hPct = total === 0 ? 4 : Math.max(12, Math.round((total / max) * 100));
+        const failPct = total === 0 ? 0 : Math.round((d.fail / total) * 100);
+        return (
+          <div key={d.key} className="flex-1 flex flex-col items-center gap-1.5 h-full justify-end">
+            <div className="w-full max-w-8 flex flex-col justify-end rounded-sm overflow-hidden bg-muted h-full">
+              <div
+                style={{ height: `${hPct}%` }}
+                className="w-full flex flex-col justify-end transition-all"
+                title={`${d.label}: ${d.ok} ok, ${d.fail} failed`}
+              >
+                {failPct > 0 ? <div style={{ height: `${failPct}%` }} className="bg-destructive" /> : null}
+                <div className="flex-1 bg-primary/80" />
+              </div>
+            </div>
+            <span className="text-[10px] text-muted-foreground">{d.label}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function OverviewPage({
+  state,
+  tunnel,
+}: {
+  state: AdminState | null;
+  tunnel: TunnelHealth | null;
+}) {
+  const [activity, setActivity] = useState<AuditItem[]>([]);
+
+  useEffect(() => {
+    void api<{ items: AuditItem[] }>("/api/admin/activity?limit=200")
+      .then((r) => setActivity(r.items))
+      .catch(() => {});
+  }, [state?.instanceId]);
+
+  const repos = state?.repos ?? [];
+  const enabled = repos.filter((r) => r.enabled);
+  const degraded = enabled.filter((r) => !r.available);
+  const okCount = activity.filter((a) => a.ok).length;
+  const failCount = activity.length - okCount;
+  const avgMs =
+    activity.length > 0
+      ? Math.round(activity.reduce((acc, a) => acc + (a.durationMs ?? 0), 0) / activity.length)
+      : 0;
+
+  return (
+    <div className="p-6 max-w-6xl mx-auto space-y-5">
+      <div className="flex items-start justify-between gap-4 flex-wrap">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">Overview</h1>
+          <p className="text-xs text-muted-foreground mt-0.5">
+            Live status of your GMcp server, repos, public tunnel, and recent MCP tool calls.
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <Link href="/admin/repos">
+            <Button size="sm">
+              <FolderGit2 className="h-3.5 w-3.5" />
+              Manage repos
+            </Button>
+          </Link>
+        </div>
+      </div>
+
+      {/* Tunnel banner when not configured or offline */}
+      {!tunnel?.configured ? (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-xs">
+          <div className="flex items-center gap-2 text-warning">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>
+              <strong>Local-only mode.</strong> Configure Tailscale Funnel or a public HTTPS URL to connect cloud clients (Gemini, Claude, ChatGPT).
+            </span>
+          </div>
+          <Link href="/admin/tunnel">
+            <Button variant="outline" size="sm">
+              Configure tunnel
+            </Button>
+          </Link>
+        </div>
+      ) : !tunnel.ok ? (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-xs">
+          <div className="flex items-center gap-2 text-destructive">
+            <XCircle className="h-4 w-4 shrink-0" />
+            <span>Public tunnel check failed: {tunnel.reason || "unreachable"}</span>
+          </div>
+          <Link href="/admin/tunnel">
+            <Button variant="outline" size="sm">
+              Inspect tunnel
+            </Button>
+          </Link>
+        </div>
+      ) : null}
+
+      {/* KPI Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <Card>
+          <CardHeader className="pb-1">
+            <CardDescription className="flex items-center gap-1.5">
+              <FolderGit2 className="h-3.5 w-3.5" /> Active Repos
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold">{enabled.length}</div>
+            <p className="text-[11px] text-muted-foreground mt-0.5">
+              {degraded.length > 0 ? `${degraded.length} degraded` : `${repos.length} total configured`}
+            </p>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="pb-1">
+            <CardDescription className="flex items-center gap-1.5">
+              <Globe className="h-3.5 w-3.5" /> Public Tunnel
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold">
+              {!tunnel?.configured ? "Local" : tunnel.ok ? "Online" : "Offline"}
+            </div>
+            <p className="text-[11px] text-muted-foreground mt-0.5 truncate">
+              {tunnel?.latencyMs !== undefined ? `${tunnel.latencyMs}ms latency` : state?.config.mcpTransportMode}
+            </p>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="pb-1">
+            <CardDescription className="flex items-center gap-1.5">
+              <Activity className="h-3.5 w-3.5" /> Recent Tool Calls
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold">{activity.length}</div>
+            <p className="text-[11px] text-muted-foreground mt-0.5">
+              {okCount} ok · {failCount} failed
+            </p>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="pb-1">
+            <CardDescription className="flex items-center gap-1.5">
+              <Zap className="h-3.5 w-3.5" /> Avg Latency
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold">{fmtDuration(avgMs)}</div>
+            <p className="text-[11px] text-muted-foreground mt-0.5">
+              Transport: {state?.mcpTransportMode ?? "-"}
+            </p>
+          </CardContent>
+        </Card>
+      </div>
+
+      <div className="grid lg:grid-cols-5 gap-4">
+        {/* 7-day trend */}
+        <Card className="lg:col-span-2">
+          <CardHeader>
+            <CardTitle>7-day activity</CardTitle>
+            <CardDescription>Tool calls (failed shown in red)</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <TrendChart items={activity} />
+          </CardContent>
+        </Card>
+
+        {/* Repos quick grid */}
+        <Card className="lg:col-span-3">
+          <CardHeader className="flex-row items-center justify-between">
+            <div>
+              <CardTitle>Repositories</CardTitle>
+              <CardDescription>Click any repo to open its live split-pane workspace</CardDescription>
+            </div>
+            <Link href="/admin/repos">
+              <Button variant="ghost" size="sm">
+                View all <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
+            </Link>
+          </CardHeader>
+          <CardContent>
+            {repos.length === 0 ? (
+              <div className="rounded-md border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
+                No repositories yet.{" "}
+                <Link href="/admin/repos" className="text-foreground underline">
+                  Add your first repo
+                </Link>
+                .
+              </div>
+            ) : (
+              <div className="divide-y divide-border/60">
+                {repos.slice(0, 6).map((r) => (
+                  <Link
+                    key={r.id}
+                    href={`/admin/repos/${encodeURIComponent(r.id)}`}
+                    className="flex items-center justify-between gap-3 py-2.5 px-1.5 rounded-md hover:bg-accent/50 transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-medium truncate">{r.name}</span>
+                        <Badge variant="outline">{r.profile}</Badge>
+                        {r.pausedWrites ? <Badge variant="warning">Paused</Badge> : null}
+                      </div>
+                      <div className="text-[11px] font-mono text-muted-foreground truncate">{r.path}</div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Badge variant={!r.enabled ? "outline" : r.available ? "success" : "destructive"}>
+                        {!r.enabled ? "disabled" : r.available ? "online" : "degraded"}
+                      </Badge>
+                      <ArrowRight className="h-3.5 w-3.5 text-muted-foreground" />
+                    </div>
+                  </Link>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Recent tool calls */}
+      <Card>
+        <CardHeader className="flex-row items-center justify-between">
+          <div>
+            <CardTitle>Recent tool calls</CardTitle>
+            <CardDescription>Latest 8 calls across all repos</CardDescription>
+          </div>
+          <Link href="/admin/activity">
+            <Button variant="ghost" size="sm">
+              Full activity <ArrowRight className="h-3.5 w-3.5" />
+            </Button>
+          </Link>
+        </CardHeader>
+        <CardContent>
+          {activity.length === 0 ? (
+            <div className="py-6 text-center text-xs text-muted-foreground">
+              Nothing yet — tool calls from Gemini, Claude, ChatGPT, Cursor, or VS Code will appear here.
+            </div>
+          ) : (
+            <div className="divide-y divide-border/60">
+              {activity.slice(0, 8).map((item, i) => (
+                <div key={`${item.requestId}-${i}`} className="flex items-center gap-3 py-2 text-xs">
+                  {item.ok ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 text-success shrink-0" />
+                  ) : (
+                    <XCircle className="h-3.5 w-3.5 text-destructive shrink-0" />
+                  )}
+                  <span className="font-mono text-muted-foreground w-16 shrink-0">{fmtTime(item.ts)}</span>
+                  <Badge variant="outline" className="shrink-0">
+                    {item.repoId ?? "-"}
+                  </Badge>
+                  <code className="font-mono font-medium shrink-0">{item.tool ?? item.event}</code>
+                  <span className="text-muted-foreground truncate flex-1">{item.summary || item.error || ""}</span>
+                  <span className="font-mono text-muted-foreground shrink-0">{fmtDuration(item.durationMs)}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}

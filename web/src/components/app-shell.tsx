@@ -1,0 +1,202 @@
+import { Link, useLocation } from "wouter";
+import {
+  LayoutDashboard,
+  FolderGit2,
+  Activity,
+  Globe,
+  KeyRound,
+  Settings,
+  Sun,
+  Moon,
+  RefreshCw,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Terminal,
+} from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { useTheme } from "@/lib/theme";
+import type { AdminState, TunnelHealth } from "@/lib/api";
+import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
+
+const NAV_ITEMS = [
+  { href: "/admin", label: "Overview", icon: LayoutDashboard, exact: true },
+  { href: "/admin/repos", label: "Repos", icon: FolderGit2 },
+  { href: "/admin/activity", label: "Activity", icon: Activity },
+  { href: "/admin/tunnel", label: "Tunnel", icon: Globe },
+  { href: "/admin/auth", label: "Clients & Auth", icon: KeyRound },
+  { href: "/admin/settings", label: "Settings", icon: Settings },
+];
+
+export function AppShell({
+  state,
+  tunnel,
+  restartRequired,
+  onRefresh,
+  children,
+}: {
+  state: AdminState | null;
+  tunnel: TunnelHealth | null;
+  restartRequired: boolean;
+  onRefresh: () => void;
+  children: ReactNode;
+}) {
+  const [location] = useLocation();
+  const { theme, toggle } = useTheme();
+  const [collapsed, setCollapsed] = useState(false);
+
+  const enabledRepos = state?.repos.filter((r) => r.enabled) ?? [];
+  const degradedCount = enabledRepos.filter((r) => !r.available).length;
+
+  return (
+    <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
+      {/* Sidebar */}
+      <aside
+        className={cn(
+          "flex flex-col border-r border-border bg-card transition-all duration-150 shrink-0",
+          collapsed ? "w-14" : "w-56",
+        )}
+      >
+        <div className="flex h-12 items-center justify-between border-b border-border px-3">
+          {!collapsed ? (
+            <div className="flex items-center gap-2 font-semibold text-sm tracking-tight">
+              <div className="flex h-6 w-6 items-center justify-center rounded-md bg-primary text-primary-foreground">
+                <Terminal className="h-3.5 w-3.5" />
+              </div>
+              <span>GMcp</span>
+              {state?.version ? (
+                <span className="text-[10px] font-mono text-muted-foreground">v{state.version}</span>
+              ) : null}
+            </div>
+          ) : (
+            <div className="mx-auto flex h-6 w-6 items-center justify-center rounded-md bg-primary text-primary-foreground">
+              <Terminal className="h-3.5 w-3.5" />
+            </div>
+          )}
+        </div>
+
+        <nav className="flex-1 overflow-y-auto p-2 space-y-0.5">
+          {NAV_ITEMS.map((item) => {
+            const active = item.exact
+              ? location === "/admin" || location === "/admin/" || location === "/"
+              : location.startsWith(item.href);
+            const Icon = item.icon;
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                className={cn(
+                  "flex items-center gap-2.5 rounded-md px-2.5 py-2 text-xs font-medium transition-colors",
+                  active
+                    ? "bg-accent text-foreground"
+                    : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                  collapsed && "justify-center px-0",
+                )}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                {!collapsed ? <span className="truncate">{item.label}</span> : null}
+              </Link>
+            );
+          })}
+
+          {!collapsed && enabledRepos.length > 0 ? (
+            <div className="pt-4">
+              <div className="px-2.5 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                Workspaces
+              </div>
+              <div className="space-y-0.5">
+                {enabledRepos.map((r) => {
+                  const href = `/admin/repos/${encodeURIComponent(r.id)}`;
+                  const active = location === href;
+                  return (
+                    <Link
+                      key={r.id}
+                      href={href}
+                      className={cn(
+                        "flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs transition-colors",
+                        active
+                          ? "bg-accent text-foreground font-medium"
+                          : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "h-1.5 w-1.5 rounded-full shrink-0",
+                          !r.available ? "bg-destructive" : r.pausedWrites ? "bg-warning" : "bg-success",
+                        )}
+                      />
+                      <span className="truncate">{r.name}</span>
+                    </Link>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+        </nav>
+
+        <div className="border-t border-border p-2">
+          <button
+            onClick={() => setCollapsed((c) => !c)}
+            className="flex w-full items-center justify-center gap-2 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
+            title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+          >
+            {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+            {!collapsed ? <span>Collapse</span> : null}
+          </button>
+        </div>
+      </aside>
+
+      {/* Main area */}
+      <div className="flex flex-1 flex-col min-w-0 overflow-hidden">
+        {/* Top bar */}
+        <header className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-border bg-card/60 px-4">
+          <div className="flex items-center gap-4 text-xs min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className={cn("h-2 w-2 rounded-full", state ? "bg-success" : "bg-warning")} />
+              <span className="text-muted-foreground">Server</span>
+              <span className="font-mono font-medium">
+                {state ? `${state.config.bindHost}:${state.config.port}` : "..."}
+              </span>
+            </div>
+            <div className="hidden sm:flex items-center gap-1.5">
+              <span
+                className={cn(
+                  "h-2 w-2 rounded-full",
+                  !tunnel?.configured ? "bg-muted-foreground/50" : tunnel.ok ? "bg-success" : "bg-destructive",
+                )}
+              />
+              <span className="text-muted-foreground">Tunnel</span>
+              <span className="font-medium">
+                {!tunnel?.configured ? "Local only" : tunnel.ok ? "Online" : "Offline"}
+              </span>
+            </div>
+            <div className="hidden md:flex items-center gap-1.5">
+              <span className={cn("h-2 w-2 rounded-full", degradedCount > 0 ? "bg-warning" : "bg-success")} />
+              <span className="text-muted-foreground">Repos</span>
+              <span className="font-medium">
+                {enabledRepos.length} active{degradedCount > 0 ? ` (${degradedCount} degraded)` : ""}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <Button variant="ghost" size="icon" onClick={onRefresh} title="Refresh state">
+              <RefreshCw className="h-3.5 w-3.5" />
+            </Button>
+            <Button variant="ghost" size="icon" onClick={toggle} title="Toggle theme">
+              {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </Button>
+          </div>
+        </header>
+
+        {restartRequired ? (
+          <div className="border-b border-warning/30 bg-warning/10 px-4 py-1.5 text-xs text-warning">
+            Port or bind host changed in <code>data/config.json</code>. Restart <code>gmcp.exe</code> for the new listener address to take effect.
+          </div>
+        ) : null}
+
+        <main className="flex-1 overflow-auto min-h-0">{children}</main>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,239 @@
+import { useEffect, useState } from "react";
+import { Download, Stethoscope, CheckCircle2, AlertTriangle, XCircle, Save } from "lucide-react";
+import { toast } from "sonner";
+import { api, getAdminToken, type AdminState, type DoctorCheck } from "@/lib/api";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input, Select } from "@/components/ui/input";
+
+export function SettingsPage({
+  state,
+  onSaved,
+}: {
+  state: AdminState | null;
+  onSaved: (restartRequired: boolean) => void;
+}) {
+  const [publicBaseUrl, setPublicBaseUrl] = useState("");
+  const [bindHost, setBindHost] = useState("127.0.0.1");
+  const [port, setPort] = useState(8788);
+  const [defaultProfile, setDefaultProfile] = useState<"readonly" | "standard" | "power">("standard");
+  const [transportMode, setTransportMode] = useState<"stateless" | "stateful">("stateless");
+  const [redirectHosts, setRedirectHosts] = useState("");
+  const [corsOrigins, setCorsOrigins] = useState("");
+  const [limits, setLimits] = useState<Record<string, number>>({});
+  const [saving, setSaving] = useState(false);
+
+  const [doctorChecks, setDoctorChecks] = useState<DoctorCheck[] | null>(null);
+  const [doctorBusy, setDoctorBusy] = useState(false);
+
+  useEffect(() => {
+    const c = state?.config;
+    if (!c) return;
+    setPublicBaseUrl(c.publicBaseUrl);
+    setBindHost(c.bindHost);
+    setPort(c.port);
+    setDefaultProfile(c.defaultProfile);
+    setTransportMode(c.mcpTransportMode);
+    setRedirectHosts(c.allowedRedirectHosts.join(", "));
+    setCorsOrigins(c.allowedCorsOrigins.join(", "));
+    setLimits({ ...c.limits });
+  }, [state]);
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const res = await api<{ restartRequired: boolean }>("/api/admin/config", {
+        method: "POST",
+        body: JSON.stringify({
+          publicBaseUrl: publicBaseUrl.trim(),
+          bindHost: bindHost.trim(),
+          port: Number(port),
+          defaultProfile,
+          mcpTransportMode: transportMode,
+          allowedRedirectHosts: redirectHosts.split(",").map((s) => s.trim()).filter(Boolean),
+          allowedCorsOrigins: corsOrigins.split(",").map((s) => s.trim()).filter(Boolean),
+          limits,
+        }),
+      });
+      toast.success(res.restartRequired ? "Saved (restart required for port/bindHost)" : "Config saved & applied live");
+      onSaved(res.restartRequired);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to save config");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const runDoctor = async () => {
+    setDoctorBusy(true);
+    try {
+      const res = await api<{ checks: DoctorCheck[] }>("/api/admin/doctor");
+      setDoctorChecks(res.checks);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Doctor check failed");
+    } finally {
+      setDoctorBusy(false);
+    }
+  };
+
+  const exportBackup = async () => {
+    try {
+      const res = await fetch("/api/admin/export", {
+        headers: { authorization: `Bearer ${getAdminToken()}` },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "gmcp-backup.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success("Downloaded gmcp-backup.json (no secrets included)");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Export failed");
+    }
+  };
+
+  const limitKeys = [
+    "maxJsonBodyBytes",
+    "maxToolArgBytes",
+    "maxFileReadBytes",
+    "maxFileWriteBytes",
+    "maxCmdOutputBytes",
+    "maxLogTailBytes",
+    "maxAuditFileBytes",
+    "maxConcurrentCmdPerRepo",
+    "requestTimeoutMs",
+    "cmdTimeoutMs",
+  ];
+
+  return (
+    <div className="p-6 max-w-5xl mx-auto space-y-5">
+      <div className="flex items-start justify-between gap-4 flex-wrap">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">Settings</h1>
+          <p className="text-xs text-muted-foreground mt-0.5">
+            Runtime configuration stored in <code>data/config.json</code>. Data dir:{" "}
+            <code className="font-mono">{state?.dataDir}</code>
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <Button variant="outline" size="sm" onClick={() => void exportBackup()}>
+            <Download className="h-3.5 w-3.5" />
+            Export backup
+          </Button>
+          <Button variant="outline" size="sm" disabled={doctorBusy} onClick={() => void runDoctor()}>
+            <Stethoscope className="h-3.5 w-3.5" />
+            {doctorBusy ? "Running..." : "Run Doctor"}
+          </Button>
+        </div>
+      </div>
+
+      {doctorChecks ? (
+        <Card>
+          <CardHeader>
+            <CardTitle>Doctor diagnostics</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            {doctorChecks.map((c) => (
+              <div key={c.name} className="flex items-center gap-2.5 rounded-md border border-border bg-background px-3 py-2">
+                {c.status === "ok" ? (
+                  <CheckCircle2 className="h-4 w-4 text-success shrink-0" />
+                ) : c.status === "warn" ? (
+                  <AlertTriangle className="h-4 w-4 text-warning shrink-0" />
+                ) : (
+                  <XCircle className="h-4 w-4 text-destructive shrink-0" />
+                )}
+                <span className="font-medium w-40 shrink-0">{c.name}</span>
+                <span className="text-muted-foreground truncate">{c.detail}</span>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      ) : null}
+
+      <form onSubmit={(e) => void save(e)} className="space-y-5">
+        <Card>
+          <CardHeader>
+            <CardTitle>Server &amp; Transport</CardTitle>
+            <CardDescription>Port and bind host changes require restarting gmcp.exe; everything else applies live.</CardDescription>
+          </CardHeader>
+          <CardContent className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            <div className="space-y-1 sm:col-span-2 lg:col-span-3">
+              <label className="text-xs font-medium">Public Base URL</label>
+              <Input value={publicBaseUrl} onChange={(e) => setPublicBaseUrl(e.target.value)} placeholder="https://your-host.ts.net" className="font-mono text-xs" />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium">Bind Host (restart)</label>
+              <Input value={bindHost} onChange={(e) => setBindHost(e.target.value)} required className="font-mono text-xs" />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium">Port (restart)</label>
+              <Input type="number" min={1} max={65535} value={port} onChange={(e) => setPort(Number(e.target.value))} required />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium">MCP Transport Mode</label>
+              <Select value={transportMode} onChange={(e) => setTransportMode(e.target.value as "stateless" | "stateful")}>
+                <option value="stateless">stateless (recommended)</option>
+                <option value="stateful">stateful (sessions)</option>
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium">Default Profile</label>
+              <Select value={defaultProfile} onChange={(e) => setDefaultProfile(e.target.value as "readonly" | "standard" | "power")}>
+                <option value="readonly">readonly</option>
+                <option value="standard">standard</option>
+                <option value="power">power</option>
+              </Select>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>OAuth Redirect Hosts &amp; CORS</CardTitle>
+            <CardDescription>Comma-separated values. Loopback (127.0.0.1 / localhost) is always allowed.</CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="space-y-1">
+              <label className="text-xs font-medium">Allowed OAuth Redirect Hosts</label>
+              <Input value={redirectHosts} onChange={(e) => setRedirectHosts(e.target.value)} className="font-mono text-xs" />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium">Allowed Browser CORS Origins</label>
+              <Input value={corsOrigins} onChange={(e) => setCorsOrigins(e.target.value)} placeholder="https://inspector.example.com" className="font-mono text-xs" />
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Limits &amp; Timeouts</CardTitle>
+          </CardHeader>
+          <CardContent className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {limitKeys.map((k) => (
+              <div key={k} className="space-y-1">
+                <label className="text-xs text-muted-foreground font-mono">{k}</label>
+                <Input
+                  type="number"
+                  min={1}
+                  value={limits[k] ?? 1}
+                  onChange={(e) => setLimits((prev) => ({ ...prev, [k]: Number(e.target.value) }))}
+                />
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+
+        <div className="flex justify-end">
+          <Button type="submit" disabled={saving}>
+            <Save className="h-4 w-4" />
+            {saving ? "Saving..." : "Save settings"}
+          </Button>
+        </div>
+      </form>
+    </div>
+  );
+}

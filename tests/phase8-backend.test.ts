@@ -1,0 +1,319 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { loadConfig } from "../src/config.ts";
+import { OAuthStore, loadOrCreateAuthPin } from "../src/auth/oauth.ts";
+import { TokenStore } from "../src/auth/tokens.ts";
+import { AuditLog } from "../src/security/audit.ts";
+import { RepoEventBus } from "../src/mcp/events.ts";
+import { SnapshotStore } from "../src/store/snapshots.ts";
+import { classifyServeConfig } from "../src/tunnel/tailscale.ts";
+import { createAdminRoutes } from "../src/http/routes-admin.ts";
+import { createAdminV2Routes } from "../src/http/routes-admin-v2.ts";
+import { createMcpRoutes } from "../src/http/routes-mcp.ts";
+import { RepoRegistryStore } from "../src/repos/registry.ts";
+
+const tempDirs: string[] = [];
+const servers: Array<ReturnType<typeof Bun.serve>> = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "gmcp-p8-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (servers.length > 0) {
+    const s = servers.pop();
+    if (s) await s.stop(true);
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function startServer() {
+  const dir = await makeTempDir();
+  const dataDir = path.join(dir, "data");
+  const repoDir = path.join(dir, "MyRepo");
+  await mkdir(dataDir, { recursive: true });
+  await mkdir(path.join(repoDir, ".git"), { recursive: true });
+  await Bun.write(path.join(repoDir, "package.json"), "{}");
+  await Bun.write(path.join(repoDir, "note.txt"), "hello v1\n");
+
+  const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+  const tokens = new TokenStore(dataDir);
+  await tokens.load();
+  const oauth = new OAuthStore(dataDir);
+  await oauth.load();
+  await loadOrCreateAuthPin(dataDir);
+  const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
+  const events = new RepoEventBus();
+  const snapshots = new SnapshotStore(dataDir);
+  const repos = new RepoRegistryStore(dataDir, tokens);
+  await repos.load();
+  await repos.upsertRepo({
+    id: "myrepo",
+    name: "MyRepo",
+    path: repoDir,
+    enabled: true,
+    profile: "power",
+    allowWrite: true,
+    allowShell: true,
+  });
+
+  const instanceId = Bun.randomUUIDv7();
+  const getPublicBaseUrl = () => config.publicBaseUrl;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    routes: {
+      ...createMcpRoutes({ config, registry: repos, tokens, version: "test", serverName: "gmcp-test", getPublicBaseUrl, audit, events, snapshots }),
+      ...createAdminRoutes({ config, configStore, oauth, tokens, repos, audit, version: "test", instanceId, dataDir, getPublicBaseUrl }),
+      ...createAdminV2Routes({ config, configStore, repos, tokens, oauth, audit, events, snapshots, version: "test", serverName: "gmcp-test", instanceId, dataDir, getPublicBaseUrl }),
+    },
+    fetch() {
+      return Response.json({ ok: false, error: "Not found" }, { status: 404 });
+    },
+  });
+  servers.push(server);
+  const base = server.url.toString().replace(/\/$/, "");
+  const adminToken = await tokens.getAdminToken();
+  return { base, repoDir, adminToken, events, snapshots, oauth, tokens };
+}
+
+describe("Phase 8 backend foundations", () => {
+  test("classifyServeConfig handles background, foreground, private, conflict, and none", () => {
+    expect(classifyServeConfig({}, 8788).state).toBe("none");
+
+    const bg = classifyServeConfig(
+      {
+        Web: { "pc.tail.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:8788" } } } },
+        AllowFunnel: { "pc.tail.ts.net:443": true },
+      },
+      8788,
+    );
+    expect(bg.state).toBe("ours");
+    expect(bg.publicUrl).toBe("https://pc.tail.ts.net");
+
+    const fg = classifyServeConfig(
+      {
+        Foreground: {
+          "1": {
+            Web: { "pc.tail.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:8788" } } } },
+            AllowFunnel: { "pc.tail.ts.net:443": true },
+          },
+        },
+      },
+      8788,
+    );
+    expect(fg.state).toBe("ours_foreground");
+
+    const priv = classifyServeConfig(
+      {
+        Web: { "pc.tail.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:8788" } } } },
+        AllowFunnel: { "pc.tail.ts.net:443": false },
+      },
+      8788,
+    );
+    expect(priv.state).toBe("private");
+
+    const other = classifyServeConfig(
+      {
+        Web: { "pc.tail.ts.net:443": { Handlers: { "/": { Proxy: "http://127.0.0.1:9999" } } } },
+        AllowFunnel: { "pc.tail.ts.net:443": true },
+      },
+      8788,
+    );
+    expect(other.state).toBe("other");
+  });
+
+  test("fs/browse lists drives and detects .git + package.json with auto-fill hints", async () => {
+    const { base, repoDir, adminToken } = await startServer();
+    const headers = { authorization: `Bearer ${adminToken}` };
+
+    const drivesRes = await fetch(`${base}/api/admin/fs/browse`, { headers });
+    expect(drivesRes.status).toBe(200);
+    const drives = (await drivesRes.json()) as { entries: Array<{ type: string }> };
+    expect(drives.entries.length).toBeGreaterThan(0);
+
+    const browseRes = await fetch(`${base}/api/admin/fs/browse?path=${encodeURIComponent(repoDir)}`, { headers });
+    expect(browseRes.status).toBe(200);
+    const browsed = (await browseRes.json()) as {
+      suggestedName: string;
+      suggestedId: string;
+      hints: { isGit: boolean; hasPackageJson: boolean };
+    };
+    expect(browsed.suggestedName).toBe("MyRepo");
+    expect(browsed.suggestedId).toBe("myrepo");
+    expect(browsed.hints.isGit).toBe(true);
+    expect(browsed.hints.hasPackageJson).toBe(true);
+  });
+
+  test("repo files explorer, preview, and path jail", async () => {
+    const { base, adminToken } = await startServer();
+    const headers = { authorization: `Bearer ${adminToken}` };
+
+    const files = (await (await fetch(`${base}/api/admin/repos/myrepo/files?path=.`, { headers })).json()) as {
+      entries: Array<{ name: string }>;
+    };
+    expect(files.entries.some((e) => e.name === "note.txt")).toBe(true);
+
+    const preview = (await (await fetch(`${base}/api/admin/repos/myrepo/file?path=note.txt`, { headers })).json()) as {
+      content: string;
+    };
+    expect(preview.content).toBe("hello v1\n");
+
+    const esc = await fetch(`${base}/api/admin/repos/myrepo/file?path=${encodeURIComponent("../outside.txt")}`, { headers });
+    expect(esc.status).toBe(403);
+  });
+
+  test("edit creates snapshot + diff event, 1-click revert restores file, and activity filters work", async () => {
+    const { base, repoDir, adminToken, events, tokens } = await startServer();
+    const ah = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
+    const tok = (await tokens.issueToken({ clientId: "t", repoId: "myrepo", readOnly: false, resource: null })).accessToken;
+
+    const editRes = await fetch(`${base}/mcp/myrepo`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${tok}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "fs_edit_file", arguments: { path: "note.txt", target: "v1", replacement: "v2" } },
+      }),
+    });
+    expect(editRes.status).toBe(200);
+    expect(await Bun.file(path.join(repoDir, "note.txt")).text()).toBe("hello v2\n");
+
+    const snap = events.getRepoSnapshot("myrepo");
+    expect(snap.tools.length).toBeGreaterThan(0);
+    expect(snap.tools[0]?.summary).toContain("note.txt");
+    expect(snap.diffs.length).toBe(1);
+    const snapshotId = snap.diffs[0]!.snapshotId!;
+    expect(snapshotId).toBeTruthy();
+
+    const rev = await fetch(`${base}/api/admin/repos/myrepo/snapshots/${snapshotId}/revert`, { method: "POST", headers: ah });
+    expect(rev.status).toBe(200);
+    expect(await Bun.file(path.join(repoDir, "note.txt")).text()).toBe("hello v1\n");
+
+    const act = (await (await fetch(`${base}/api/admin/activity?repoId=myrepo&tool=fs_edit_file`, { headers: ah })).json()) as {
+      items: Array<{ tool: string; summary: string }>;
+    };
+    expect(act.items.length).toBe(1);
+    expect(act.items[0]?.summary).toContain("note.txt");
+  });
+
+  test("pause-writes clamps tools without revoking token; doctor, export, test, and pairing code work", async () => {
+    const { base, adminToken, tokens, oauth } = await startServer();
+    const ah = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
+    const tok = (await tokens.issueToken({ clientId: "t", repoId: "myrepo", readOnly: false, resource: null })).accessToken;
+
+    const pause = await fetch(`${base}/api/admin/repos/myrepo/pause-writes`, {
+      method: "POST",
+      headers: ah,
+      body: JSON.stringify({ paused: true }),
+    });
+    expect(pause.status).toBe(200);
+
+    const testRes = (await (await fetch(`${base}/api/admin/repos/myrepo/test`, { method: "POST", headers: ah })).json()) as {
+      ok: boolean;
+      readOnly: boolean;
+      tools: string[];
+    };
+    expect(testRes.ok).toBe(true);
+    expect(testRes.readOnly).toBe(true);
+    expect(testRes.tools).not.toContain("fs_write_batch");
+    expect(testRes.tools).not.toContain("run_cmd");
+
+    // Token still valid (not revoked).
+    const listRes = await fetch(`${base}/mcp/myrepo`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${tok}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    expect(listRes.status).toBe(200);
+
+    const doc = (await (await fetch(`${base}/api/admin/doctor`, { headers: ah })).json()) as {
+      ok: boolean;
+      checks: Array<{ name: string }>;
+    };
+    expect(doc.ok).toBe(true);
+    expect(doc.checks.length).toBeGreaterThanOrEqual(5);
+
+    const exp = await fetch(`${base}/api/admin/export`, { headers: ah });
+    expect(exp.status).toBe(200);
+    const expText = await exp.text();
+    expect(expText).not.toContain(adminToken);
+
+    const pair = (await (await fetch(`${base}/api/admin/pin/pairing-code`, { method: "POST", headers: ah })).json()) as {
+      code: string;
+    };
+    expect(oauth.consumePairingCode(pair.code)).toBe(true);
+    expect(oauth.consumePairingCode(pair.code)).toBe(false); // single-use
+  });
+
+  test("SSE /events streams initial snapshot + live tool event; cmd/kill rejects untracked PID", async () => {
+    const { base, adminToken, events } = await startServer();
+    const ah = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
+
+    const ac = new AbortController();
+    const res = await fetch(`${base}/api/admin/repos/myrepo/events`, {
+      headers: { authorization: `Bearer ${adminToken}` },
+      signal: ac.signal,
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type") ?? "").toContain("text/event-stream");
+
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    const first = decoder.decode((await reader.read()).value);
+    expect(first).toContain('"type":"snapshot"');
+
+    events.recordTool({ requestId: "req-sse", repoId: "myrepo", tool: "fs_manage", summary: "list .", ok: true, durationMs: 3 });
+    const second = decoder.decode((await reader.read()).value);
+    expect(second).toContain('"type":"tool"');
+    expect(second).toContain("req-sse");
+
+    ac.abort();
+    await reader.cancel().catch(() => {});
+
+    const killRes = await fetch(`${base}/api/admin/repos/myrepo/cmd/kill`, {
+      method: "POST",
+      headers: ah,
+      body: JSON.stringify({ pid: 999999 }),
+    });
+    expect(killRes.status).toBe(200);
+    const killJson = (await killRes.json()) as { ok: boolean; killed: boolean };
+    expect(killJson.ok).toBe(true);
+    expect(killJson.killed).toBe(false);
+  });
+
+  test("classifyServeConfig matches [::1] proxy target", () => {
+    const v6 = classifyServeConfig(
+      {
+        Web: { "pc.tail.ts.net:443": { Handlers: { "/": { Proxy: "http://[::1]:8788" } } } },
+        AllowFunnel: { "pc.tail.ts.net:443": true },
+      },
+      8788,
+    );
+    expect(v6.state).toBe("ours");
+  });
+
+  test("SnapshotStore skips files larger than 1 MB cap", async () => {
+    const { snapshots } = await startServer();
+    const huge = "x".repeat(1_100_000);
+    const saved = await snapshots.save({ repoId: "myrepo", relPath: "big.bin", existed: true, originalContent: huge });
+    expect(saved).toBeNull();
+  });
+});

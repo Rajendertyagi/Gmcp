@@ -1,0 +1,617 @@
+import { readdir, stat } from "node:fs/promises";
+import path from "node:path";
+import { z } from "zod";
+import type { AppConfig } from "../types.ts";
+import type { JsonStore } from "../store/json-store.ts";
+import type { RepoRegistryStore } from "../repos/registry.ts";
+import { checkRepoAvailability, toRepoContext } from "../repos/registry.ts";
+import type { TokenStore } from "../auth/tokens.ts";
+import type { OAuthStore } from "../auth/oauth.ts";
+import type { AuditLog } from "../security/audit.ts";
+import type { RepoEventBus, LiveRepoMessage } from "../mcp/events.ts";
+import type { SnapshotStore } from "../store/snapshots.ts";
+import { PathAccessError, resolveRepoPath, toRepoRelative } from "../security/paths.ts";
+import { killRepoPid } from "../mcp/tools/cmd.ts";
+import { handleMcpRequest } from "../mcp/transport.ts";
+import { checkPublicHealth } from "../tunnel/health-check.ts";
+import {
+  getTailscaleStatus,
+  startTailscaleFunnel,
+  stopTailscaleFunnel,
+} from "../tunnel/tailscale.ts";
+import { guardAdminRequest } from "./routes-admin.ts";
+
+type BunServer = {
+  timeout(req: Request, seconds: number): void;
+};
+
+export interface AdminV2Deps {
+  config: AppConfig;
+  configStore?: JsonStore<AppConfig>;
+  repos: RepoRegistryStore;
+  tokens: TokenStore;
+  oauth?: OAuthStore;
+  audit: AuditLog;
+  events: RepoEventBus;
+  snapshots: SnapshotStore;
+  version: string;
+  serverName: string;
+  instanceId: string;
+  dataDir: string;
+  getPublicBaseUrl: () => string;
+}
+
+function json(data: unknown, status = 200): Response {
+  return Response.json(data, { status });
+}
+
+function param(req: Request, key: string): string | undefined {
+  const anyReq = req as Request & { params?: Record<string, string> };
+  const val = anyReq.params?.[key];
+  return typeof val === "string" && val.length > 0 ? val : undefined;
+}
+
+async function listWindowsDrives(): Promise<string[]> {
+  if (process.platform !== "win32") return ["/"];
+  const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const found: string[] = [];
+  for (const ch of letters) {
+    const drive = `${ch}:\\`;
+    try {
+      const st = await stat(drive);
+      if (st.isDirectory()) found.push(drive);
+    } catch {
+      // drive not present
+    }
+  }
+  return found;
+}
+
+function slugify(name: string): string {
+  const s = name
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+  return s || "repo";
+}
+
+async function detectRepoHints(dir: string): Promise<{ isGit: boolean; hasPackageJson: boolean; hasPyproject: boolean }> {
+  const check = async (name: string) => {
+    try {
+      await stat(path.join(dir, name));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const [isGit, hasPackageJson, hasPyproject] = await Promise.all([
+    check(".git"),
+    check("package.json"),
+    check("pyproject.toml"),
+  ]);
+  return { isGit, hasPackageJson, hasPyproject };
+}
+
+const pauseSchema = z.object({ paused: z.boolean() });
+const killSchema = z.object({ pid: z.number().int().positive() });
+
+export function createAdminV2Routes(deps: AdminV2Deps) {
+  const guard = (req: Request) => guardAdminRequest(req, deps.tokens);
+
+  const activity = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const url = new URL(req.url);
+    const repoId = url.searchParams.get("repoId")?.trim() || undefined;
+    const tool = url.searchParams.get("tool")?.trim() || undefined;
+    const okParam = url.searchParams.get("ok")?.trim();
+    const ok = okParam === "true" ? true : okParam === "false" ? false : undefined;
+    const q = url.searchParams.get("q")?.trim() || undefined;
+    const limitRaw = Number(url.searchParams.get("limit") ?? "200");
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 1000) : 200;
+
+    const items = await deps.audit.query(
+      {
+        ...(repoId ? { repoId } : {}),
+        ...(tool ? { tool } : {}),
+        ...(ok !== undefined ? { ok } : {}),
+        ...(q ? { q } : {}),
+        limit,
+      },
+      Math.max(deps.config.limits.maxLogTailBytes, 524_288),
+    );
+    return json({ ok: true, items, recentLive: deps.events.getGlobalRecentTools(10) });
+  };
+
+  const fsBrowse = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const url = new URL(req.url);
+    const rawPath = url.searchParams.get("path")?.trim() ?? "";
+
+    if (!rawPath) {
+      const drives = await listWindowsDrives();
+      return json({
+        ok: true,
+        current: "",
+        parent: null,
+        entries: drives.map((d) => ({ name: d, path: d, type: "drive" })),
+      });
+    }
+
+    const resolved = path.resolve(rawPath);
+    try {
+      const st = await stat(resolved);
+      if (!st.isDirectory()) return json({ ok: false, error: "Not a directory" }, 400);
+      const dirents = await readdir(resolved, { withFileTypes: true });
+      const entries = dirents
+        .filter((d) => d.isDirectory())
+        .map((d) => ({
+          name: d.name,
+          path: path.join(resolved, d.name),
+          type: "directory" as const,
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+      const parentDir = path.dirname(resolved);
+      const parent = parentDir === resolved ? "" : parentDir;
+      const hints = await detectRepoHints(resolved);
+      const baseName = path.basename(resolved) || resolved;
+      return json({
+        ok: true,
+        current: resolved,
+        parent,
+        suggestedName: baseName,
+        suggestedId: slugify(baseName),
+        hints,
+        entries,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return json({ ok: false, error: msg }, 400);
+    }
+  };
+
+  const fsPickNative = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    if (process.platform !== "win32") {
+      return json({ ok: false, error: "Native folder dialog is only supported on Windows" }, 501);
+    }
+    const script = [
+      "Add-Type -AssemblyName System.Windows.Forms;",
+      "$owner = New-Object System.Windows.Forms.Form;",
+      "$owner.TopMost = $true; $owner.ShowInTaskbar = $false; $owner.Opacity = 0;",
+      "$d = New-Object System.Windows.Forms.FolderBrowserDialog;",
+      "$d.Description = 'Select a repository folder for GMcp';",
+      "try { if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath } } finally { $d.Dispose(); $owner.Dispose() }",
+    ].join(" ");
+    try {
+      const proc = Bun.spawn(["powershell", "-NoProfile", "-STA", "-Command", script], {
+        stdout: "pipe",
+        stderr: "pipe",
+        stdin: "ignore",
+      });
+      const timer = setTimeout(() => {
+        try {
+          proc.kill();
+        } catch {
+          // ignore
+        }
+      }, 60_000);
+      const [stdout, exitCode] = await Promise.all([
+        new Response(proc.stdout).text().catch(() => ""),
+        proc.exited.catch(() => -1),
+      ]);
+      clearTimeout(timer);
+      const selected = stdout.trim();
+      if (exitCode !== 0 || !selected) {
+        return json({ ok: true, cancelled: true });
+      }
+      const resolved = path.resolve(selected);
+      const hints = await detectRepoHints(resolved);
+      const baseName = path.basename(resolved) || resolved;
+      return json({
+        ok: true,
+        cancelled: false,
+        path: resolved,
+        suggestedName: baseName,
+        suggestedId: slugify(baseName),
+        hints,
+      });
+    } catch (err) {
+      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  };
+
+  const repoFiles = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    const repo = await deps.repos.getById(repoId);
+    if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+
+    const url = new URL(req.url);
+    const rel = url.searchParams.get("path")?.trim() || ".";
+    try {
+      const root = path.resolve(repo.path);
+      const abs = await resolveRepoPath(root, rel);
+      const st = await stat(abs);
+      if (!st.isDirectory()) return json({ ok: false, error: "Not a directory" }, 400);
+      const dirents = await readdir(abs, { withFileTypes: true });
+      const entries = await Promise.all(
+        dirents.slice(0, 500).map(async (d) => {
+          const childAbs = path.join(abs, d.name);
+          const relPath = toRepoRelative(root, childAbs).replaceAll("\\", "/");
+          let size = 0;
+          let mtimeMs = 0;
+          try {
+            const cst = await stat(childAbs);
+            size = cst.size;
+            mtimeMs = cst.mtimeMs;
+          } catch {
+            // ignore vanishing entries
+          }
+          return {
+            name: d.name,
+            path: relPath,
+            type: d.isDirectory() ? "directory" : d.isFile() ? "file" : "other",
+            size,
+            mtimeMs,
+          };
+        }),
+      );
+      entries.sort((a, b) => {
+        if (a.type !== b.type) return a.type === "directory" ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+      return json({
+        ok: true,
+        repoId,
+        path: toRepoRelative(root, abs).replaceAll("\\", "/"),
+        entries,
+      });
+    } catch (err) {
+      if (err instanceof PathAccessError) return json({ ok: false, error: err.message }, 403);
+      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  };
+
+  const repoFilePreview = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    const repo = await deps.repos.getById(repoId);
+    if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+
+    const url = new URL(req.url);
+    const rel = url.searchParams.get("path")?.trim();
+    if (!rel) return json({ ok: false, error: "Missing path query param" }, 400);
+    try {
+      const root = path.resolve(repo.path);
+      const abs = await resolveRepoPath(root, rel);
+      const st = await stat(abs);
+      if (!st.isFile()) return json({ ok: false, error: "Not a file" }, 400);
+      const maxPreview = Math.min(deps.config.limits.maxFileReadBytes, 524_288);
+      if (st.size > maxPreview) {
+        return json({ ok: false, error: `File too large for preview (${st.size} bytes > ${maxPreview})` }, 413);
+      }
+      const content = await Bun.file(abs).text();
+      return json({
+        ok: true,
+        repoId,
+        path: toRepoRelative(root, abs).replaceAll("\\", "/"),
+        size: st.size,
+        content,
+      });
+    } catch (err) {
+      if (err instanceof PathAccessError) return json({ ok: false, error: err.message }, 403);
+      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  };
+
+  const repoEvents = async (req: Request, server: BunServer): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    try {
+      server.timeout(req, 0);
+    } catch {
+      // ignore in mocks/tests
+    }
+
+    const encoder = new TextEncoder();
+    let unsubscribe: (() => void) | undefined;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      unsubscribe?.();
+      unsubscribe = undefined;
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = undefined;
+      }
+    };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const send = (payload: unknown) => {
+          if (cleaned) return;
+          try {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+          } catch {
+            cleanup();
+          }
+        };
+        send({ type: "snapshot", ...deps.events.getRepoSnapshot(repoId) });
+        unsubscribe = deps.events.subscribe(repoId, (msg: LiveRepoMessage) => send(msg));
+        heartbeat = setInterval(() => {
+          if (cleaned) return;
+          try {
+            controller.enqueue(encoder.encode(": ping\n\n"));
+          } catch {
+            cleanup();
+          }
+        }, 15_000);
+      },
+      cancel() {
+        cleanup();
+      },
+    });
+
+    return new Response(stream, {
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+      },
+    });
+  };
+
+  const repoKillCmd = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return json({ ok: false, error: "Invalid JSON body" }, 400);
+    }
+    const parsed = killSchema.safeParse(body);
+    if (!parsed.success) return json({ ok: false, error: "Invalid pid" }, 400);
+    const killed = await killRepoPid(repoId, parsed.data.pid);
+    return json({ ok: true, killed, pid: parsed.data.pid });
+  };
+
+  const repoPauseWrites = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return json({ ok: false, error: "Invalid JSON body" }, 400);
+    }
+    const parsed = pauseSchema.safeParse(body);
+    if (!parsed.success) return json({ ok: false, error: "Invalid paused flag" }, 400);
+    const res = await deps.repos.setPausedWrites(repoId, parsed.data.paused);
+    if (!res.found) return json({ ok: false, error: "Repo not found" }, 404);
+    return json({ ok: true, repoId, pausedWrites: parsed.data.paused });
+  };
+
+  const repoSnapshotRevert = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    const snapId = param(req, "id");
+    if (!repoId || !snapId) return json({ ok: false, error: "Missing repoId or snapshot id" }, 400);
+    const repo = await deps.repos.getById(repoId);
+    if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+    try {
+      const res = await deps.snapshots.revert(path.resolve(repo.path), repoId, snapId);
+      if (!res.ok) return json({ ok: false, error: res.error ?? "Revert failed" }, 404);
+      return json({ ok: true, repoId, path: res.path, snapshotId: snapId });
+    } catch (err) {
+      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  };
+
+  const repoTest = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    const repo = await deps.repos.getById(repoId);
+    if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+    const avail = await checkRepoAvailability(repo);
+    if (!avail.available) return json({ ok: false, error: avail.reason ?? "Repo unavailable" }, 503);
+
+    const ctx = toRepoContext(repo, false);
+    const mockReq = new Request(`http://127.0.0.1:${deps.config.port}/mcp/${repoId}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    const started = Date.now();
+    try {
+      const res = await handleMcpRequest({
+        config: { ...deps.config, mcpTransportMode: "stateless" },
+        repo: ctx,
+        request: mockReq,
+        serverName: deps.serverName,
+        serverVersion: deps.version,
+        requestId: Bun.randomUUIDv7(),
+      });
+      const text = await res.text();
+      const tools: string[] = [];
+      for (const block of text.split(/\r?\n\r?\n/)) {
+        const dataLine = block
+          .split(/\r?\n/)
+          .filter((l) => l.startsWith("data:"))
+          .map((l) => l.slice(5).trimStart())
+          .join("\n")
+          .trim();
+        if (!dataLine) continue;
+        try {
+          const parsed = JSON.parse(dataLine) as { result?: { tools?: Array<{ name?: string }> } };
+          for (const t of parsed.result?.tools ?? []) {
+            if (typeof t.name === "string") tools.push(t.name);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return json({
+        ok: res.status === 200,
+        statusCode: res.status,
+        latencyMs: Date.now() - started,
+        tools,
+        readOnly: ctx.readOnly,
+      });
+    } catch (err) {
+      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  };
+
+  const tsStatus = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const status = await getTailscaleStatus(deps.config.port);
+    return json({ ok: true, tailscale: status });
+  };
+
+  const tsStart = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const status = await startTailscaleFunnel(deps.config.port);
+    if (status.ok && status.publicUrl && deps.configStore) {
+      const saved = await deps.configStore.update((c) => ({ ...c, publicBaseUrl: status.publicUrl! }));
+      deps.config.publicBaseUrl = saved.publicBaseUrl;
+    }
+    return json({ ok: status.ok, tailscale: status, publicBaseUrl: deps.config.publicBaseUrl }, status.ok ? 200 : 500);
+  };
+
+  const tsStop = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const res = await stopTailscaleFunnel(deps.config.port);
+    return json({ ok: res.ok, removed: res.removed, tailscale: res.status, ...(res.error ? { error: res.error } : {}) }, res.ok ? 200 : 500);
+  };
+
+  const doctor = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const checks: Array<{ name: string; status: "ok" | "warn" | "error"; detail: string }> = [];
+
+    checks.push({
+      name: "Server listener",
+      status: "ok",
+      detail: `Listening on ${deps.config.bindHost}:${deps.config.port} (${deps.config.mcpTransportMode})`,
+    });
+
+    try {
+      const probe = path.join(deps.dataDir, `.doctor-${Bun.randomUUIDv7()}.tmp`);
+      await Bun.write(probe, "ok");
+      await Bun.file(probe).delete();
+      checks.push({ name: "Data directory", status: "ok", detail: `Writable: ${deps.dataDir}` });
+    } catch (err) {
+      checks.push({ name: "Data directory", status: "error", detail: err instanceof Error ? err.message : String(err) });
+    }
+
+    const repos = await deps.repos.listRuntime();
+    const enabled = repos.filter((r) => r.enabled);
+    const degraded = enabled.filter((r) => !r.available);
+    checks.push({
+      name: "Repositories",
+      status: degraded.length > 0 ? "warn" : enabled.length > 0 ? "ok" : "warn",
+      detail: `${enabled.length} enabled, ${degraded.length} degraded (${repos.length} total)`,
+    });
+
+    const ts = await getTailscaleStatus(deps.config.port);
+    checks.push({
+      name: "Tailscale CLI",
+      status: !ts.installed ? "warn" : ts.state === "ours" || ts.state === "ours_foreground" ? "ok" : "warn",
+      detail: ts.installed ? `state=${ts.state}${ts.publicUrl ? ` (${ts.publicUrl})` : ""}` : "Not installed",
+    });
+
+    const pub = await checkPublicHealth(deps.getPublicBaseUrl(), deps.instanceId, 4000);
+    checks.push({
+      name: "Public HTTPS tunnel",
+      status: !pub.configured ? "warn" : pub.ok ? "ok" : "error",
+      detail: pub.configured ? (pub.ok ? `Reachable (${pub.latencyMs}ms)` : pub.reason ?? "Unreachable") : "publicBaseUrl not set",
+    });
+
+    const tokenCount = (await deps.tokens.listSummaries()).length;
+    checks.push({
+      name: "Active MCP tokens",
+      status: "ok",
+      detail: `${tokenCount} active token entries`,
+    });
+
+    return json({ ok: true, checks, checkedAt: new Date().toISOString() });
+  };
+
+  const exportConfig = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repos = await deps.repos.get();
+    return new Response(
+      JSON.stringify(
+        {
+          exportedAt: new Date().toISOString(),
+          version: deps.version,
+          config: deps.config,
+          repos,
+        },
+        null,
+        2,
+      ) + "\n",
+      {
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "content-disposition": 'attachment; filename="gmcp-backup.json"',
+        },
+      },
+    );
+  };
+
+  const pairingCode = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    if (!deps.oauth) return json({ ok: false, error: "OAuth store not available" }, 501);
+    const created = deps.oauth.createPairingCode();
+    return json({ ok: true, ...created });
+  };
+
+  return {
+    "/api/admin/activity": { GET: activity },
+    "/api/admin/fs/browse": { GET: fsBrowse },
+    "/api/admin/fs/pick-native": { POST: fsPickNative },
+    "/api/admin/repos/:repoId/files": { GET: repoFiles },
+    "/api/admin/repos/:repoId/file": { GET: repoFilePreview },
+    "/api/admin/repos/:repoId/events": { GET: repoEvents },
+    "/api/admin/repos/:repoId/cmd/kill": { POST: repoKillCmd },
+    "/api/admin/repos/:repoId/pause-writes": { POST: repoPauseWrites },
+    "/api/admin/repos/:repoId/snapshots/:id/revert": { POST: repoSnapshotRevert },
+    "/api/admin/repos/:repoId/test": { POST: repoTest },
+    "/api/admin/tunnel/tailscale/status": { GET: tsStatus },
+    "/api/admin/tunnel/tailscale/start": { POST: tsStart },
+    "/api/admin/tunnel/tailscale/stop": { POST: tsStop },
+    "/api/admin/doctor": { GET: doctor },
+    "/api/admin/export": { GET: exportConfig },
+    "/api/admin/pin/pairing-code": { POST: pairingCode },
+  };
+}

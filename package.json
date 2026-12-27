@@ -1,0 +1,26 @@
+{
+  "name": "gmcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lean local MCP server for Gemini Web with multi-repo routing over a single Tailscale tunnel.",
+  "scripts": {
+    "dev": "bun --watch src/index.ts",
+    "start": "bun src/index.ts",
+    "check": "bun check",
+    "lint": "bun lint",
+    "fmt": "bun fmt",
+    "test": "bun test",
+    "build:ui": "bun --cwd web run build",
+    "build:exe": "bun compile --outfile=gmcp.exe src/index.ts",
+    "build": "bun run build:ui && bun run build:exe"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.6.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^7.1.2"
+  }
+}

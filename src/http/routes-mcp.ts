@@ -1,0 +1,196 @@
+import type { AppConfig } from "../types.ts";
+import { checkRepoAvailability, toRepoContext } from "../repos/registry.ts";
+import type { RepoRegistryStore } from "../repos/registry.ts";
+import type { TokenStore } from "../auth/tokens.ts";
+import type { AuditLog } from "../security/audit.ts";
+import type { RepoEventBus } from "../mcp/events.ts";
+import type { SnapshotStore } from "../store/snapshots.ts";
+import { handleMcpRequest } from "../mcp/transport.ts";
+
+type BunServer = {
+  timeout(req: Request, seconds: number): void;
+};
+
+export interface McpRouteDeps {
+  config: AppConfig;
+  registry: RepoRegistryStore;
+  tokens: TokenStore;
+  version: string;
+  serverName: string;
+  getPublicBaseUrl: () => string;
+  audit?: AuditLog;
+  events?: RepoEventBus;
+  snapshots?: SnapshotStore;
+}
+
+function jsonError(
+  status: number,
+  message: string,
+  requestId: string,
+  extra?: Record<string, unknown>,
+  headers?: Record<string, string>,
+): Response {
+  return Response.json(
+    { ok: false, error: message, requestId, ...extra },
+    headers ? { status, headers } : { status },
+  );
+}
+
+function getRepoId(req: Request): string | undefined {
+  const anyReq = req as Request & { params?: Record<string, string> };
+  const id = anyReq.params?.repoId;
+  if (typeof id === "string" && id.length > 0) return id;
+  return undefined;
+}
+
+function getBearerToken(req: Request): string | undefined {
+  const auth = req.headers.get("authorization") ?? "";
+  if (!auth.startsWith("Bearer ")) return undefined;
+  const token = auth.slice(7).trim();
+  return token || undefined;
+}
+
+function getBaseUrl(req: Request, configured: string): string {
+  const trimmed = configured.trim().replace(/\/+$/, "");
+  if (trimmed) return trimmed;
+  return new URL(req.url).origin;
+}
+
+function resourceMetadataUrl(baseUrl: string, repoId: string, readOnly: boolean): string {
+  return `${baseUrl}/.well-known/oauth-protected-resource/mcp/${repoId}${readOnly ? "/ro" : ""}`;
+}
+
+function wwwAuthenticate(baseUrl: string, repoId: string, readOnly: boolean): string {
+  return `Bearer resource_metadata="${resourceMetadataUrl(baseUrl, repoId, readOnly)}"`;
+}
+
+function isAllowedOrigin(origin: string | null, allowedOrigins: string[]): boolean {
+  if (!origin) return true; // Non-browser MCP clients (CLI, IDE, curl) omit Origin.
+  const norm = origin.trim().toLowerCase().replace(/\/+$/, "");
+  if (!norm) return true;
+  // Allow loopback origins for local tools like MCP Inspector.
+  try {
+    const u = new URL(norm);
+    const host = u.hostname.toLowerCase();
+    if ((u.protocol === "http:" || u.protocol === "https:") && (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]")) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return allowedOrigins.some((o) => o.trim().toLowerCase().replace(/\/+$/, "") === norm);
+}
+
+function corsHeaders(origin: string | null): Record<string, string> {
+  if (!origin) return {};
+  return {
+    "access-control-allow-origin": origin,
+    "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+    "access-control-allow-headers": "Content-Type, Authorization, Accept, MCP-Protocol-Version, mcp-session-id, Last-Event-ID",
+    "access-control-expose-headers": "mcp-session-id, WWW-Authenticate",
+    "vary": "Origin",
+  };
+}
+
+function withCors(response: Response, origin: string | null): Response {
+  const extra = corsHeaders(origin);
+  if (Object.keys(extra).length === 0) return response;
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(extra)) {
+    headers.set(k, v);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+async function handleRepoMcpRequest(
+  req: Request,
+  bunServer: BunServer,
+  deps: McpRouteDeps,
+  readOnly: boolean,
+): Promise<Response> {
+  const requestId = Bun.randomUUIDv7();
+  try {
+    bunServer.timeout(req, 0);
+  } catch {
+    // Best effort (e.g. in tests/mocks).
+  }
+
+  const origin = req.headers.get("origin");
+  if (!isAllowedOrigin(origin, deps.config.allowedCorsOrigins)) {
+    console.warn(`[gmcp] mcp origin rejected requestId=${requestId} origin=${origin ?? ""}`);
+    return jsonError(403, "Forbidden origin", requestId);
+  }
+
+  if (req.method.toUpperCase() === "OPTIONS") {
+    return new Response(null, { status: 204, headers: corsHeaders(origin) });
+  }
+
+  const repoId = getRepoId(req);
+  if (!repoId) {
+    return withCors(jsonError(400, "Missing repoId route parameter", requestId), origin);
+  }
+
+  const baseUrl = getBaseUrl(req, deps.getPublicBaseUrl());
+  const challenge = wwwAuthenticate(baseUrl, repoId, readOnly);
+  const bearer = getBearerToken(req);
+  const tokenCheck = await deps.tokens.validateAccessToken(bearer, { repoId, readOnlyRoute: readOnly });
+  if (!tokenCheck.ok) {
+    console.warn(
+      `[gmcp] mcp auth rejected requestId=${requestId} repoId=${repoId} readOnly=${readOnly} reason=${tokenCheck.reason}`,
+    );
+    return withCors(jsonError(401, "Unauthorized", requestId, { repoId }, { "www-authenticate": challenge }), origin);
+  }
+
+  const repo = await deps.registry.getById(repoId);
+  if (!repo || !repo.enabled) {
+    console.warn(`[gmcp] mcp request rejected requestId=${requestId} repoId=${repoId} reason=not_found`);
+    return withCors(jsonError(404, "Unknown or disabled repo", requestId, { repoId }), origin);
+  }
+
+  const availability = await checkRepoAvailability(repo);
+  if (!availability.available) {
+    console.warn(
+      `[gmcp] mcp request degraded requestId=${requestId} repoId=${repoId} reason=${availability.reason ?? "unavailable"}`,
+    );
+    return withCors(
+      jsonError(503, "Repo is unavailable", requestId, {
+        repoId,
+        reason: availability.reason ?? "unavailable",
+      }),
+      origin,
+    );
+  }
+
+  const repoCtx = toRepoContext(repo, readOnly);
+  try {
+    const res = await handleMcpRequest({
+      config: deps.config,
+      repo: repoCtx,
+      request: req,
+      serverName: deps.serverName,
+      serverVersion: deps.version,
+      requestId,
+      ...(deps.audit ? { audit: deps.audit } : {}),
+      ...(deps.events ? { events: deps.events } : {}),
+      ...(deps.snapshots ? { snapshots: deps.snapshots } : {}),
+    });
+    return withCors(res, origin);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[gmcp] mcp request error requestId=${requestId} repoId=${repoId}`, err);
+    return withCors(jsonError(500, "MCP request failed", requestId, { repoId, message }), origin);
+  }
+}
+
+export function createMcpRoutes(deps: McpRouteDeps) {
+  return {
+    "/mcp/:repoId": (req: Request, server: BunServer) =>
+      handleRepoMcpRequest(req, server, deps, false),
+    "/mcp/:repoId/ro": (req: Request, server: BunServer) =>
+      handleRepoMcpRequest(req, server, deps, true),
+  };
+}

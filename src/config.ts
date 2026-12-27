@@ -1,0 +1,102 @@
+import path from "node:path";
+import { z } from "zod";
+import type { AppConfig } from "./types.ts";
+import { JsonStore } from "./store/json-store.ts";
+
+const limitsSchema = z.object({
+  maxJsonBodyBytes: z.number().int().positive().default(2_097_152),
+  maxToolArgBytes: z.number().int().positive().default(1_048_576),
+  maxFileReadBytes: z.number().int().positive().default(5_242_880),
+  maxFileWriteBytes: z.number().int().positive().default(5_242_880),
+  maxCmdOutputBytes: z.number().int().positive().default(262_144),
+  maxLogTailBytes: z.number().int().positive().default(131_072),
+  maxAuditFileBytes: z.number().int().positive().default(10_485_760),
+  maxConcurrentCmdPerRepo: z.number().int().positive().default(3),
+  requestTimeoutMs: z.number().int().positive().default(60_000),
+  cmdTimeoutMs: z.number().int().positive().default(120_000),
+});
+
+export const DEFAULT_ALLOWED_REDIRECT_HOSTS: string[] = [
+  "gemini.google.com",
+  "oauth-redirect.googleusercontent.com",
+  "claude.ai",
+  "claude.com",
+  "chatgpt.com",
+];
+
+export const appConfigSchema = z.object({
+  schemaVersion: z.literal(1).default(1),
+  port: z.number().int().min(1).max(65535).default(8788),
+  bindHost: z.string().min(1).default("127.0.0.1"),
+  publicBaseUrl: z.string().default(""),
+  adminLocalOnly: z.boolean().default(true),
+  defaultProfile: z.enum(["readonly", "standard", "power"]).default("standard"),
+  mcpTransportMode: z.enum(["stateless", "stateful"]).default("stateless"),
+  allowedRedirectHosts: z.array(z.string().min(1)).default([...DEFAULT_ALLOWED_REDIRECT_HOSTS]),
+  allowedCorsOrigins: z.array(z.string().min(1)).default([]),
+  limits: limitsSchema.default(limitsSchema.parse({})),
+});
+
+export type AppConfigInput = z.input<typeof appConfigSchema>;
+
+export const DEFAULT_CONFIG: AppConfig = appConfigSchema.parse({});
+
+export function resolveDataDir(env: Record<string, string | undefined> = process.env): string {
+  const configured = env.GMCP_DATA_DIR?.trim();
+  if (configured) return path.resolve(configured);
+
+  // Compiled single-exe: data lives next to the executable.
+  // Dev (`bun run src/index.ts`): data lives under current working directory.
+  const execBase = path.basename(process.execPath).toLowerCase();
+  const isCompiled = execBase !== "bun" && execBase !== "bun.exe";
+  const base = isCompiled ? path.dirname(process.execPath) : process.cwd();
+  return path.join(base, "data");
+}
+
+function readEnvOverrides(env: Record<string, string | undefined>): Partial<AppConfig> {
+  const overrides: Partial<AppConfig> = {};
+  const port = env.GMCP_PORT?.trim();
+  if (port) {
+    const parsed = Number(port);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      throw new Error(`GMCP_PORT must be an integer between 1 and 65535 (got "${port}")`);
+    }
+    overrides.port = parsed;
+  }
+  const bindHost = env.GMCP_BIND_HOST?.trim();
+  if (bindHost) overrides.bindHost = bindHost;
+  const publicBaseUrl = env.GMCP_PUBLIC_BASE_URL?.trim();
+  if (publicBaseUrl !== undefined && publicBaseUrl !== "") {
+    overrides.publicBaseUrl = publicBaseUrl.replace(/\/+$/, "");
+  }
+  return overrides;
+}
+
+export function parseConfigFile(raw: unknown): AppConfig {
+  const base = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  return appConfigSchema.parse(base);
+}
+
+export function applyEnvOverrides(config: AppConfig, env: Record<string, string | undefined> = process.env): AppConfig {
+  return appConfigSchema.parse({ ...config, ...readEnvOverrides(env) });
+}
+
+export async function loadConfig(
+  dataDir: string,
+  env: Record<string, string | undefined> = process.env,
+): Promise<{ config: AppConfig; store: JsonStore<AppConfig> }> {
+  const configPath = path.join(dataDir, "config.json");
+  const exists = await Bun.file(configPath).exists();
+  const store = new JsonStore<AppConfig>(configPath, DEFAULT_CONFIG);
+  const loaded = await store.load();
+
+  // Normalize/persist defaults using file content only (never env overrides).
+  const fileConfig = parseConfigFile(loaded);
+  if (!exists || JSON.stringify(loaded) !== JSON.stringify(fileConfig)) {
+    await store.replace(fileConfig);
+  }
+
+  // Apply env overrides in memory only.
+  const config = applyEnvOverrides(fileConfig, env);
+  return { config, store };
+}

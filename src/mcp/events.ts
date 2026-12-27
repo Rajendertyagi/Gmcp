@@ -1,0 +1,219 @@
+import { redactString } from "../security/redact.ts";
+
+export interface ActiveCall {
+  id: string;
+  repoId: string;
+  tool: string;
+  summary: string;
+  startedAt: number;
+  pid?: number;
+}
+
+export interface ToolEvent {
+  id: string;
+  requestId: string;
+  repoId: string;
+  tool: string;
+  summary: string;
+  ok: boolean;
+  durationMs: number;
+  ts: string;
+  error?: string;
+}
+
+export interface OutputEvent {
+  id: string;
+  requestId: string;
+  repoId: string;
+  command: string;
+  cwd: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  overflow: boolean;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  ts: string;
+}
+
+export interface DiffEvent {
+  id: string;
+  requestId: string;
+  repoId: string;
+  path: string;
+  action: "edit" | "write";
+  diff: string;
+  snapshotId?: string;
+  bytes: number;
+  ts: string;
+}
+
+export type LiveRepoMessage =
+  | { type: "active"; active: ActiveCall[] }
+  | { type: "tool"; item: ToolEvent }
+  | { type: "output"; item: OutputEvent }
+  | { type: "diff"; item: DiffEvent };
+
+export interface RepoEventsSnapshot {
+  active: ActiveCall[];
+  tools: ToolEvent[];
+  outputs: OutputEvent[];
+  diffs: DiffEvent[];
+}
+
+const MAX_TOOLS = 200;
+const MAX_OUTPUTS = 50;
+const MAX_DIFFS = 50;
+const MAX_OUTPUT_CHARS = 32_768;
+const MAX_DIFF_CHARS = 65_536;
+
+function clip(text: string, max: number): string {
+  const safe = redactString(text);
+  if (safe.length <= max) return safe;
+  return `${safe.slice(0, max)}\n...[truncated]`;
+}
+
+function pushCapped<T>(arr: T[], item: T, max: number): void {
+  arr.unshift(item);
+  if (arr.length > max) arr.length = max;
+}
+
+export class RepoEventBus {
+  private readonly activeCalls = new Map<string, ActiveCall>();
+  private readonly toolsByRepo = new Map<string, ToolEvent[]>();
+  private readonly outputsByRepo = new Map<string, OutputEvent[]>();
+  private readonly diffsByRepo = new Map<string, DiffEvent[]>();
+  private readonly listeners = new Map<string, Set<(msg: LiveRepoMessage) => void>>();
+
+  private emit(repoId: string, msg: LiveRepoMessage): void {
+    const subs = this.listeners.get(repoId);
+    if (!subs) return;
+    for (const fn of subs) {
+      try {
+        fn(msg);
+      } catch {
+        // listener failure must not affect MCP calls
+      }
+    }
+  }
+
+  subscribe(repoId: string, fn: (msg: LiveRepoMessage) => void): () => void {
+    let subs = this.listeners.get(repoId);
+    if (!subs) {
+      subs = new Set();
+      this.listeners.set(repoId, subs);
+    }
+    subs.add(fn);
+    return () => {
+      subs?.delete(fn);
+      if (subs && subs.size === 0) this.listeners.delete(repoId);
+    };
+  }
+
+  getActiveForRepo(repoId: string): ActiveCall[] {
+    const out: ActiveCall[] = [];
+    for (const c of this.activeCalls.values()) {
+      if (c.repoId === repoId) out.push({ ...c });
+    }
+    return out.sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  startCall(params: { repoId: string; tool: string; summary: string }): string {
+    const id = Bun.randomUUIDv7();
+    this.activeCalls.set(id, {
+      id,
+      repoId: params.repoId,
+      tool: params.tool,
+      summary: clip(params.summary, 240),
+      startedAt: Date.now(),
+    });
+    this.emit(params.repoId, { type: "active", active: this.getActiveForRepo(params.repoId) });
+    return id;
+  }
+
+  attachPid(callId: string, pid: number): void {
+    const c = this.activeCalls.get(callId);
+    if (!c) return;
+    c.pid = pid;
+    this.emit(c.repoId, { type: "active", active: this.getActiveForRepo(c.repoId) });
+  }
+
+  endCall(callId: string): void {
+    const c = this.activeCalls.get(callId);
+    if (!c) return;
+    this.activeCalls.delete(callId);
+    this.emit(c.repoId, { type: "active", active: this.getActiveForRepo(c.repoId) });
+  }
+
+  recordTool(event: Omit<ToolEvent, "id" | "ts">): ToolEvent {
+    const item: ToolEvent = {
+      ...event,
+      id: Bun.randomUUIDv7(),
+      summary: clip(event.summary, 240),
+      ...(event.error ? { error: clip(event.error, 500) } : {}),
+      ts: new Date().toISOString(),
+    };
+    let list = this.toolsByRepo.get(event.repoId);
+    if (!list) {
+      list = [];
+      this.toolsByRepo.set(event.repoId, list);
+    }
+    pushCapped(list, item, MAX_TOOLS);
+    this.emit(event.repoId, { type: "tool", item });
+    return item;
+  }
+
+  recordOutput(event: Omit<OutputEvent, "id" | "ts">): OutputEvent {
+    const item: OutputEvent = {
+      ...event,
+      id: Bun.randomUUIDv7(),
+      command: clip(event.command, 300),
+      stdout: clip(event.stdout, MAX_OUTPUT_CHARS),
+      stderr: clip(event.stderr, MAX_OUTPUT_CHARS),
+      ts: new Date().toISOString(),
+    };
+    let list = this.outputsByRepo.get(event.repoId);
+    if (!list) {
+      list = [];
+      this.outputsByRepo.set(event.repoId, list);
+    }
+    pushCapped(list, item, MAX_OUTPUTS);
+    this.emit(event.repoId, { type: "output", item });
+    return item;
+  }
+
+  recordDiff(event: Omit<DiffEvent, "id" | "ts">): DiffEvent {
+    const item: DiffEvent = {
+      ...event,
+      id: Bun.randomUUIDv7(),
+      diff: clip(event.diff, MAX_DIFF_CHARS),
+      ts: new Date().toISOString(),
+    };
+    let list = this.diffsByRepo.get(event.repoId);
+    if (!list) {
+      list = [];
+      this.diffsByRepo.set(event.repoId, list);
+    }
+    pushCapped(list, item, MAX_DIFFS);
+    this.emit(event.repoId, { type: "diff", item });
+    return item;
+  }
+
+  getRepoSnapshot(repoId: string): RepoEventsSnapshot {
+    return {
+      active: this.getActiveForRepo(repoId),
+      tools: [...(this.toolsByRepo.get(repoId) ?? [])],
+      outputs: [...(this.outputsByRepo.get(repoId) ?? [])],
+      diffs: [...(this.diffsByRepo.get(repoId) ?? [])],
+    };
+  }
+
+  getGlobalRecentTools(limit = 10): ToolEvent[] {
+    const all: ToolEvent[] = [];
+    for (const list of this.toolsByRepo.values()) {
+      all.push(...list);
+    }
+    all.sort((a, b) => b.ts.localeCompare(a.ts));
+    return all.slice(0, Math.max(1, limit));
+  }
+}

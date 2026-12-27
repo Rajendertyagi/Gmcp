@@ -1,0 +1,15 @@
+node_modules/
+web/node_modules/
+web/dist/
+data/*.json
+data/*.jsonl
+data/*.bak
+data/*.tmp
+data/auth_pin.txt
+data/snapshots/
+.env
+gmcp.exe
+gmcp.new.exe
+*.log
+.DS_Store
+Thumbs.db

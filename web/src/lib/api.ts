@@ -1,0 +1,290 @@
+const TOKEN_KEY = "gmcp_admin_token";
+
+export interface AppLimits {
+  maxJsonBodyBytes: number;
+  maxToolArgBytes: number;
+  maxFileReadBytes: number;
+  maxFileWriteBytes: number;
+  maxCmdOutputBytes: number;
+  maxLogTailBytes: number;
+  maxAuditFileBytes: number;
+  maxConcurrentCmdPerRepo: number;
+  requestTimeoutMs: number;
+  cmdTimeoutMs: number;
+}
+
+export interface AppConfig {
+  schemaVersion: 1;
+  port: number;
+  bindHost: string;
+  publicBaseUrl: string;
+  adminLocalOnly: boolean;
+  defaultProfile: "readonly" | "standard" | "power";
+  mcpTransportMode: "stateless" | "stateful";
+  allowedRedirectHosts: string[];
+  allowedCorsOrigins: string[];
+  limits: AppLimits;
+}
+
+export interface RepoRuntime {
+  id: string;
+  name: string;
+  path: string;
+  enabled: boolean;
+  profile: "readonly" | "standard" | "power";
+  allowWrite: boolean;
+  allowShell: boolean;
+  pausedWrites?: boolean;
+  available: boolean;
+  reason?: string;
+  mcpUrl: string | null;
+  mcpRoUrl: string | null;
+}
+
+export interface AdminState {
+  ok: boolean;
+  name: string;
+  version: string;
+  instanceId: string;
+  dataDir: string;
+  auditPath: string;
+  mcpTransportMode: "stateless" | "stateful";
+  config: AppConfig;
+  repos: RepoRuntime[];
+}
+
+export interface ActiveCall {
+  id: string;
+  repoId: string;
+  tool: string;
+  summary: string;
+  startedAt: number;
+  pid?: number;
+}
+
+export interface ToolEvent {
+  id: string;
+  requestId: string;
+  repoId: string;
+  tool: string;
+  summary: string;
+  ok: boolean;
+  durationMs: number;
+  ts: string;
+  error?: string;
+}
+
+export interface OutputEvent {
+  id: string;
+  requestId: string;
+  repoId: string;
+  command: string;
+  cwd: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  overflow: boolean;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  ts: string;
+}
+
+export interface DiffEvent {
+  id: string;
+  requestId: string;
+  repoId: string;
+  path: string;
+  action: "edit" | "write";
+  diff: string;
+  snapshotId?: string;
+  bytes: number;
+  ts: string;
+}
+
+export interface RepoEventsSnapshot {
+  active: ActiveCall[];
+  tools: ToolEvent[];
+  outputs: OutputEvent[];
+  diffs: DiffEvent[];
+}
+
+export interface AuditItem {
+  ts: string;
+  requestId: string;
+  event: string;
+  repoId?: string;
+  tool?: string;
+  summary?: string;
+  ok: boolean;
+  durationMs?: number;
+  error?: string;
+}
+
+export interface TunnelHealth {
+  configured: boolean;
+  ok: boolean;
+  url?: string;
+  statusCode?: number;
+  matchedInstance?: boolean;
+  reason?: string;
+  latencyMs?: number;
+}
+
+export interface TailscaleStatus {
+  installed: boolean;
+  binPath?: string;
+  state: "not_installed" | "none" | "ours" | "ours_foreground" | "private" | "other" | "unknown";
+  publicUrl?: string;
+  othersOnPort?: boolean;
+  error?: string;
+}
+
+export interface DoctorCheck {
+  name: string;
+  status: "ok" | "warn" | "error";
+  detail: string;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  type: "directory" | "file" | "other" | "drive";
+  size?: number;
+  mtimeMs?: number;
+}
+
+export interface OAuthClientSummary {
+  clientId: string;
+  redirectUris: string[];
+  createdAt: number;
+  authorizedAt?: number;
+}
+
+export interface TokenSummary {
+  id: string;
+  kind: "access" | "refresh";
+  clientId: string | null;
+  repoId: string | null;
+  readOnly: boolean;
+  resource: string | null;
+  expiresAt: number;
+}
+
+let cachedToken = "";
+
+function readBootToken(): string {
+  if (cachedToken) return cachedToken;
+  const meta = document.querySelector('meta[name="gmcp-admin-token"]');
+  const fromMeta = meta?.getAttribute("content")?.trim() ?? "";
+  if (fromMeta) {
+    cachedToken = fromMeta;
+    sessionStorage.setItem(TOKEN_KEY, fromMeta);
+    meta?.remove();
+    return cachedToken;
+  }
+  const saved = sessionStorage.getItem(TOKEN_KEY)?.trim() ?? "";
+  if (saved) cachedToken = saved;
+  return cachedToken;
+}
+
+export function getAdminToken(): string {
+  return readBootToken();
+}
+
+export function setAdminToken(token: string): void {
+  cachedToken = token.trim();
+  if (cachedToken) sessionStorage.setItem(TOKEN_KEY, cachedToken);
+  else sessionStorage.removeItem(TOKEN_KEY);
+}
+
+export async function api<T>(path: string, opts: RequestInit = {}): Promise<T> {
+  const headers = new Headers(opts.headers);
+  headers.set("accept", "application/json");
+  const tok = getAdminToken();
+  if (tok) headers.set("authorization", `Bearer ${tok}`);
+  if (opts.body !== undefined && !headers.has("content-type")) {
+    headers.set("content-type", "application/json");
+  }
+  const res = await fetch(path, { ...opts, headers });
+  const text = await res.text();
+  let json: unknown = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    // non-JSON
+  }
+  if (!res.ok) {
+    const obj = (json && typeof json === "object" ? json : {}) as Record<string, unknown>;
+    const msg = String(obj.error ?? obj.message ?? (text || `HTTP ${res.status}`));
+    throw new Error(msg);
+  }
+  return json as T;
+}
+
+export type LiveRepoEvent =
+  | ({ type: "snapshot" } & RepoEventsSnapshot)
+  | { type: "active"; active: ActiveCall[] }
+  | { type: "tool"; item: ToolEvent }
+  | { type: "output"; item: OutputEvent }
+  | { type: "diff"; item: DiffEvent };
+
+export function subscribeRepoEvents(
+  repoId: string,
+  onEvent: (evt: LiveRepoEvent) => void,
+  onStatus?: (connected: boolean) => void,
+): () => void {
+  const ac = new AbortController();
+  let stopped = false;
+
+  const loop = async () => {
+    while (!stopped) {
+      try {
+        const res = await fetch(`/api/admin/repos/${encodeURIComponent(repoId)}/events`, {
+          headers: { authorization: `Bearer ${getAdminToken()}` },
+          signal: ac.signal,
+        });
+        if (res.status === 401 || res.status === 404) {
+          onStatus?.(false);
+          stopped = true;
+          return;
+        }
+        if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+        onStatus?.(true);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (!stopped) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let idx = buffer.indexOf("\n\n");
+          while (idx !== -1) {
+            const block = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+            const dataLines = block
+              .split(/\r?\n/)
+              .filter((l) => l.startsWith("data:"))
+              .map((l) => l.slice(5).trimStart());
+            if (dataLines.length > 0) {
+              try {
+                onEvent(JSON.parse(dataLines.join("\n")) as LiveRepoEvent);
+              } catch {
+                // ignore malformed chunk
+              }
+            }
+            idx = buffer.indexOf("\n\n");
+          }
+        }
+      } catch {
+        onStatus?.(false);
+        if (stopped) return;
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    }
+  };
+  void loop();
+  return () => {
+    stopped = true;
+    ac.abort();
+  };
+}
