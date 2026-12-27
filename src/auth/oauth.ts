@@ -1,13 +1,18 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
+import { atomicWriteFile } from "../store/fs-durable.ts";
 import { JsonStore } from "../store/json-store.ts";
+
+export type TokenEndpointAuthMethod = "none" | "client_secret_post" | "client_secret_basic";
 
 export interface OAuthClient {
   secret: string;
   redirectUris: string[];
   createdAt: number;
   authorizedAt?: number;
+  clientName?: string;
+  tokenEndpointAuthMethod?: TokenEndpointAuthMethod;
 }
 
 export interface OAuthStoreData {
@@ -137,6 +142,8 @@ export interface OAuthClientSummary {
   redirectUris: string[];
   createdAt: number;
   authorizedAt?: number;
+  clientName?: string;
+  tokenEndpointAuthMethod?: TokenEndpointAuthMethod;
 }
 
 export class OAuthStore {
@@ -166,16 +173,40 @@ export class OAuthStore {
     }
   }
 
-  async createClient(redirectUris: string[]): Promise<{ clientId: string; clientSecret: string; redirectUris: string[] }> {
+  async createClient(
+    redirectUris: string[],
+    opts?: { clientName?: string; tokenEndpointAuthMethod?: TokenEndpointAuthMethod },
+  ): Promise<{
+    clientId: string;
+    clientSecret?: string;
+    redirectUris: string[];
+    clientName?: string;
+    tokenEndpointAuthMethod: TokenEndpointAuthMethod;
+  }> {
     const clientId = `gmcp_${randomBytes(8).toString("hex")}`;
-    const clientSecret = `sec_${randomBytes(24).toString("hex")}`;
+    const authMethod: TokenEndpointAuthMethod = opts?.tokenEndpointAuthMethod ?? "client_secret_post";
+    const isPublic = authMethod === "none";
+    const clientSecret = isPublic ? "" : `sec_${randomBytes(24).toString("hex")}`;
+    const clientName = opts?.clientName?.trim().slice(0, 120) || undefined;
     const createdAt = Date.now();
     await this.store.update((current) => {
       const data = normalize(current);
-      data.clients[clientId] = { secret: clientSecret, redirectUris: [...redirectUris], createdAt };
+      data.clients[clientId] = {
+        secret: clientSecret,
+        redirectUris: [...redirectUris],
+        createdAt,
+        tokenEndpointAuthMethod: authMethod,
+        ...(clientName ? { clientName } : {}),
+      };
       return data;
     });
-    return { clientId, clientSecret, redirectUris: [...redirectUris] };
+    return {
+      clientId,
+      ...(isPublic ? {} : { clientSecret }),
+      redirectUris: [...redirectUris],
+      ...(clientName ? { clientName } : {}),
+      tokenEndpointAuthMethod: authMethod,
+    };
   }
 
   async getClient(clientId: string): Promise<OAuthClient | null> {
@@ -212,6 +243,8 @@ export class OAuthStore {
         redirectUris: [...c.redirectUris],
         createdAt: c.createdAt,
         ...(c.authorizedAt !== undefined ? { authorizedAt: c.authorizedAt } : {}),
+        ...(c.clientName ? { clientName: c.clientName } : {}),
+        ...(c.tokenEndpointAuthMethod ? { tokenEndpointAuthMethod: c.tokenEndpointAuthMethod } : {}),
       }))
       .sort((a, b) => b.createdAt - a.createdAt);
   }
@@ -288,7 +321,7 @@ export async function rotateAuthPin(dataDir: string): Promise<string> {
   await mkdir(dataDir, { recursive: true });
   const pinPath = path.join(dataDir, "auth_pin.txt");
   const pin = `gmcp-pin-${randomBytes(18).toString("hex")}`;
-  await Bun.write(pinPath, pin + "\n");
+  await atomicWriteFile(pinPath, pin + "\n");
   return pin;
 }
 
@@ -301,6 +334,6 @@ export async function loadOrCreateAuthPin(dataDir: string): Promise<string> {
     if (existing) return existing;
   }
   const pin = `gmcp-pin-${randomBytes(18).toString("hex")}`;
-  await Bun.write(pinPath, pin + "\n");
+  await atomicWriteFile(pinPath, pin + "\n");
   return pin;
 }

@@ -194,6 +194,8 @@ export interface OAuthClientSummary {
   redirectUris: string[];
   createdAt: number;
   authorizedAt?: number;
+  clientName?: string;
+  tokenEndpointAuthMethod?: string;
 }
 
 export interface TokenSummary {

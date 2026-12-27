@@ -509,9 +509,30 @@ export function TunnelPage({
       {/* Per-Repo Remote MCP URLs Card */}
       {activeUrl ? (
         <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="text-sm">Remote MCP URLs</CardTitle>
-            <CardDescription>1-click copy URLs for enabled repositories</CardDescription>
+          <CardHeader className="flex-row items-center justify-between gap-3 flex-wrap pb-3">
+            <div>
+              <CardTitle className="text-sm">Remote MCP URLs</CardTitle>
+              <CardDescription>1-click copy URLs for enabled repositories</CardDescription>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                void (async () => {
+                  try {
+                    const res = await api<{ code: string; expiresAt: number }>("/api/admin/pin/pairing-code", {
+                      method: "POST",
+                    });
+                    void navigator.clipboard.writeText(res.code);
+                    toast.success(`Pairing code ${res.code} copied (valid 2m)`);
+                  } catch (err) {
+                    toast.error(err instanceof Error ? err.message : "Failed to create pairing code");
+                  }
+                })();
+              }}
+            >
+              <Copy className="h-3.5 w-3.5" /> Copy 2m Pairing Code
+            </Button>
           </CardHeader>
           <CardContent className="space-y-2 text-xs">
             {(state?.repos.filter((r) => r.enabled) ?? []).length === 0 ? (

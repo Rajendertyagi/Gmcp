@@ -399,4 +399,122 @@ describe("OAuth", () => {
     const expiredJson = await expired.json() as any;
     expect(expiredJson.error).toBe("invalid_grant");
   });
+
+  test("public PKCE client (token_endpoint_auth_method: none) works without client_secret and invalid PIN re-renders + rate-limits", async () => {
+    const { base, dataDir } = await startServer();
+    const pin = await loadOrCreateAuthPin(dataDir);
+
+    // Register public PKCE client with client_name
+    const regRes = await fetch(`${base}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "My Public MCP App",
+        token_endpoint_auth_method: "none",
+        redirect_uris: ["https://gemini.google.com/oauth/callback"],
+      }),
+    });
+    expect(regRes.status).toBe(201);
+    const reg = (await regRes.json()) as {
+      client_id: string;
+      client_secret?: string;
+      client_secret_expires_at?: number;
+      client_name?: string;
+      token_endpoint_auth_method: string;
+    };
+    expect(reg.token_endpoint_auth_method).toBe("none");
+    expect(reg.client_name).toBe("My Public MCP App");
+    expect(reg.client_secret).toBeUndefined();
+    expect(reg.client_secret_expires_at).toBeUndefined();
+
+    // Metadata advertises "none"
+    const meta = (await (await fetch(`${base}/.well-known/oauth-authorization-server`)).json()) as {
+      token_endpoint_auth_methods_supported: string[];
+    };
+    expect(meta.token_endpoint_auth_methods_supported).toContain("none");
+
+    const pkce = makePkce();
+    const formBase = {
+      client_id: reg.client_id,
+      redirect_uri: "https://gemini.google.com/oauth/callback",
+      state: "pub1",
+      scope: "mcp",
+      resource: `${base}/mcp/demo`,
+      code_challenge: pkce.challenge,
+      code_challenge_method: "S256",
+    };
+
+    // Invalid PIN returns 403 with re-rendered consent form preserving hidden fields
+    const bad1 = await fetch(`${base}/oauth/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...formBase, auth_pin: "wrong-pin" }).toString(),
+    });
+    expect(bad1.status).toBe(403);
+    const badHtml = await bad1.text();
+    expect(badHtml).toContain("Invalid PIN or expired pairing code. Try again.");
+    expect(badHtml).toContain(`name="client_id" value="${reg.client_id}"`);
+    expect(badHtml).toContain(`name="code_challenge" value="${pkce.challenge}"`);
+
+    // 4 more invalid attempts (total 5) -> 6th attempt returns 429
+    for (let i = 0; i < 4; i++) {
+      const r = await fetch(`${base}/oauth/authorize`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ ...formBase, auth_pin: "wrong-pin" }).toString(),
+      });
+      expect(r.status).toBe(403);
+    }
+    const limited = await fetch(`${base}/oauth/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...formBase, auth_pin: pin }).toString(),
+    });
+    expect(limited.status).toBe(429);
+    expect(await limited.text()).toContain("Too many invalid PIN attempts");
+
+    // Different client IP hop bypasses the rate limit bucket for valid approval
+    const approve = await fetch(`${base}/oauth/authorize`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "x-forwarded-for": "203.0.113.10",
+      },
+      body: new URLSearchParams({ ...formBase, auth_pin: pin }).toString(),
+      redirect: "manual",
+    });
+    expect(approve.status).toBe(303);
+    const code = new URL(approve.headers.get("location")!).searchParams.get("code")!;
+
+    // Exchange authorization_code WITHOUT client_secret
+    const tokRes = await fetch(`${base}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: "https://gemini.google.com/oauth/callback",
+        client_id: reg.client_id,
+        code_verifier: pkce.verifier,
+      }).toString(),
+    });
+    expect(tokRes.status).toBe(200);
+    const tok = (await tokRes.json()) as { access_token: string; refresh_token: string };
+    expect(tok.access_token).toStartWith("at_");
+
+    // Refresh WITHOUT client_secret
+    const refRes = await fetch(`${base}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tok.refresh_token,
+        client_id: reg.client_id,
+      }).toString(),
+    });
+    expect(refRes.status).toBe(200);
+    const ref = (await refRes.json()) as { access_token: string; refresh_token: string };
+    expect(ref.refresh_token).toBe(tok.refresh_token);
+    expect(ref.access_token).not.toBe(tok.access_token);
+  });
 });

@@ -75,7 +75,7 @@ function AdminApp() {
             {() => <TunnelPage state={state} tunnel={tunnel} onRefresh={() => void refresh()} />}
           </Route>
           <Route path="/admin/auth">
-            {() => <ClientsAuthPage state={state} />}
+            {() => <ClientsAuthPage state={state} tunnel={tunnel} />}
           </Route>
           <Route path="/admin/settings">
             {() => (

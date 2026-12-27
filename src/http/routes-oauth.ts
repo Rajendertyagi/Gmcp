@@ -6,6 +6,7 @@ import {
   resourceUrlForRepo,
   secretEquals,
   type OAuthStore,
+  type TokenEndpointAuthMethod,
 } from "../auth/oauth.ts";
 import type { TokenStore } from "../auth/tokens.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
@@ -85,7 +86,7 @@ function metadata(baseUrl: string) {
     response_types_supported: ["code"],
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
-    token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
+    token_endpoint_auth_methods_supported: ["none", "client_secret_basic", "client_secret_post"],
     authorization_response_iss_parameter_supported: true,
     scopes_supported: ["mcp"],
   };
@@ -122,7 +123,80 @@ function getRepoIdFromPath(req: Request): string | undefined {
   return typeof id === "string" && id.length > 0 ? id : undefined;
 }
 
+const MAX_PIN_FAILURES = 5;
+const PIN_WINDOW_MS = 5 * 60 * 1000;
+
+function getRateLimitKey(req: Request, clientId: string): string {
+  const fwd = req.headers.get("x-forwarded-for") ?? "";
+  const firstHop = fwd.split(",")[0]?.trim() || "local";
+  return `${firstHop}::${clientId}`;
+}
+
+function renderAuthorizePage(params: {
+  clientId: string;
+  redirectUri: string;
+  state: string;
+  scope: string;
+  resource: string;
+  codeChallenge: string;
+  codeChallengeMethod: string;
+  repoId: string;
+  readOnly: boolean;
+  resourceLabel: string;
+  errorMessage?: string;
+}): string {
+  return `<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Authorize GMcp</title>
+<style>
+  body{font:15px/1.6 system-ui,-apple-system,Segoe UI,sans-serif;max-width:680px;margin:8vh auto;padding:0 20px;color:#1f2937;background:#fff}
+  h1{font-size:20px;margin:0 0 12px}
+  .card{border:1px solid #e5e7eb;border-radius:10px;padding:14px 16px;background:#fafafa;margin:14px 0}
+  .err{border:1px solid #fecaca;background:#fef2f2;color:#b91c1c;border-radius:8px;padding:10px 12px;margin:12px 0;font-size:14px}
+  code{background:#f3f4f6;padding:2px 5px;border-radius:4px;font-size:13px;word-break:break-word}
+  label{display:block;margin:10px 0 6px;font-weight:600}
+  input[type=password]{width:100%;max-width:420px;padding:10px 12px;border:1px solid #d1d5db;border-radius:8px;font:inherit}
+  button{margin-top:14px;background:#1a73e8;color:#fff;border:0;border-radius:8px;padding:10px 18px;font:inherit;cursor:pointer}
+  .muted{color:#6b7280;font-size:13px;margin-top:6px}
+</style>
+<h1>Authorize MCP client to access GMcp</h1>
+<p>This will allow the requesting MCP client to access the selected GMcp repo through this server.</p>
+<div class="card">
+  <div><b>Client</b>: <code>${escapeHtml(params.clientId)}</code></div>
+  <div><b>Redirect URI</b>: <code>${escapeHtml(params.redirectUri)}</code></div>
+  <div><b>Scope</b>: <code>${escapeHtml(params.scope)}</code></div>
+  <div><b>Repo</b>: <code>${escapeHtml(params.repoId || "(none / not specified)")}</code></div>
+  <div><b>Access</b>: <code>${escapeHtml(params.repoId ? (params.readOnly ? "read-only" : "read/write route") : "(not bound)")}</code></div>
+  ${params.resourceLabel ? `<div><b>Resource</b>: <code>${escapeHtml(params.resourceLabel)}</code></div>` : ""}
+</div>
+${params.errorMessage ? `<div class="err" role="alert">${escapeHtml(params.errorMessage)}</div>` : ""}
+<form method="POST" action="/oauth/authorize">
+  <input type="hidden" name="client_id" value="${escapeHtml(params.clientId)}">
+  <input type="hidden" name="redirect_uri" value="${escapeHtml(params.redirectUri)}">
+  <input type="hidden" name="state" value="${escapeHtml(params.state)}">
+  <input type="hidden" name="scope" value="${escapeHtml(params.scope)}">
+  <input type="hidden" name="resource" value="${escapeHtml(params.resource)}">
+  <input type="hidden" name="code_challenge" value="${escapeHtml(params.codeChallenge)}">
+  <input type="hidden" name="code_challenge_method" value="${escapeHtml(params.codeChallengeMethod)}">
+  <label for="pin">Local approval PIN or 2-minute pairing code</label>
+  <input id="pin" type="password" name="auth_pin" autocomplete="off" required placeholder="Paste 2-minute pairing code (123-456) or static PIN">
+  <div class="muted">Generate a 2-minute pairing code in <b>Clients &amp; Auth</b>, or use the static PIN in <code>data/auth_pin.txt</code>. Never share it.</div>
+  <button type="submit">Approve</button>
+</form>
+</html>`;
+}
+
 export function createOAuthRoutes(deps: OAuthRouteDeps) {
+  const pinFailures = new Map<string, number[]>();
+
+  const getRecentFailures = (key: string): number[] => {
+    const cutoff = Date.now() - PIN_WINDOW_MS;
+    const list = (pinFailures.get(key) ?? []).filter((ts) => ts > cutoff);
+    if (list.length === 0) pinFailures.delete(key);
+    else pinFailures.set(key, list);
+    return list;
+  };
+
   const authorizeGet = async (req: Request): Promise<Response> => {
     const baseUrl = getBaseUrl(req, deps.getPublicBaseUrl());
     const url = new URL(req.url);
@@ -166,44 +240,20 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
       }
     }
 
-    const page = `<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Authorize GMcp</title>
-<style>
-  body{font:15px/1.6 system-ui,-apple-system,Segoe UI,sans-serif;max-width:680px;margin:8vh auto;padding:0 20px;color:#1f2937;background:#fff}
-  h1{font-size:20px;margin:0 0 12px}
-  .card{border:1px solid #e5e7eb;border-radius:10px;padding:14px 16px;background:#fafafa;margin:14px 0}
-  code{background:#f3f4f6;padding:2px 5px;border-radius:4px;font-size:13px;word-break:break-word}
-  label{display:block;margin:10px 0 6px;font-weight:600}
-  input[type=password]{width:100%;max-width:420px;padding:10px 12px;border:1px solid #d1d5db;border-radius:8px;font:inherit}
-  button{margin-top:14px;background:#1a73e8;color:#fff;border:0;border-radius:8px;padding:10px 18px;font:inherit;cursor:pointer}
-  .muted{color:#6b7280;font-size:13px}
-</style>
-<h1>Authorize MCP client to access GMcp</h1>
-<p>This will allow the requesting MCP client to access the selected GMcp repo through this server.</p>
-<div class="card">
-  <div><b>Client</b>: <code>${escapeHtml(clientId)}</code></div>
-  <div><b>Redirect URI</b>: <code>${escapeHtml(redirectUri)}</code></div>
-  <div><b>Scope</b>: <code>${escapeHtml(scope)}</code></div>
-  <div><b>Repo</b>: <code>${escapeHtml(repoId || "(none / not specified)")}</code></div>
-  <div><b>Access</b>: <code>${escapeHtml(repoId ? (readOnly ? "read-only" : "read/write route") : "(not bound)")}</code></div>
-  ${resourceLabel ? `<div><b>Resource</b>: <code>${escapeHtml(resourceLabel)}</code></div>` : ""}
-</div>
-<form method="POST" action="/oauth/authorize">
-  <input type="hidden" name="client_id" value="${escapeHtml(clientId)}">
-  <input type="hidden" name="redirect_uri" value="${escapeHtml(redirectUri)}">
-  <input type="hidden" name="state" value="${escapeHtml(state)}">
-  <input type="hidden" name="scope" value="${escapeHtml(scope)}">
-  <input type="hidden" name="resource" value="${escapeHtml(resource)}">
-  <input type="hidden" name="code_challenge" value="${escapeHtml(codeChallenge)}">
-  <input type="hidden" name="code_challenge_method" value="${escapeHtml(codeChallengeMethod)}">
-  <label for="pin">Local approval PIN</label>
-  <input id="pin" type="password" name="auth_pin" autocomplete="off" required placeholder="PIN from data/auth_pin.txt">
-  <div class="muted">PIN is stored locally in <code>data/auth_pin.txt</code> (auto-created on first use). Never share it.</div>
-  <button type="submit">Approve</button>
-</form>
-</html>`;
-    return html(page);
+    return html(
+      renderAuthorizePage({
+        clientId,
+        redirectUri,
+        state,
+        scope,
+        resource,
+        codeChallenge,
+        codeChallengeMethod,
+        repoId,
+        readOnly,
+        resourceLabel,
+      }),
+    );
   };
 
   const authorizePost = async (req: Request): Promise<Response> => {
@@ -232,12 +282,6 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
     }
     if (codeChallengeMethod !== "S256") return badRequest("invalid_request", "PKCE S256 required");
 
-    const expectedPin = await loadOrCreateAuthPin(deps.dataDir);
-    const pinOk = secretEquals(pin, expectedPin) || deps.oauth.consumePairingCode(pin);
-    if (!pinOk) {
-      return html("<h3>Invalid PIN</h3><p>The local approval PIN or 2-minute pairing code was not accepted.</p>", 403);
-    }
-
     let repoId: string | null = null;
     let readOnly = false;
     let boundResource: string | null = null;
@@ -250,6 +294,52 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
       readOnly = binding.readOnly;
       boundResource = binding.resource;
     }
+
+    const rlKey = getRateLimitKey(req, clientId);
+    const recent = getRecentFailures(rlKey);
+    if (recent.length >= MAX_PIN_FAILURES) {
+      return html(
+        renderAuthorizePage({
+          clientId,
+          redirectUri,
+          state,
+          scope,
+          resource,
+          codeChallenge,
+          codeChallengeMethod,
+          repoId: repoId ?? "",
+          readOnly,
+          resourceLabel: boundResource ?? "",
+          errorMessage: "Too many invalid PIN attempts. Please wait a few minutes and try again.",
+        }),
+        429,
+      );
+    }
+
+    const expectedPin = await loadOrCreateAuthPin(deps.dataDir);
+    const pinOk = secretEquals(pin, expectedPin) || deps.oauth.consumePairingCode(pin);
+    if (!pinOk) {
+      recent.push(Date.now());
+      pinFailures.set(rlKey, recent);
+      return html(
+        renderAuthorizePage({
+          clientId,
+          redirectUri,
+          state,
+          scope,
+          resource,
+          codeChallenge,
+          codeChallengeMethod,
+          repoId: repoId ?? "",
+          readOnly,
+          resourceLabel: boundResource ?? "",
+          errorMessage: "Invalid PIN or expired pairing code. Try again.",
+        }),
+        403,
+      );
+    }
+
+    pinFailures.delete(rlKey);
 
     const rec = deps.oauth.createAuthCode({
       clientId,
@@ -277,7 +367,8 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
       if (err instanceof Error && err.message === "BODY_TOO_LARGE") return badRequest("invalid_client_metadata", "Request body too large");
       return badRequest("invalid_client_metadata", "Invalid JSON body");
     }
-    const redirectUrisRaw = (body && typeof body === "object" ? (body as Record<string, unknown>).redirect_uris : undefined);
+    const obj = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+    const redirectUrisRaw = obj.redirect_uris;
     const redirectUris: string[] = Array.isArray(redirectUrisRaw)
       ? redirectUrisRaw.filter((x: unknown) => typeof x === "string")
       : typeof redirectUrisRaw === "string"
@@ -294,17 +385,35 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
       );
     }
 
-    const created = await deps.oauth.createClient(redirectUris);
+    const rawClientName = typeof obj.client_name === "string" ? obj.client_name.trim().slice(0, 120) : "";
+    const rawAuthMethod = obj.token_endpoint_auth_method;
+    let authMethod: TokenEndpointAuthMethod = "client_secret_post";
+    if (rawAuthMethod !== undefined) {
+      if (
+        rawAuthMethod !== "none" &&
+        rawAuthMethod !== "client_secret_post" &&
+        rawAuthMethod !== "client_secret_basic"
+      ) {
+        return badRequest("invalid_client_metadata", "Unsupported token_endpoint_auth_method");
+      }
+      authMethod = rawAuthMethod;
+    }
+
+    const created = await deps.oauth.createClient(redirectUris, {
+      ...(rawClientName ? { clientName: rawClientName } : {}),
+      tokenEndpointAuthMethod: authMethod,
+    });
+    const isPublic = created.tokenEndpointAuthMethod === "none";
     return json(
       {
         client_id: created.clientId,
-        client_secret: created.clientSecret,
+        ...(isPublic ? {} : { client_secret: created.clientSecret, client_secret_expires_at: 0 }),
         client_id_issued_at: Math.floor(Date.now() / 1000),
-        client_secret_expires_at: 0,
         redirect_uris: created.redirectUris,
+        ...(created.clientName ? { client_name: created.clientName } : {}),
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
-        token_endpoint_auth_method: "client_secret_post",
+        token_endpoint_auth_method: created.tokenEndpointAuthMethod,
       },
       201,
     );
@@ -332,9 +441,13 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
       const rec = await deps.tokens.getRefreshToken(refreshToken);
       if (!rec) return oauthError(400, "invalid_grant");
       if (!rec.clientId) return oauthError(400, "invalid_grant");
-      const ok = await deps.oauth.verifyClientSecret(rec.clientId, clientSecret);
-      if (!ok || (clientId && clientId !== rec.clientId)) {
+      const client = await deps.oauth.getClient(rec.clientId);
+      if (!client || (clientId && clientId !== rec.clientId)) {
         return oauthError(401, "invalid_client");
+      }
+      if (client.tokenEndpointAuthMethod !== "none") {
+        const ok = await deps.oauth.verifyClientSecret(rec.clientId, clientSecret);
+        if (!ok) return oauthError(401, "invalid_client");
       }
       const issued = await deps.tokens.refreshAccessToken(refreshToken, {
         clientId: rec.clientId,
@@ -369,8 +482,12 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
     if (!rec) return oauthError(400, "invalid_grant");
     if (rec.redirectUri !== redirectUri) return oauthError(400, "invalid_grant", "redirect_uri mismatch");
     if (rec.clientId !== clientId) return oauthError(400, "invalid_grant");
-    const ok = await deps.oauth.verifyClientSecret(clientId, clientSecret);
-    if (!ok) return oauthError(401, "invalid_client");
+    const client = await deps.oauth.getClient(clientId);
+    if (!client) return oauthError(401, "invalid_client");
+    if (client.tokenEndpointAuthMethod !== "none") {
+      const ok = await deps.oauth.verifyClientSecret(clientId, clientSecret);
+      if (!ok) return oauthError(401, "invalid_client");
+    }
     if (!pkceS256Matches(codeVerifier, rec.codeChallenge)) {
       return oauthError(400, "invalid_grant", "PKCE verification failed");
     }

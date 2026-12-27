@@ -33,12 +33,42 @@ export function ConnectClientModal({
   const [mintedToken, setMintedToken] = useState("");
   const [minting, setMinting] = useState(false);
   const [copiedKey, setCopiedKey] = useState("");
+  const [pairing, setPairing] = useState<{ code: string; expiresAt: number } | null>(null);
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     setMintedToken("");
     setCopiedKey("");
+    setPairing(null);
     setReadOnly(false);
   }, [repo?.id, open]);
+
+  useEffect(() => {
+    if (!pairing) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [pairing]);
+
+  const generatePairing = async () => {
+    setPairingBusy(true);
+    try {
+      const res = await api<{ code: string; expiresAt: number }>("/api/admin/pin/pairing-code", { method: "POST" });
+      setPairing(res);
+      setNowMs(Date.now());
+      try {
+        await navigator.clipboard.writeText(res.code);
+      } catch {
+        // clipboard optional
+      }
+      toast.success(`Pairing code ${res.code} copied (valid 2m)`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to generate pairing code");
+    } finally {
+      setPairingBusy(false);
+    }
+  };
 
   if (!repo) return null;
   const baseUrl = readOnly
@@ -154,10 +184,30 @@ export function ConnectClientModal({
         </div>
 
         {isRemote ? (
-          <div className="rounded-lg border border-border bg-secondary/40 p-3 text-xs text-muted-foreground space-y-1">
-            <p className="text-foreground font-medium">OAuth 2.1 flow (automatic)</p>
-            <p>1. Paste the HTTPS URL above into {TABS.find((t) => t.id === tab)?.label} as a custom MCP connector.</p>
-            <p>2. When prompted to authorize, enter your local approval PIN or a 2-minute pairing code from <strong>Clients &amp; Auth</strong>.</p>
+          <div className="rounded-lg border border-border bg-secondary/40 p-3 text-xs text-muted-foreground space-y-2">
+            <div className="space-y-1">
+              <p className="text-foreground font-medium">OAuth 2.1 flow (automatic)</p>
+              <p>1. Paste the HTTPS URL above into {TABS.find((t) => t.id === tab)?.label} as a custom MCP connector.</p>
+              <p>2. When prompted to authorize, enter your local approval PIN or a 2-minute pairing code.</p>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap pt-1">
+              <Button size="sm" variant="outline" disabled={pairingBusy} onClick={() => void generatePairing()}>
+                <KeyRound className="h-3.5 w-3.5" />
+                Generate &amp; Copy 2m Pairing Code
+              </Button>
+              {pairing ? (
+                <div className="flex items-center gap-2">
+                  <code className="font-mono font-semibold text-foreground tracking-wider">{pairing.code}</code>
+                  <span className={pairing.expiresAt - nowMs <= 0 ? "text-destructive font-medium" : "text-muted-foreground"}>
+                    {pairing.expiresAt - nowMs <= 0
+                      ? "Expired"
+                      : `${Math.floor(Math.ceil((pairing.expiresAt - nowMs) / 1000) / 60)}:${String(
+                          Math.ceil((pairing.expiresAt - nowMs) / 1000) % 60,
+                        ).padStart(2, "0")}`}
+                  </span>
+                </div>
+              ) : null}
+            </div>
             <p>3. Tokens are automatically scoped to <code>{repo.id}</code>{readOnly ? " (read-only)" : ""}.</p>
           </div>
         ) : (
