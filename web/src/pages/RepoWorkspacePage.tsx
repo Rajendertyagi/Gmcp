@@ -140,6 +140,7 @@ export function RepoWorkspacePage({
   const [selectedDiffPath, setSelectedDiffPath] = useState<string | null>(null);
   const [gitDiffText, setGitDiffText] = useState<string>("");
   const [gitDiffLoading, setGitDiffLoading] = useState(false);
+  const [diffFullFile, setDiffFullFile] = useState(false);
   const [gitDiffMeta, setGitDiffMeta] = useState<{ truncated?: boolean; isUntracked?: boolean; isBinary?: boolean }>({});
 
   // Live SSE event state
@@ -176,11 +177,12 @@ export function RepoWorkspacePage({
   }, [repoId]);
 
   const loadGitDiff = useCallback(
-    async (relPath: string | null, scope: "all" | "unstaged" | "staged") => {
+    async (relPath: string | null, scope: "all" | "unstaged" | "staged", full = diffFullFile) => {
       setGitDiffLoading(true);
       try {
         const qs = new URLSearchParams({ scope });
         if (relPath) qs.set("path", relPath);
+        if (full) qs.set("context", "full");
         const res = await api<GitDiffResponse>(
           `/api/admin/repos/${encodeURIComponent(repoId)}/git/diff?${qs.toString()}`,
         );
@@ -198,7 +200,7 @@ export function RepoWorkspacePage({
         setGitDiffLoading(false);
       }
     },
-    [repoId],
+    [repoId, diffFullFile],
   );
 
   const loadToolsCatalog = useCallback(async () => {
@@ -963,7 +965,16 @@ export function RepoWorkspacePage({
                           </div>
                         ) : (
                           <div className="space-y-1.5">
-                            <DiffViewer diff={gitDiffText} title={selectedDiffPath} />
+                            <DiffViewer
+                              diff={gitDiffText}
+                              title={selectedDiffPath}
+                              fullFile={diffFullFile}
+                              onToggleFullFile={() => {
+                                const next = !diffFullFile;
+                                setDiffFullFile(next);
+                                void loadGitDiff(selectedDiffPath, diffScope, next);
+                              }}
+                            />
                             {gitDiffMeta.truncated ? (
                               <p className="text-xs text-warning">Diff truncated at 512 KiB.</p>
                             ) : null}

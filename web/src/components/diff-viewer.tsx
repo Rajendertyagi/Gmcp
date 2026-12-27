@@ -98,7 +98,19 @@ function toSplitRows(lines: ParsedDiffLine[]): SplitRow[] {
   return rows;
 }
 
-export function DiffViewer({ diff, title, className }: { diff: string; title?: string; className?: string }) {
+export function DiffViewer({
+  diff,
+  title,
+  className,
+  fullFile,
+  onToggleFullFile,
+}: {
+  diff: string;
+  title?: string;
+  className?: string;
+  fullFile?: boolean;
+  onToggleFullFile?: () => void;
+}) {
   const [mode, setMode] = useState<"unified" | "split">("unified");
   const [wrap, setWrap] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -150,6 +162,17 @@ export function DiffViewer({ diff, title, className }: { diff: string; title?: s
           >
             <Columns2 className="h-3.5 w-3.5" /> Split
           </Button>
+          {onToggleFullFile ? (
+            <Button
+              variant={fullFile ? "secondary" : "ghost"}
+              size="sm"
+              className="h-7 px-2 text-xs"
+              onClick={onToggleFullFile}
+              title={fullFile ? "Show changed hunks only" : "Expand full file context"}
+            >
+              {fullFile ? "Changes only" : "Full file"}
+            </Button>
+          ) : null}
           <Button
             variant={wrap ? "secondary" : "ghost"}
             size="sm"

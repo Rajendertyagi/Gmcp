@@ -1164,6 +1164,8 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     const scopeRaw = url.searchParams.get("scope")?.trim() ?? "all";
     const scope: "all" | "unstaged" | "staged" =
       scopeRaw === "staged" || scopeRaw === "unstaged" ? scopeRaw : "all";
+    const fullContext = url.searchParams.get("context")?.trim() === "full";
+    const contextArgs = fullContext ? ["-U99999"] : [];
 
     let relClean = "";
     let absPath = "";
@@ -1203,10 +1205,10 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     const pathArgs = relClean ? ["--", relClean] : [];
     const args =
       scope === "staged"
-        ? ["diff", "--cached", ...pathArgs]
+        ? ["diff", "--cached", ...contextArgs, ...pathArgs]
         : scope === "unstaged"
-          ? ["diff", ...pathArgs]
-          : ["diff", "HEAD", ...pathArgs];
+          ? ["diff", ...contextArgs, ...pathArgs]
+          : ["diff", "HEAD", ...contextArgs, ...pathArgs];
 
     let diffRes = await runOneShotCommand({
       cmd: [gitBin, "-c", "core.pager=cat", ...args],
@@ -1219,7 +1221,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     // Repos with no commits yet fail `git diff HEAD`; fall back to `git diff`.
     if (scope === "all" && diffRes.exitCode !== 0 && !diffRes.timedOut) {
       diffRes = await runOneShotCommand({
-        cmd: [gitBin, "-c", "core.pager=cat", "diff", ...pathArgs],
+        cmd: [gitBin, "-c", "core.pager=cat", "diff", ...contextArgs, ...pathArgs],
         cwd: repo.path,
         timeoutMs: 8_000,
         maxStdoutBytes: MAX_DIFF_BYTES,
