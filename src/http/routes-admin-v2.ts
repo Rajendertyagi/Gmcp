@@ -1175,7 +1175,24 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
         if (err instanceof PathAccessError) {
           return json({ ok: false, error: err.message }, 403);
         }
-        return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+        // Deleted files fail realpath/stat with ENOENT; allow lexical repo-relative path so git diff still works.
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === "ENOENT") {
+          const normalized = rawRel.replaceAll("\\", "/").replace(/^\.\//, "");
+          if (
+            !normalized ||
+            normalized.includes("\0") ||
+            normalized.startsWith("/") ||
+            /^[a-zA-Z]:/.test(normalized) ||
+            normalized.split("/").some((seg) => seg === "..")
+          ) {
+            return json({ ok: false, error: "Invalid path" }, 403);
+          }
+          relClean = normalized;
+          absPath = "";
+        } else {
+          return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+        }
       }
     }
 
