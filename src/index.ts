@@ -188,30 +188,22 @@ async function main(): Promise<void> {
     })();
   };
 
+  const fatalShutdown = (label: string, err: unknown) => {
+    console.error(`[gmcp] ${label}`, err);
+    if (stopping) return;
+    stopping = true;
+    void (async () => {
+      await killActiveCommands();
+      await closeAllSessions();
+      await server.stop(true);
+      process.exit(1);
+    })();
+  };
+
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
-  process.on("uncaughtException", (err) => {
-    console.error("[gmcp] uncaughtException", err);
-    if (stopping) return;
-    stopping = true;
-    void (async () => {
-      await killActiveCommands();
-      await closeAllSessions();
-      await server.stop();
-      process.exit(1);
-    })();
-  });
-  process.on("unhandledRejection", (reason) => {
-    console.error("[gmcp] unhandledRejection", reason);
-    if (stopping) return;
-    stopping = true;
-    void (async () => {
-      await killActiveCommands();
-      await closeAllSessions();
-      await server.stop();
-      process.exit(1);
-    })();
-  });
+  process.on("uncaughtException", (err) => fatalShutdown("uncaughtException", err));
+  process.on("unhandledRejection", (reason) => fatalShutdown("unhandledRejection", reason));
 }
 
 await main();

@@ -441,5 +441,27 @@ describe("Batch 1 MCP tools", () => {
     });
     expect(binEdit.isError).toBe(true);
     expect(binEdit.text).toBe("Binary file cannot be read/edited as text");
+
+    // Regression: fs_read_batch sha256 matches fs_edit_file expectedSha256 on CRLF + BOM files
+    const crlfRead = await mcpCall(base, "/mcp/demo/ro", "fs_read_batch", { paths: ["win.txt"], includeLineIds: false });
+    const crlfSha = (crlfRead.json as { results: Array<{ sha256: string }> }).results[0]!.sha256;
+    const crlfEdit = await mcpCall(base, "/mcp/demo", "fs_edit_file", {
+      path: "win.txt",
+      target: "beta",
+      replacement: "BETA2",
+      expectedSha256: crlfSha,
+    });
+    expect(crlfEdit.isError).toBe(false);
+
+    // Regression: fs_write_batch mode=append preserves UTF-16 LE BOM encoding
+    const appendRes = await mcpCall(base, "/mcp/demo", "fs_write_batch", {
+      files: [{ path: "utf16.txt", content: "third line\n", mode: "append" }],
+    });
+    expect(appendRes.isError).toBe(false);
+    const appendedBytes = new Uint8Array(await Bun.file(path.join(repoDir, "utf16.txt")).arrayBuffer());
+    expect(appendedBytes[0]).toBe(0xff);
+    expect(appendedBytes[1]).toBe(0xfe);
+    const appendedDecoded = new TextDecoder("utf-16le", { ignoreBOM: true }).decode(appendedBytes.subarray(2));
+    expect(appendedDecoded).toBe("hello utf16\r\nupdated line\r\nthird line\r\n");
   });
 });

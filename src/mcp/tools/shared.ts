@@ -157,6 +157,17 @@ export function restoreBomAndEol(normalizedLf: string, hasBom: boolean, eol: "\r
   return hasBom ? `\uFEFF${withEol}` : withEol;
 }
 
+/** Canonical text representation used for SHA-256 guards across read/write/edit tools. */
+export function toHashableText(meta: {
+  encoding: TextFileEncoding;
+  hasBom: boolean;
+  eol: "\r\n" | "\n";
+  content: string;
+}): string {
+  const withEol = meta.eol === "\r\n" ? meta.content.replaceAll("\n", "\r\n") : meta.content;
+  return meta.encoding === "utf-8" && meta.hasBom ? `\uFEFF${withEol}` : withEol;
+}
+
 export async function auditTool(
   exec: ToolExecContext,
   ctx: RepoContext,

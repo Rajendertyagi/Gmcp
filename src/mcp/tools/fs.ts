@@ -18,6 +18,8 @@ import {
   lineHash2,
   sha256Hex,
   textResult,
+  toHashableText,
+  type DecodedTextFile,
 } from "./shared.ts";
 
 // Bounded idempotency cache for fs_write_batch operationId (per repo).
@@ -213,7 +215,7 @@ async function readOneFile(
     const { encoding, hasBom, eol, content: normalized } = decoded.data;
     const allLines = normalized.split("\n");
     const totalLines = allLines.length;
-    const sha256 = sha256Hex(rawBytes.byteLength > 0 && encoding === "utf-8" ? (hasBom ? `\uFEFF${normalized}` : normalized) : normalized);
+    const sha256 = sha256Hex(toHashableText(decoded.data));
 
     let sLine = 1;
     let eLine = totalLines;
@@ -407,6 +409,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             }
 
             let originalContent = "";
+            let originalMeta: DecodedTextFile | undefined;
             let originalLoaded = !existed;
             if (existed) {
               try {
@@ -414,9 +417,8 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
                   const existingBytes = new Uint8Array(await existingFile.arrayBuffer());
                   const dec = decodeTextFile(existingBytes);
                   if (dec.ok) {
-                    const { hasBom, eol, content } = dec.data;
-                    const withEol = eol === "\r\n" ? content.replaceAll("\n", "\r\n") : content;
-                    originalContent = hasBom && dec.data.encoding === "utf-8" ? `\uFEFF${withEol}` : withEol;
+                    originalMeta = dec.data;
+                    originalContent = toHashableText(dec.data);
                     originalLoaded = true;
                   } else if (file.expectedSha256 || file.mode === "append") {
                     results.push({ path: relClean, ok: false, error: dec.error });
@@ -450,8 +452,15 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
               }
             }
 
+            const isAppendUtf16 = file.mode === "append" && originalMeta?.encoding === "utf-16le";
             const nextContent = file.mode === "append" ? originalContent + file.content : file.content;
-            const size = Buffer.byteLength(nextContent, "utf8");
+            const nextPayload: string | Uint8Array = isAppendUtf16 && originalMeta
+              ? encodeTextFile(
+                  (originalMeta.content + file.content).replaceAll("\r\n", "\n"),
+                  { encoding: originalMeta.encoding, hasBom: originalMeta.hasBom, eol: originalMeta.eol },
+                )
+              : nextContent;
+            const size = typeof nextPayload === "string" ? Buffer.byteLength(nextPayload, "utf8") : nextPayload.byteLength;
             if (size > limits.maxFileWriteBytes) {
               results.push({ path: relClean, ok: false, error: `Content too large (${size} bytes > max ${limits.maxFileWriteBytes})` });
               continue;
@@ -461,7 +470,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             const snap = exec.snapshots && originalLoaded
               ? await exec.snapshots.save({ repoId: ctx.repoId, relPath: relClean, existed, originalContent })
               : undefined;
-            await atomicWriteFile(abs, nextContent);
+            await atomicWriteFile(abs, nextPayload);
             if (exec.events && originalLoaded) {
               let diff = "";
               try {
@@ -568,12 +577,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
           return textResult(decodedOriginal.error, true);
         }
         const { encoding, hasBom, eol, content: originalLf } = decodedOriginal.data;
-        const originalRaw =
-          encoding === "utf-8" && hasBom
-            ? `\uFEFF${eol === "\r\n" ? originalLf.replaceAll("\n", "\r\n") : originalLf}`
-            : eol === "\r\n"
-              ? originalLf.replaceAll("\n", "\r\n")
-              : originalLf;
+        const originalRaw = toHashableText(decodedOriginal.data);
         if (expectedSha256) {
           const actualHash = sha256Hex(originalRaw);
           if (actualHash.toLowerCase() !== expectedSha256.trim().toLowerCase()) {
@@ -674,12 +678,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
 
         const nextRawBytes = encodeTextFile(nextLf, { encoding, hasBom, eol });
         const nextBytes = nextRawBytes.byteLength;
-        const nextRawForHash =
-          encoding === "utf-8" && hasBom
-            ? `\uFEFF${eol === "\r\n" ? nextLf.replaceAll("\n", "\r\n") : nextLf}`
-            : eol === "\r\n"
-              ? nextLf.replaceAll("\n", "\r\n")
-              : nextLf;
+        const nextRawForHash = toHashableText({ encoding, hasBom, eol, content: nextLf });
         if (nextBytes > limits.maxFileWriteBytes) {
           const msg = `Edited content too large (${nextBytes} bytes > max ${limits.maxFileWriteBytes})`;
           await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);

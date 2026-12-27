@@ -1,6 +1,6 @@
 import { mkdir, open, rename, rm } from "node:fs/promises";
 import path from "node:path";
-import { withWindowsRetry } from "./fs-durable.ts";
+import { atomicWriteFile, withWindowsRetry } from "./fs-durable.ts";
 
 async function fileExists(filePath: string): Promise<boolean> {
   return Bun.file(filePath).exists();
@@ -56,7 +56,8 @@ export class JsonStore<T> {
           try {
             const bakText = await Bun.file(this.bakPath).text();
             const parsedBak = JSON.parse(bakText) as T;
-            await this.persist(parsedBak);
+            // Write directly without overwriting .bak in case corrupt primary could not be moved away.
+            await atomicWriteFile(this.filePath, JSON.stringify(parsedBak, null, 2) + "\n");
             this.cache = parsedBak;
             this.loaded = true;
             console.warn(`[gmcp] JsonStore recovered ${this.filePath} from backup ${this.bakPath}`);
