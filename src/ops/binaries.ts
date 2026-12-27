@@ -37,7 +37,7 @@ export function buildSearchPath(env: Record<string, string | undefined> = proces
   const parts: string[] = [];
 
   for (const entry of basePath.split(sep)) {
-    const trimmed = entry.trim();
+    const trimmed = entry.trim().replace(/[\\/]+$/, "");
     if (!trimmed) continue;
     const key = trimmed.toLowerCase();
     if (!seen.has(key)) {
@@ -47,11 +47,12 @@ export function buildSearchPath(env: Record<string, string | undefined> = proces
   }
 
   for (const dir of getWindowsFallbackDirs(env)) {
-    const key = dir.toLowerCase();
+    const normalized = dir.replace(/[\\/]+$/, "");
+    const key = normalized.toLowerCase();
     if (seen.has(key)) continue;
-    if (existsSync(dir)) {
+    if (existsSync(normalized)) {
       seen.add(key);
-      parts.push(dir);
+      parts.push(normalized);
     }
   }
 
@@ -98,8 +99,9 @@ export function resolveTailscaleBin(env?: Record<string, string | undefined>): s
 export function resolveShell(env?: Record<string, string | undefined>): DetectedShell | null {
   const useDefaultCache = env === undefined;
   if (useDefaultCache && shellCache) {
-    if (existsSync(shellCache.bin)) return shellCache;
-    shellCache = null;
+    const isTopPriority = process.platform !== "win32" || shellCache.kind === "pwsh";
+    if (isTopPriority && existsSync(shellCache.bin)) return shellCache;
+    if (!existsSync(shellCache.bin)) shellCache = null;
   }
 
   let detected: DetectedShell | null = null;
