@@ -14,6 +14,7 @@ import { AuditLog } from "./security/audit.ts";
 import { SnapshotStore } from "./store/snapshots.ts";
 import { GoalsStore } from "./store/goals.ts";
 import { RepoRegistryStore } from "./repos/registry.ts";
+import { TunnelWatchdog } from "./tunnel/watchdog.ts";
 import adminHtml from "../web/dist/index.html" with { type: "text" };
 
 const VERSION = "0.1.0";
@@ -79,6 +80,16 @@ async function main(): Promise<void> {
 
   const getPublicBaseUrl = () => config.publicBaseUrl;
 
+  const watchdog = new TunnelWatchdog({
+    port: config.port,
+    instanceId,
+    getPublicBaseUrl,
+    intervalMs: 60_000,
+    probeTimeoutMs: 4_000,
+    allowAutoHeal: true,
+  });
+  watchdog.start();
+
   const oauthRoutes = createOAuthRoutes({
     oauth: oauthStore,
     tokens: tokenStore,
@@ -109,6 +120,7 @@ async function main(): Promise<void> {
     tokens: tokenStore,
     repos,
     audit,
+    watchdog,
     version: VERSION,
     instanceId,
     dataDir,
@@ -125,6 +137,7 @@ async function main(): Promise<void> {
     events,
     snapshots,
     goals,
+    watchdog,
     version: VERSION,
     serverName: SERVER_NAME,
     instanceId,
@@ -179,6 +192,7 @@ async function main(): Promise<void> {
   const shutdown = (signal: string) => {
     if (stopping) return;
     stopping = true;
+    watchdog.stop();
     console.log(`[gmcp] received ${signal}, shutting down`);
     void (async () => {
       await killActiveCommands();
@@ -192,6 +206,7 @@ async function main(): Promise<void> {
     console.error(`[gmcp] ${label}`, err);
     if (stopping) return;
     stopping = true;
+    watchdog.stop();
     void (async () => {
       await killActiveCommands();
       await closeAllSessions();

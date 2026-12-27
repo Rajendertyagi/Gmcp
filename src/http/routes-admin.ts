@@ -9,6 +9,7 @@ import type { RepoRegistryStore } from "../repos/registry.ts";
 import type { AuditLog } from "../security/audit.ts";
 import { checkRepoAvailability, repoEntrySchema } from "../repos/registry.ts";
 import { checkPublicHealth } from "../tunnel/health-check.ts";
+import type { TunnelWatchdog } from "../tunnel/watchdog.ts";
 import { isDirectLoopback } from "./loopback.ts";
 
 export interface AdminRouteDeps {
@@ -18,6 +19,7 @@ export interface AdminRouteDeps {
   tokens: TokenStore;
   repos: RepoRegistryStore;
   audit: AuditLog;
+  watchdog?: TunnelWatchdog;
   version: string;
   instanceId: string;
   dataDir: string;
@@ -449,7 +451,8 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     const denied = await guardAdmin(req, deps);
     if (denied) return denied;
     const status = await checkPublicHealth(deps.getPublicBaseUrl(), deps.instanceId, deps.config.limits.requestTimeoutMs);
-    return json({ ok: true, tunnel: status });
+    const watchdog = deps.watchdog?.getStatus();
+    return json({ ok: true, tunnel: { ...status, ...(watchdog ? { watchdog } : {}) } });
   };
 
   const logs = async (req: Request): Promise<Response> => {

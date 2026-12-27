@@ -15,6 +15,7 @@ import { PathAccessError, resolveRepoPath, toRepoRelative } from "../security/pa
 import { killRepoPid } from "../mcp/tools/cmd.ts";
 import { handleMcpRequest } from "../mcp/transport.ts";
 import { checkPublicHealth } from "../tunnel/health-check.ts";
+import type { TunnelWatchdog } from "../tunnel/watchdog.ts";
 import {
   getTailscaleStatus,
   startTailscaleFunnel,
@@ -38,6 +39,7 @@ export interface AdminV2Deps {
   events: RepoEventBus;
   snapshots: SnapshotStore;
   goals?: GoalsStore;
+  watchdog?: TunnelWatchdog;
   version: string;
   serverName: string;
   instanceId: string;
@@ -777,6 +779,23 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       status: !pub.configured ? "warn" : pub.ok ? "ok" : "error",
       detail: pub.configured ? (pub.ok ? `Reachable (${pub.latencyMs}ms)` : pub.reason ?? "Unreachable") : "publicBaseUrl not set",
     });
+
+    if (deps.watchdog) {
+      const wd = deps.watchdog.getStatus();
+      const wdDetail = wd.zombieFunnelSuspected
+        ? `state=${wd.state}, zombie funnel suspected (failures=${wd.consecutiveFailures}, heals=${wd.healAttempts}/${wd.maxHealAttempts})`
+        : `state=${wd.state}, failures=${wd.consecutiveFailures}, heals=${wd.healAttempts}/${wd.maxHealAttempts}${wd.lastError ? ` (${wd.lastError})` : ""}`;
+      checks.push({
+        name: "Tunnel watchdog",
+        status:
+          wd.state === "offline"
+            ? "error"
+            : wd.state === "degraded" || wd.zombieFunnelSuspected
+              ? "warn"
+              : "ok",
+        detail: wdDetail,
+      });
+    }
 
     if (pub.configured && pub.ok && pubUrl) {
       const oauthMetaUrl = `${pubUrl}/.well-known/oauth-authorization-server`;

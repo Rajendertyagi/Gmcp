@@ -112,6 +112,20 @@ export function OverviewPage({
             </Button>
           </Link>
         </div>
+      ) : tunnel?.watchdog?.zombieFunnelSuspected ? (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-warning/40 bg-warning/10 px-4 py-3 text-xs">
+          <div className="flex items-center gap-2 text-warning">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>
+              Tailscale Funnel reports ON, but public <code>/health</code> is unreachable — toggle Tailscale or check internet.
+            </span>
+          </div>
+          <Link href="/admin/tunnel">
+            <Button variant="outline" size="sm">
+              Inspect tunnel
+            </Button>
+          </Link>
+        </div>
       ) : !tunnel.ok ? (
         <div className="flex items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-xs">
           <div className="flex items-center gap-2 text-destructive">

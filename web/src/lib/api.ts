@@ -132,6 +132,19 @@ export interface AuditItem {
   error?: string;
 }
 
+export interface WatchdogStatus {
+  state: "idle" | "healthy" | "degraded" | "offline";
+  consecutiveFailures: number;
+  zombieFunnelSuspected: boolean;
+  healAttempts: number;
+  maxHealAttempts: number;
+  lastCheckAt?: string;
+  lastOkAt?: string;
+  lastError?: string;
+  lastHealAttemptAt?: string;
+  lastHealResult?: string;
+}
+
 export interface TunnelHealth {
   configured: boolean;
   ok: boolean;
@@ -140,6 +153,7 @@ export interface TunnelHealth {
   matchedInstance?: boolean;
   reason?: string;
   latencyMs?: number;
+  watchdog?: WatchdogStatus;
 }
 
 export interface TailscaleStatus {
@@ -320,17 +334,79 @@ export type LiveRepoEvent =
   | { type: "goals" }
   | { type: "panel"; panel: PanelState | null };
 
+const SSE_STALL_TIMEOUT_MS = 45_000;
+const SSE_BACKOFF_STEPS_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const;
+
 export function subscribeRepoEvents(
   repoId: string,
   onEvent: (evt: LiveRepoEvent) => void,
   onStatus?: (connected: boolean) => void,
 ): () => void {
-  const ac = new AbortController();
   let stopped = false;
+  let currentAc: AbortController | null = null;
+  let retryAttempt = 0;
+  let waitingInBackoff = false;
+  let backoffTimer: ReturnType<typeof setTimeout> | null = null;
+  let backoffResolve: (() => void) | null = null;
+
+  const clearBackoff = () => {
+    if (backoffTimer) {
+      clearTimeout(backoffTimer);
+      backoffTimer = null;
+    }
+    if (backoffResolve) {
+      const r = backoffResolve;
+      backoffResolve = null;
+      r();
+    }
+    waitingInBackoff = false;
+  };
+
+  const waitBackoff = (delayMs: number): Promise<void> =>
+    new Promise((resolve) => {
+      if (stopped) {
+        resolve();
+        return;
+      }
+      waitingInBackoff = true;
+      backoffResolve = resolve;
+      backoffTimer = setTimeout(() => {
+        backoffTimer = null;
+        backoffResolve = null;
+        waitingInBackoff = false;
+        resolve();
+      }, delayMs);
+    });
+
+  const triggerImmediateReconnect = () => {
+    if (stopped) return;
+    if (waitingInBackoff) {
+      retryAttempt = 0;
+      clearBackoff();
+    }
+  };
+
+  const onOnline = () => triggerImmediateReconnect();
+  const onVisibility = () => {
+    if (document.visibilityState === "visible") triggerImmediateReconnect();
+  };
+  window.addEventListener("online", onOnline);
+  document.addEventListener("visibilitychange", onVisibility);
 
   const loop = async () => {
     while (!stopped) {
+      const ac = new AbortController();
+      currentAc = ac;
+      let stallTimer: ReturnType<typeof setTimeout> | null = null;
+      const resetStallTimer = () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          ac.abort(new Error("SSE stall timeout"));
+        }, SSE_STALL_TIMEOUT_MS);
+      };
+
       try {
+        resetStallTimer();
         const res = await fetch(`/api/admin/repos/${encodeURIComponent(repoId)}/events`, {
           headers: { authorization: `Bearer ${getAdminToken()}` },
           signal: ac.signal,
@@ -341,13 +417,16 @@ export function subscribeRepoEvents(
           return;
         }
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+        retryAttempt = 0;
         onStatus?.(true);
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
         while (!stopped) {
+          resetStallTimer();
           const { done, value } = await reader.read();
           if (done) break;
+          resetStallTimer();
           buffer += decoder.decode(value, { stream: true });
           let idx = buffer.indexOf("\n\n");
           while (idx !== -1) {
@@ -369,14 +448,28 @@ export function subscribeRepoEvents(
         }
       } catch {
         onStatus?.(false);
-        if (stopped) return;
-        await new Promise((r) => setTimeout(r, 2000));
+      } finally {
+        if (stallTimer) {
+          clearTimeout(stallTimer);
+          stallTimer = null;
+        }
+        if (currentAc === ac) currentAc = null;
       }
+
+      if (stopped) return;
+      const baseDelay =
+        SSE_BACKOFF_STEPS_MS[Math.min(retryAttempt, SSE_BACKOFF_STEPS_MS.length - 1)] ?? 15_000;
+      const jitter = Math.floor(baseDelay * Math.random() * 0.25);
+      retryAttempt += 1;
+      await waitBackoff(baseDelay + jitter);
     }
   };
   void loop();
   return () => {
     stopped = true;
-    ac.abort();
+    window.removeEventListener("online", onOnline);
+    document.removeEventListener("visibilitychange", onVisibility);
+    clearBackoff();
+    currentAc?.abort();
   };
 }

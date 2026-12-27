@@ -118,6 +118,15 @@ export function TunnelPage({
         </Button>
       </div>
 
+      {tunnel?.watchdog?.zombieFunnelSuspected ? (
+        <div className="rounded-md border border-warning/40 bg-warning/10 p-3 text-xs text-warning flex items-center gap-2">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>
+            Tailscale Funnel reports ON, but public <code>/health</code> is unreachable — toggle Tailscale or check internet.
+          </span>
+        </div>
+      ) : null}
+
       {/* Tailscale Funnel card */}
       <Card>
         <CardHeader className="flex-row items-center justify-between">
