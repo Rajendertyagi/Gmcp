@@ -16,6 +16,7 @@ import { PathAccessError, resolveRepoPath, toRepoRelative } from "../security/pa
 import { atomicWriteFile } from "../store/fs-durable.ts";
 import { sha256Hex } from "../mcp/tools/shared.ts";
 import { killRepoPid } from "../mcp/tools/cmd.ts";
+import { buildPanelRawResponse } from "../util/panel-render.ts";
 import { handleMcpRequest } from "../mcp/transport.ts";
 import { checkOAuthDiscovery, checkPublicHealth } from "../tunnel/health-check.ts";
 import type { TunnelWatchdog } from "../tunnel/watchdog.ts";
@@ -1165,6 +1166,92 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     return json({ ok: true, repoId, active: false });
   };
 
+  const repoPanelSet = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    const repo = await deps.repos.getById(repoId);
+    if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+
+    let body: { target?: string; title?: string; note?: string };
+    try {
+      body = (await req.json()) as { target?: string; title?: string; note?: string };
+    } catch {
+      return json({ ok: false, error: "Invalid JSON body" }, 400);
+    }
+
+    const raw = (body.target ?? "").trim();
+    if (!raw) return json({ ok: false, error: "Enter a file path or http:// URL" }, 400);
+
+    const updatedAt = new Date().toISOString();
+    if (/^https?:\/\//i.test(raw)) {
+      let parsed: URL;
+      try {
+        parsed = new URL(raw);
+      } catch {
+        return json({ ok: false, error: `Invalid URL: ${raw}` }, 400);
+      }
+      const state = {
+        repoId,
+        mode: "url" as const,
+        url: parsed.toString(),
+        title: (body.title ?? parsed.toString()).slice(0, 120),
+        ...(body.note ? { note: body.note.slice(0, 500) } : {}),
+        updatedAt,
+      };
+      deps.events.setPanelState(repoId, state);
+      return json({ ok: true, active: true, panel: state });
+    }
+
+    try {
+      const abs = await resolveRepoPath(repo.path, raw);
+      const rel = toRepoRelative(repo.path, abs).replaceAll("\\", "/");
+      const st = await stat(abs);
+      if (!st.isFile()) return json({ ok: false, error: `Not a file: ${rel}` }, 400);
+      const state = {
+        repoId,
+        mode: "file" as const,
+        path: rel,
+        title: (body.title ?? rel).slice(0, 120),
+        ...(body.note ? { note: body.note.slice(0, 500) } : {}),
+        updatedAt,
+      };
+      deps.events.setPanelState(repoId, state);
+      return json({ ok: true, active: true, panel: state });
+    } catch (err) {
+      if (err instanceof PathAccessError) {
+        return json({ ok: false, error: err.message }, 403);
+      }
+      return json({ ok: false, error: err instanceof Error ? err.message : "File not found" }, 404);
+    }
+  };
+
+  const repoPanelRaw = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return new Response("Missing repoId", { status: 400 });
+    const repo = await deps.repos.getById(repoId);
+    if (!repo) return new Response("Repo not found", { status: 404 });
+
+    const u = new URL(req.url);
+    const relInput = (u.searchParams.get("path") ?? "").trim();
+    if (!relInput) return new Response("Missing path", { status: 400 });
+    const download = u.searchParams.get("download") === "1";
+
+    try {
+      const abs = await resolveRepoPath(repo.path, relInput);
+      const rel = toRepoRelative(repo.path, abs).replaceAll("\\", "/");
+      return await buildPanelRawResponse(abs, rel, download);
+    } catch (err) {
+      if (err instanceof PathAccessError) {
+        return new Response(err.message, { status: 403 });
+      }
+      return new Response(err instanceof Error ? err.message : "Failed to render preview", { status: 404 });
+    }
+  };
+
   const stopServer = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
@@ -1715,6 +1802,8 @@ function parseNumstatMap(raw: string): { addMap: Map<string, number>; delMap: Ma
     "/api/admin/repos/:repoId/goals": { GET: repoGoalsGet, POST: repoGoalsPost },
     "/api/admin/repos/:repoId/steer": { GET: repoSteerGet, POST: repoSteerPost },
     "/api/admin/repos/:repoId/panel/clear": { POST: repoPanelClear },
+    "/api/admin/repos/:repoId/panel/set": { POST: repoPanelSet },
+    "/api/admin/repos/:repoId/panel/raw": { GET: repoPanelRaw },
     "/api/admin/repos/:repoId/cmd/kill": { POST: repoKillCmd },
     "/api/admin/repos/:repoId/pause-writes": { POST: repoPauseWrites },
     "/api/admin/repos/:repoId/snapshots/:id/revert": { POST: repoSnapshotRevert },
