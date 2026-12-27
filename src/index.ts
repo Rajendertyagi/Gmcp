@@ -20,6 +20,7 @@ import adminHtml from "../web/dist/index.html" with { type: "text" };
 
 const VERSION = "0.1.0";
 const SERVER_NAME = "gmcp";
+export const HTTP_IDLE_TIMEOUT_SEC = 120;
 
 async function checkAlreadyRunning(bindHost: string, port: number): Promise<boolean> {
   const probeHost = bindHost === "0.0.0.0" || bindHost === "::" ? "127.0.0.1" : bindHost;
@@ -185,6 +186,7 @@ async function main(): Promise<void> {
   const server = Bun.serve({
     hostname: config.bindHost,
     port: config.port,
+    idleTimeout: HTTP_IDLE_TIMEOUT_SEC,
     routes: {
       "/health": () => handleHealth({ version: VERSION, instanceId }),
       "/admin": serveAdminPage,
@@ -236,6 +238,7 @@ async function main(): Promise<void> {
       await tailscale.stop();
       await killActiveCommands();
       await closeAllSessions();
+      await audit.flush();
       await server.stop();
       process.exit(0);
     })();
@@ -250,6 +253,7 @@ async function main(): Promise<void> {
       await tailscale.stop();
       await killActiveCommands();
       await closeAllSessions();
+      await audit.flush();
       await server.stop(true);
       process.exit(1);
     })();

@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
+import { checkBlockedCommand } from "../../security/command-guard.ts";
 import { redactString } from "../../security/redact.ts";
 import type { ToolExecContext } from "./index.ts";
 import { asErrorMessage, auditTool, textResult } from "./shared.ts";
@@ -97,6 +98,13 @@ export function registerCmdTools(server: McpServer, ctx: RepoContext, limits: Ap
       const summary = `cmd: ${label.slice(0, 120)}`;
       if (!cmd && !command) {
         const msg = "Provide either `cmd` (arg array) or `command` (shell string)";
+        await auditTool(exec, ctx, "run_cmd", started, false, summary, msg);
+        return textResult(msg, true);
+      }
+
+      const blocked = checkBlockedCommand(label);
+      if (blocked.blocked) {
+        const msg = `Command blocked by safety rule: ${blocked.matched}`;
         await auditTool(exec, ctx, "run_cmd", started, false, summary, msg);
         return textResult(msg, true);
       }

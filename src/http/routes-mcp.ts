@@ -112,6 +112,85 @@ function withCors(response: Response, origin: string | null): Response {
   });
 }
 
+const GZIP_MIN_BYTES = 4096;
+const DEFAULT_SLOW_THRESHOLD_MS = 45_000;
+
+export async function maybeCompressResponse(req: Request, res: Response): Promise<Response> {
+  const acceptEnc = req.headers.get("accept-encoding")?.toLowerCase() ?? "";
+  if (!acceptEnc.includes("gzip")) return res;
+  if (res.status < 200 || res.status >= 300) return res;
+  if (res.headers.get("content-encoding")) return res;
+  const ct = res.headers.get("content-type")?.toLowerCase() ?? "";
+  if (!ct.includes("application/json")) return res;
+
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.byteLength < GZIP_MIN_BYTES) {
+    return new Response(bytes, { status: res.status, statusText: res.statusText, headers: res.headers });
+  }
+
+  const compressed = Bun.gzipSync(bytes);
+  const headers = new Headers(res.headers);
+  headers.set("content-encoding", "gzip");
+  headers.set("content-length", String(compressed.byteLength));
+  const prevVary = headers.get("vary");
+  if (!prevVary) {
+    headers.set("vary", "Accept-Encoding");
+  } else if (!prevVary.toLowerCase().includes("accept-encoding")) {
+    headers.set("vary", `${prevVary}, Accept-Encoding`);
+  }
+  return new Response(compressed, { status: res.status, statusText: res.statusText, headers });
+}
+
+export async function withMcpDiagnostics<T extends Response>(
+  req: Request,
+  info: { requestId: string; repoId: string; method?: string; tool?: string; slowThresholdMs?: number },
+  fn: () => Promise<T>,
+): Promise<Response> {
+  const started = Date.now();
+  const threshold = info.slowThresholdMs ?? DEFAULT_SLOW_THRESHOLD_MS;
+  let slowFired = false;
+  let clientClosedEarly = false;
+  let status = 500;
+
+  const rpcMethod = info.method ?? "POST";
+  const toolLabel = info.tool ?? "-";
+
+  const slowTimer = setTimeout(() => {
+    slowFired = true;
+    console.warn(
+      `[gmcp] mcp_slow requestId=${info.requestId} repo=${info.repoId} method=${rpcMethod} tool=${toolLabel} elapsedMs=${Date.now() - started}`,
+    );
+  }, threshold);
+  if (typeof slowTimer.unref === "function") slowTimer.unref();
+
+  const onAbort = () => {
+    clientClosedEarly = true;
+    console.warn(
+      `[gmcp] mcp_client_closed requestId=${info.requestId} repo=${info.repoId} method=${rpcMethod} tool=${toolLabel} elapsedMs=${Date.now() - started}`,
+    );
+  };
+  if (req.signal.aborted) {
+    onAbort();
+  } else {
+    req.signal.addEventListener("abort", onAbort, { once: true });
+  }
+
+  try {
+    const res = await fn();
+    status = res.status;
+    return res;
+  } finally {
+    clearTimeout(slowTimer);
+    req.signal.removeEventListener("abort", onAbort);
+    const durationMs = Date.now() - started;
+    if (slowFired || clientClosedEarly || status >= 400) {
+      console.warn(
+        `[gmcp] mcp_http requestId=${info.requestId} repo=${info.repoId} status=${status} durationMs=${durationMs} client=${clientClosedEarly ? "closed_early" : "ok"}`,
+      );
+    }
+  }
+}
+
 async function handleRepoMcpRequest(
   req: Request,
   bunServer: BunServer,
@@ -177,19 +256,24 @@ async function handleRepoMcpRequest(
 
   const repoCtx = toRepoContext(repo, readOnly);
   try {
-    const res = await handleMcpRequest({
-      config: deps.config,
-      repo: repoCtx,
-      request: req,
-      serverName: deps.serverName,
-      serverVersion: deps.version,
-      requestId,
-      ...(deps.audit ? { audit: deps.audit } : {}),
-      ...(deps.events ? { events: deps.events } : {}),
-      ...(deps.snapshots ? { snapshots: deps.snapshots } : {}),
-      ...(deps.goals ? { goals: deps.goals } : {}),
-    });
-    return withCors(res, origin);
+    const res = await withMcpDiagnostics(
+      req,
+      { requestId, repoId },
+      () =>
+        handleMcpRequest({
+          config: deps.config,
+          repo: repoCtx,
+          request: req,
+          serverName: deps.serverName,
+          serverVersion: deps.version,
+          requestId,
+          ...(deps.audit ? { audit: deps.audit } : {}),
+          ...(deps.events ? { events: deps.events } : {}),
+          ...(deps.snapshots ? { snapshots: deps.snapshots } : {}),
+          ...(deps.goals ? { goals: deps.goals } : {}),
+        }),
+    );
+    return withCors(await maybeCompressResponse(req, res), origin);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[gmcp] mcp request error requestId=${requestId} repoId=${repoId}`, err);
@@ -312,23 +396,28 @@ async function handleUniversalMcpRequest(
       };
 
   try {
-    const res = await handleMcpRequest({
-      config: deps.config,
-      repo: repoCtx,
-      request: req,
-      serverName: deps.serverName,
-      serverVersion: deps.version,
-      requestId,
-      universalMode: true,
-      universalRepos,
-      activeRepoId,
-      hasResolvedRepo: Boolean(targetRepo),
-      ...(deps.audit ? { audit: deps.audit } : {}),
-      ...(deps.events ? { events: deps.events } : {}),
-      ...(deps.snapshots ? { snapshots: deps.snapshots } : {}),
-      ...(deps.goals ? { goals: deps.goals } : {}),
-    });
-    return withCors(res, origin);
+    const res = await withMcpDiagnostics(
+      req,
+      { requestId, repoId: repoCtx.repoId },
+      () =>
+        handleMcpRequest({
+          config: deps.config,
+          repo: repoCtx,
+          request: req,
+          serverName: deps.serverName,
+          serverVersion: deps.version,
+          requestId,
+          universalMode: true,
+          universalRepos,
+          activeRepoId,
+          hasResolvedRepo: Boolean(targetRepo),
+          ...(deps.audit ? { audit: deps.audit } : {}),
+          ...(deps.events ? { events: deps.events } : {}),
+          ...(deps.snapshots ? { snapshots: deps.snapshots } : {}),
+          ...(deps.goals ? { goals: deps.goals } : {}),
+        }),
+    );
+    return withCors(await maybeCompressResponse(req, res), origin);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[gmcp] universal mcp error requestId=${requestId}`, err);

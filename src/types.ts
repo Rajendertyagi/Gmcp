@@ -34,6 +34,7 @@ export interface AppConfig {
   localAuthMode: LocalAuthMode;
   allowedRedirectHosts: string[];
   allowedCorsOrigins: string[];
+  blockedCommandPatterns: string[];
   limits: AppLimits;
 }
 

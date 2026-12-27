@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
+import { checkBlockedCommand } from "../../security/command-guard.ts";
 import { redactString } from "../../security/redact.ts";
 import type { ToolExecContext } from "./index.ts";
 import { resolveShell, type ShellKind } from "../../ops/binaries.ts";
@@ -106,7 +107,7 @@ export function detectShell(): { kind: ShellKind; bin: string } | null {
 export function buildShellArgv(shell: { kind: ShellKind; bin: string }, command: string): string[] {
   if (shell.kind === "pwsh" || shell.kind === "powershell") {
     const wrapped = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; ${command}`;
-    return [shell.bin, "-NoProfile", "-NonInteractive", "-Command", wrapped];
+    return [shell.bin, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", wrapped];
   }
   if (shell.kind === "cmd") {
     return [shell.bin, "/d", "/s", "/c", `chcp 65001 > nul && ${command}`];
@@ -412,6 +413,7 @@ const procManageSchema = z.object({
   cwd: z.string().optional().describe("Repo-relative working directory (defaults to repo root)"),
   input: z.string().max(65_536).optional().describe("Text to write to stdin for action=input"),
   appendNewline: z.boolean().default(false).describe("Append newline when writing stdin"),
+  waitMs: z.number().int().min(0).max(15_000).default(0).describe("Optional ms to wait for new output after action=input"),
 });
 
 export function registerProcManageTools(
@@ -433,7 +435,7 @@ export function registerProcManageTools(
         openWorldHint: true,
       },
     },
-    async ({ action, processId, cmd, command, cwd, input, appendNewline }) => {
+    async ({ action, processId, cmd, command, cwd, input, appendNewline, waitMs }) => {
       const started = Date.now();
       const summary = `proc_manage ${action}${processId ? ` ${processId}` : ""}`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "proc_manage", summary });
@@ -473,6 +475,12 @@ export function registerProcManageTools(
             argv = buildShellArgv(detected, command!);
             shell = detected.kind;
             label = command!;
+          }
+          const blocked = checkBlockedCommand(label);
+          if (blocked.blocked) {
+            const msg = `Command blocked by safety rule: ${blocked.matched}`;
+            await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
+            return textResult(msg, true);
           }
           const cwdRel = toRepoRelative(ctx.root, cwdAbs).replaceAll("\\", "/");
           const entry = spawnManagedProcess({
@@ -529,6 +537,10 @@ export function registerProcManageTools(
             return textResult(msg, true);
           }
           const payload = appendNewline ? `${input}\n` : input;
+          const beforeOutBytes = entry.stdout.bytesSeen;
+          const beforeErrBytes = entry.stderr.bytesSeen;
+          const beforeOutText = waitMs > 0 ? entry.stdout.toString() : "";
+          const beforeErrText = waitMs > 0 ? entry.stderr.toString() : "";
           try {
             entry.proc.stdin.write(payload);
             await entry.proc.stdin.flush();
@@ -538,6 +550,47 @@ export function registerProcManageTools(
             await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
+
+          if (waitMs > 0) {
+            const deadline = Date.now() + waitMs;
+            let lastSeenTotal = beforeOutBytes + beforeErrBytes;
+            let lastChangeAt = 0;
+            while (Date.now() < deadline && entry.status === "running") {
+              await Bun.sleep(40);
+              const curTotal = entry.stdout.bytesSeen + entry.stderr.bytesSeen;
+              if (curTotal > lastSeenTotal) {
+                lastSeenTotal = curTotal;
+                lastChangeAt = Date.now();
+              } else if (lastChangeAt > 0 && Date.now() - lastChangeAt >= 150) {
+                break;
+              }
+            }
+            const afterOut = entry.stdout.toString();
+            const afterErr = entry.stderr.toString();
+            const stdoutDelta = redactString(
+              afterOut.startsWith(beforeOutText) ? afterOut.slice(beforeOutText.length) : afterOut,
+            );
+            const stderrDelta = redactString(
+              afterErr.startsWith(beforeErrText) ? afterErr.slice(beforeErrText.length) : afterErr,
+            );
+            await auditTool(exec, ctx, "proc_manage", started, true, summary);
+            return textResult(
+              JSON.stringify(
+                {
+                  ok: true,
+                  processId: entry.id,
+                  bytesWritten: Buffer.byteLength(payload, "utf8"),
+                  status: entry.status,
+                  exitCode: entry.exitCode,
+                  stdoutDelta,
+                  stderrDelta,
+                },
+                null,
+                2,
+              ),
+            );
+          }
+
           await auditTool(exec, ctx, "proc_manage", started, true, summary);
           return textResult(JSON.stringify({ ok: true, processId: entry.id, bytesWritten: Buffer.byteLength(payload, "utf8") }, null, 2));
         }

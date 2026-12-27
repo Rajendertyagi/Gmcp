@@ -2,6 +2,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { AppConfig } from "./types.ts";
 import { JsonStore } from "./store/json-store.ts";
+import { DEFAULT_BLOCKED_COMMAND_PATTERNS } from "./security/command-guard.ts";
 
 const limitsSchema = z.object({
   maxJsonBodyBytes: z.number().int().positive().default(2_097_152),
@@ -40,6 +41,7 @@ export const appConfigSchema = z.object({
   localAuthMode: z.enum(["loopback_open", "require_token"]).default("loopback_open"),
   allowedRedirectHosts: z.array(z.string().min(1)).default([...DEFAULT_ALLOWED_REDIRECT_HOSTS]),
   allowedCorsOrigins: z.array(z.string().min(1)).default([]),
+  blockedCommandPatterns: z.array(z.string().min(1)).default([...DEFAULT_BLOCKED_COMMAND_PATTERNS]),
   limits: limitsSchema.default(limitsSchema.parse({})),
 });
 

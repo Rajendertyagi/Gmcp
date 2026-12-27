@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
+import { checkBlockedCommand } from "../../security/command-guard.ts";
 import { atomicWriteFile, withWindowsRetry } from "../../store/fs-durable.ts";
 import type { ToolExecContext } from "./index.ts";
 import { trackActivePid, untrackActivePid } from "./cmd.ts";
@@ -118,6 +119,60 @@ const editFileInputSchema = z.object({
     .describe("Optional verification command run after writing (requires allowShell)"),
   rollbackOnFail: z.boolean().default(true).describe("Automatically restore original file if verify command fails"),
 });
+
+function findNearMissHint(fileTextLf: string, target: string): string {
+  const lines = fileTextLf.split("\n");
+  if (lines.length === 0 || lines.length > 5000) return "";
+
+  const firstNeedleRaw = target.replaceAll("\r\n", "\n").split("\n").find((l) => l.trim().length > 0);
+  if (!firstNeedleRaw) return "";
+  const needleTrim = firstNeedleRaw.trim();
+  const needleNorm = needleTrim.replace(/\s+/g, " ").toLowerCase();
+  const needleTokens = new Set(needleNorm.split(/[^a-z0-9_]+/).filter((t) => t.length >= 2));
+
+  let bestIdx = -1;
+  let bestScore = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineRaw = lines[i] ?? "";
+    const lineTrim = lineRaw.trim();
+    if (!lineTrim) continue;
+    const lineNorm = lineTrim.replace(/\s+/g, " ").toLowerCase();
+
+    let score = 0;
+    if (lineNorm === needleNorm) {
+      score = 1000;
+    } else if (lineNorm.includes(needleNorm) || needleNorm.includes(lineNorm)) {
+      score = 500 + Math.min(lineNorm.length, needleNorm.length);
+    } else if (needleTokens.size > 0) {
+      const lineTokens = lineNorm.split(/[^a-z0-9_]+/).filter((t) => t.length >= 2);
+      let hits = 0;
+      for (const tok of lineTokens) {
+        if (needleTokens.has(tok)) hits++;
+      }
+      if (hits > 0) {
+        score = (hits / needleTokens.size) * 100;
+      }
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+
+  if (bestIdx < 0 || bestScore < 40) return "";
+  const start = Math.max(0, bestIdx - 1);
+  const end = Math.min(lines.length - 1, bestIdx + 1);
+  const snippet: string[] = [];
+  for (let i = start; i <= end; i++) {
+    const ln = i + 1;
+    const raw = lines[i] ?? "";
+    const shown = raw.length > 160 ? `${raw.slice(0, 160)}...` : raw;
+    snippet.push(`${formatLineId(ln, raw)}|${shown}`);
+  }
+  return `\nClosest match near line ${bestIdx + 1}:\n${snippet.join("\n")}\nRetry with exact target or startLineId/endLineId.`;
+}
 
 function parseLineId(id: string): { line: number; hash: string } | null {
   const m = id.trim().match(/^(\d+):([0-9a-fA-F]{2})$/);
@@ -659,8 +714,10 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             const normRep = op.replacement.replaceAll("\r\n", "\n");
             const matchCount = nextLf.split(normTarget).length - 1;
             if (matchCount === 0) {
+              const hint = findNearMissHint(nextLf, normTarget);
+              const msg = `Target not found${hint}`;
               await auditTool(exec, ctx, "fs_edit_file", started, false, summary, "Target not found");
-              return textResult("Target not found", true);
+              return textResult(msg, true);
             }
             lastMatchCount = matchCount;
             if (op.replaceAll) {
@@ -725,6 +782,13 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
         let verifyResult: { ok: boolean; exitCode: number | null; timedOut: boolean; output: string } | undefined;
         let rolledBack = false;
         if (verify) {
+          const verifyText = verify.cmd ? verify.cmd.join(" ") : (verify.command ?? "");
+          const blocked = checkBlockedCommand(verifyText);
+          if (blocked.blocked) {
+            const msg = `Verify command blocked by safety rule: ${blocked.matched}`;
+            await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
+            return textResult(msg, true);
+          }
           const tMs = Math.min(verify.timeoutMs ?? limits.cmdTimeoutMs, limits.cmdTimeoutMs);
           try {
             let verifyArgv: string[];

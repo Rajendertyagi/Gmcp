@@ -37,6 +37,8 @@ export class AuditLog {
   private readonly rotatedPath: string;
   private readonly maxBytes: () => number;
   private queue: Promise<void> = Promise.resolve();
+  private dirReady = false;
+  private approxSize: number | null = null;
 
   constructor(dataDir: string, maxBytes: () => number) {
     this.filePath = path.join(dataDir, "audit.jsonl");
@@ -48,24 +50,37 @@ export class AuditLog {
     return this.filePath;
   }
 
+  async flush(): Promise<void> {
+    await this.queue;
+  }
+
   async append(entry: AuditEntry): Promise<void> {
     const run = async () => {
-      await mkdir(path.dirname(this.filePath), { recursive: true });
+      if (!this.dirReady) {
+        await mkdir(path.dirname(this.filePath), { recursive: true });
+        this.dirReady = true;
+      }
+      if (this.approxSize === null) {
+        this.approxSize = await fileSize(this.filePath);
+      }
+
       const redacted = redactValue(entry) as AuditEntry;
       const line = JSON.stringify(redacted) + "\n";
+      const lineBytes = Buffer.byteLength(line, "utf8");
 
-      const currentSize = await fileSize(this.filePath);
       const limit = Math.max(1, this.maxBytes());
-      if (currentSize > limit) {
+      if (this.approxSize > limit) {
         await rm(this.rotatedPath, { force: true });
         try {
           await rename(this.filePath, this.rotatedPath);
         } catch {
           // If rename fails, continue and append (best effort).
         }
+        this.approxSize = 0;
       }
 
       await appendFile(this.filePath, line, "utf8");
+      this.approxSize += lineBytes;
     };
 
     const result = this.queue.then(run, run);
@@ -89,7 +104,10 @@ export class AuditLog {
 
   async clear(): Promise<void> {
     const run = async () => {
-      await mkdir(path.dirname(this.filePath), { recursive: true });
+      if (!this.dirReady) {
+        await mkdir(path.dirname(this.filePath), { recursive: true });
+        this.dirReady = true;
+      }
       if ((await Bun.file(this.filePath).exists())) {
         await rm(this.rotatedPath, { force: true });
         try {
@@ -99,6 +117,7 @@ export class AuditLog {
         }
       }
       await Bun.write(this.filePath, "");
+      this.approxSize = 0;
     };
 
     const result = this.queue.then(run, run);

@@ -191,19 +191,22 @@ export async function auditTool(
     durationMs,
     ...(safeError ? { error: safeError } : {}),
   });
-  try {
-    await exec.audit?.append({
-      ts: new Date().toISOString(),
-      requestId: exec.requestId,
-      event: "tool_call",
-      repoId: ctx.repoId,
-      tool,
-      summary: safeSummary,
-      ok,
-      durationMs,
-      ...(safeError ? { error: safeError } : {}),
-    });
-  } catch {
-    // Audit failures must not break tool execution.
+  if (exec.audit) {
+    // Fire-and-forget so disk I/O never blocks MCP HTTP responses.
+    void exec.audit
+      .append({
+        ts: new Date().toISOString(),
+        requestId: exec.requestId,
+        event: "tool_call",
+        repoId: ctx.repoId,
+        tool,
+        summary: safeSummary,
+        ok,
+        durationMs,
+        ...(safeError ? { error: safeError } : {}),
+      })
+      .catch(() => {
+        // Audit failures must not break tool execution.
+      });
   }
 }

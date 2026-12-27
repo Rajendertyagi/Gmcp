@@ -23,6 +23,7 @@ import {
 import type { TailscaleHttpsPort } from "../types.ts";
 import { getAutostartStatus, setAutostartEnabled, scheduleSelfRestart } from "../ops/autostart.ts";
 import { resolveGitBin, resolveRgBin, resolveShell } from "../ops/binaries.ts";
+import { runOneShotCommand } from "../mcp/tools/proc.ts";
 import { guardAdminRequest } from "./routes-admin.ts";
 
 type BunServer = {
@@ -1026,6 +1027,232 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     return json({ ok: true, message: "Stopping GMcp..." });
   };
 
+  const repoGitChanges = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    const repo = await deps.repos.getById(repoId);
+    if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+
+    const empty = {
+      ok: true,
+      isGit: false,
+      counts: { total: 0, modified: 0, added: 0, deleted: 0, untracked: 0 },
+      files: [] as Array<{
+        path: string;
+        status: "M" | "A" | "D" | "R" | "?";
+        staged: boolean;
+        unstaged: boolean;
+        additions: number;
+        deletions: number;
+      }>,
+    };
+
+    const gitBin = resolveGitBin();
+    if (!gitBin) return json(empty);
+
+    const statusRes = await runOneShotCommand({
+      cmd: [gitBin, "-c", "core.pager=cat", "status", "--porcelain=v1", "-uall", "--branch"],
+      cwd: repo.path,
+      timeoutMs: 5_000,
+      maxStdoutBytes: 262_144,
+      maxStderrBytes: 16_384,
+    });
+    if (statusRes.timedOut || statusRes.exitCode !== 0) {
+      return json(empty);
+    }
+
+    const [unstagedStat, stagedStat] = await Promise.all([
+      runOneShotCommand({
+        cmd: [gitBin, "-c", "core.pager=cat", "diff", "--numstat"],
+        cwd: repo.path,
+        timeoutMs: 5_000,
+        maxStdoutBytes: 262_144,
+        maxStderrBytes: 16_384,
+      }),
+      runOneShotCommand({
+        cmd: [gitBin, "-c", "core.pager=cat", "diff", "--cached", "--numstat"],
+        cwd: repo.path,
+        timeoutMs: 5_000,
+        maxStdoutBytes: 262_144,
+        maxStderrBytes: 16_384,
+      }),
+    ]);
+
+    const addMap = new Map<string, number>();
+    const delMap = new Map<string, number>();
+    const parseNumstat = (raw: string) => {
+      for (const line of raw.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        const parts = line.split("\t");
+        if (parts.length < 3) continue;
+        const a = parts[0] === "-" ? 0 : Number.parseInt(parts[0]!, 10) || 0;
+        const d = parts[1] === "-" ? 0 : Number.parseInt(parts[1]!, 10) || 0;
+        const p = parts.slice(2).join("\t").replaceAll("\\", "/");
+        addMap.set(p, (addMap.get(p) ?? 0) + a);
+        delMap.set(p, (delMap.get(p) ?? 0) + d);
+      }
+    };
+    if (unstagedStat.exitCode === 0) parseNumstat(unstagedStat.stdout);
+    if (stagedStat.exitCode === 0) parseNumstat(stagedStat.stdout);
+
+    let branch: string | undefined;
+    const files: typeof empty.files = [];
+    const counts = { total: 0, modified: 0, added: 0, deleted: 0, untracked: 0 };
+
+    for (const line of statusRes.stdout.split(/\r?\n/)) {
+      if (!line) continue;
+      if (line.startsWith("## ")) {
+        const b = line.slice(3).split("...")[0]?.trim();
+        if (b && !b.startsWith("No commits yet")) branch = b;
+        continue;
+      }
+      if (line.length < 4) continue;
+      const x = line[0]!;
+      const y = line[1]!;
+      let p = line.slice(3).trim();
+      if (p.includes(" -> ")) p = p.split(" -> ").pop()!.trim();
+      p = p.replace(/^"|"$/g, "").replaceAll("\\", "/");
+
+      const isUntracked = x === "?" && y === "?";
+      const staged = !isUntracked && x !== " ";
+      const unstaged = !isUntracked && y !== " ";
+      let status: "M" | "A" | "D" | "R" | "?" = "M";
+      if (isUntracked) status = "?";
+      else if (x === "D" || y === "D") status = "D";
+      else if (x === "A" || y === "A") status = "A";
+      else if (x === "R" || y === "R") status = "R";
+
+      counts.total++;
+      if (status === "?") counts.untracked++;
+      else if (status === "A") counts.added++;
+      else if (status === "D") counts.deleted++;
+      else counts.modified++;
+
+      files.push({
+        path: p,
+        status,
+        staged,
+        unstaged,
+        additions: addMap.get(p) ?? 0,
+        deletions: delMap.get(p) ?? 0,
+      });
+    }
+
+    return json({ ok: true, isGit: true, ...(branch ? { branch } : {}), counts, files });
+  };
+
+  const repoGitDiff = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    const repo = await deps.repos.getById(repoId);
+    if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+
+    const url = new URL(req.url);
+    const rawRel = url.searchParams.get("path")?.trim() ?? "";
+    const scopeRaw = url.searchParams.get("scope")?.trim() ?? "all";
+    const scope: "all" | "unstaged" | "staged" =
+      scopeRaw === "staged" || scopeRaw === "unstaged" ? scopeRaw : "all";
+
+    let relClean = "";
+    let absPath = "";
+    if (rawRel) {
+      try {
+        absPath = await resolveRepoPath(repo.path, rawRel);
+        relClean = toRepoRelative(repo.path, absPath).replaceAll("\\", "/");
+      } catch (err) {
+        if (err instanceof PathAccessError) {
+          return json({ ok: false, error: err.message }, 403);
+        }
+        return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    }
+
+    const gitBin = resolveGitBin();
+    if (!gitBin) return json({ ok: true, path: relClean, scope, diff: "", truncated: false });
+
+    const MAX_DIFF_BYTES = 512 * 1024;
+    const pathArgs = relClean ? ["--", relClean] : [];
+    const args =
+      scope === "staged"
+        ? ["diff", "--cached", ...pathArgs]
+        : scope === "unstaged"
+          ? ["diff", ...pathArgs]
+          : ["diff", "HEAD", ...pathArgs];
+
+    let diffRes = await runOneShotCommand({
+      cmd: [gitBin, "-c", "core.pager=cat", ...args],
+      cwd: repo.path,
+      timeoutMs: 8_000,
+      maxStdoutBytes: MAX_DIFF_BYTES,
+      maxStderrBytes: 16_384,
+    });
+
+    // Repos with no commits yet fail `git diff HEAD`; fall back to `git diff`.
+    if (scope === "all" && diffRes.exitCode !== 0 && !diffRes.timedOut) {
+      diffRes = await runOneShotCommand({
+        cmd: [gitBin, "-c", "core.pager=cat", "diff", ...pathArgs],
+        cwd: repo.path,
+        timeoutMs: 8_000,
+        maxStdoutBytes: MAX_DIFF_BYTES,
+        maxStderrBytes: 16_384,
+      });
+    }
+
+    // Synthetic unified diff for untracked text files (<= 256 KiB).
+    if (!diffRes.stdout.trim() && relClean && absPath && scope !== "staged") {
+      try {
+        const st = await stat(absPath);
+        if (st.isFile() && st.size <= 256 * 1024) {
+          const checkTracked = await runOneShotCommand({
+            cmd: [gitBin, "ls-files", "--error-unmatch", "--", relClean],
+            cwd: repo.path,
+            timeoutMs: 4_000,
+            maxStdoutBytes: 4_096,
+            maxStderrBytes: 4_096,
+          });
+          if (checkTracked.exitCode !== 0) {
+            const bytes = new Uint8Array(await Bun.file(absPath).arrayBuffer());
+            const isBinary = bytes.subarray(0, 8192).some((b) => b === 0);
+            if (isBinary) {
+              return json({ ok: true, path: relClean, scope, diff: "", truncated: false, isUntracked: true, isBinary: true });
+            }
+            const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+            const lines = text.split(/\r?\n/);
+            if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+            const synth = [
+              `--- /dev/null`,
+              `+++ b/${relClean}`,
+              `@@ -0,0 +1,${lines.length} @@`,
+              ...lines.map((l) => `+${l}`),
+            ].join("\n");
+            return json({
+              ok: true,
+              path: relClean,
+              scope,
+              diff: synth,
+              truncated: synth.length > MAX_DIFF_BYTES,
+              isUntracked: true,
+            });
+          }
+        }
+      } catch {
+        // ignore synthetic diff fallback failure
+      }
+    }
+
+    return json({
+      ok: true,
+      path: relClean,
+      scope,
+      diff: diffRes.stdout,
+      truncated: diffRes.stdoutTruncated,
+    });
+  };
+
   return {
     "/api/admin/activity": { GET: activity },
     "/api/admin/tools": { GET: globalTools },
@@ -1033,6 +1260,8 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     "/api/admin/fs/pick-native": { POST: fsPickNative },
     "/api/admin/repos/:repoId/files": { GET: repoFiles },
     "/api/admin/repos/:repoId/file": { GET: repoFilePreview },
+    "/api/admin/repos/:repoId/git/changes": { GET: repoGitChanges },
+    "/api/admin/repos/:repoId/git/diff": { GET: repoGitDiff },
     "/api/admin/repos/:repoId/events": { GET: repoEvents },
     "/api/admin/repos/:repoId/tools": { GET: repoTools },
     "/api/admin/repos/:repoId/goals": { GET: repoGoalsGet, POST: repoGoalsPost },

@@ -12,7 +12,7 @@
     "fmt": "bun fmt",
     "test": "bun test",
     "build:ui": "bun --cwd web run build",
-    "build:exe": "bun compile --outfile=gmcp.exe src/index.ts",
+    "build:exe": "bun compile --minify --outfile=gmcp.exe src/index.ts",
     "build": "bun run build:ui && bun run build:exe"
   },
   "dependencies": {
