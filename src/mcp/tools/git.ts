@@ -220,6 +220,12 @@ export function registerGitTools(server: McpServer, ctx: RepoContext, limits: Ap
       description:
         "Show structured Git status (branch, oid, upstream, ahead/behind, staged/unstaged/untracked/unmerged counts and paths) using porcelain v2. Returns a clean non-Git response outside Git repos. Read-only.",
       inputSchema: gitStatusSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async () => {
       const started = Date.now();
@@ -278,6 +284,12 @@ export function registerGitTools(server: McpServer, ctx: RepoContext, limits: Ap
       description:
         "Show git diff for staged, unstaged, or commit range changes with optional file filter, summaryOnly (--stat), and byte pagination. Read-only.",
       inputSchema: gitDiffSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async ({ staged, range, path: relPath, summaryOnly, byteOffset, maxBytes, cursor }) => {
       const started = Date.now();
@@ -359,6 +371,12 @@ export function registerGitTools(server: McpServer, ctx: RepoContext, limits: Ap
       description:
         "Show bounded structured git commit history with optional revision range, path filter, and cursor pagination. Read-only.",
       inputSchema: gitLogSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async ({ limit, range, path: relPath, cursor }) => {
       const started = Date.now();
@@ -452,6 +470,12 @@ export function registerGitWriteTools(server: McpServer, ctx: RepoContext, limit
       description:
         "Create a local-only Git commit containing ONLY the explicitly listed repo-relative paths (uses `git add -- <paths>` + `git commit --only -m <msg> -- <paths>`). Never pushes, never amends, never skips hooks. Mutating.",
       inputSchema: gitCommitSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
     async ({ paths, message }) => {
       const started = Date.now();

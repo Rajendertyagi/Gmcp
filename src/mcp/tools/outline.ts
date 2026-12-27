@@ -204,6 +204,12 @@ export function registerOutlineTools(
       description:
         "Extract structural symbols and line ranges for supported languages (TS/JS, Python, Go, Rust, C#/Java), or labeled headings/sections fallback for Markdown and other text files. Read-only.",
       inputSchema: outlineInputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async ({ path: relPath, maxSymbols }) => {
       const started = Date.now();

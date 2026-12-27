@@ -38,6 +38,10 @@ async function stopAll() {
 afterEach(async () => { await stopAll(); });
 
 function parseSseJson(text: string): any[] {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try { return [JSON.parse(trimmed)]; } catch {}
+  }
   const msgs: any[] = [];
   for (const block of text.split(/\r?\n\r?\n/)) {
     const data = block.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n").trim();
@@ -147,9 +151,10 @@ describe("Phase 4 mutating tools", () => {
     const listed = await mcpList(base, "/mcp/demo/ro", roToken);
     expect(listed.status).toBe(200);
     const names = listed.tools.map((t: any) => t.name).sort();
-    expect(names).toEqual(["checkpoint_undo", "fs_manage", "fs_outline", "fs_read_batch", "get_panel_state", "git_diff", "git_log", "git_status", "list_goals", "search_files", "sidecar_guide", "workspace_spec"]);
+    expect(names).toEqual(["checkpoint_undo", "fs_outline", "fs_read_batch", "get_panel_state", "git_diff", "git_log", "git_status", "list_goals", "search_files", "sidecar_guide", "workspace_spec"]);
     expect(names).not.toContain("fs_write_batch");
     expect(names).not.toContain("fs_edit_file");
+    expect(names).not.toContain("fs_manage");
     expect(names).not.toContain("fs_manage_write");
     expect(names).not.toContain("run_cmd");
   });

@@ -84,6 +84,12 @@ export function registerCmdTools(server: McpServer, ctx: RepoContext, limits: Ap
       description:
         "Run an arg-array (`cmd`) or shell command (`command`, auto-detects pwsh -> powershell -> cmd) in the repo. Waits up to 10s by default (max 50s) with 48 KiB tail-protected output; if still running, auto-hands off to `proc_manage`. Requires allowShell.",
       inputSchema: runCmdInputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
     },
     async ({ cmd, command, cwd, waitMs, timeoutMs, autoHandoff }) => {
       const started = Date.now();

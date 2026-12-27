@@ -38,6 +38,10 @@ afterEach(async () => {
 });
 
 function parseSseJson(text: string): unknown[] {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try { return [JSON.parse(trimmed)]; } catch {}
+  }
   const messages: unknown[] = [];
   for (const block of text.split(/\r?\n\r?\n/)) {
     const data = block
@@ -140,7 +144,7 @@ describe("OAuth", () => {
   });
 
   test("full DCR -> authorize (PIN) -> token (PKCE S256) -> MCP bearer access; rejects wrong repo/missing/expired", async () => {
-    const { base, dataDir, oauthStore } = await startServer();
+    const { base, dataDir, oauthStore, tokenStore } = await startServer();
     const pin = (await Bun.file(path.join(dataDir, "auth_pin.txt")).text()).trim();
     expect(pin.startsWith("gmcp-pin-")).toBe(true);
 
@@ -263,6 +267,87 @@ describe("OAuth", () => {
     });
     expect(missing.status).toBe(401);
     expect(missing.headers.get("www-authenticate") ?? "").toContain("resource_metadata=");
+
+    // Verify tokens.json on disk never stores raw at_ or rt_ token strings!
+    const rawTokensFile = await Bun.file(path.join(dataDir, "tokens.json")).text();
+    expect(rawTokensFile).not.toContain(tokenJson.access_token);
+    expect(rawTokensFile).not.toContain(tokenJson.refresh_token);
+    expect(rawTokensFile).not.toContain("\"at_");
+    expect(rawTokensFile).not.toContain("\"rt_");
+
+    // Non-rotating refresh token (Google Gemini Persistent Linking):
+    // consecutive refreshes return the exact same refresh_token and stay valid.
+    const refresh1Res = await fetch(`${base}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tokenJson.refresh_token,
+        client_id: reg.client_id,
+        client_secret: reg.client_secret,
+      }).toString(),
+    });
+    expect(refresh1Res.status).toBe(200);
+    const r1 = (await refresh1Res.json()) as { access_token: string; refresh_token: string };
+    expect(r1.refresh_token).toBe(tokenJson.refresh_token);
+    expect(r1.access_token).not.toBe(tokenJson.access_token);
+
+    const refresh2Res = await fetch(`${base}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tokenJson.refresh_token,
+        client_id: reg.client_id,
+        client_secret: reg.client_secret,
+      }).toString(),
+    });
+    expect(refresh2Res.status).toBe(200);
+    const r2 = (await refresh2Res.json()) as { access_token: string; refresh_token: string };
+    expect(r2.refresh_token).toBe(tokenJson.refresh_token);
+    expect(r2.access_token).not.toBe(r1.access_token);
+
+    // Explicit revocation invalidates both refresh token and linked access tokens.
+    await tokenStore.revokeRefreshToken(tokenJson.refresh_token);
+    const afterRevoke = await fetch(`${base}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tokenJson.refresh_token,
+        client_id: reg.client_id,
+        client_secret: reg.client_secret,
+      }).toString(),
+    });
+    expect(afterRevoke.status).toBe(400);
+    const revokedAccess = await fetch(`${base}/mcp/demo`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${r2.access_token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list", params: {} }),
+    });
+    expect(revokedAccess.status).toBe(401);
+
+    // Legacy plaintext migration on load(): raw at_/rt_ keys get hashed in place.
+    const legacyAccess = "at_legacy_plain_123";
+    const legacyRefresh = "rt_legacy_plain_456";
+    const migDir = await makeTempDir();
+    await Bun.write(path.join(migDir, "tokens.json"), JSON.stringify({
+      schemaVersion: 1,
+      adminToken: "gmcp_admin_mig",
+      accessTokens: {
+        [legacyAccess]: { clientId: "c1", repoId: "demo", readOnly: false, resource: null, expiresAt: Date.now() + 60_000, refreshTokenId: legacyRefresh },
+      },
+      refreshTokens: {
+        [legacyRefresh]: { clientId: "c1", repoId: "demo", readOnly: false, resource: null, expiresAt: Date.now() + 60_000 },
+      },
+    }));
+    const migStore = new TokenStore(migDir);
+    await migStore.load();
+    const migratedText = await Bun.file(path.join(migDir, "tokens.json")).text();
+    expect(migratedText).not.toContain(legacyAccess);
+    expect(migratedText).not.toContain(legacyRefresh);
+    expect((await migStore.validateAccessToken(legacyAccess, { repoId: "demo", readOnlyRoute: false })).ok).toBe(true);
+    expect(await migStore.getRefreshToken(legacyRefresh)).not.toBeNull();
 
     // Expired code rejected
     const pkce2 = makePkce();

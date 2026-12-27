@@ -37,6 +37,10 @@ async function stopAll() {
 afterEach(async () => { await stopAll(); });
 
 function parseSseJson(text: string): any[] {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try { return [JSON.parse(trimmed)]; } catch {}
+  }
   const msgs: any[] = [];
   for (const block of text.split(/\r?\n\r?\n/)) {
     const data = block.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n").trim();

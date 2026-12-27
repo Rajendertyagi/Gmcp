@@ -60,6 +60,7 @@ async function createConnected(
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator:
       options.config.mcpTransportMode === "stateful" ? () => crypto.randomUUID() : undefined,
+    enableJsonResponse: options.config.mcpTransportMode === "stateless",
     onsessioninitialized: async (sessionId) => {
       if (options.config.mcpTransportMode === "stateful" && ref.server) {
         sessions.set(sessionId, { transport, server: ref.server, repoKey: repoKey(options.repo) });

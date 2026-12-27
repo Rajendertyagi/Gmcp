@@ -110,6 +110,10 @@ afterEach(async () => {
 });
 
 function parseSseJson(text: string): unknown[] {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try { return [JSON.parse(trimmed)]; } catch {}
+  }
   const messages: unknown[] = [];
   const blocks = text.split(/\r?\n\r?\n/);
   for (const block of blocks) {
@@ -224,11 +228,13 @@ describe("MCP routing", () => {
       params: {},
     }, tok.accessToken);
     expect(listed.status).toBe(200);
+    expect(listed.headers.get("content-type") ?? "").toContain("application/json");
+    expect(listed.headers.get("content-type") ?? "").not.toContain("text/event-stream");
     const listMsg = (listed.messages[0] ?? listed.json) as any;
     expect(listMsg?.result?.tools).toBeArray();
     const tools = listMsg.result.tools as Array<any>;
     const names = tools.map((t) => t.name).sort();
-    expect(names).toEqual(["checkpoint_undo", "fs_manage", "fs_outline", "fs_read_batch", "get_panel_state", "git_diff", "git_log", "git_status", "list_goals", "search_files", "sidecar_guide", "workspace_spec"]);
+    expect(names).toEqual(["checkpoint_undo", "fs_outline", "fs_read_batch", "get_panel_state", "git_diff", "git_log", "git_status", "list_goals", "search_files", "sidecar_guide", "workspace_spec"]);
 
     for (const tool of tools) {
       expect(tool.inputSchema).toBeObject();
@@ -240,9 +246,8 @@ describe("MCP routing", () => {
 
     const fsRead = tools.find((t) => t.name === "fs_read_batch");
     expect(fsRead.inputSchema.properties.paths.type).toBe("array");
-
-    const manage = tools.find((t) => t.name === "fs_manage");
-    expect(manage.inputSchema.properties.action.enum).toEqual(["list", "stat"]);
+    expect(tools.find((t) => t.name === "fs_manage")).toBeUndefined();
+    expect(tools.find((t) => t.name === "fs_manage_write")).toBeUndefined();
   });
 
   test("returns 401 with WWW-Authenticate when token is missing", async () => {

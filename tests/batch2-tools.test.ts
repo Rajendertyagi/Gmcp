@@ -34,6 +34,10 @@ afterEach(async () => {
 });
 
 function parseSseJson(text: string): unknown[] {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try { return [JSON.parse(trimmed)]; } catch {}
+  }
   const messages: unknown[] = [];
   for (const block of text.split(/\r?\n\r?\n/)) {
     const data = block
@@ -155,12 +159,12 @@ describe("Batch 2 MCP tools", () => {
     expect(await Bun.file(path.join(repoDir, "a.txt")).text()).toBe("hello world\n");
   });
 
-  test("fs_manage_write copy, zip_create, and zip_extract roundtrip safely", async () => {
+  test("fs_manage copy, zip_create, and zip_extract roundtrip safely", async () => {
     const { base, repoDir } = await startEnv();
     await mkdir(path.join(repoDir, "dir"), { recursive: true });
     await writeFile(path.join(repoDir, "dir", "x.txt"), "zip payload");
 
-    const cpRes = await mcpCall(base, "/mcp/demo", "fs_manage_write", {
+    const cpRes = await mcpCall(base, "/mcp/demo", "fs_manage", {
       action: "copy",
       path: "dir",
       newPath: "dir-copy",
@@ -170,14 +174,14 @@ describe("Batch 2 MCP tools", () => {
     expect(await Bun.file(path.join(repoDir, "dir-copy", "x.txt")).text()).toBe("zip payload");
 
     if (!Bun.which("tar")) return;
-    const zc = await mcpCall(base, "/mcp/demo", "fs_manage_write", {
+    const zc = await mcpCall(base, "/mcp/demo", "fs_manage", {
       action: "zip_create",
       path: "dir",
       newPath: "bundle.zip",
     });
     expect(zc.isError).toBe(false);
 
-    const zx = await mcpCall(base, "/mcp/demo", "fs_manage_write", {
+    const zx = await mcpCall(base, "/mcp/demo", "fs_manage", {
       action: "zip_extract",
       path: "bundle.zip",
       newPath: "extracted",
@@ -290,7 +294,7 @@ describe("Batch 2 MCP tools", () => {
 
     // 1. copy directory into itself rejected
     await mkdir(path.join(repoDir, "selfdir"), { recursive: true });
-    const selfCopy = await mcpCall(base, "/mcp/demo", "fs_manage_write", {
+    const selfCopy = await mcpCall(base, "/mcp/demo", "fs_manage", {
       action: "copy",
       path: "selfdir",
       newPath: "selfdir/child",
@@ -299,7 +303,7 @@ describe("Batch 2 MCP tools", () => {
     expect(selfCopy.isError).toBe(true);
 
     // 2. zip_create output inside source rejected
-    const selfZip = await mcpCall(base, "/mcp/demo", "fs_manage_write", {
+    const selfZip = await mcpCall(base, "/mcp/demo", "fs_manage", {
       action: "zip_create",
       path: "selfdir",
       newPath: "selfdir/out.zip",
@@ -311,21 +315,21 @@ describe("Batch 2 MCP tools", () => {
       const slipZip = path.join(repoDir, "slip.zip");
       const p1 = Bun.spawn(["python", "-c", "import zipfile,sys; zf=zipfile.ZipFile(sys.argv[1],'w'); zf.writestr('../evil.txt','x'); zf.close()", slipZip]);
       await p1.exited;
-      const r1 = await mcpCall(base, "/mcp/demo", "fs_manage_write", { action: "zip_extract", path: "slip.zip", newPath: "out1" });
+      const r1 = await mcpCall(base, "/mcp/demo", "fs_manage", { action: "zip_extract", path: "slip.zip", newPath: "out1" });
       expect(r1.isError).toBe(true);
       expect(r1.text.toLowerCase()).toContain("zip-slip");
 
       const adsZip = path.join(repoDir, "ads.zip");
       const p2 = Bun.spawn(["python", "-c", "import zipfile,sys; zf=zipfile.ZipFile(sys.argv[1],'w'); zf.writestr('sub/file.txt:stream','x'); zf.close()", adsZip]);
       await p2.exited;
-      const r2 = await mcpCall(base, "/mcp/demo", "fs_manage_write", { action: "zip_extract", path: "ads.zip", newPath: "out2" });
+      const r2 = await mcpCall(base, "/mcp/demo", "fs_manage", { action: "zip_extract", path: "ads.zip", newPath: "out2" });
       expect(r2.isError).toBe(true);
       expect(r2.text.toLowerCase()).toContain("ads");
     }
 
     // 4. deleting a binary file skips snapshot creation
     await Bun.write(path.join(repoDir, "bin.dat"), new Uint8Array([1, 2, 0, 3, 4]));
-    const delBin = await mcpCall(base, "/mcp/demo", "fs_manage_write", { action: "delete", path: "bin.dat", permanent: true });
+    const delBin = await mcpCall(base, "/mcp/demo", "fs_manage", { action: "delete", path: "bin.dat", permanent: true });
     expect(delBin.isError).toBe(false);
     expect((delBin.json as { snapshotId?: string }).snapshotId).toBeUndefined();
 
@@ -353,7 +357,7 @@ describe("Batch 2 MCP tools", () => {
     for (const [tool, args] of [
       ["workspace_spec", { path: "missing-dir" }],
       ["fs_outline", { path: "missing.ts" }],
-      ["fs_manage", { action: "stat", path: "missing.txt" }],
+      ["workspace_spec", { path: "missing.txt" }],
     ] as Array<[string, Record<string, unknown>]>) {
       const res = await mcpCall(base, "/mcp/demo/ro", tool, args);
       expect(res.isError).toBe(true);
@@ -374,13 +378,13 @@ describe("Batch 2 MCP tools", () => {
 
     // 3. zip_create / zip_extract aliases (sources, archivePath, destination)
     if (Bun.which("tar")) {
-      const zc = await mcpCall(base, "/mcp/demo", "fs_manage_write", {
+      const zc = await mcpCall(base, "/mcp/demo", "fs_manage", {
         action: "zip_create",
         sources: ["a.txt"],
         archivePath: "aliased.zip",
       });
       expect(zc.isError).toBe(false);
-      const zx = await mcpCall(base, "/mcp/demo", "fs_manage_write", {
+      const zx = await mcpCall(base, "/mcp/demo", "fs_manage", {
         action: "zip_extract",
         archivePath: "aliased.zip",
         destination: "aliased-out",

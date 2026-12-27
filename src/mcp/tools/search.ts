@@ -364,6 +364,12 @@ export function registerSearchTools(server: McpServer, ctx: RepoContext, limits:
       description:
         "Search repo files by filename glob (`pattern`) or content (`query`, powered by ripgrep when installed) with literal/regex, glob filter, context lines, and cursor pagination. Read-only.",
       inputSchema: searchInputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async ({ pattern, query, regex, caseSensitive, glob, context, path: searchPath, maxResults, cursor, includeIgnored }) => {
       const started = Date.now();

@@ -56,7 +56,7 @@ type InspectorTab = "tools" | "active" | "outputs" | "diffs" | "goals" | "previe
 
 function toolIcon(tool: string) {
   if (tool === "run_cmd") return Terminal;
-  if (tool === "fs_edit_file" || tool === "fs_write_batch" || tool === "fs_manage_write") return Pencil;
+  if (tool === "fs_edit_file" || tool === "fs_write_batch" || tool === "fs_manage") return Pencil;
   if (tool === "search_files") return Search;
   return FileText;
 }

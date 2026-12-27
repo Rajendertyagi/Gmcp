@@ -129,6 +129,7 @@ type McpToolDef = {
   title?: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: Record<string, unknown>;
 };
 
 const pauseSchema = z.object({ paused: z.boolean() });
@@ -485,38 +486,52 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       requestId: Bun.randomUUIDv7(),
     });
     const text = await res.text();
+    const contentType = res.headers.get("content-type") ?? "";
     const tools: McpToolDef[] = [];
-    for (const block of text.split(/\r?\n\r?\n/)) {
-      const dataLine = block
-        .split(/\r?\n/)
-        .filter((l) => l.startsWith("data:"))
-        .map((l) => l.slice(5).trimStart())
-        .join("\n")
-        .trim();
-      if (!dataLine) continue;
-      try {
-        const parsed = JSON.parse(dataLine) as {
-          result?: {
-            tools?: Array<{
-              name?: string;
-              title?: string;
-              description?: string;
-              inputSchema?: Record<string, unknown>;
-            }>;
-          };
-        };
-        for (const t of parsed.result?.tools ?? []) {
-          if (typeof t.name === "string") {
-            tools.push({
-              name: t.name,
-              ...(typeof t.title === "string" ? { title: t.title } : {}),
-              description: typeof t.description === "string" ? t.description : "",
-              inputSchema: t.inputSchema && typeof t.inputSchema === "object" ? t.inputSchema : {},
-            });
-          }
+    const pushTools = (parsed: {
+      result?: {
+        tools?: Array<{
+          name?: string;
+          title?: string;
+          description?: string;
+          inputSchema?: Record<string, unknown>;
+          annotations?: Record<string, unknown>;
+        }>;
+      };
+    }) => {
+      for (const t of parsed.result?.tools ?? []) {
+        if (typeof t.name === "string") {
+          tools.push({
+            name: t.name,
+            ...(typeof t.title === "string" ? { title: t.title } : {}),
+            description: typeof t.description === "string" ? t.description : "",
+            inputSchema: t.inputSchema && typeof t.inputSchema === "object" ? t.inputSchema : {},
+            ...(t.annotations && typeof t.annotations === "object" ? { annotations: t.annotations } : {}),
+          });
         }
+      }
+    };
+
+    if (contentType.includes("application/json")) {
+      try {
+        pushTools(JSON.parse(text));
       } catch {
         // ignore
+      }
+    } else {
+      for (const block of text.split(/\r?\n\r?\n/)) {
+        const dataLine = block
+          .split(/\r?\n/)
+          .filter((l) => l.startsWith("data:"))
+          .map((l) => l.slice(5).trimStart())
+          .join("\n")
+          .trim();
+        if (!dataLine) continue;
+        try {
+          pushTools(JSON.parse(dataLine));
+        } catch {
+          // ignore
+        }
       }
     }
     return { status: res.status, latencyMs: Date.now() - started, tools };
@@ -587,6 +602,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
           group: classifyToolGroup(t.name, availableOnRo),
           availableOnRo,
           inputSchema: t.inputSchema,
+          ...(t.annotations ? { annotations: t.annotations } : {}),
           enabledRepos: repoResults
             .filter((r) => r.enabledTools.includes(t.name))
             .map((r) => ({ id: r.id, name: r.name })),
@@ -631,6 +647,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
           availableOnRo,
           ...(reason ? { reason } : {}),
           inputSchema: t.inputSchema,
+          ...(t.annotations ? { annotations: t.annotations } : {}),
         };
       });
       return json({

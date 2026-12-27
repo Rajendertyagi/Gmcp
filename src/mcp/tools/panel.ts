@@ -68,6 +68,12 @@ export function registerPanelReadTools(
     {
       description: "Read the currently displayed workspace Preview panel state (file/localhost URL/title/note). Read-only, local state only.",
       inputSchema: getPanelStateSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async () => {
       const started = Date.now();
@@ -105,6 +111,12 @@ export function registerShowInPanelTool(
     {
       description: "Display a workspace file or approved loopback localhost URL in GMcp's live Workspace Preview tab (via SSE). Unavailable on read-only routes.",
       inputSchema: showInPanelSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async ({ path: relPath, url, title, note, clear }) => {
       const started = Date.now();
@@ -189,6 +201,12 @@ export function registerOpenFileTool(
       description:
         "Reveal a workspace file/folder in Windows Explorer (`action:'reveal'`) or open a safe allowlisted file in its default OS app (`action:'open'`). Blocks scripts/executables. Requires allowShell.",
       inputSchema: openFileSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
     },
     async ({ path: relPath, action }) => {
       const started = Date.now();

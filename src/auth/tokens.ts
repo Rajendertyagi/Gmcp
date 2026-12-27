@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { JsonStore } from "../store/json-store.ts";
 
@@ -12,8 +12,18 @@ export interface TokenSummary {
   expiresAt: number;
 }
 
-function tokenSummaryId(raw: string): string {
-  return createHash("sha256").update(raw).digest("hex").slice(0, 12);
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function hashToken(raw: string): string {
+  return createHash("sha256").update(raw, "utf8").digest("hex");
+}
+
+function isHashedKey(key: string): boolean {
+  return SHA256_HEX_RE.test(key);
+}
+
+function summaryIdFromHash(hashHex: string): string {
+  return hashHex.slice(0, 12);
 }
 
 export interface StoredAccessToken {
@@ -81,18 +91,39 @@ function makeDefault(): TokenStoreData {
 function normalize(data: unknown): TokenStoreData {
   const d = (data && typeof data === "object" ? data : {}) as Partial<TokenStoreData>;
   const def = makeDefault();
+  const rawAccess =
+    d.accessTokens && typeof d.accessTokens === "object" && !Array.isArray(d.accessTokens)
+      ? (d.accessTokens as Record<string, StoredAccessToken>)
+      : {};
+  const rawRefresh =
+    d.refreshTokens && typeof d.refreshTokens === "object" && !Array.isArray(d.refreshTokens)
+      ? (d.refreshTokens as Record<string, StoredRefreshToken>)
+      : {};
+
+  // Migrate any legacy plaintext at_/rt_ keys to SHA-256 hex digests at rest.
+  const refreshTokens: Record<string, StoredRefreshToken> = {};
+  for (const [k, v] of Object.entries(rawRefresh)) {
+    if (!v || typeof v !== "object") continue;
+    const key = isHashedKey(k) ? k : hashToken(k);
+    refreshTokens[key] = v;
+  }
+  const accessTokens: Record<string, StoredAccessToken> = {};
+  for (const [k, v] of Object.entries(rawAccess)) {
+    if (!v || typeof v !== "object") continue;
+    const key = isHashedKey(k) ? k : hashToken(k);
+    const refreshTokenId =
+      typeof v.refreshTokenId === "string" && v.refreshTokenId.length > 0
+        ? (isHashedKey(v.refreshTokenId) ? v.refreshTokenId : hashToken(v.refreshTokenId))
+        : "";
+    accessTokens[key] = { ...v, refreshTokenId };
+  }
+
   return {
     schemaVersion: 1,
     adminToken:
       typeof d.adminToken === "string" && d.adminToken.trim().length > 0 ? d.adminToken : def.adminToken,
-    accessTokens:
-      d.accessTokens && typeof d.accessTokens === "object" && !Array.isArray(d.accessTokens)
-        ? (d.accessTokens as Record<string, StoredAccessToken>)
-        : {},
-    refreshTokens:
-      d.refreshTokens && typeof d.refreshTokens === "object" && !Array.isArray(d.refreshTokens)
-        ? (d.refreshTokens as Record<string, StoredRefreshToken>)
-        : {},
+    accessTokens,
+    refreshTokens,
   };
 }
 
@@ -141,7 +172,10 @@ export class TokenStore {
   async validateAdminToken(token: string | undefined): Promise<boolean> {
     if (!token) return false;
     const data = await this.getData();
-    return token === data.adminToken;
+    const a = Buffer.from(token, "utf8");
+    const b = Buffer.from(data.adminToken, "utf8");
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(a, b);
   }
 
   async issueToken(params: {
@@ -155,21 +189,23 @@ export class TokenStore {
   }): Promise<TokenIssueResult> {
     const accessToken = `at_${randomBytes(28).toString("hex")}`;
     const refreshToken = `rt_${randomBytes(28).toString("hex")}`;
+    const accessHash = hashToken(accessToken);
+    const refreshHash = hashToken(refreshToken);
     const now = Date.now();
     const accessTtl = params.accessTtlMs ?? ACCESS_TTL_MS;
     const refreshTtl = params.refreshTtlMs ?? REFRESH_TTL_MS;
 
     await this.store.update((current) => {
       const data = prune(normalize(current), now);
-      data.accessTokens[accessToken] = {
+      data.accessTokens[accessHash] = {
         clientId: params.clientId,
         repoId: params.repoId,
         readOnly: params.readOnly,
         resource: params.resource,
         expiresAt: now + accessTtl,
-        refreshTokenId: refreshToken,
+        refreshTokenId: refreshHash,
       };
-      data.refreshTokens[refreshToken] = {
+      data.refreshTokens[refreshHash] = {
         clientId: params.clientId,
         repoId: params.repoId,
         readOnly: params.readOnly,
@@ -190,54 +226,58 @@ export class TokenStore {
 
   async getRefreshToken(refreshToken: string): Promise<StoredRefreshToken | null> {
     const data = await this.getData();
-    const rec = data.refreshTokens[refreshToken];
+    const rec = data.refreshTokens[hashToken(refreshToken)];
     if (!rec) return null;
     if (rec.expiresAt <= Date.now()) return null;
     return rec;
   }
 
-  async rotateRefreshToken(refreshToken: string, params: {
-    clientId: string | null;
-    repoId: string | null;
-    readOnly: boolean;
-    resource: string | null;
-    scope?: string;
-  }): Promise<TokenIssueResult | null> {
+  /**
+   * Non-rotating refresh flow (for Google Gemini Persistent Linking):
+   * issues a fresh access_token linked to the same refresh token and returns
+   * the exact same refresh_token while extending its sliding expiry.
+   */
+  async refreshAccessToken(
+    refreshToken: string,
+    params: {
+      clientId: string | null;
+      repoId: string | null;
+      readOnly: boolean;
+      resource: string | null;
+      scope?: string;
+    },
+  ): Promise<TokenIssueResult | null> {
+    const refreshHash = hashToken(refreshToken);
     let issued: TokenIssueResult | null = null;
     await this.store.update((current) => {
-      const data = prune(normalize(current));
-      const rec = data.refreshTokens[refreshToken];
-      if (!rec || rec.expiresAt <= Date.now()) {
-        delete data.refreshTokens[refreshToken];
+      const now = Date.now();
+      const data = prune(normalize(current), now);
+      const rec = data.refreshTokens[refreshHash];
+      if (!rec || rec.expiresAt <= now) {
+        delete data.refreshTokens[refreshHash];
         return data;
       }
-      // Remove old refresh token (rotation) and any access tokens linked to it.
-      delete data.refreshTokens[refreshToken];
-      for (const [k, v] of Object.entries(data.accessTokens)) {
-        if (v.refreshTokenId === refreshToken) delete data.accessTokens[k];
-      }
+
+      // Keep the same refresh token active (sliding expiry) for persistent linking.
+      data.refreshTokens[refreshHash] = {
+        ...rec,
+        expiresAt: now + REFRESH_TTL_MS,
+      };
 
       const accessToken = `at_${randomBytes(28).toString("hex")}`;
-      const nextRefresh = `rt_${randomBytes(28).toString("hex")}`;
-      const now = Date.now();
-      data.accessTokens[accessToken] = {
+      const accessHash = hashToken(accessToken);
+      data.accessTokens[accessHash] = {
         clientId: params.clientId,
         repoId: params.repoId,
         readOnly: params.readOnly,
         resource: params.resource,
         expiresAt: now + ACCESS_TTL_MS,
-        refreshTokenId: nextRefresh,
+        refreshTokenId: refreshHash,
       };
-      data.refreshTokens[nextRefresh] = {
-        clientId: params.clientId,
-        repoId: params.repoId,
-        readOnly: params.readOnly,
-        resource: params.resource,
-        expiresAt: now + REFRESH_TTL_MS,
-      };
+
       issued = {
         accessToken,
-        refreshToken: nextRefresh,
+        refreshToken,
         expiresInSeconds: Math.floor(ACCESS_TTL_MS / 1000),
         scope: params.scope ?? "mcp",
         resource: params.resource,
@@ -247,13 +287,33 @@ export class TokenStore {
     return issued;
   }
 
+  async revokeRefreshToken(refreshToken: string): Promise<number> {
+    const refreshHash = hashToken(refreshToken);
+    let removed = 0;
+    await this.store.update((current) => {
+      const data = prune(normalize(current));
+      if (refreshHash in data.refreshTokens) {
+        delete data.refreshTokens[refreshHash];
+        removed++;
+      }
+      for (const [k, v] of Object.entries(data.accessTokens)) {
+        if (v.refreshTokenId === refreshHash) {
+          delete data.accessTokens[k];
+          removed++;
+        }
+      }
+      return data;
+    });
+    return removed;
+  }
+
   async validateAccessToken(
     token: string | undefined,
     expected: { repoId: string; readOnlyRoute: boolean },
   ): Promise<TokenValidationResult | TokenValidationFailure> {
     if (!token) return { ok: false, reason: "missing" };
     const data = await this.getData();
-    const rec = data.accessTokens[token];
+    const rec = data.accessTokens[hashToken(token)];
     if (!rec) return { ok: false, reason: "invalid" };
     if (rec.expiresAt <= Date.now()) return { ok: false, reason: "expired" };
 
@@ -295,7 +355,7 @@ export class TokenStore {
     const out: TokenSummary[] = [];
     for (const [k, v] of Object.entries(data.accessTokens)) {
       out.push({
-        id: tokenSummaryId(k),
+        id: summaryIdFromHash(k),
         kind: "access",
         clientId: v.clientId,
         repoId: v.repoId,
@@ -306,7 +366,7 @@ export class TokenStore {
     }
     for (const [k, v] of Object.entries(data.refreshTokens)) {
       out.push({
-        id: tokenSummaryId(k),
+        id: summaryIdFromHash(k),
         kind: "refresh",
         clientId: v.clientId,
         repoId: v.repoId,
@@ -344,15 +404,17 @@ export class TokenStore {
     let removed = 0;
     await this.store.update((current) => {
       const data = prune(normalize(current));
-      for (const k of Object.keys(data.accessTokens)) {
-        if (tokenSummaryId(k) === summaryId) {
-          delete data.accessTokens[k];
+      const revokedRefreshHashes = new Set<string>();
+      for (const k of Object.keys(data.refreshTokens)) {
+        if (summaryIdFromHash(k) === summaryId) {
+          delete data.refreshTokens[k];
+          revokedRefreshHashes.add(k);
           removed++;
         }
       }
-      for (const k of Object.keys(data.refreshTokens)) {
-        if (tokenSummaryId(k) === summaryId) {
-          delete data.refreshTokens[k];
+      for (const [k, v] of Object.entries(data.accessTokens)) {
+        if (summaryIdFromHash(k) === summaryId || revokedRefreshHashes.has(v.refreshTokenId)) {
+          delete data.accessTokens[k];
           removed++;
         }
       }

@@ -23,6 +23,12 @@ export function registerCheckpointTools(
       description:
         "Inspect pre-edit snapshots (`list`, `diff` — read-only) or perform hash-verified rollback (`restore` — requires write permissions).",
       inputSchema: checkpointUndoSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
     async ({ action, id, path: filterPath, limit, expectedCurrentSha256 }) => {
       const started = Date.now();

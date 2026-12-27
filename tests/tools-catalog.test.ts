@@ -92,22 +92,34 @@ describe("MCP tools catalog API", () => {
     const global = (await gRes.json()) as {
       ok: boolean;
       totalCount: number;
-      tools: Array<{ name: string; description: string; group: string; availableOnRo: boolean; inputSchema: Record<string, unknown>; enabledRepos: Array<{ id: string }> }>;
+      tools: Array<{ name: string; description: string; group: string; availableOnRo: boolean; inputSchema: Record<string, unknown>; annotations?: Record<string, unknown>; enabledRepos: Array<{ id: string }> }>;
       repos: Array<{ id: string; activeCount: number; roCount: number; totalCount: number }>;
     };
     expect(global.ok).toBe(true);
-    expect(global.totalCount).toBe(24);
+    expect(global.totalCount).toBe(23);
+    expect(global.tools.find((t) => t.name === "fs_manage_write")).toBeUndefined();
+    for (const tool of global.tools) {
+      expect(tool.annotations).toBeObject();
+      expect(typeof tool.annotations?.readOnlyHint).toBe("boolean");
+      expect(typeof tool.annotations?.destructiveHint).toBe("boolean");
+      expect(typeof tool.annotations?.idempotentHint).toBe("boolean");
+      expect(typeof tool.annotations?.openWorldHint).toBe("boolean");
+      if (tool.availableOnRo && tool.name !== "checkpoint_undo") {
+        expect(tool.annotations?.readOnlyHint).toBe(true);
+      }
+    }
     const runCmd = global.tools.find((t) => t.name === "run_cmd");
     expect(runCmd?.group).toBe("Shell");
     expect(runCmd?.availableOnRo).toBe(false);
+    expect(runCmd?.annotations?.openWorldHint).toBe(true);
     expect(runCmd?.description.length).toBeGreaterThan(10);
     expect(runCmd?.enabledRepos.map((r) => r.id)).toEqual(["pwr"]);
 
     const stdSum = global.repos.find((r) => r.id === "std");
     const pwrSum = global.repos.find((r) => r.id === "pwr");
-    expect(stdSum?.activeCount).toBe(21);
-    expect(stdSum?.roCount).toBe(12);
-    expect(pwrSum?.activeCount).toBe(24);
+    expect(stdSum?.activeCount).toBe(20);
+    expect(stdSum?.roCount).toBe(11);
+    expect(pwrSum?.activeCount).toBe(23);
 
     // Per-repo catalog shows exact gating reason for run_cmd on standard repo
     const rRes = await fetch(`${base}/api/admin/repos/std/tools`, { headers: auth });
@@ -117,8 +129,8 @@ describe("MCP tools catalog API", () => {
       totalCount: number;
       tools: Array<{ name: string; enabled: boolean; reason?: string }>;
     };
-    expect(stdDetail.activeCount).toBe(21);
-    expect(stdDetail.totalCount).toBe(24);
+    expect(stdDetail.activeCount).toBe(20);
+    expect(stdDetail.totalCount).toBe(23);
     const stdRunCmd = stdDetail.tools.find((t) => t.name === "run_cmd");
     expect(stdRunCmd?.enabled).toBe(false);
     expect(stdRunCmd?.reason).toContain("allowShell");
@@ -132,7 +144,7 @@ describe("MCP tools catalog API", () => {
       tools: Array<{ name: string; enabled: boolean; reason?: string }>;
     };
     expect(pwrPaused.pausedWrites).toBe(true);
-    expect(pwrPaused.activeCount).toBe(12);
+    expect(pwrPaused.activeCount).toBe(11);
     expect(pwrPaused.tools.find((t) => t.name === "fs_edit_file")?.reason).toContain("paused");
   });
 });

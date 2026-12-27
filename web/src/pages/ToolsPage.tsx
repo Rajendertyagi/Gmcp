@@ -207,6 +207,26 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
                             write/mutating
                           </Badge>
                         )}
+                        {tool.annotations?.readOnlyHint ? (
+                          <Badge variant="secondary" className="text-[9px] font-mono">
+                            readOnly
+                          </Badge>
+                        ) : null}
+                        {tool.annotations?.destructiveHint ? (
+                          <Badge variant="destructive" className="text-[9px] font-mono">
+                            destructive
+                          </Badge>
+                        ) : null}
+                        {tool.annotations?.idempotentHint ? (
+                          <Badge variant="outline" className="text-[9px] font-mono">
+                            idempotent
+                          </Badge>
+                        ) : null}
+                        {tool.annotations?.openWorldHint ? (
+                          <Badge variant="outline" className="text-[9px] font-mono border-warning/40 text-warning">
+                            openWorld
+                          </Badge>
+                        ) : null}
                       </div>
                     </div>
                   </div>

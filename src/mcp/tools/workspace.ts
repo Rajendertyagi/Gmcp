@@ -9,11 +9,13 @@ import {
   DEFAULT_IGNORED_SEGMENTS,
   asErrorMessage,
   auditTool,
+  isIgnoredRelPath,
   textResult,
 } from "./shared.ts";
 
 const workspaceSpecSchema = z.object({
-  path: z.string().default(".").describe("Repo-relative subdirectory to inspect (default '.')"),
+  path: z.string().default(".").describe("Repo-relative directory or file path to inspect (default '.')"),
+  glob: z.string().optional().describe("Optional glob filter when inspecting a directory (e.g. **/*.ts)"),
   maxDepth: z.number().int().min(1).max(6).default(2).describe("Maximum directory tree depth"),
   maxEntries: z.number().int().min(1).max(1000).default(200).describe("Maximum tree entries to return"),
   includeIgnored: z.boolean().default(false).describe("Include node_modules, .git, dist, build, etc."),
@@ -186,30 +188,96 @@ export function registerWorkspaceTools(
     "workspace_spec",
     {
       description:
-        "Inspect the workspace root summary, bounded directory tree, Git metadata (supports .git directory or worktree/submodule file), policy flags, and active server limits. Read-only.",
+        "Inspect the workspace root summary, bounded directory tree (optional glob filter), single-file stat metadata, Git metadata (supports .git directory or worktree/submodule file), policy flags, and active server limits. Read-only.",
       inputSchema: workspaceSpecSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
-    async ({ path: targetPath, maxDepth, maxEntries, includeIgnored }) => {
+    async ({ path: targetPath, glob, maxDepth, maxEntries, includeIgnored }) => {
       const started = Date.now();
-      const summary = `workspace_spec ${targetPath} depth=${maxDepth}`;
+      const summary = `workspace_spec ${targetPath}${glob ? ` (${glob})` : ""} depth=${maxDepth}`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "workspace_spec", summary });
       try {
         const abs = await resolveRepoPath(ctx.root, targetPath);
         const st = await stat(abs);
+        const basePath = toRepoRelative(ctx.root, abs).replaceAll("\\", "/");
+        const git = await detectGitMeta(ctx.root);
+
         if (!st.isDirectory()) {
-          await auditTool(exec, ctx, "workspace_spec", started, false, summary, "Not a directory");
-          return textResult(`Not a directory: ${targetPath}`, true);
+          const payload = {
+            repoId: ctx.repoId,
+            rootPath: path.resolve(ctx.root),
+            basePath,
+            platform: process.platform,
+            profile: ctx.profile,
+            permissions: {
+              readOnly: ctx.readOnly,
+              allowWrite: ctx.allowWrite,
+              allowShell: ctx.allowShell,
+              pausedWrites: Boolean(ctx.pausedWrites),
+            },
+            git,
+            limits,
+            target: {
+              path: basePath,
+              type: st.isFile() ? "file" : "other",
+              size: st.size,
+              mtimeMs: st.mtimeMs,
+              ctimeMs: st.ctimeMs,
+            },
+            treeCount: 0,
+            truncated: false,
+            tree: [],
+          };
+          await auditTool(exec, ctx, "workspace_spec", started, true, summary);
+          return textResult(JSON.stringify(payload, null, 2));
         }
 
-        const [git, tree] = await Promise.all([
-          detectGitMeta(ctx.root),
-          scanTree(ctx.root, abs, maxDepth, maxEntries, includeIgnored),
-        ]);
+        let tree: { entries: TreeEntry[]; truncated: boolean };
+        if (glob) {
+          const entries: TreeEntry[] = [];
+          let truncated = false;
+          const g = new Bun.Glob(glob);
+          for await (const match of g.scan({ cwd: abs, dot: false, onlyFiles: false })) {
+            if (!includeIgnored && isIgnoredRelPath(match)) continue;
+            let safeAbs: string;
+            try {
+              safeAbs = await resolveRepoPath(ctx.root, path.relative(ctx.root, path.join(abs, match)));
+            } catch {
+              continue;
+            }
+            const relClean = toRepoRelative(ctx.root, safeAbs).replaceAll("\\", "/");
+            if (!includeIgnored && isIgnoredRelPath(relClean)) continue;
+            if (entries.length >= maxEntries) {
+              truncated = true;
+              break;
+            }
+            try {
+              const childSt = await stat(safeAbs);
+              entries.push({
+                path: relClean,
+                name: path.basename(safeAbs),
+                type: childSt.isDirectory() ? "directory" : childSt.isFile() ? "file" : "other",
+                depth: match.split(/[\\/]+/).length,
+                ...(childSt.isFile() ? { size: childSt.size } : {}),
+              });
+            } catch {
+              // skip disappearing entry
+            }
+          }
+          tree = { entries, truncated };
+        } else {
+          tree = await scanTree(ctx.root, abs, maxDepth, maxEntries, includeIgnored);
+        }
 
         const payload = {
           repoId: ctx.repoId,
           rootPath: path.resolve(ctx.root),
-          basePath: toRepoRelative(ctx.root, abs).replaceAll("\\", "/"),
+          basePath,
           platform: process.platform,
           profile: ctx.profile,
           permissions: {
@@ -220,6 +288,13 @@ export function registerWorkspaceTools(
           },
           git,
           limits,
+          target: {
+            path: basePath,
+            type: "directory",
+            size: st.size,
+            mtimeMs: st.mtimeMs,
+            ctimeMs: st.ctimeMs,
+          },
           treeCount: tree.entries.length,
           truncated: tree.truncated,
           tree: tree.entries,
@@ -242,6 +317,12 @@ export function registerWorkspaceTools(
       description:
         "Return active workspace capabilities, limits, permission gates, and recommended tool workflows. Read-only.",
       inputSchema: sidecarGuideSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async () => {
       const started = Date.now();
@@ -271,6 +352,7 @@ export function registerWorkspaceTools(
           ],
           notes: [
             "All paths must be repo-relative; traversal, UNC, and alternate data streams are rejected.",
+            "Use workspace_spec for directory listing/glob/stat; fs_manage is the write-only tool (mkdir/copy/rename/delete/zip).",
             "fs_edit_file preserves original UTF-8 BOM and CRLF/LF line endings and saves pre-edit snapshots.",
             "fs_write_batch supports mode: overwrite | create | append, expectedExists, expectedSha256, and operationId.",
           ],

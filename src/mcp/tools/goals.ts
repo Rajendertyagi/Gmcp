@@ -42,6 +42,12 @@ export function registerGoalReadTools(
     {
       description: "List persistent workspace-scoped goals with status filter and cursor pagination. Read-only.",
       inputSchema: listGoalsSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async ({ status, limit, cursor }) => {
       const started = Date.now();
@@ -77,6 +83,12 @@ export function registerGoalWriteTools(
     {
       description: "Create a persistent workspace-scoped goal (revision 1). Mutating; unavailable on read-only routes.",
       inputSchema: addGoalSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
     async ({ title, note }) => {
       const started = Date.now();
@@ -107,6 +119,12 @@ export function registerGoalWriteTools(
     {
       description: "Update an existing workspace goal with monotonic revision tracking and optional expectedRevision guard. Mutating.",
       inputSchema: updateGoalSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
     async ({ id, title, note, status, expectedRevision }) => {
       const started = Date.now();
@@ -137,6 +155,12 @@ export function registerGoalWriteTools(
     {
       description: "Mark a workspace goal as completed by `id` or `title` keyword. Mutating.",
       inputSchema: completeGoalSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async ({ id, title }) => {
       const started = Date.now();
@@ -167,6 +191,12 @@ export function registerGoalWriteTools(
     {
       description: "Delete a workspace goal by `id`. Mutating; unavailable on read-only routes.",
       inputSchema: deleteGoalSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
     async ({ id }) => {
       const started = Date.now();

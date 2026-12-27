@@ -32,6 +32,10 @@ afterEach(async () => {
 });
 
 function parseSse(text: string): Array<{ result?: { tools?: Array<{ name: string }>; content?: Array<{ text: string }>; isError?: boolean } }> {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try { return [JSON.parse(trimmed)]; } catch {}
+  }
   const out = [];
   for (const b of text.split(/\r?\n\r?\n/)) {
     const d = b.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n").trim();
@@ -188,23 +192,25 @@ describe("Phase 12 daily-use tool completeness", () => {
     expect(all.replacements).toBe(1);
   });
 
-  test("fs_manage_write mkdir/rename/delete gated off /ro and snapshots deleted file", async () => {
+  test("fs_manage mkdir/rename/delete gated off /ro and snapshots deleted file", async () => {
     const { repoDir, tok, tokRo, call, list, snapshots } = await startServer();
 
-    expect(await list("/mcp/demo", tok)).toContain("fs_manage_write");
+    expect(await list("/mcp/demo", tok)).toContain("fs_manage");
+    expect(await list("/mcp/demo", tok)).not.toContain("fs_manage_write");
+    expect(await list("/mcp/demo/ro", tokRo)).not.toContain("fs_manage");
     expect(await list("/mcp/demo/ro", tokRo)).not.toContain("fs_manage_write");
 
-    const mk = await call("/mcp/demo", tok, "fs_manage_write", { action: "mkdir", path: "sub/dir" });
+    const mk = await call("/mcp/demo", tok, "fs_manage", { action: "mkdir", path: "sub/dir" });
     expect(mk.isError).toBe(false);
 
-    const rn = await call("/mcp/demo", tok, "fs_manage_write", { action: "rename", path: "src/main.ts", newPath: "sub/dir/moved.ts" });
+    const rn = await call("/mcp/demo", tok, "fs_manage", { action: "rename", path: "src/main.ts", newPath: "sub/dir/moved.ts" });
     expect(rn.isError).toBe(false);
     expect(await Bun.file(path.join(repoDir, "sub", "dir", "moved.ts")).exists()).toBe(true);
 
-    const rootDel = await call("/mcp/demo", tok, "fs_manage_write", { action: "delete", path: "." });
+    const rootDel = await call("/mcp/demo", tok, "fs_manage", { action: "delete", path: "." });
     expect(rootDel.isError).toBe(true);
 
-    const del = (await call("/mcp/demo", tok, "fs_manage_write", { action: "delete", path: "sub/dir/moved.ts", permanent: true })).data as {
+    const del = (await call("/mcp/demo", tok, "fs_manage", { action: "delete", path: "sub/dir/moved.ts", permanent: true })).data as {
       ok: boolean;
       snapshotId: string;
     };

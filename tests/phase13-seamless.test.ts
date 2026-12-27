@@ -94,6 +94,21 @@ describe("Phase 13 seamless always-on & localAuthMode", () => {
     const ts = await fetch(`${base}/mcp/demo`, { method: "POST", headers: { ...h, "tailscale-user-login": "u@example.com" }, body });
     expect(ts.status).toBe(401);
 
+    // Cloudflare / nginx / CDN proxy headers must also be rejected on both MCP loopback_open and Admin routes.
+    for (const [hdr, val] of [
+      ["cf-connecting-ip", "203.0.113.10"],
+      ["x-real-ip", "203.0.113.11"],
+      ["x-forwarded-proto", "https"],
+      ["true-client-ip", "203.0.113.12"],
+    ] as const) {
+      const mcpRes = await fetch(`${base}/mcp/demo`, { method: "POST", headers: { ...h, [hdr]: val }, body });
+      expect(mcpRes.status).toBe(401);
+      const adminRes = await fetch(`${base}/api/admin/state`, {
+        headers: { authorization: `Bearer ${adminToken}`, [hdr]: val },
+      });
+      expect(adminRes.status).toBe(404);
+    }
+
     // Explicit wrong token is still rejected.
     const badTok = await fetch(`${base}/mcp/demo`, { method: "POST", headers: { ...h, authorization: "Bearer wrong" }, body });
     expect(badTok.status).toBe(401);

@@ -1,4 +1,4 @@
-import { cp, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
+import { cp, mkdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/server";
@@ -9,18 +9,15 @@ import type { ToolExecContext } from "./index.ts";
 import { killPidTree, trackActivePid, untrackActivePid } from "./cmd.ts";
 import { buildShellArgv, detectShell } from "./proc.ts";
 import {
-  DEFAULT_IGNORED_SEGMENTS,
   asErrorMessage,
   auditTool,
   detectBomAndEol,
   formatLineId,
-  isIgnoredRelPath,
   lineHash2,
   readTextPreserveBom,
   restoreBomAndEol,
   sha256Hex,
   textResult,
-  type ToolResult,
 } from "./shared.ts";
 
 // Bounded idempotency cache for fs_write_batch operationId (per repo).
@@ -60,14 +57,6 @@ const readBatchInputSchema = z.object({
   maxBytes: z.number().int().positive().optional().describe("Max bytes to return per file (capped by server maxFileReadBytes)"),
   cursor: z.string().optional().describe("Opaque cursor returned by a previous truncated read (line or byte offset)"),
   includeLineIds: z.boolean().default(true).describe("Prefix returned lines with deterministic N:hh line IDs for exact fs_edit_file edits"),
-});
-
-const manageInputSchema = z.object({
-  action: z.enum(["list", "stat"]).describe("Read-only filesystem action"),
-  path: z.string().default(".").describe("Repo-relative path"),
-  glob: z.string().optional().describe("Optional glob filter for list action (e.g. **/*.ts)"),
-  maxEntries: z.number().int().positive().max(5000).optional().describe("Max entries to return for list"),
-  includeIgnored: z.boolean().default(false).describe("Include node_modules, .git, dist, build, etc."),
 });
 
 const manageWriteInputSchema = z.object({
@@ -299,96 +288,6 @@ async function readOneFile(
   }
 }
 
-async function listDir(
-  ctx: RepoContext,
-  relativePath: string,
-  globPattern: string | undefined,
-  maxEntries: number,
-  includeIgnored: boolean,
-): Promise<ToolResult> {
-  const abs = await resolveRepoPath(ctx.root, relativePath);
-  const st = await stat(abs);
-  if (!st.isDirectory()) {
-    return textResult(`Not a directory: ${relativePath}`, true);
-  }
-
-  const entries: Array<Record<string, unknown>> = [];
-  if (globPattern) {
-    const g = new Bun.Glob(globPattern);
-    for await (const match of g.scan({ cwd: abs, dot: false, onlyFiles: false })) {
-      if (!includeIgnored && isIgnoredRelPath(match)) continue;
-      const childAbs = path.join(abs, match);
-      let safeAbs: string;
-      try {
-        safeAbs = await resolveRepoPath(ctx.root, path.relative(ctx.root, childAbs));
-      } catch {
-        continue;
-      }
-      const relClean = toRepoRelative(ctx.root, safeAbs).replaceAll("\\", "/");
-      if (!includeIgnored && isIgnoredRelPath(relClean)) continue;
-      try {
-        const childSt = await stat(safeAbs);
-        entries.push({
-          path: relClean,
-          type: childSt.isDirectory() ? "directory" : childSt.isFile() ? "file" : "other",
-          size: childSt.size,
-        });
-      } catch {
-        // skip disappearing entries
-      }
-      if (entries.length >= maxEntries) break;
-    }
-  } else {
-    const dirents = await readdir(abs, { withFileTypes: true });
-    for (const d of dirents) {
-      if (entries.length >= maxEntries) break;
-      if (!includeIgnored && DEFAULT_IGNORED_SEGMENTS.has(d.name)) continue;
-      const childAbs = path.join(abs, d.name);
-      let safeAbs: string;
-      try {
-        safeAbs = await resolveRepoPath(ctx.root, path.relative(ctx.root, childAbs));
-      } catch {
-        continue;
-      }
-      try {
-        const childSt = await stat(safeAbs);
-        entries.push({
-          name: d.name,
-          path: toRepoRelative(ctx.root, safeAbs).replaceAll("\\", "/"),
-          type: d.isDirectory() ? "directory" : d.isFile() ? "file" : "other",
-          size: childSt.size,
-        });
-      } catch {
-        entries.push({
-          name: d.name,
-          path: toRepoRelative(ctx.root, safeAbs).replaceAll("\\", "/"),
-          type: d.isDirectory() ? "directory" : d.isFile() ? "file" : "other",
-        });
-      }
-    }
-  }
-
-  return textResult(JSON.stringify({ root: ctx.repoId, path: relativePath, count: entries.length, entries }, null, 2));
-}
-
-async function statPath(ctx: RepoContext, relativePath: string): Promise<ToolResult> {
-  const abs = await resolveRepoPath(ctx.root, relativePath);
-  const st = await stat(abs);
-  return textResult(
-    JSON.stringify(
-      {
-        path: toRepoRelative(ctx.root, abs).replaceAll("\\", "/"),
-        type: st.isDirectory() ? "directory" : st.isFile() ? "file" : "other",
-        size: st.size,
-        mtimeMs: st.mtimeMs,
-        ctimeMs: st.ctimeMs,
-      },
-      null,
-      2,
-    ),
-  );
-}
-
 const ZIP_MAX_ENTRIES = 5000;
 const ZIP_MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024; // 512 MiB cap
 const ZIP_MAX_LIST_BYTES = 2 * 1024 * 1024;
@@ -541,6 +440,12 @@ export function registerFsTools(server: McpServer, ctx: RepoContext, limits: App
       description:
         "Read one or more text files from the repo with optional line/byte ranges, head/tail, cursor pagination, SHA-256 hash, and deterministic N:hh line IDs for exact edits. Read-only.",
       inputSchema: readBatchInputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async ({ paths, startLine, endLine, head, tail, byteOffset, maxBytes, cursor, includeLineIds }) => {
       const started = Date.now();
@@ -574,34 +479,6 @@ export function registerFsTools(server: McpServer, ctx: RepoContext, limits: App
       }
     },
   );
-
-  server.registerTool(
-    "fs_manage",
-    {
-      description:
-        "Read-only filesystem operations for the repo: list directory entries or stat a path. Paths are relative to the repo root.",
-      inputSchema: manageInputSchema,
-    },
-    async ({ action, path: targetPath, glob, maxEntries, includeIgnored }) => {
-      const started = Date.now();
-      const summary = `${action} ${targetPath}${glob ? ` (${glob})` : ""}`;
-      const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "fs_manage", summary });
-      try {
-        const cap = maxEntries ?? 500;
-        const result = action === "list"
-          ? await listDir(ctx, targetPath, glob, cap, includeIgnored)
-          : await statPath(ctx, targetPath);
-        await auditTool(exec, ctx, "fs_manage", started, !result.isError, summary);
-        return result;
-      } catch (err) {
-        const msg = asErrorMessage(err, targetPath);
-        await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-        return textResult(msg, true);
-      } finally {
-        if (callId) exec.events?.endCall(callId);
-      }
-    },
-  );
 }
 
 export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits: AppLimits, exec: ToolExecContext): void {
@@ -611,6 +488,12 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
       description:
         "Batch create, overwrite, or append text files with optional expectedExists, expectedSha256 concurrency guard, and operationId idempotency. Mutating; unavailable on read-only routes.",
       inputSchema: writeBatchInputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
     async ({ operationId, files }) => {
       const started = Date.now();
@@ -747,6 +630,12 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
       description:
         "Edit a file atomically using exact N:hh line-ID ranges or unique text replacement (single edit or multi-edit `edits[]`). Supports expectedSha256, dryRun, BOM/CRLF preservation, and optional verify + rollbackOnFail (verify requires allowShell). Mutating.",
       inputSchema: editFileInputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
     async ({ path: relPath, target, replacement, replaceAll, edits, expectedSha256, dryRun, verify, rollbackOnFail }) => {
       const started = Date.now();
@@ -1012,11 +901,17 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
   );
 
   server.registerTool(
-    "fs_manage_write",
+    "fs_manage",
     {
       description:
         "Mutating filesystem operations: mkdir, copy, rename/move, delete (Windows Recycle Bin by default; permanent:true to skip), zip_create (use archivePath + sources/path), and zip_extract (use archivePath/path + destination/newPath; zip-slip & ADS safe). Unavailable on /ro.",
       inputSchema: manageWriteInputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
     async ({ action, path: rawTargetPath, newPath: rawNewPath, destination, archivePath, paths: rawMultiPaths, sources, recursive, permanent }) => {
       const started = Date.now();
@@ -1025,7 +920,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
       const multiPaths = sources ?? rawMultiPaths;
       const primarySource = targetPath ?? multiPaths?.[0];
       const summary = `${action} ${primarySource ?? ""}${newPath ? ` -> ${newPath}` : ""}`;
-      const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "fs_manage_write", summary });
+      const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "fs_manage", summary });
       try {
         if (!primarySource) {
           const msg = action === "zip_create"
@@ -1033,89 +928,89 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             : action === "zip_extract"
               ? "Provide `archivePath` (or `path`) and `destination` (or `newPath`)"
               : "`path` is required";
-          await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+          await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
           return textResult(msg, true);
         }
         const abs = await resolveRepoPath(ctx.root, primarySource);
         const relClean = toRepoRelative(ctx.root, abs).replaceAll("\\", "/");
         if (relClean === "." && (action === "rename" || action === "delete" || action === "copy")) {
           const msg = `Cannot ${action} repo root`;
-          await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+          await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
           return textResult(msg, true);
         }
 
         if (action === "mkdir") {
           await mkdir(abs, { recursive: true });
-          await auditTool(exec, ctx, "fs_manage_write", started, true, summary);
+          await auditTool(exec, ctx, "fs_manage", started, true, summary);
           return textResult(JSON.stringify({ ok: true, action, path: relClean }, null, 2));
         }
 
         if (action === "copy") {
           if (!newPath) {
             const msg = "newPath is required for copy";
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
           const destAbs = await resolveRepoPath(ctx.root, newPath);
           const destRel = toRepoRelative(ctx.root, destAbs).replaceAll("\\", "/");
           if (destRel === ".") {
             const msg = "Cannot copy onto repo root";
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
           const srcSt = await stat(abs);
           if (srcSt.isDirectory() && !recursive) {
             const msg = "Set recursive:true to copy a directory";
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
           if (srcSt.isDirectory() && isSameOrInside(abs, destAbs)) {
             const msg = "Cannot copy a directory into itself or a subdirectory of itself";
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
           await mkdir(path.dirname(destAbs), { recursive: true });
           await cp(abs, destAbs, { recursive: srcSt.isDirectory() });
-          await auditTool(exec, ctx, "fs_manage_write", started, true, summary);
+          await auditTool(exec, ctx, "fs_manage", started, true, summary);
           return textResult(JSON.stringify({ ok: true, action, from: relClean, to: destRel }, null, 2));
         }
 
         if (action === "rename") {
           if (!newPath) {
             const msg = "newPath is required for rename";
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
           const destAbs = await resolveRepoPath(ctx.root, newPath);
           const destRel = toRepoRelative(ctx.root, destAbs).replaceAll("\\", "/");
           if (destRel === ".") {
             const msg = "Cannot rename onto repo root";
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
           await mkdir(path.dirname(destAbs), { recursive: true });
           await rename(abs, destAbs);
-          await auditTool(exec, ctx, "fs_manage_write", started, true, summary);
+          await auditTool(exec, ctx, "fs_manage", started, true, summary);
           return textResult(JSON.stringify({ ok: true, action, from: relClean, to: destRel }, null, 2));
         }
 
         if (action === "zip_create") {
           if (!newPath) {
             const msg = "newPath (output .zip path) is required for zip_create";
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
           const tarBin = Bun.which("tar");
           if (!tarBin) {
             const msg = "tar binary not found in PATH";
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
           const outAbs = await resolveRepoPath(ctx.root, newPath);
           const outRel = toRepoRelative(ctx.root, outAbs).replaceAll("\\", "/");
           if (!outRel.toLowerCase().endsWith(".zip")) {
             const msg = "newPath must end with .zip for zip_create";
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
           const inputs = multiPaths ?? [primarySource];
@@ -1124,7 +1019,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             const inAbs = await resolveRepoPath(ctx.root, p);
             if (isSameOrInside(inAbs, outAbs)) {
               const msg = `Output archive cannot be inside source path: ${p}`;
-              await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
               return textResult(msg, true);
             }
             safeInputs.push(toRepoRelative(ctx.root, inAbs).replaceAll("\\", "/"));
@@ -1137,24 +1032,24 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
           });
           if (zRes.timedOut || zRes.exitCode !== 0) {
             const msg = zRes.timedOut ? "tar timed out" : (zRes.stderr.trim() || `tar exited ${zRes.exitCode}`);
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
           const zSt = await stat(outAbs);
-          await auditTool(exec, ctx, "fs_manage_write", started, true, summary);
+          await auditTool(exec, ctx, "fs_manage", started, true, summary);
           return textResult(JSON.stringify({ ok: true, action, archive: outRel, bytes: zSt.size, sources: safeInputs }, null, 2));
         }
 
         if (action === "zip_extract") {
           if (!newPath) {
             const msg = "newPath (destination directory) is required for zip_extract";
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
           const tarBin = Bun.which("tar");
           if (!tarBin) {
             const msg = "tar binary not found in PATH";
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
           const zFileSt = await stat(abs);
@@ -1172,13 +1067,13 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
               : listRes.stdoutOverflow
                 ? "Archive listing exceeded safety cap"
                 : (listRes.stderr.trim() || `tar -tvf exited ${listRes.exitCode}`);
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
           const lines = listRes.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
           if (lines.length > ZIP_MAX_ENTRIES) {
             const msg = `Archive has too many entries (${lines.length} > ${ZIP_MAX_ENTRIES})`;
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
           const entryNames: string[] = [];
@@ -1187,7 +1082,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             const modeChar = line[0];
             if (modeChar === "l" || modeChar === "h") {
               const msg = `Archive contains disallowed link entry: ${line.slice(0, 120)}`;
-              await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
               return textResult(msg, true);
             }
             const parts = line.trim().split(/\s+/);
@@ -1196,7 +1091,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
               totalUncompressed += sizeField;
               if (totalUncompressed > ZIP_MAX_UNCOMPRESSED_BYTES) {
                 const msg = `Archive uncompressed size exceeds cap (${totalUncompressed} > ${ZIP_MAX_UNCOMPRESSED_BYTES})`;
-                await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+                await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
                 return textResult(msg, true);
               }
             }
@@ -1209,14 +1104,14 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
               norm.split("/").includes("..")
             ) {
               const msg = `Unsafe archive entry rejected (zip-slip/ADS guard): ${name}`;
-              await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
               return textResult(msg, true);
             }
             entryNames.push(norm);
           }
           if (zFileSt.size > 0 && totalUncompressed > 10 * 1024 * 1024 && totalUncompressed / zFileSt.size > 100) {
             const msg = "Archive compression ratio exceeds 100:1 safety cap (possible zip bomb)";
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
           await mkdir(destAbs, { recursive: true });
@@ -1227,10 +1122,10 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
           });
           if (exRes.timedOut || exRes.exitCode !== 0) {
             const msg = exRes.timedOut ? "tar -xf timed out" : (exRes.stderr.trim() || `tar -xf exited ${exRes.exitCode}`);
-            await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
-          await auditTool(exec, ctx, "fs_manage_write", started, true, summary);
+          await auditTool(exec, ctx, "fs_manage", started, true, summary);
           return textResult(JSON.stringify({ ok: true, action, archive: relClean, destination: destRel, entries: entryNames.length }, null, 2));
         }
 
@@ -1288,7 +1183,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
               const msg = psRes.timedOut
                 ? "Recycle Bin delete timed out (pass permanent:true to permanently delete)"
                 : `Recycle Bin delete failed (pass permanent:true to permanently delete): ${psRes.stderr.trim() || `exit ${psRes.exitCode}`}`;
-              await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
               return textResult(msg, true);
             }
             recycled = true;
@@ -1298,11 +1193,11 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
           await rm(abs, { recursive: st.isDirectory() ? recursive : false });
         }
 
-        await auditTool(exec, ctx, "fs_manage_write", started, true, summary);
+        await auditTool(exec, ctx, "fs_manage", started, true, summary);
         return textResult(JSON.stringify({ ok: true, action, path: relClean, recycled, ...(snapId ? { snapshotId: snapId } : {}) }, null, 2));
       } catch (err) {
         const msg = asErrorMessage(err, rawTargetPath ?? archivePath ?? rawMultiPaths?.[0] ?? sources?.[0]);
-        await auditTool(exec, ctx, "fs_manage_write", started, false, summary, msg);
+        await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
         return textResult(msg, true);
       } finally {
         if (callId) exec.events?.endCall(callId);

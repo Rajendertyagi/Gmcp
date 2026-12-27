@@ -9,6 +9,7 @@ import type { RepoRegistryStore } from "../repos/registry.ts";
 import type { AuditLog } from "../security/audit.ts";
 import { checkRepoAvailability, repoEntrySchema } from "../repos/registry.ts";
 import { checkPublicHealth } from "../tunnel/health-check.ts";
+import { isDirectLoopback } from "./loopback.ts";
 
 export interface AdminRouteDeps {
   config: AppConfig;
@@ -52,44 +53,15 @@ function getBearerToken(req: Request): string | undefined {
   return token || undefined;
 }
 
-function hostIsLoopback(hostHeader: string | null): boolean {
-  if (!hostHeader) return false;
-  const host = hostHeader.trim().toLowerCase();
-  // Handle bracketed IPv6 with optional port: [::1]:8788
-  if (host.startsWith("[")) {
-    const m = host.match(/^\[([^\]]+)\](?::\d+)?$/);
-    if (!m) return false;
-    return m[1] === "::1";
-  }
-  // hostname or hostname:port
-  const name = host.replace(/:\d+$/, "");
-  return name === "127.0.0.1" || name === "localhost" || name === "::1";
-}
-
-function hasForwardedHeaders(req: Request): boolean {
-  for (const [key] of req.headers) {
-    const k = key.toLowerCase();
-    if (k === "x-forwarded-for" || k === "x-forwarded-host" || k === "forwarded") return true;
-    if (k.startsWith("tailscale-user-")) return true;
-  }
-  return false;
-}
-
 export function guardAdminPageRequest(req: Request): Response | null {
-  if (hasForwardedHeaders(req)) {
-    return new Response("Not found", { status: 404 });
-  }
-  if (!hostIsLoopback(req.headers.get("host"))) {
+  if (!isDirectLoopback(req)) {
     return new Response("Not found", { status: 404 });
   }
   return null;
 }
 
 export async function guardAdminRequest(req: Request, tokens: TokenStore): Promise<Response | null> {
-  if (hasForwardedHeaders(req)) {
-    return json({ ok: false, error: "Not found" }, 404);
-  }
-  if (!hostIsLoopback(req.headers.get("host"))) {
+  if (!isDirectLoopback(req)) {
     return json({ ok: false, error: "Not found" }, 404);
   }
   const token = getBearerToken(req);

@@ -33,6 +33,10 @@ afterEach(async () => {
 });
 
 function parseSseJson(text: string): unknown[] {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try { return [JSON.parse(trimmed)]; } catch {}
+  }
   const messages: unknown[] = [];
   for (const block of text.split(/\r?\n\r?\n/)) {
     const data = block

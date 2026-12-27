@@ -356,6 +356,12 @@ export function registerProcManageTools(
       description:
         "Manage long-running repo processes: start, restart, list, logs (48 KiB tail-protected), piped input, close_stdin, stop. Requires allowShell; unavailable on /ro.",
       inputSchema: procManageSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
     },
     async ({ action, processId, cmd, command, cwd, input, appendNewline }) => {
       const started = Date.now();

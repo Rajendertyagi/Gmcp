@@ -182,6 +182,13 @@ export interface TokenSummary {
   expiresAt: number;
 }
 
+export interface McpToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface McpToolCatalogItem {
   name: string;
   title?: string;
@@ -189,6 +196,7 @@ export interface McpToolCatalogItem {
   group: string;
   availableOnRo: boolean;
   inputSchema: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
   enabledRepos: Array<{ id: string; name: string }>;
 }
 
@@ -223,6 +231,7 @@ export interface RepoToolItem {
   availableOnRo: boolean;
   reason?: string;
   inputSchema: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
 }
 
 export interface GoalItem {

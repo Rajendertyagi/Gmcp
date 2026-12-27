@@ -336,7 +336,7 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
       if (!ok || (clientId && clientId !== rec.clientId)) {
         return oauthError(401, "invalid_client");
       }
-      const issued = await deps.tokens.rotateRefreshToken(refreshToken, {
+      const issued = await deps.tokens.refreshAccessToken(refreshToken, {
         clientId: rec.clientId,
         repoId: rec.repoId,
         readOnly: rec.readOnly,
