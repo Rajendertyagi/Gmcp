@@ -736,9 +736,11 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
         ...c,
         tailscaleHttpsPort: httpsPort,
         publicBaseUrl: result.publicUrl!,
+        autoStartTailscaleFunnel: true,
       }));
       deps.config.tailscaleHttpsPort = saved.tailscaleHttpsPort;
       deps.config.publicBaseUrl = saved.publicBaseUrl;
+      deps.config.autoStartTailscaleFunnel = saved.autoStartTailscaleFunnel;
       void deps.watchdog?.resetAndProbe();
     }
     return json(
@@ -768,7 +770,8 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     if (denied) return denied;
     const prevManagedUrl = tsController.getPublicUrl();
     const res = await tsController.stop();
-    if (prevManagedUrl && deps.config.publicBaseUrl) {
+    const clearPublic = (() => {
+      if (!prevManagedUrl || !deps.config.publicBaseUrl) return false;
       const norm = (s: string) => {
         try {
           return new URL(s).origin.toLowerCase();
@@ -776,16 +779,21 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
           return s.trim().replace(/\/+$/, "").toLowerCase();
         }
       };
-      if (norm(deps.config.publicBaseUrl) === norm(prevManagedUrl)) {
-        if (deps.configStore) {
-          const saved = await deps.configStore.update((c) => ({ ...c, publicBaseUrl: "" }));
-          deps.config.publicBaseUrl = saved.publicBaseUrl;
-        } else {
-          deps.config.publicBaseUrl = "";
-        }
-        deps.watchdog?.markIdle();
-      }
+      return norm(deps.config.publicBaseUrl) === norm(prevManagedUrl);
+    })();
+    if (deps.configStore) {
+      const saved = await deps.configStore.update((c) => ({
+        ...c,
+        autoStartTailscaleFunnel: false,
+        ...(clearPublic ? { publicBaseUrl: "" } : {}),
+      }));
+      deps.config.autoStartTailscaleFunnel = saved.autoStartTailscaleFunnel;
+      if (clearPublic) deps.config.publicBaseUrl = saved.publicBaseUrl;
+    } else {
+      deps.config.autoStartTailscaleFunnel = false;
+      if (clearPublic) deps.config.publicBaseUrl = "";
     }
+    if (clearPublic) deps.watchdog?.markIdle();
     return json({ ok: res.ok, stopped: res.stopped, tailscale: res.status, publicBaseUrl: deps.config.publicBaseUrl });
   };
 

@@ -267,6 +267,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     const prevBindHost = deps.config.bindHost;
 
     // Stop managed Tailscale Funnel if user overrides or clears publicBaseUrl.
+    let stoppedManagedTailscale = false;
     if (patch.publicBaseUrl !== undefined && deps.tailscale?.isRunning()) {
       const managedUrl = deps.tailscale.getPublicUrl();
       const norm = (s: string) => {
@@ -278,6 +279,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
       };
       if (!patch.publicBaseUrl || (managedUrl && norm(patch.publicBaseUrl) !== norm(managedUrl))) {
         await deps.tailscale.stop();
+        stoppedManagedTailscale = true;
       }
     }
 
@@ -289,7 +291,11 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         ...(patch.publicBaseUrl !== undefined ? { publicBaseUrl: patch.publicBaseUrl } : {}),
         ...(patch.activeRepoId !== undefined ? { activeRepoId: patch.activeRepoId } : {}),
         ...(patch.tailscaleHttpsPort !== undefined ? { tailscaleHttpsPort: patch.tailscaleHttpsPort } : {}),
-        ...(patch.autoStartTailscaleFunnel !== undefined ? { autoStartTailscaleFunnel: patch.autoStartTailscaleFunnel } : {}),
+        ...(patch.autoStartTailscaleFunnel !== undefined
+          ? { autoStartTailscaleFunnel: patch.autoStartTailscaleFunnel }
+          : stoppedManagedTailscale
+            ? { autoStartTailscaleFunnel: false }
+            : {}),
         ...(patch.defaultProfile !== undefined ? { defaultProfile: patch.defaultProfile } : {}),
         ...(patch.mcpTransportMode !== undefined ? { mcpTransportMode: patch.mcpTransportMode } : {}),
         ...(patch.localAuthMode !== undefined ? { localAuthMode: patch.localAuthMode } : {}),
