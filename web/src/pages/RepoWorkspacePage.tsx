@@ -33,6 +33,7 @@ import { Group, Panel, Separator } from "react-resizable-panels";
 import { toast } from "sonner";
 import {
   api,
+  ApiError,
   subscribeRepoEvents,
   type ActiveCall,
   type AdminState,
@@ -130,18 +131,31 @@ export function RepoWorkspacePage({
 
   // FileTree, FileViewer & Git Changes state
   const [treeRefreshKey, setTreeRefreshKey] = useState(0);
-  const [selectedFile, setSelectedFile] = useState<{ path: string; content: string; size: number } | null>(null);
+  const [selectedFile, setSelectedFile] = useState<{
+    path: string;
+    content: string;
+    size: number;
+    sha256: string;
+    isBinary?: boolean;
+  } | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
+  const [fileDirty, setFileDirty] = useState(false);
   const [gitChanges, setGitChanges] = useState<GitChangeFile[]>([]);
   const [gitBranch, setGitBranch] = useState<string | null>(null);
   const [gitIsRepo, setGitIsRepo] = useState(true);
   const [diffsMode, setDiffsMode] = useState<"git" | "checkpoints">("git");
   const [diffScope, setDiffScope] = useState<"all" | "unstaged" | "staged">("all");
-  const [selectedDiffPath, setSelectedDiffPath] = useState<string | null>(null);
-  const [gitDiffText, setGitDiffText] = useState<string>("");
-  const [gitDiffLoading, setGitDiffLoading] = useState(false);
-  const [diffFullFile, setDiffFullFile] = useState(false);
-  const [gitDiffMeta, setGitDiffMeta] = useState<{ truncated?: boolean; isUntracked?: boolean; isBinary?: boolean }>({});
+  const [expandedDiffs, setExpandedDiffs] = useState<
+    Record<
+      string,
+      {
+        loading: boolean;
+        diff: string;
+        fullFile: boolean;
+        meta: { truncated?: boolean; isUntracked?: boolean; isBinary?: boolean };
+      }
+    >
+  >({});
 
   // Live SSE event state
   const [active, setActive] = useState<ActiveCall[]>([]);
@@ -176,31 +190,66 @@ export function RepoWorkspacePage({
     }
   }, [repoId]);
 
-  const loadGitDiff = useCallback(
-    async (relPath: string | null, scope: "all" | "unstaged" | "staged", full = diffFullFile) => {
-      setGitDiffLoading(true);
+  const fetchInlineDiff = useCallback(
+    async (relPath: string, scope: "all" | "unstaged" | "staged", full: boolean) => {
+      setExpandedDiffs((prev) => ({
+        ...prev,
+        [relPath]: {
+          loading: true,
+          diff: prev[relPath]?.diff ?? "",
+          fullFile: full,
+          meta: prev[relPath]?.meta ?? {},
+        },
+      }));
       try {
-        const qs = new URLSearchParams({ scope });
-        if (relPath) qs.set("path", relPath);
+        const qs = new URLSearchParams({ scope, path: relPath });
         if (full) qs.set("context", "full");
         const res = await api<GitDiffResponse>(
           `/api/admin/repos/${encodeURIComponent(repoId)}/git/diff?${qs.toString()}`,
         );
-        setGitDiffText(res.diff ?? "");
-        setGitDiffMeta({
-          truncated: res.truncated,
-          isUntracked: res.isUntracked,
-          isBinary: res.isBinary,
+        setExpandedDiffs((prev) => {
+          if (!(relPath in prev)) return prev;
+          return {
+            ...prev,
+            [relPath]: {
+              loading: false,
+              diff: res.diff ?? "",
+              fullFile: full,
+              meta: {
+                truncated: res.truncated,
+                isUntracked: res.isUntracked,
+                isBinary: res.isBinary,
+              },
+            },
+          };
         });
       } catch (err) {
-        setGitDiffText("");
-        setGitDiffMeta({});
+        setExpandedDiffs((prev) => {
+          if (!(relPath in prev)) return prev;
+          return {
+            ...prev,
+            [relPath]: { loading: false, diff: "", fullFile: full, meta: {} },
+          };
+        });
         toast.error(err instanceof Error ? err.message : "Failed to load git diff");
-      } finally {
-        setGitDiffLoading(false);
       }
     },
-    [repoId, diffFullFile],
+    [repoId],
+  );
+
+  const toggleInlineDiff = useCallback(
+    (relPath: string) => {
+      if (relPath in expandedDiffs) {
+        setExpandedDiffs((prev) => {
+          const next = { ...prev };
+          delete next[relPath];
+          return next;
+        });
+      } else {
+        void fetchInlineDiff(relPath, diffScope, false);
+      }
+    },
+    [expandedDiffs, fetchInlineDiff, diffScope],
   );
 
   const loadToolsCatalog = useCallback(async () => {
@@ -255,12 +304,11 @@ export function RepoWorkspacePage({
 
   useEffect(() => {
     setSelectedFile(null);
+    setFileDirty(false);
     setGitChanges([]);
     setGitBranch(null);
     setGitIsRepo(true);
-    setSelectedDiffPath(null);
-    setGitDiffText("");
-    setGitDiffMeta({});
+    setExpandedDiffs({});
     setActive([]);
     setTools([]);
     setOutputs([]);
@@ -322,21 +370,83 @@ export function RepoWorkspacePage({
   }, [repoId, loadGitChanges, loadGoals, loadPanelFile]);
 
   const openFilePath = useCallback(
-    async (relPath: string) => {
+    async (relPath: string, opts?: { force?: boolean }) => {
+      if (fileDirty && !opts?.force && selectedFile?.path !== relPath) {
+        const ok = window.confirm("You have unsaved changes. Discard them and open the new file?");
+        if (!ok) return;
+      }
       setFileLoading(true);
       setTab("file");
       try {
-        const res = await api<{ path: string; content: string; size: number }>(
-          `/api/admin/repos/${encodeURIComponent(repoId)}/file?path=${encodeURIComponent(relPath)}`,
-        );
-        setSelectedFile(res);
+        const res = await api<{
+          path: string;
+          content: string;
+          size: number;
+          sha256?: string;
+          isBinary?: boolean;
+        }>(`/api/admin/repos/${encodeURIComponent(repoId)}/file?path=${encodeURIComponent(relPath)}`);
+        setSelectedFile({
+          path: res.path,
+          content: res.content,
+          size: res.size,
+          sha256: res.sha256 ?? "",
+          isBinary: res.isBinary,
+        });
+        setFileDirty(false);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Failed to open file");
       } finally {
         setFileLoading(false);
       }
     },
-    [repoId],
+    [repoId, fileDirty, selectedFile?.path],
+  );
+
+  const saveSelectedFile = useCallback(
+    async (nextContent: string) => {
+      if (!selectedFile) return;
+      try {
+        const res = await api<{ ok: boolean; path: string; size: number; sha256: string }>(
+          `/api/admin/repos/${encodeURIComponent(repoId)}/file`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              path: selectedFile.path,
+              content: nextContent,
+              expectedSha256: selectedFile.sha256 || undefined,
+            }),
+          },
+        );
+        setSelectedFile((prev) =>
+          prev && prev.path === selectedFile.path
+            ? { ...prev, content: nextContent, size: res.size, sha256: res.sha256 }
+            : prev,
+        );
+        setFileDirty(false);
+        toast.success(`Saved ${selectedFile.path}`);
+        setTreeRefreshKey((k) => k + 1);
+        void loadGitChanges();
+        if (selectedFile.path in expandedDiffs) {
+          void fetchInlineDiff(
+            selectedFile.path,
+            diffScope,
+            expandedDiffs[selectedFile.path]?.fullFile ?? false,
+          );
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409) {
+          toast.error("File changed on disk since it was opened.", {
+            action: {
+              label: "Reload",
+              onClick: () => void openFilePath(selectedFile.path, { force: true }),
+            },
+          });
+          return;
+        }
+        toast.error(err instanceof Error ? err.message : "Failed to save file");
+      }
+    },
+    [selectedFile, repoId, loadGitChanges, expandedDiffs, fetchInlineDiff, diffScope, openFilePath],
   );
 
   const selectedGitChange = useMemo(
@@ -345,13 +455,12 @@ export function RepoWorkspacePage({
   );
 
   const openGitDiffFor = useCallback(
-    (relPath: string | null, scope: "all" | "unstaged" | "staged" = diffScope) => {
+    (relPath: string, scope: "all" | "unstaged" | "staged" = diffScope) => {
       setTab("diffs");
       setDiffsMode("git");
-      setSelectedDiffPath(relPath);
-      void loadGitDiff(relPath, scope);
+      void fetchInlineDiff(relPath, scope, expandedDiffs[relPath]?.fullFile ?? false);
     },
-    [loadGitDiff, diffScope],
+    [fetchInlineDiff, diffScope, expandedDiffs],
   );
 
   const togglePause = async () => {
@@ -547,7 +656,7 @@ export function RepoWorkspacePage({
           <div className="flex items-center border-b border-border px-2 shrink-0 gap-1 overflow-x-auto">
             {(
               [
-                ...(selectedFile || fileLoading ? [{ id: "file" as const, label: "File", count: 0 }] : []),
+                { id: "file", label: "File", count: 0 },
                 { id: "tools", label: "Tools", count: tools.length },
                 { id: "active", label: "Active", count: active.length },
                 { id: "outputs", label: "Outputs", count: outputs.length },
@@ -561,13 +670,16 @@ export function RepoWorkspacePage({
                 key={t.id}
                 onClick={() => setTab(t.id)}
                 className={cn(
-                  "relative px-3 py-2.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer",
+                  "relative px-3 py-2.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer inline-flex items-center gap-1.5",
                   tab === t.id ? "text-foreground" : "text-muted-foreground hover:text-foreground",
                 )}
               >
                 <span>{t.label}</span>
+                {t.id === "file" && fileDirty ? (
+                  <span className="h-1.5 w-1.5 rounded-full bg-warning" title="Unsaved changes" />
+                ) : null}
                 {t.count > 0 ? (
-                  <span className="ml-1.5 text-xs font-mono tabular-nums text-muted-foreground">{t.count}</span>
+                  <span className="text-xs font-mono tabular-nums text-muted-foreground">{t.count}</span>
                 ) : null}
                 {tab === t.id ? (
                   <span className="absolute bottom-0 left-2 right-2 h-[2px] rounded-full bg-primary" />
@@ -592,17 +704,31 @@ export function RepoWorkspacePage({
                   path={selectedFile.path}
                   size={selectedFile.size}
                   content={selectedFile.content}
+                  isBinary={selectedFile.isBinary}
+                  readOnlyReason={
+                    repo.pausedWrites
+                      ? "Writes paused"
+                      : !repo.allowWrite
+                        ? "Read-only repo"
+                        : selectedFile.size > 524_288
+                          ? "File > 512 KB"
+                          : null
+                  }
                   gitChange={selectedGitChange}
+                  onSave={saveSelectedFile}
+                  onReload={() => openFilePath(selectedFile.path, { force: true })}
+                  onDirtyChange={setFileDirty}
                   onViewDiff={selectedGitChange ? () => openGitDiffFor(selectedFile.path) : undefined}
                   onClose={() => {
+                    if (fileDirty && !window.confirm("You have unsaved changes. Discard and close?")) return;
                     setSelectedFile(null);
-                    setTab("tools");
+                    setFileDirty(false);
                   }}
                 />
               ) : (
                 <div className="flex h-full flex-col items-center justify-center text-center gap-2 text-xs text-muted-foreground">
                   <FileCode2 className="h-6 w-6 text-muted-foreground/70" />
-                  <span>Select a file from the tree to inspect it.</span>
+                  <span>Select a file from the tree to preview or edit it.</span>
                 </div>
               )
             ) : null}
@@ -890,7 +1016,9 @@ export function RepoWorkspacePage({
                         onValueChange={(v) => {
                           const next = v as "all" | "unstaged" | "staged";
                           setDiffScope(next);
-                          if (selectedDiffPath !== null || gitDiffText) void loadGitDiff(selectedDiffPath, next);
+                          for (const [p, entry] of Object.entries(expandedDiffs)) {
+                            void fetchInlineDiff(p, next, entry.fullFile);
+                          }
                         }}
                       >
                         <TabsList>
@@ -916,75 +1044,82 @@ export function RepoWorkspacePage({
                       Working tree is clean — no uncommitted changes.
                     </div>
                   ) : (
-                    <div className="space-y-3">
-                      <div className="rounded-lg border border-border bg-card divide-y divide-border/60">
-                        {gitChanges.map((f) => (
-                          <div
-                            key={f.path}
-                            className={cn(
-                              "flex items-center gap-2 px-3 py-2 text-xs hover:bg-accent/50 transition-colors",
-                              selectedDiffPath === f.path && "bg-accent",
-                            )}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => openGitDiffFor(f.path)}
-                              className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                    <div className="rounded-xl border border-border bg-card divide-y divide-border/60 overflow-hidden">
+                      {gitChanges.map((f) => {
+                        const expanded = expandedDiffs[f.path];
+                        const isOpen = Boolean(expanded);
+                        return (
+                          <div key={f.path}>
+                            <div
+                              className={cn(
+                                "flex items-center gap-2 px-3 py-2 text-xs hover:bg-accent/50 transition-colors",
+                                isOpen && "bg-accent/40",
+                              )}
                             >
-                              <span className={cn("font-mono font-semibold w-4 shrink-0", gitStatusColor(f.status))}>
-                                {f.status}
-                              </span>
-                              <span className="font-mono truncate flex-1">{f.path}</span>
-                              {f.staged ? <Badge variant="outline">staged</Badge> : null}
-                              <span className="font-mono tabular-nums text-success shrink-0">+{f.additions}</span>
-                              <span className="font-mono tabular-nums text-destructive shrink-0">-{f.deletions}</span>
-                            </button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="h-7 px-2 text-xs shrink-0"
-                              onClick={() => void openFilePath(f.path)}
-                            >
-                              View
-                            </Button>
-                          </div>
-                        ))}
-                      </div>
-
-                      {gitDiffLoading ? (
-                        <div className="space-y-2 rounded-lg border border-border bg-background p-4">
-                          <Skeleton className="h-5 w-1/3" />
-                          <Skeleton className="h-4 w-full" />
-                          <Skeleton className="h-4 w-5/6" />
-                          <Skeleton className="h-4 w-4/5" />
-                        </div>
-                      ) : selectedDiffPath ? (
-                        gitDiffMeta.isBinary ? (
-                          <div className="rounded-lg border border-border bg-background p-4 text-xs text-muted-foreground">
-                            Binary file — diff preview unavailable.
-                          </div>
-                        ) : (
-                          <div className="space-y-1.5">
-                            <DiffViewer
-                              diff={gitDiffText}
-                              title={selectedDiffPath}
-                              fullFile={diffFullFile}
-                              onToggleFullFile={() => {
-                                const next = !diffFullFile;
-                                setDiffFullFile(next);
-                                void loadGitDiff(selectedDiffPath, diffScope, next);
-                              }}
-                            />
-                            {gitDiffMeta.truncated ? (
-                              <p className="text-xs text-warning">Diff truncated at 512 KiB.</p>
+                              <button
+                                type="button"
+                                onClick={() => toggleInlineDiff(f.path)}
+                                className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                              >
+                                {isOpen ? (
+                                  <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                                )}
+                                <span className={cn("font-mono font-semibold w-4 shrink-0", gitStatusColor(f.status))}>
+                                  {f.status}
+                                </span>
+                                <span className="font-mono truncate flex-1">{f.path}</span>
+                                {f.staged ? <Badge variant="outline">staged</Badge> : null}
+                                <span className="font-mono tabular-nums text-success shrink-0">+{f.additions}</span>
+                                <span className="font-mono tabular-nums text-destructive shrink-0">-{f.deletions}</span>
+                              </button>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 px-2 text-xs shrink-0"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void openFilePath(f.path);
+                                }}
+                                title="Open full file in File tab"
+                              >
+                                View
+                              </Button>
+                            </div>
+                            {isOpen ? (
+                              <div className="border-t border-border/60 bg-background/70 p-3">
+                                {expanded.loading ? (
+                                  <div className="space-y-2 p-2">
+                                    <Skeleton className="h-4 w-1/3" />
+                                    <Skeleton className="h-4 w-full" />
+                                    <Skeleton className="h-4 w-5/6" />
+                                  </div>
+                                ) : expanded.meta.isBinary ? (
+                                  <div className="text-xs text-muted-foreground p-2">
+                                    Binary file — diff preview unavailable.
+                                  </div>
+                                ) : (
+                                  <div className="space-y-1.5">
+                                    <DiffViewer
+                                      diff={expanded.diff}
+                                      title={f.path}
+                                      fullFile={expanded.fullFile}
+                                      onToggleFullFile={() => {
+                                        const nextFull = !expanded.fullFile;
+                                        void fetchInlineDiff(f.path, diffScope, nextFull);
+                                      }}
+                                    />
+                                    {expanded.meta.truncated ? (
+                                      <p className="text-xs text-warning">Diff truncated at 512 KiB.</p>
+                                    ) : null}
+                                  </div>
+                                )}
+                              </div>
                             ) : null}
                           </div>
-                        )
-                      ) : (
-                        <div className="rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
-                          Select a changed file above to inspect its unified or split diff.
-                        </div>
-                      )}
+                        );
+                      })}
                     </div>
                   )
                 ) : diffs.length === 0 ? (

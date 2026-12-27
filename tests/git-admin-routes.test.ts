@@ -144,4 +144,95 @@ describe("Pass 3: Read-only Git admin endpoints", () => {
     const trav = await fetch(`${base}/api/admin/repos/gitr/git/diff?path=../secret.txt`, { headers });
     expect(trav.status).toBe(403);
   });
+
+  test("POST /api/admin/repos/:repoId/file saves with expectedSha256 guard, detects 409 conflict, and enforces read-only/paused 403", async () => {
+    const dir = await makeTempDir();
+    const dataDir = path.join(dir, "data");
+    const rwRepo = path.join(dir, "rw");
+    const roRepo = path.join(dir, "ro");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(rwRepo, { recursive: true });
+    await mkdir(roRepo, { recursive: true });
+    await writeFile(path.join(rwRepo, "hello.ts"), "export const x = 1;\n");
+    await writeFile(path.join(roRepo, "note.txt"), "readonly\n");
+
+    const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+    const tokens = new TokenStore(dataDir);
+    await tokens.load();
+    const adminToken = await tokens.getAdminToken();
+    const repos = new RepoRegistryStore(dataDir, tokens);
+    await repos.load();
+    await repos.upsertRepo({ id: "rw", name: "RW", path: rwRepo, enabled: true, profile: "power", allowWrite: true, allowShell: false });
+    await repos.upsertRepo({ id: "ro", name: "RO", path: roRepo, enabled: true, profile: "readonly", allowWrite: false, allowShell: false });
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      routes: {
+        ...createAdminV2Routes({
+          config,
+          configStore,
+          repos,
+          tokens,
+          audit: new AuditLog(dataDir, () => config.limits.maxAuditFileBytes),
+          events: new RepoEventBus(),
+          snapshots: new SnapshotStore(dataDir),
+          version: "test",
+          serverName: "gmcp",
+          instanceId: Bun.randomUUIDv7(),
+          dataDir,
+          getPublicBaseUrl: () => "",
+        }),
+      },
+      fetch() {
+        return new Response("no", { status: 404 });
+      },
+    });
+    servers.push(server);
+    const base = server.url.toString().replace(/\/$/, "");
+    const headers = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
+
+    // GET returns sha256
+    const getRes = await fetch(`${base}/api/admin/repos/rw/file?path=hello.ts`, { headers });
+    expect(getRes.status).toBe(200);
+    const initial = (await getRes.json()) as { ok: boolean; sha256: string; content: string };
+    expect(initial.ok).toBe(true);
+    expect(initial.sha256.length).toBe(64);
+
+    // Happy-path save with matching expectedSha256
+    const saveRes = await fetch(`${base}/api/admin/repos/rw/file`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ path: "hello.ts", content: "export const x = 2;\n", expectedSha256: initial.sha256 }),
+    });
+    expect(saveRes.status).toBe(200);
+    const saved = (await saveRes.json()) as { ok: boolean; sha256: string };
+    expect(saved.ok).toBe(true);
+    expect(saved.sha256).not.toBe(initial.sha256);
+
+    // Stale expectedSha256 returns 409 Conflict
+    const conflictRes = await fetch(`${base}/api/admin/repos/rw/file`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ path: "hello.ts", content: "export const x = 3;\n", expectedSha256: initial.sha256 }),
+    });
+    expect(conflictRes.status).toBe(409);
+
+    // Read-only repo returns 403
+    const roRes = await fetch(`${base}/api/admin/repos/ro/file`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ path: "note.txt", content: "hacked\n" }),
+    });
+    expect(roRes.status).toBe(403);
+
+    // Paused writes returns 403
+    await repos.setPausedWrites("rw", true);
+    const pausedRes = await fetch(`${base}/api/admin/repos/rw/file`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ path: "hello.ts", content: "export const x = 4;\n", expectedSha256: saved.sha256 }),
+    });
+    expect(pausedRes.status).toBe(403);
+  });
 });

@@ -12,6 +12,8 @@ import type { RepoEventBus, LiveRepoMessage } from "../mcp/events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
 import { PathAccessError, resolveRepoPath, toRepoRelative } from "../security/paths.ts";
+import { atomicWriteFile } from "../store/fs-durable.ts";
+import { sha256Hex } from "../mcp/tools/shared.ts";
 import { killRepoPid } from "../mcp/tools/cmd.ts";
 import { handleMcpRequest } from "../mcp/transport.ts";
 import { checkOAuthDiscovery, checkPublicHealth } from "../tunnel/health-check.ts";
@@ -352,13 +354,96 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       if (st.size > maxPreview) {
         return json({ ok: false, error: `File too large for preview (${st.size} bytes > ${maxPreview})` }, 413);
       }
-      const content = await Bun.file(abs).text();
+      const bytes = new Uint8Array(await Bun.file(abs).arrayBuffer());
+      const isBinary = bytes.subarray(0, 8192).some((b) => b === 0);
+      const content = isBinary ? "" : new TextDecoder("utf-8", { fatal: false }).decode(bytes);
       return json({
         ok: true,
         repoId,
         path: toRepoRelative(root, abs).replaceAll("\\", "/"),
         size: st.size,
+        isBinary,
+        sha256: isBinary ? "" : sha256Hex(content),
         content,
+      });
+    } catch (err) {
+      if (err instanceof PathAccessError) return json({ ok: false, error: err.message }, 403);
+      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  };
+
+  const repoFileSaveSchema = z.object({
+    path: z.string().min(1),
+    content: z.string(),
+    expectedSha256: z.string().min(1).optional(),
+  });
+
+  const repoFileSave = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    const repo = await deps.repos.getById(repoId);
+    if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+    if (repo.pausedWrites) {
+      return json({ ok: false, error: "Writes are currently paused for this repository" }, 403);
+    }
+    if (!repo.allowWrite) {
+      return json({ ok: false, error: "Repository is read-only (allowWrite is disabled)" }, 403);
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await req.json();
+    } catch {
+      return json({ ok: false, error: "Invalid JSON body" }, 400);
+    }
+    const parsed = repoFileSaveSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return json({ ok: false, error: parsed.error.issues[0]?.message ?? "Invalid save payload" }, 400);
+    }
+
+    const byteLen = Buffer.byteLength(parsed.data.content, "utf-8");
+    if (byteLen > deps.config.limits.maxFileWriteBytes) {
+      return json(
+        { ok: false, error: `File too large to save (${byteLen} bytes > ${deps.config.limits.maxFileWriteBytes})` },
+        413,
+      );
+    }
+
+    try {
+      const root = path.resolve(repo.path);
+      const abs = await resolveRepoPath(root, parsed.data.path);
+      const st = await stat(abs);
+      if (!st.isFile()) return json({ ok: false, error: "Not a file" }, 400);
+
+      const currentBytes = new Uint8Array(await Bun.file(abs).arrayBuffer());
+      if (currentBytes.subarray(0, 8192).some((b) => b === 0)) {
+        return json({ ok: false, error: "Cannot edit binary file as text" }, 400);
+      }
+      const currentText = new TextDecoder("utf-8", { fatal: false }).decode(currentBytes);
+      const currentSha256 = sha256Hex(currentText);
+      if (parsed.data.expectedSha256 && parsed.data.expectedSha256 !== currentSha256) {
+        return json(
+          {
+            ok: false,
+            code: "SHA_CONFLICT",
+            error: "File changed on disk since it was opened",
+            currentSha256,
+          },
+          409,
+        );
+      }
+
+      await atomicWriteFile(abs, parsed.data.content);
+      const nextSha256 = sha256Hex(parsed.data.content);
+      const relClean = toRepoRelative(root, abs).replaceAll("\\", "/");
+      return json({
+        ok: true,
+        repoId,
+        path: relClean,
+        size: byteLen,
+        sha256: nextSha256,
       });
     } catch (err) {
       if (err instanceof PathAccessError) return json({ ok: false, error: err.message }, 403);
@@ -1286,7 +1371,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     "/api/admin/fs/browse": { GET: fsBrowse },
     "/api/admin/fs/pick-native": { POST: fsPickNative },
     "/api/admin/repos/:repoId/files": { GET: repoFiles },
-    "/api/admin/repos/:repoId/file": { GET: repoFilePreview },
+    "/api/admin/repos/:repoId/file": { GET: repoFilePreview, POST: repoFileSave },
     "/api/admin/repos/:repoId/git/changes": { GET: repoGitChanges },
     "/api/admin/repos/:repoId/git/diff": { GET: repoGitDiff },
     "/api/admin/repos/:repoId/events": { GET: repoEvents },

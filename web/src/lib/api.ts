@@ -314,6 +314,20 @@ export function setAdminToken(token: string): void {
   else sessionStorage.removeItem(TOKEN_KEY);
 }
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  data?: Record<string, unknown>;
+
+  constructor(message: string, status: number, data?: Record<string, unknown>) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = typeof data?.code === "string" ? data.code : undefined;
+    this.data = data;
+  }
+}
+
 export async function api<T>(path: string, opts: RequestInit = {}): Promise<T> {
   const headers = new Headers(opts.headers);
   headers.set("accept", "application/json");
@@ -333,7 +347,7 @@ export async function api<T>(path: string, opts: RequestInit = {}): Promise<T> {
   if (!res.ok) {
     const obj = (json && typeof json === "object" ? json : {}) as Record<string, unknown>;
     const msg = String(obj.error ?? obj.message ?? (text || `HTTP ${res.status}`));
-    throw new Error(msg);
+    throw new ApiError(msg, res.status, obj);
   }
   return json as T;
 }
