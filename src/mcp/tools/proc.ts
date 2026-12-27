@@ -230,6 +230,13 @@ export async function runOneShotCommand(opts: OneShotOptions): Promise<OneShotRe
   }
 }
 
+export interface CrashRestartRecord {
+  attempt: number;
+  exitCode: number;
+  reason: string;
+  at: string;
+}
+
 export interface ManagedProcess {
   id: string;
   repoId: string;
@@ -248,6 +255,23 @@ export interface ManagedProcess {
   stderr: TailBuffer;
   proc: ReturnType<typeof Bun.spawn<"pipe", "pipe", "pipe">>;
   drainPromise: Promise<void>;
+  restartOnCrash: boolean;
+  maxRestarts: number;
+  restartDelayMs: number;
+  restartCount: number;
+  stopRequested: boolean;
+  lastCrashReason?: string;
+  restartHistory: CrashRestartRecord[];
+  restartTimer?: ReturnType<typeof setTimeout>;
+  onCrash?: (info: {
+    processId: string;
+    repoId: string;
+    exitCode: number;
+    reason: string;
+    attempt: number;
+    maxRestarts: number;
+    exhausted: boolean;
+  }) => void;
 }
 
 const managed = new Map<string, ManagedProcess>();
@@ -299,7 +323,107 @@ export function serializeProcess(p: ManagedProcess) {
     stdoutBytes: p.stdout.bytesSeen,
     stderrBytes: p.stderr.bytesSeen,
     truncated: p.stdout.truncated || p.stderr.truncated,
+    restartOnCrash: p.restartOnCrash,
+    maxRestarts: p.maxRestarts,
+    restartDelayMs: p.restartDelayMs,
+    restartCount: p.restartCount,
+    ...(p.lastCrashReason ? { lastCrashReason: redactString(p.lastCrashReason) } : {}),
+    ...(p.restartHistory.length > 0 ? { restartHistory: p.restartHistory } : {}),
   };
+}
+
+function buildCrashReason(exitCode: number, stderr: TailBuffer): string {
+  const raw = stderr.toString().trim();
+  const lastLine = raw ? raw.split(/\r?\n/).filter((l) => l.trim().length > 0).pop() ?? "" : "";
+  const detail = redactString(lastLine).slice(0, 240);
+  return detail ? `exited with code ${exitCode}: ${detail}` : `exited with code ${exitCode}`;
+}
+
+function attachProcessLifecycle(entry: ManagedProcess, proc: ReturnType<typeof Bun.spawn<"pipe", "pipe", "pipe">>): void {
+  entry.proc = proc;
+  entry.pid = proc.pid;
+  entry.status = "running";
+  entry.exitCode = null;
+  entry.startedAt = Date.now();
+  delete entry.endedAt;
+  entry.stdinOpen = true;
+
+  entry.drainPromise = Promise.all([
+    drainIntoBuffer(proc.stdout, entry.stdout),
+    drainIntoBuffer(proc.stderr, entry.stderr),
+    proc.exited.catch(() => -1),
+  ]).then(([, , code]) => {
+    const exitCode = typeof code === "number" ? code : -1;
+    entry.exitCode = exitCode;
+    entry.status = "exited";
+    entry.endedAt = Date.now();
+    entry.stdinOpen = false;
+
+    if (entry.stopRequested || !entry.restartOnCrash || exitCode === 0) {
+      return;
+    }
+
+    const reason = buildCrashReason(exitCode, entry.stderr);
+    entry.lastCrashReason = reason;
+    const exhausted = entry.restartCount >= entry.maxRestarts;
+    const nextAttempt = exhausted ? entry.restartCount : entry.restartCount + 1;
+
+    if (exhausted) {
+      console.error(
+        `[gmcp] proc_restart_limit_reached processId=${entry.id} repo=${entry.repoId} restarts=${entry.restartCount}/${entry.maxRestarts} reason=${reason}`,
+      );
+      entry.onCrash?.({
+        processId: entry.id,
+        repoId: entry.repoId,
+        exitCode,
+        reason,
+        attempt: entry.restartCount,
+        maxRestarts: entry.maxRestarts,
+        exhausted: true,
+      });
+      return;
+    }
+
+    console.warn(
+      `[gmcp] proc_crash_restarting processId=${entry.id} repo=${entry.repoId} attempt=${nextAttempt}/${entry.maxRestarts} delayMs=${entry.restartDelayMs} reason=${reason}`,
+    );
+    entry.onCrash?.({
+      processId: entry.id,
+      repoId: entry.repoId,
+      exitCode,
+      reason,
+      attempt: nextAttempt,
+      maxRestarts: entry.maxRestarts,
+      exhausted: false,
+    });
+
+    entry.restartTimer = setTimeout(() => {
+      delete entry.restartTimer;
+      if (entry.stopRequested) return;
+      try {
+        entry.restartCount += 1;
+        entry.restartHistory.push({
+          attempt: entry.restartCount,
+          exitCode,
+          reason,
+          at: new Date().toISOString(),
+        });
+        const nextProc = Bun.spawn(entry.argv, {
+          cwd: entry.cwdAbs,
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+          env: { ...process.env, PYTHONUTF8: "1" },
+          windowsHide: true,
+        });
+        attachProcessLifecycle(entry, nextProc);
+      } catch (err) {
+        const msg = asErrorMessage(err, entry.label);
+        entry.lastCrashReason = `restart failed: ${msg}`;
+        console.error(`[gmcp] proc_restart_failed processId=${entry.id} repo=${entry.repoId} error=${msg}`);
+      }
+    }, entry.restartDelayMs);
+  });
 }
 
 export function spawnManagedProcess(params: {
@@ -311,6 +435,10 @@ export function spawnManagedProcess(params: {
   shell: ShellKind | null;
   stdout?: TailBuffer;
   stderr?: TailBuffer;
+  restartOnCrash?: boolean;
+  maxRestarts?: number;
+  restartDelayMs?: number;
+  onCrash?: ManagedProcess["onCrash"];
 }): ManagedProcess {
   pruneExited();
   const runningForRepo = [...managed.values()].filter((p) => p.repoId === params.repoId && p.status === "running").length;
@@ -347,19 +475,16 @@ export function spawnManagedProcess(params: {
     stderr,
     proc,
     drainPromise: Promise.resolve(),
+    restartOnCrash: Boolean(params.restartOnCrash),
+    maxRestarts: Math.min(Math.max(1, params.maxRestarts ?? 3), 20),
+    restartDelayMs: Math.min(Math.max(0, params.restartDelayMs ?? 500), 30_000),
+    restartCount: 0,
+    stopRequested: false,
+    restartHistory: [],
+    ...(params.onCrash ? { onCrash: params.onCrash } : {}),
   };
 
-  entry.drainPromise = Promise.all([
-    drainIntoBuffer(proc.stdout, stdout),
-    drainIntoBuffer(proc.stderr, stderr),
-    proc.exited.catch(() => -1),
-  ]).then(([, , code]) => {
-    entry.exitCode = typeof code === "number" ? code : -1;
-    entry.status = "exited";
-    entry.endedAt = Date.now();
-    entry.stdinOpen = false;
-  });
-
+  attachProcessLifecycle(entry, proc);
   managed.set(id, entry);
   return entry;
 }
@@ -377,6 +502,11 @@ export function listManagedProcesses(repoId: string): ManagedProcess[] {
 }
 
 export async function stopManagedProcess(entry: ManagedProcess): Promise<void> {
+  entry.stopRequested = true;
+  if (entry.restartTimer) {
+    clearTimeout(entry.restartTimer);
+    delete entry.restartTimer;
+  }
   if (entry.status === "running") {
     try {
       if (entry.stdinOpen) {
@@ -414,6 +544,9 @@ const procManageSchema = z.object({
   input: z.string().max(65_536).optional().describe("Text to write to stdin for action=input"),
   appendNewline: z.boolean().default(false).describe("Append newline when writing stdin"),
   waitMs: z.number().int().min(0).max(15_000).default(0).describe("Optional ms to wait for new output after action=input"),
+  restartOnCrash: z.boolean().default(false).describe("For action=start: automatically restart on non-zero exit"),
+  maxRestarts: z.number().int().min(1).max(20).default(3).describe("For action=start with restartOnCrash: max restart attempts"),
+  restartDelayMs: z.number().int().min(0).max(30_000).default(500).describe("For action=start with restartOnCrash: delay before restarting in ms"),
 });
 
 export function registerProcManageTools(
@@ -435,7 +568,7 @@ export function registerProcManageTools(
         openWorldHint: true,
       },
     },
-    async ({ action, processId, cmd, command, cwd, input, appendNewline, waitMs }) => {
+    async ({ action, processId, cmd, command, cwd, input, appendNewline, waitMs, restartOnCrash, maxRestarts, restartDelayMs }) => {
       const started = Date.now();
       const summary = `proc_manage ${action}${processId ? ` ${processId}` : ""}`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "proc_manage", summary });
@@ -490,6 +623,23 @@ export function registerProcManageTools(
             cwdAbs,
             cwdRel,
             shell,
+            restartOnCrash,
+            maxRestarts,
+            restartDelayMs,
+            onCrash: (info) => {
+              void exec.audit?.append({
+                ts: new Date().toISOString(),
+                requestId: exec.requestId,
+                event: "tool_call",
+                repoId: info.repoId,
+                tool: "proc_manage",
+                ok: false,
+                summary: info.exhausted
+                  ? `proc_restart_limit_reached ${info.processId} (${info.attempt}/${info.maxRestarts})`
+                  : `proc_crash_restarting ${info.processId} (${info.attempt}/${info.maxRestarts})`,
+                error: info.reason,
+              });
+            },
           });
           if (callId) exec.events?.attachPid(callId, entry.pid);
           await auditTool(exec, ctx, "proc_manage", started, true, summary);

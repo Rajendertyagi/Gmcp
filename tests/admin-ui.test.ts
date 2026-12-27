@@ -12,6 +12,7 @@ import { createMcpRoutes } from "../src/http/routes-mcp.ts";
 import { createOAuthRoutes } from "../src/http/routes-oauth.ts";
 import { closeAllSessions } from "../src/mcp/transport.ts";
 import { RepoRegistryStore } from "../src/repos/registry.ts";
+import { SnapshotStore } from "../src/store/snapshots.ts";
 import adminHtml from "../web/dist/index.html" with { type: "text" };
 
 const tempDirs: string[] = [];
@@ -73,6 +74,7 @@ async function startServer() {
   await loadOrCreateAuthPin(dataDir);
   const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
   const registry = new RepoRegistryStore(dataDir, tokenStore); await registry.load();
+  const snapshots = new SnapshotStore(dataDir);
   const instanceId = Bun.randomUUIDv7();
   const getPublicBaseUrl = () => config.publicBaseUrl;
 
@@ -87,7 +89,7 @@ async function startServer() {
         return new Response(adminHtml, { headers: { "content-type": "text/html; charset=utf-8" } });
       },
       ...createOAuthRoutes({ oauth: oauthStore, tokens: tokenStore, repos: registry, dataDir, getPublicBaseUrl, maxBodyBytes: config.limits.maxJsonBodyBytes }),
-      ...createMcpRoutes({ config, registry, tokens: tokenStore, version: "test", serverName: "gmcp-test", getPublicBaseUrl, audit }),
+      ...createMcpRoutes({ config, registry, tokens: tokenStore, version: "test", serverName: "gmcp-test", getPublicBaseUrl, audit, snapshots }),
       ...createAdminRoutes({ config, tokens: tokenStore, repos: registry, audit, version: "test", instanceId, dataDir, getPublicBaseUrl }),
     },
     fetch() { return Response.json({ ok: false, error: "Not found" }, { status: 404 }); },

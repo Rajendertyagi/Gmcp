@@ -28,6 +28,30 @@ const OP_CACHE_MAX = 128;
 const OP_CACHE_TTL_MS = 10 * 60 * 1000;
 const opCache = new Map<string, { ts: number; result: Record<string, unknown>[] }>();
 
+// Per-file async mutex so concurrent edits/writes to the same file run strictly one at a time.
+const fileLocks = new Map<string, Promise<void>>();
+
+export async function withFileLock<T>(absPath: string, fn: () => Promise<T>): Promise<T> {
+  const resolved = path.resolve(absPath);
+  const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  const prev = fileLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chain = prev.then(() => gate);
+  fileLocks.set(key, chain);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (fileLocks.get(key) === chain) {
+      fileLocks.delete(key);
+    }
+  }
+}
+
 function getCachedOp(key: string): Record<string, unknown>[] | null {
   const entry = opCache.get(key);
   if (!entry) return null;
@@ -86,6 +110,7 @@ const writeBatchInputSchema = z.object({
         mode: z.enum(["overwrite", "create", "append"]).default("overwrite").describe("Write mode (default overwrite)"),
         expectedExists: z.boolean().optional().describe("Fail if file existence does not match"),
         expectedSha256: z.string().optional().describe("Optimistic concurrency guard when file exists"),
+        allowWithoutBackup: z.boolean().default(false).describe("Allow overwriting/appending an existing file even if a backup snapshot cannot be created"),
       }),
     )
     .min(1)
@@ -118,6 +143,7 @@ const editFileInputSchema = z.object({
     .optional()
     .describe("Optional verification command run after writing (requires allowShell)"),
   rollbackOnFail: z.boolean().default(true).describe("Automatically restore original file if verify command fails"),
+  allowWithoutBackup: z.boolean().default(false).describe("Allow editing even if a backup snapshot cannot be created"),
 });
 
 function findNearMissHint(fileTextLf: string, target: string): string {
@@ -447,6 +473,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
           try {
             const abs = await resolveRepoPath(ctx.root, file.path);
             const relClean = toRepoRelative(ctx.root, abs).replaceAll("\\", "/");
+            await withFileLock(abs, async () => {
             const existingFile = Bun.file(abs);
             const existed = await existingFile.exists();
 
@@ -456,11 +483,11 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
                 ok: false,
                 error: `Existence check failed (expectedExists=${file.expectedExists}, actual=${existed})`,
               });
-              continue;
+              return;
             }
             if (file.mode === "create" && existed) {
               results.push({ path: relClean, ok: false, error: "File already exists (mode=create)" });
-              continue;
+              return;
             }
 
             let originalContent = "";
@@ -477,16 +504,16 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
                     originalLoaded = true;
                   } else if (file.expectedSha256 || file.mode === "append") {
                     results.push({ path: relClean, ok: false, error: dec.error });
-                    continue;
+                    return;
                   }
                 } else if (file.expectedSha256 || file.mode === "append") {
                   results.push({ path: relClean, ok: false, error: `Existing file too large (${existingFile.size} bytes)` });
-                  continue;
+                  return;
                 }
               } catch {
                 if (file.expectedSha256 || file.mode === "append") {
                   results.push({ path: relClean, ok: false, error: "Failed to read existing file" });
-                  continue;
+                  return;
                 }
               }
             }
@@ -494,7 +521,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             if (file.expectedSha256) {
               if (!existed) {
                 results.push({ path: relClean, ok: false, error: "expectedSha256 provided but file does not exist" });
-                continue;
+                return;
               }
               const actualHash = sha256Hex(originalContent);
               if (actualHash.toLowerCase() !== file.expectedSha256.trim().toLowerCase()) {
@@ -503,7 +530,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
                   ok: false,
                   error: `SHA-256 mismatch (expected ${file.expectedSha256.slice(0, 12)}, got ${actualHash.slice(0, 12)})`,
                 });
-                continue;
+                return;
               }
             }
 
@@ -518,13 +545,44 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             const size = typeof nextPayload === "string" ? Buffer.byteLength(nextPayload, "utf8") : nextPayload.byteLength;
             if (size > limits.maxFileWriteBytes) {
               results.push({ path: relClean, ok: false, error: `Content too large (${size} bytes > max ${limits.maxFileWriteBytes})` });
-              continue;
+              return;
             }
 
-            // Never save a snapshot with empty originalContent when an oversized existing file couldn't be loaded.
-            const snap = exec.snapshots && originalLoaded
-              ? await exec.snapshots.save({ repoId: ctx.repoId, relPath: relClean, existed, originalContent })
-              : undefined;
+            // Never overwrite/append an existing file without a backup unless explicitly allowed.
+            let snap: { id: string } | null | undefined;
+            if (existed) {
+              if (!originalLoaded) {
+                if (!file.allowWithoutBackup) {
+                  results.push({
+                    path: relClean,
+                    ok: false,
+                    error: "Backup snapshot could not be created (existing file could not be read as text or exceeds maxFileReadBytes). Pass allowWithoutBackup:true to overwrite without a backup.",
+                  });
+                  return;
+                }
+              } else if (!exec.snapshots) {
+                if (!file.allowWithoutBackup) {
+                  results.push({
+                    path: relClean,
+                    ok: false,
+                    error: "Backup snapshot store is unavailable. Pass allowWithoutBackup:true to overwrite without a backup.",
+                  });
+                  return;
+                }
+              } else {
+                snap = await exec.snapshots.save({ repoId: ctx.repoId, relPath: relClean, existed, originalContent });
+                if (!snap && !file.allowWithoutBackup) {
+                  results.push({
+                    path: relClean,
+                    ok: false,
+                    error: "Backup snapshot could not be created (file exceeds 1 MB snapshot limit). Pass allowWithoutBackup:true to overwrite without a backup.",
+                  });
+                  return;
+                }
+              }
+            } else if (exec.snapshots && originalLoaded) {
+              snap = await exec.snapshots.save({ repoId: ctx.repoId, relPath: relClean, existed, originalContent });
+            }
             await atomicWriteFile(abs, nextPayload);
             if (exec.events && originalLoaded) {
               let diff = "";
@@ -551,7 +609,9 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
               mode: file.mode,
               bytes: size,
               sha256: sha256Hex(nextContent),
-              ...(!originalLoaded ? { warning: "Existing file exceeded maxFileReadBytes; snapshot and diff skipped." } : {}),
+              ...(snap ? { snapshotId: snap.id } : {}),
+              ...(!originalLoaded ? { warning: "Existing file exceeded maxFileReadBytes; snapshot and diff skipped." } : !snap && existed ? { warning: "Backup snapshot skipped (allowWithoutBackup:true)." } : {}),
+            });
             });
           } catch (err) {
             results.push({ path: file.path, ok: false, error: asErrorMessage(err, file.path) });
@@ -587,7 +647,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
         openWorldHint: false,
       },
     },
-    async ({ path: relPath, target, replacement, replaceAll, edits, expectedSha256, dryRun, verify, rollbackOnFail }) => {
+    async ({ path: relPath, target, replacement, replaceAll, edits, expectedSha256, dryRun, verify, rollbackOnFail, allowWithoutBackup }) => {
       const started = Date.now();
       const summary = `edit ${relPath}${dryRun ? " (dryRun)" : ""}`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "fs_edit_file", summary });
@@ -614,6 +674,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
         }
 
         const abs = await resolveRepoPath(ctx.root, relPath);
+        return await withFileLock(abs, async () => {
         const st = await stat(abs);
         if (!st.isFile()) {
           await auditTool(exec, ctx, "fs_edit_file", started, false, summary, "Not a file");
@@ -774,9 +835,19 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
           );
         }
 
+        if (!exec.snapshots && !allowWithoutBackup) {
+          const msg = "Backup snapshot store is unavailable. Pass allowWithoutBackup:true to edit without a backup.";
+          await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
+          return textResult(msg, true);
+        }
         const snap = exec.snapshots
           ? await exec.snapshots.save({ repoId: ctx.repoId, relPath: relClean, existed: true, originalContent: originalRaw })
           : undefined;
+        if (!snap && !allowWithoutBackup) {
+          const msg = "Backup snapshot could not be created (file exceeds 1 MB snapshot limit). Pass allowWithoutBackup:true to edit without a backup.";
+          await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
+          return textResult(msg, true);
+        }
         await atomicWriteFile(abs, nextRawBytes);
 
         let verifyResult: { ok: boolean; exitCode: number | null; timedOut: boolean; output: string } | undefined;
@@ -872,6 +943,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
           ),
           !ok,
         );
+        });
       } catch (err) {
         const msg = asErrorMessage(err, relPath);
         await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "wouter";
 import {
   RefreshCw,
@@ -49,6 +49,7 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
   const [groupFilter, setGroupFilter] = useState("");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [toggling, setToggling] = useState<Record<string, boolean>>({});
+  const toggleQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -94,21 +95,40 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
     setExpanded((prev) => ({ ...prev, [name]: !prev[name] }));
   };
 
-  const handleToggleTool = async (name: string, nextEnabled: boolean) => {
+  const handleToggleTool = (name: string, nextEnabled: boolean) => {
     if (name === "list_repos" && !nextEnabled) return;
     setToggling((prev) => ({ ...prev, [name]: true }));
-    try {
-      await api("/api/admin/tools/toggle", {
-        method: "POST",
-        body: JSON.stringify({ tool: name, enabled: nextEnabled }),
-      });
-      await load();
-      toast.success(`${name} ${nextEnabled ? "enabled" : "hidden"}`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : `Failed to update ${name}`);
-    } finally {
-      setToggling((prev) => ({ ...prev, [name]: false }));
-    }
+    const run = async () => {
+      try {
+        const res = await api<{ ok: boolean; disabledTools?: string[] }>("/api/admin/tools/toggle", {
+          method: "POST",
+          body: JSON.stringify({ tool: name, enabled: nextEnabled }),
+        });
+        if (Array.isArray(res.disabledTools)) {
+          const disabledSet = new Set(res.disabledTools);
+          setData((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  tools: prev.tools.map((t) => ({
+                    ...t,
+                    enabled: t.name === "list_repos" ? true : !disabledSet.has(t.name),
+                  })),
+                }
+              : prev,
+          );
+        } else {
+          await load();
+        }
+        toast.success(`${name} ${nextEnabled ? "enabled" : "hidden"}`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : `Failed to update ${name}`);
+      } finally {
+        setToggling((prev) => ({ ...prev, [name]: false }));
+      }
+    };
+    toggleQueueRef.current = toggleQueueRef.current.then(run, run);
+    return toggleQueueRef.current;
   };
 
   return (

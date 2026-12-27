@@ -1827,6 +1827,8 @@ function parseNumstatMap(raw: string): { addMap: Map<string, number>; delMap: Ma
     enabled: z.boolean(),
   });
 
+  let toggleQueue: Promise<void> = Promise.resolve();
+
   const toggleTool = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
@@ -1847,18 +1849,32 @@ function parseNumstatMap(raw: string): { addMap: Map<string, number>; delMap: Ma
     if (toolName === "list_repos" && !parsed.data.enabled) {
       return json({ ok: false, error: "list_repos cannot be disabled" }, 400);
     }
-    const current = new Set(deps.config.disabledTools ?? []);
-    if (parsed.data.enabled) {
-      current.delete(toolName);
-    } else {
-      current.add(toolName);
-    }
-    const nextDisabled = [...current].filter((name) => name !== "list_repos").sort();
-    if (deps.configStore) {
-      await deps.configStore.update((cfg) => ({ ...cfg, disabledTools: nextDisabled }));
-    }
-    deps.config.disabledTools = nextDisabled;
-    await closeAllSessions();
+
+    let nextDisabled: string[] = [];
+    const run = async () => {
+      const computeNext = (existing: string[] | undefined): string[] => {
+        const current = new Set(existing ?? []);
+        if (parsed.data.enabled) {
+          current.delete(toolName);
+        } else {
+          current.add(toolName);
+        }
+        return [...current].filter((name) => name !== "list_repos").sort();
+      };
+      if (deps.configStore) {
+        await deps.configStore.update((cfg) => {
+          nextDisabled = computeNext(cfg.disabledTools);
+          return { ...cfg, disabledTools: nextDisabled };
+        });
+      } else {
+        nextDisabled = computeNext(deps.config.disabledTools);
+      }
+      deps.config.disabledTools = nextDisabled;
+      await closeAllSessions();
+    };
+    const task = toggleQueue.then(run, run);
+    toggleQueue = task.catch(() => {});
+    await task;
     return json({ ok: true, tool: toolName, enabled: parsed.data.enabled, disabledTools: nextDisabled });
   };
 

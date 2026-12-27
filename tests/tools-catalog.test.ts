@@ -355,5 +355,22 @@ describe("MCP tools catalog API", () => {
     });
     expect(callRestored.json?.error).toBeUndefined();
     expect((callRestored.json?.result as { isError?: boolean } | undefined)?.isError).not.toBe(true);
+
+    // Quick concurrent toggles save one after another so none is lost.
+    const toDisable = ["repo_info", "git_status", "git_diff", "search_files"];
+    const toggleResponses = await Promise.all(
+      toDisable.map((tool) =>
+        fetch(`${base}/api/admin/tools/toggle`, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ tool, enabled: false }),
+        }),
+      ),
+    );
+    for (const r of toggleResponses) {
+      expect(r.status).toBe(200);
+    }
+    const afterBurst = await configStore.load();
+    expect(afterBurst.disabledTools).toEqual([...toDisable].sort());
   });
 });
