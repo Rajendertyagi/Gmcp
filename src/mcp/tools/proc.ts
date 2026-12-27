@@ -5,6 +5,7 @@ import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import { redactString } from "../../security/redact.ts";
 import type { ToolExecContext } from "./index.ts";
+import { resolveShell, type ShellKind } from "../../ops/binaries.ts";
 import { asErrorMessage, auditTool, textResult } from "./shared.ts";
 
 export const DEFAULT_RUN_WAIT_MS = 10_000;
@@ -96,33 +97,10 @@ export class TailBuffer {
   }
 }
 
-export type ShellKind = "pwsh" | "powershell" | "cmd" | "sh";
+export type { ShellKind };
 
-let cachedShell: { kind: ShellKind; bin: string } | null | undefined;
 export function detectShell(): { kind: ShellKind; bin: string } | null {
-  if (cachedShell !== undefined) return cachedShell;
-  if (process.platform === "win32") {
-    const pwsh = Bun.which("pwsh");
-    if (pwsh) {
-      cachedShell = { kind: "pwsh", bin: pwsh };
-      return cachedShell;
-    }
-    const ps = Bun.which("powershell");
-    if (ps) {
-      cachedShell = { kind: "powershell", bin: ps };
-      return cachedShell;
-    }
-    const cmd = Bun.which("cmd");
-    if (cmd) {
-      cachedShell = { kind: "cmd", bin: cmd };
-      return cachedShell;
-    }
-    cachedShell = null;
-    return null;
-  }
-  const sh = Bun.which("bash") ?? Bun.which("sh");
-  cachedShell = sh ? { kind: "sh", bin: sh } : null;
-  return cachedShell;
+  return resolveShell();
 }
 
 export function buildShellArgv(shell: { kind: ShellKind; bin: string }, command: string): string[] {

@@ -1,3 +1,5 @@
+import { resolveTailscaleBin } from "../ops/binaries.ts";
+
 export interface TailscaleEntry {
   hostPort: string;
   httpsPort: number;
@@ -116,9 +118,7 @@ export function classifyServeConfig(raw: unknown, localPort: number): TailscaleC
 }
 
 export function findTailscaleBin(env: Record<string, string | undefined> = process.env): string | undefined {
-  const override = env.GMCP_TAILSCALE_BIN?.trim();
-  if (override) return override;
-  return Bun.which("tailscale") ?? undefined;
+  return resolveTailscaleBin(env) ?? undefined;
 }
 
 async function runTailscale(

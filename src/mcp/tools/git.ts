@@ -3,14 +3,11 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import type { ToolExecContext } from "./index.ts";
+import { resolveGitBin } from "../../ops/binaries.ts";
 import { asErrorMessage, auditTool, textResult } from "./shared.ts";
 
-let cachedGitBin: string | null | undefined;
 function getGitBin(): string | null {
-  if (cachedGitBin === undefined) {
-    cachedGitBin = Bun.which("git") ?? null;
-  }
-  return cachedGitBin;
+  return resolveGitBin();
 }
 
 const SAFE_RANGE_RE = /^[A-Za-z0-9._/~^@:+-]+$/;

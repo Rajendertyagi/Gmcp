@@ -5,6 +5,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import type { ToolExecContext } from "./index.ts";
+import { resolveRgBin } from "../../ops/binaries.ts";
 import {
   DEFAULT_IGNORED_SEGMENTS,
   asErrorMessage,
@@ -16,12 +17,8 @@ import {
 const DEFAULT_MAX_RESULTS = 200;
 const ABSOLUTE_MAX_RESULTS = 5000;
 
-let cachedRgPath: string | null | undefined;
 function getRgPath(): string | null {
-  if (cachedRgPath === undefined) {
-    cachedRgPath = Bun.which("rg") ?? null;
-  }
-  return cachedRgPath;
+  return resolveRgBin();
 }
 
 const searchInputSchema = z.object({

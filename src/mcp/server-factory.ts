@@ -22,7 +22,7 @@ export interface ServerBuildOptions {
 export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
   const server = new McpServer(
     { name: options.name, version: options.version },
-    { capabilities: { logging: {} } },
+    { capabilities: { logging: {}, tools: { listChanged: false } } },
   );
   registerRepoTools(server, options.repo, options.limits, {
     requestId: options.requestId,

@@ -21,6 +21,7 @@ import {
   stopTailscaleFunnel,
 } from "../tunnel/tailscale.ts";
 import { getAutostartStatus, setAutostartEnabled, scheduleSelfRestart } from "../ops/autostart.ts";
+import { resolveGitBin, resolveRgBin, resolveShell } from "../ops/binaries.ts";
 import { guardAdminRequest } from "./routes-admin.ts";
 
 type BunServer = {
@@ -755,12 +756,65 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       detail: ts.installed ? `state=${ts.state}${ts.publicUrl ? ` (${ts.publicUrl})` : ""}` : "Not installed",
     });
 
-    const pub = await checkPublicHealth(deps.getPublicBaseUrl(), deps.instanceId, 4000);
+    const gitBin = resolveGitBin();
+    const rgBin = resolveRgBin();
+    const shell = resolveShell();
+    const binParts = [
+      `git=${gitBin ? "ok" : "missing"}`,
+      `rg=${rgBin ? "ok" : "missing (search_files falls back to built-in scanner)"}`,
+      `shell=${shell ? shell.kind : "missing"}`,
+    ];
+    checks.push({
+      name: "Tool binaries",
+      status: !shell || !gitBin || !rgBin ? "warn" : "ok",
+      detail: binParts.join(", "),
+    });
+
+    const pubUrl = deps.getPublicBaseUrl().trim().replace(/\/+$/, "");
+    const pub = await checkPublicHealth(pubUrl, deps.instanceId, 4000);
     checks.push({
       name: "Public HTTPS tunnel",
       status: !pub.configured ? "warn" : pub.ok ? "ok" : "error",
       detail: pub.configured ? (pub.ok ? `Reachable (${pub.latencyMs}ms)` : pub.reason ?? "Unreachable") : "publicBaseUrl not set",
     });
+
+    if (pub.configured && pub.ok && pubUrl) {
+      const oauthMetaUrl = `${pubUrl}/.well-known/oauth-authorization-server`;
+      try {
+        const metaRes = await fetch(oauthMetaUrl, { signal: AbortSignal.timeout(4000) });
+        if (!metaRes.ok) {
+          checks.push({
+            name: "OAuth discovery",
+            status: "error",
+            detail: `HTTP ${metaRes.status} from ${oauthMetaUrl}`,
+          });
+        } else {
+          const meta = (await metaRes.json()) as Record<string, unknown>;
+          const missing = ["issuer", "authorization_endpoint", "token_endpoint"].filter(
+            (k) => typeof meta[k] !== "string" || !(meta[k] as string).trim(),
+          );
+          if (missing.length > 0) {
+            checks.push({
+              name: "OAuth discovery",
+              status: "error",
+              detail: `Missing fields in ${oauthMetaUrl}: ${missing.join(", ")}`,
+            });
+          } else {
+            checks.push({
+              name: "OAuth discovery",
+              status: "ok",
+              detail: `Valid metadata at ${oauthMetaUrl}`,
+            });
+          }
+        }
+      } catch (err) {
+        checks.push({
+          name: "OAuth discovery",
+          status: "error",
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
 
     const tokenCount = (await deps.tokens.listSummaries()).length;
     checks.push({
