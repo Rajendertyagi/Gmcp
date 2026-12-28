@@ -9,6 +9,8 @@ import type { GoalsStore } from "../store/goals.ts";
 import type { SteerStore } from "../store/steer.ts";
 import { handleMcpRequest } from "../mcp/transport.ts";
 import { isDirectLoopback } from "./loopback.ts";
+import type { GitService } from "../git/service.ts";
+import type { GitApprovalQueue } from "../git/approvals.ts";
 
 type BunServer = {
   timeout(req: Request, seconds: number): void;
@@ -26,6 +28,8 @@ export interface McpRouteDeps {
   snapshots?: SnapshotStore;
   goals?: GoalsStore;
   steer?: SteerStore;
+  gitService?: GitService;
+  gitApprovals?: GitApprovalQueue;
 }
 
 function jsonError(
@@ -334,6 +338,8 @@ async function handleRepoMcpRequest(
           ...(deps.snapshots ? { snapshots: deps.snapshots } : {}),
           ...(deps.goals ? { goals: deps.goals } : {}),
           ...(deps.steer ? { steer: deps.steer } : {}),
+          ...(deps.gitService ? { gitService: deps.gitService } : {}),
+          ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),
         }),
     );
     return withCors(await maybeCompressResponse(req, res), origin);
@@ -486,6 +492,8 @@ async function handleUniversalMcpRequest(
           ...(deps.snapshots ? { snapshots: deps.snapshots } : {}),
           ...(deps.goals ? { goals: deps.goals } : {}),
           ...(deps.steer ? { steer: deps.steer } : {}),
+          ...(deps.gitService ? { gitService: deps.gitService } : {}),
+          ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),
         }),
     );
     return withCors(await maybeCompressResponse(req, res), origin);

@@ -5,6 +5,9 @@ import type { RepoEventBus } from "../events.ts";
 import type { SnapshotStore } from "../../store/snapshots.ts";
 import type { GoalsStore } from "../../store/goals.ts";
 import type { SteerStore } from "../../store/steer.ts";
+import type { GitPolicyConfig } from "../../git/types.ts";
+import type { GitService } from "../../git/service.ts";
+import type { GitApprovalQueue } from "../../git/approvals.ts";
 import { registerFsTools, registerFsWriteTools } from "./fs.ts";
 import { registerSearchTools } from "./search.ts";
 import { registerCmdTools } from "./cmd.ts";
@@ -28,6 +31,9 @@ export interface ToolExecContext {
   allowEditsWithoutBackup?: boolean;
   goals?: GoalsStore;
   steer?: SteerStore;
+  gitPolicy?: GitPolicyConfig;
+  gitService?: GitService;
+  gitApprovals?: GitApprovalQueue;
 }
 
 export function registerRepoTools(

@@ -8,6 +8,9 @@ import type { GoalsStore } from "../store/goals.ts";
 import { formatSteerBlock, type SteerStore } from "../store/steer.ts";
 import { registerRepoTools } from "./tools/index.ts";
 import { buildServerIcons } from "../util/brand-icon.ts";
+import type { GitPolicyConfig } from "../git/types.ts";
+import type { GitService } from "../git/service.ts";
+import type { GitApprovalQueue } from "../git/approvals.ts";
 
 export interface UniversalRepoSummary {
   id: string;
@@ -36,6 +39,9 @@ export interface ServerBuildOptions {
   activeRepoId?: string | null;
   hasResolvedRepo?: boolean;
   disabledTools?: string[];
+  gitPolicy?: GitPolicyConfig;
+  gitService?: GitService;
+  gitApprovals?: GitApprovalQueue;
 }
 
 const repoArgField = z
@@ -152,6 +158,9 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
     ...(options.allowEditsWithoutBackup !== undefined ? { allowEditsWithoutBackup: options.allowEditsWithoutBackup } : {}),
     ...(options.goals ? { goals: options.goals } : {}),
     ...(options.steer ? { steer: options.steer } : {}),
+    ...(options.gitPolicy ? { gitPolicy: options.gitPolicy } : {}),
+    ...(options.gitService ? { gitService: options.gitService } : {}),
+    ...(options.gitApprovals ? { gitApprovals: options.gitApprovals } : {}),
   });
   return server;
 }

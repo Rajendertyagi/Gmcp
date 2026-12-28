@@ -1,3 +1,5 @@
+import type { GitPolicyConfig, GitPolicyOverride } from "./git/types.ts";
+
 export type McpTransportMode = "stateless" | "stateful";
 
 export type LocalAuthMode = "loopback_open" | "require_token";
@@ -45,6 +47,7 @@ export interface AppConfig {
   disabledTools: string[];
   allowEditsWithoutBackup: boolean;
   limits: AppLimits;
+  gitPolicy: GitPolicyConfig;
 }
 
 export interface HealthResponse {
@@ -62,6 +65,7 @@ export interface RepoEntry {
   allowWrite: boolean;
   allowShell: boolean;
   pausedWrites?: boolean | undefined;
+  gitPolicyOverride?: GitPolicyOverride | undefined;
 }
 
 export interface RepoRegistry {
@@ -77,4 +81,6 @@ export interface RepoContext {
   allowWrite: boolean;
   allowShell: boolean;
   pausedWrites?: boolean;
+  repoName?: string;
+  gitPolicyOverride?: GitPolicyOverride;
 }

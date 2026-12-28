@@ -31,6 +31,7 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { ConfirmDialog } from "@/components/ui/dialog";
+import { GitPolicyEditor } from "@/components/git/GitPolicyEditor";
 
 interface AutostartStatus {
   supported: boolean;
@@ -641,6 +642,8 @@ export function SettingsPage({
           </Button>
         </div>
       </form>
+
+      <GitPolicyEditor mode="global" />
 
       <Card>
         <CardHeader>

@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { AppConfig, AppLimits } from "./types.ts";
 import { JsonStore } from "./store/json-store.ts";
 import { DEFAULT_BLOCKED_COMMAND_PATTERNS } from "./security/command-guard.ts";
+import { DEFAULT_GIT_POLICY, gitPolicySchema } from "./git/types.ts";
 
 export type LimitGroup = "Activity & History" | "MCP & Requests" | "Files & Logs";
 
@@ -338,6 +339,7 @@ export const appConfigSchema = z.object({
   disabledTools: z.array(z.string().min(1)).default([]),
   allowEditsWithoutBackup: z.boolean().default(false),
   limits: limitsSchema.default(limitsSchema.parse({})),
+  gitPolicy: gitPolicySchema.default(DEFAULT_GIT_POLICY),
 });
 
 export type AppConfigInput = z.input<typeof appConfigSchema>;

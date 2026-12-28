@@ -30,6 +30,7 @@ import {
   GitBranch,
   GitCompare,
   History,
+  Shield,
 } from "lucide-react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { toast } from "sonner";
@@ -62,6 +63,7 @@ import { DiffViewer } from "@/components/diff-viewer";
 import { ConnectClientModal } from "@/components/connect-client-modal";
 import { ToolParamsList, extractSchemaParams } from "@/components/tool-schema";
 import { ConfirmDialog } from "@/components/ui/dialog";
+import { GitPolicyEditor } from "@/components/git/GitPolicyEditor";
 import {
   ActiveCallsList,
   appendUniqueEvents,
@@ -75,10 +77,10 @@ import {
 import { cn, fmtTime } from "@/lib/utils";
 
 type InspectorTab = "file" | "tools" | "active" | "outputs" | "diffs" | "goals" | "preview";
-type DiffsMode = "git" | "commits" | "checkpoints";
+type DiffsMode = "git" | "commits" | "checkpoints" | "policy";
 
 const VALID_TABS = new Set<InspectorTab>(["file", "tools", "active", "outputs", "diffs", "goals", "preview"]);
-const VALID_DIFFS_MODES = new Set<DiffsMode>(["git", "commits", "checkpoints"]);
+const VALID_DIFFS_MODES = new Set<DiffsMode>(["git", "commits", "checkpoints", "policy"]);
 
 function readInitialTab(): InspectorTab {
   if (typeof window === "undefined") return "tools";
@@ -1447,7 +1449,7 @@ export function RepoWorkspacePage({
             {tab === "diffs" ? (
               <div className="space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <Tabs value={diffsMode} onValueChange={(v) => setDiffsMode(v as "git" | "commits" | "checkpoints")}>
+                  <Tabs value={diffsMode} onValueChange={(v) => setDiffsMode(v as DiffsMode)}>
                     <TabsList>
                       <TabsTrigger value="git" className="tabular-nums">
                         <GitCompare className="h-3.5 w-3.5" />
@@ -1459,6 +1461,10 @@ export function RepoWorkspacePage({
                       </TabsTrigger>
                       <TabsTrigger value="checkpoints" className="tabular-nums">
                         Checkpoints ({diffs.length})
+                      </TabsTrigger>
+                      <TabsTrigger value="policy">
+                        <Shield className="h-3.5 w-3.5" />
+                        Git Policy
                       </TabsTrigger>
                     </TabsList>
                   </Tabs>
@@ -1806,6 +1812,8 @@ export function RepoWorkspacePage({
                       </div>
                     )}
                   </div>
+                ) : diffsMode === "policy" ? (
+                  <GitPolicyEditor mode="repo" repoId={repoId} compact />
                 ) : (
                   <DiffEventsList
                     items={diffs}

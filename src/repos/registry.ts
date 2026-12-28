@@ -4,6 +4,7 @@ import { z } from "zod";
 import { JsonStore } from "../store/json-store.ts";
 import type { TokenStore } from "../auth/tokens.ts";
 import type { RepoContext, RepoEntry, RepoRegistry } from "../types.ts";
+import { gitPolicyPatchSchema, type GitPolicyOverride } from "../git/types.ts";
 
 export const REPO_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -16,6 +17,7 @@ export const repoEntrySchema = z.object({
   allowWrite: z.boolean().default(false),
   allowShell: z.boolean().default(false),
   pausedWrites: z.boolean().optional(),
+  gitPolicyOverride: gitPolicyPatchSchema.optional(),
 });
 
 const repoRegistrySchema = z.object({
@@ -84,6 +86,8 @@ export function toRepoContext(repo: RepoEntry, readOnlyRoute: boolean): RepoCont
     allowWrite: repo.allowWrite && !paused,
     allowShell: repo.allowShell && !paused,
     pausedWrites: paused,
+    repoName: repo.name,
+    ...(repo.gitPolicyOverride ? { gitPolicyOverride: repo.gitPolicyOverride } : {}),
   };
 }
 
@@ -191,6 +195,28 @@ export class RepoRegistryStore {
       const repo = reg.repos.find((r) => r.id === id);
       if (repo) {
         repo.pausedWrites = paused;
+        found = true;
+      }
+      return parseRepoRegistry(reg);
+    });
+    return { found, registry };
+  }
+
+  async setGitPolicyOverride(
+    id: string,
+    override: GitPolicyOverride | null,
+  ): Promise<{ found: boolean; registry: RepoRegistry }> {
+    let found = false;
+    const parsedOverride = override ? gitPolicyPatchSchema.parse(override) : undefined;
+    const registry = await this.store.update((current) => {
+      const reg = parseRepoRegistry(current);
+      const repo = reg.repos.find((r) => r.id === id);
+      if (repo) {
+        if (parsedOverride && Object.keys(parsedOverride).length > 0) {
+          repo.gitPolicyOverride = parsedOverride;
+        } else {
+          delete repo.gitPolicyOverride;
+        }
         found = true;
       }
       return parseRepoRegistry(reg);

@@ -5,6 +5,7 @@ import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import type { ToolExecContext } from "./index.ts";
 import { resolveGitBin } from "../../ops/binaries.ts";
 import { asErrorMessage, auditTool, textResult } from "./shared.ts";
+import { evaluateGitPolicy } from "../../git/policy.ts";
 
 function getGitBin(): string | null {
   return resolveGitBin();
@@ -237,6 +238,13 @@ export function registerGitTools(server: McpServer, ctx: RepoContext, limits: Ap
       const summary = "git status";
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "git_status", summary });
       try {
+        if (exec.gitPolicy) {
+          const check = evaluateGitPolicy({ policy: exec.gitPolicy, group: "read" });
+          if (check.decision === "deny") {
+            await auditTool(exec, ctx, "git_status", started, false, summary, check.reason);
+            return textResult(JSON.stringify({ ok: false, policyBlocked: true, error: check.reason }, null, 2), true);
+          }
+        }
         const res = await runGit(
           ctx.root,
           ["status", "--porcelain=v2", "--branch", "-z"],
@@ -301,6 +309,13 @@ export function registerGitTools(server: McpServer, ctx: RepoContext, limits: Ap
       const summary = `git diff${staged ? " --cached" : ""}${range ? ` ${range}` : ""}${summaryOnly ? " --stat" : ""}${relPath ? ` ${relPath}` : ""}`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "git_diff", summary });
       try {
+        if (exec.gitPolicy) {
+          const check = evaluateGitPolicy({ policy: exec.gitPolicy, group: "read" });
+          if (check.decision === "deny") {
+            await auditTool(exec, ctx, "git_diff", started, false, summary, check.reason);
+            return textResult(JSON.stringify({ ok: false, policyBlocked: true, error: check.reason }, null, 2), true);
+          }
+        }
         const args = ["diff", "--no-color", "--no-ext-diff"];
         if (staged) args.push("--cached");
         if (summaryOnly) args.push("--stat");
@@ -388,6 +403,13 @@ export function registerGitTools(server: McpServer, ctx: RepoContext, limits: Ap
       const summary = `git log -n ${limit}${range ? ` ${range}` : ""}${relPath ? ` ${relPath}` : ""}`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "git_log", summary });
       try {
+        if (exec.gitPolicy) {
+          const check = evaluateGitPolicy({ policy: exec.gitPolicy, group: "read" });
+          if (check.decision === "deny") {
+            await auditTool(exec, ctx, "git_log", started, false, summary, check.reason);
+            return textResult(JSON.stringify({ ok: false, policyBlocked: true, error: check.reason }, null, 2), true);
+          }
+        }
         const offsetRaw = cursor ? Number.parseInt(cursor, 10) : 0;
         const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0;
 
@@ -511,43 +533,114 @@ export function registerGitWriteTools(server: McpServer, ctx: RepoContext, limit
           safePaths.push(rel);
         }
 
-        const addRes = await runGit(ctx.root, ["add", "--", ...safePaths], 65_536, limits.cmdTimeoutMs);
-        if (!addRes.ok) {
-          if (isNotGitError(addRes)) {
-            await auditTool(exec, ctx, "git_commit", started, false, summary, "Not a git repository");
-            return textResult(JSON.stringify({ ok: false, isGit: false, error: "Not a git repository" }, null, 2), true);
+        const executeCommit = async (): Promise<{
+          ok: boolean;
+          isGit?: boolean;
+          stage?: string;
+          commit?: string;
+          paths?: string[];
+          output?: string;
+          error?: string;
+        }> => {
+          const addRes = await runGit(ctx.root, ["add", "--", ...safePaths], 65_536, limits.cmdTimeoutMs);
+          if (!addRes.ok) {
+            if (isNotGitError(addRes)) {
+              return { ok: false, isGit: false, error: "Not a git repository" };
+            }
+            const err = addRes.stderr.trim() || `git add exited ${addRes.exitCode}`;
+            return { ok: false, stage: "add", error: err };
           }
-          const err = addRes.stderr.trim() || `git add exited ${addRes.exitCode}`;
-          await auditTool(exec, ctx, "git_commit", started, false, summary, err);
-          return textResult(JSON.stringify({ ok: false, stage: "add", error: err }, null, 2), true);
+
+          const commitRes = await runGit(
+            ctx.root,
+            ["commit", "--only", "-m", msgTrim, "--", ...safePaths],
+            65_536,
+            limits.cmdTimeoutMs,
+          );
+          if (!commitRes.ok) {
+            const err = commitRes.stderr.trim() || commitRes.stdout.trim() || `git commit exited ${commitRes.exitCode}`;
+            return { ok: false, stage: "commit", error: err };
+          }
+
+          const revRes = await runGit(ctx.root, ["rev-parse", "--short", "HEAD"], 4096, limits.cmdTimeoutMs);
+          return {
+            ok: true,
+            ...(revRes.ok ? { commit: revRes.stdout.trim() } : {}),
+            paths: safePaths,
+            output: commitRes.stdout.trim(),
+          };
+        };
+
+        if (exec.gitPolicy) {
+          const branchRes = await runGit(ctx.root, ["rev-parse", "--abbrev-ref", "HEAD"], 4096, 4_000);
+          const currentBranch = branchRes.ok ? branchRes.stdout.trim() : null;
+          const check = evaluateGitPolicy({
+            policy: exec.gitPolicy,
+            group: "commit",
+            targetBranch: currentBranch && currentBranch !== "HEAD" ? currentBranch : null,
+          });
+          if (check.decision === "deny") {
+            await auditTool(exec, ctx, "git_commit", started, false, summary, check.reason);
+            return textResult(
+              JSON.stringify({ ok: false, policyBlocked: true, error: check.reason }, null, 2),
+              true,
+            );
+          }
+          if (check.decision === "ask") {
+            if (!exec.gitApprovals) {
+              const reason = `${check.reason} Approval queue is unavailable.`;
+              await auditTool(exec, ctx, "git_commit", started, false, summary, reason);
+              return textResult(
+                JSON.stringify({ ok: false, policyBlocked: true, error: reason }, null, 2),
+                true,
+              );
+            }
+            const approval = await exec.gitApprovals.requestApproval({
+              repoId: ctx.repoId,
+              repoName: ctx.repoName ?? ctx.repoId,
+              operation: "git_commit",
+              group: "commit",
+              summary: `Commit ${safePaths.length} file${safePaths.length === 1 ? "" : "s"}: "${msgTrim.slice(0, 72)}"`,
+              ...(currentBranch && currentBranch !== "HEAD" ? { targetBranch: currentBranch } : {}),
+              details: { paths: safePaths, message: msgTrim },
+              timeoutSec: exec.gitPolicy.approvalTimeoutSec,
+              execute: async () => {
+                const res = await executeCommit();
+                if (!res.ok) {
+                  throw new Error(res.error ?? "git commit failed");
+                }
+                return {
+                  summary: `Committed ${res.commit ?? ""} (${safePaths.length} file${safePaths.length === 1 ? "" : "s"})`.trim(),
+                  data: res,
+                };
+              },
+            });
+            if (!approval.approved || approval.status !== "executed" || !approval.data) {
+              const errMsg = approval.error ?? `Approval ${approval.status}`;
+              await auditTool(exec, ctx, "git_commit", started, false, summary, errMsg);
+              return textResult(
+                JSON.stringify(
+                  { ok: false, approvalStatus: approval.status, approvalId: approval.record.id, error: errMsg },
+                  null,
+                  2,
+                ),
+                true,
+              );
+            }
+            await auditTool(exec, ctx, "git_commit", started, true, summary);
+            return textResult(
+              JSON.stringify({ ...approval.data, approvalId: approval.record.id }, null, 2),
+            );
+          }
         }
 
-        const commitRes = await runGit(
-          ctx.root,
-          ["commit", "--only", "-m", msgTrim, "--", ...safePaths],
-          65_536,
-          limits.cmdTimeoutMs,
-        );
-        if (!commitRes.ok) {
-          const err = commitRes.stderr.trim() || commitRes.stdout.trim() || `git commit exited ${commitRes.exitCode}`;
-          await auditTool(exec, ctx, "git_commit", started, false, summary, err);
-          return textResult(JSON.stringify({ ok: false, stage: "commit", error: err }, null, 2), true);
+        const result = await executeCommit();
+        if (!result.ok) {
+          await auditTool(exec, ctx, "git_commit", started, false, summary, result.error ?? "git commit failed");
+          return textResult(JSON.stringify(result, null, 2), true);
         }
-
-        const revRes = await runGit(ctx.root, ["rev-parse", "--short", "HEAD"], 4096, limits.cmdTimeoutMs);
         await auditTool(exec, ctx, "git_commit", started, true, summary);
-        return textResult(
-          JSON.stringify(
-            {
-              ok: true,
-              commit: revRes.ok ? revRes.stdout.trim() : undefined,
-              paths: safePaths,
-              output: commitRes.stdout.trim(),
-            },
-            null,
-            2,
-          ),
-        );
+        return textResult(JSON.stringify(result, null, 2));
       } catch (err) {
         const msg = asErrorMessage(err);
         await auditTool(exec, ctx, "git_commit", started, false, summary, msg);

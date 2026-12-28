@@ -20,6 +20,8 @@ import { RepoRegistryStore } from "./repos/registry.ts";
 import { logCrashCause, runSupervised } from "./ops/supervisor.ts";
 import { TailscaleFunnelController } from "./tunnel/tailscale.ts";
 import { TunnelWatchdog } from "./tunnel/watchdog.ts";
+import { GitService } from "./git/service.ts";
+import { GitApprovalQueue } from "./git/approvals.ts";
 import adminHtml from "../web/dist/index.html" with { type: "text" };
 
 const VERSION = "0.1.0";
@@ -88,6 +90,8 @@ async function main(): Promise<void> {
   const repos = new RepoRegistryStore(dataDir, tokenStore);
   await repos.load();
   const instanceId = Bun.randomUUIDv7();
+  const gitService = new GitService();
+  const gitApprovals = new GitApprovalQueue();
 
   const getPublicBaseUrl = () => config.publicBaseUrl;
 
@@ -138,6 +142,9 @@ async function main(): Promise<void> {
     events,
     snapshots,
     goals,
+    steer,
+    gitService,
+    gitApprovals,
   });
 
   const adminRoutes = createAdminRoutes({
@@ -181,6 +188,8 @@ async function main(): Promise<void> {
     getPublicBaseUrl,
     shutdownSignal: shutdownAbort.signal,
     requestShutdown: (reason, exitCode = 0) => triggerShutdown(reason, exitCode),
+    gitService,
+    gitApprovals,
   });
 
   const serveAdminPage = async (req: Request): Promise<Response> => {
@@ -275,6 +284,7 @@ async function main(): Promise<void> {
     stopping = true;
     exitCodeOnForce = exitCode || 130;
     watchdog.stop();
+    gitApprovals.dispose();
     shutdownAbort.abort();
     try {
       server.closeIdleConnections();

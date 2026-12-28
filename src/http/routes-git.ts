@@ -5,8 +5,20 @@ import { resolveGitBin } from "../ops/binaries.ts";
 import { runOneShotCommand } from "../mcp/tools/proc.ts";
 import { validateGitRange, validateGitRef } from "../mcp/tools/git.ts";
 
+import type { AppConfig } from "../types.ts";
+import type { JsonStore } from "../store/json-store.ts";
+import type { AuditLog } from "../security/audit.ts";
+import { GitService } from "../git/service.ts";
+import { GitApprovalQueue } from "../git/approvals.ts";
+import { createAdminGitActionRoutes } from "./routes-git-actions.ts";
+
 export interface AdminGitRouteDeps {
   repos: RepoRegistryStore;
+  config?: AppConfig;
+  configStore?: JsonStore<AppConfig>;
+  audit?: AuditLog;
+  gitService?: GitService;
+  gitApprovals?: GitApprovalQueue;
   guard: (req: Request) => Promise<Response | null>;
 }
 
@@ -547,7 +559,20 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
     });
   };
 
+  const actionRoutes = deps.config
+    ? createAdminGitActionRoutes({
+        repos: deps.repos,
+        config: deps.config,
+        ...(deps.configStore ? { configStore: deps.configStore } : {}),
+        ...(deps.audit ? { audit: deps.audit } : {}),
+        gitService: deps.gitService ?? new GitService(),
+        gitApprovals: deps.gitApprovals ?? new GitApprovalQueue(),
+        guard,
+      })
+    : {};
+
   return {
+    ...actionRoutes,
     "/api/admin/repos/:repoId/git/changes": { GET: repoGitChanges },
     "/api/admin/repos/:repoId/git/diff": { GET: repoGitDiff },
     "/api/admin/repos/:repoId/git/log": { GET: repoGitLog },

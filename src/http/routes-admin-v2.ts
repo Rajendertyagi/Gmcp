@@ -42,6 +42,8 @@ import { resolveGitBin, resolveRgBin, resolveShell } from "../ops/binaries.ts";
 import { ALLOWED_THEME_VARS } from "../../web/src/lib/theme-override.ts";
 import { createAdminGitRoutes } from "./routes-git.ts";
 import { guardAdminRequest } from "./routes-admin.ts";
+import type { GitService } from "../git/service.ts";
+import type { GitApprovalQueue } from "../git/approvals.ts";
 
 type BunServer = {
   timeout(req: Request, seconds: number): void;
@@ -67,6 +69,8 @@ export interface AdminV2Deps {
   getPublicBaseUrl: () => string;
   shutdownSignal?: AbortSignal;
   requestShutdown?: (reason: string, exitCode?: number) => void;
+  gitService?: GitService;
+  gitApprovals?: GitApprovalQueue;
 }
 
 function json(data: unknown, status = 200): Response {
@@ -1847,7 +1851,15 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     "/api/admin/repos/:repoId/files": { GET: repoFiles },
     "/api/admin/repos/:repoId/files/manage": { POST: repoFilesManage },
     "/api/admin/repos/:repoId/file": { GET: repoFilePreview, POST: repoFileSave },
-    ...createAdminGitRoutes({ repos: deps.repos, guard }),
+    ...createAdminGitRoutes({
+      repos: deps.repos,
+      config: deps.config,
+      ...(deps.configStore ? { configStore: deps.configStore } : {}),
+      audit: deps.audit,
+      ...(deps.gitService ? { gitService: deps.gitService } : {}),
+      ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),
+      guard,
+    }),
     "/api/admin/repos/:repoId/events": { GET: repoEvents },
     "/api/admin/repos/:repoId/tools": { GET: repoTools },
     "/api/admin/repos/:repoId/goals": { GET: repoGoalsGet, POST: repoGoalsPost },
