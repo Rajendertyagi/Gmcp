@@ -48,18 +48,29 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
   const [query, setQuery] = useState("");
   const [groupFilter, setGroupFilter] = useState("");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [toggling, setToggling] = useState<Record<string, boolean>>({});
+  const [toggling, setToggling] = useState<Record<string, number>>({});
   const toggleQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const loadEpochRef = useRef(0);
+  const toggleEpochRef = useRef(0);
 
   const load = useCallback(async () => {
+    const reqEpoch = ++loadEpochRef.current;
+    const startToggleEpoch = toggleEpochRef.current;
     setLoading(true);
     try {
       const res = await api<GlobalToolsResponse>("/api/admin/tools");
+      if (reqEpoch !== loadEpochRef.current || startToggleEpoch !== toggleEpochRef.current) {
+        return;
+      }
       setData(res);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to load MCP tools");
+      if (reqEpoch === loadEpochRef.current) {
+        toast.error(err instanceof Error ? err.message : "Failed to load MCP tools");
+      }
     } finally {
-      setLoading(false);
+      if (reqEpoch === loadEpochRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -97,13 +108,15 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
 
   const handleToggleTool = (name: string, nextEnabled: boolean) => {
     if (name === "list_repos" && !nextEnabled) return;
-    setToggling((prev) => ({ ...prev, [name]: true }));
+    toggleEpochRef.current += 1;
+    setToggling((prev) => ({ ...prev, [name]: (prev[name] ?? 0) + 1 }));
     const run = async () => {
       try {
-        const res = await api<{ ok: boolean; disabledTools?: string[] }>("/api/admin/tools/toggle", {
+        const res = await api<{ ok: boolean; disabledTools?: string[]; warning?: string }>("/api/admin/tools/toggle", {
           method: "POST",
           body: JSON.stringify({ tool: name, enabled: nextEnabled }),
         });
+        toggleEpochRef.current += 1;
         if (Array.isArray(res.disabledTools)) {
           const disabledSet = new Set(res.disabledTools);
           setData((prev) =>
@@ -120,11 +133,14 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
         } else {
           await load();
         }
-        toast.success(`${name} ${nextEnabled ? "enabled" : "hidden"}`);
+        toast.success(`${name} ${nextEnabled ? "enabled" : "hidden"}${res.warning ? ` (${res.warning})` : ""}`);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : `Failed to update ${name}`);
       } finally {
-        setToggling((prev) => ({ ...prev, [name]: false }));
+        setToggling((prev) => {
+          const next = Math.max(0, (prev[name] ?? 1) - 1);
+          return { ...prev, [name]: next };
+        });
       }
     };
     toggleQueueRef.current = toggleQueueRef.current.then(run, run);
@@ -221,7 +237,7 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
             const isOpen = !!expanded[tool.name];
             const isEnabled = tool.name === "list_repos" ? true : tool.enabled !== false;
             const isLocked = tool.name === "list_repos";
-            const isBusy = !!toggling[tool.name];
+            const isBusy = (toggling[tool.name] ?? 0) > 0;
             return (
               <Card key={tool.name} className={`p-4 space-y-2.5 ${!isEnabled ? "opacity-65" : ""}`}>
                 <div className="flex items-start justify-between gap-2">

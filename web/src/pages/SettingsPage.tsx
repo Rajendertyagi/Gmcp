@@ -30,6 +30,7 @@ export function SettingsPage({
   const [defaultProfile, setDefaultProfile] = useState<"readonly" | "standard" | "power">("standard");
   const [transportMode, setTransportMode] = useState<"stateless" | "stateful">("stateless");
   const [localAuthMode, setLocalAuthMode] = useState<"loopback_open" | "require_token">("loopback_open");
+  const [allowEditsWithoutBackup, setAllowEditsWithoutBackup] = useState(false);
   const [redirectHosts, setRedirectHosts] = useState("");
   const [corsOrigins, setCorsOrigins] = useState("");
   const [limits, setLimits] = useState<Record<string, number>>({});
@@ -57,6 +58,7 @@ export function SettingsPage({
     setDefaultProfile(c.defaultProfile);
     setTransportMode(c.mcpTransportMode);
     setLocalAuthMode(c.localAuthMode ?? "loopback_open");
+    setAllowEditsWithoutBackup(Boolean(c.allowEditsWithoutBackup));
     setRedirectHosts(c.allowedRedirectHosts.join(", "));
     setCorsOrigins(c.allowedCorsOrigins.join(", "));
     setLimits({ ...c.limits });
@@ -109,6 +111,7 @@ export function SettingsPage({
           defaultProfile,
           mcpTransportMode: transportMode,
           localAuthMode,
+          allowEditsWithoutBackup,
           allowedRedirectHosts: redirectHosts.split(",").map((s) => s.trim()).filter(Boolean),
           allowedCorsOrigins: corsOrigins.split(",").map((s) => s.trim()).filter(Boolean),
           limits,
@@ -266,6 +269,20 @@ export function SettingsPage({
                   { value: "standard", label: "standard" },
                   { value: "power", label: "power" },
                 ]}
+              />
+            </div>
+            <div className="sm:col-span-2 lg:col-span-3 flex items-center justify-between gap-4 pt-2 border-t border-border">
+              <div>
+                <div className="text-xs font-medium">Allow edits without backup snapshot</div>
+                <div className="text-xs text-muted-foreground">
+                  Off by default. Only turn on if you intentionally want edits/overwrites to proceed when a backup cannot be created (e.g. files over 1 MB).
+                </div>
+              </div>
+              <Switch
+                checked={allowEditsWithoutBackup}
+                onChange={setAllowEditsWithoutBackup}
+                label={allowEditsWithoutBackup ? "Allowed" : "Blocked"}
+                ariaLabel="Allow edits without backup snapshot"
               />
             </div>
           </CardContent>

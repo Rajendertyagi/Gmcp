@@ -3,6 +3,7 @@ import { mkdir, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { resolveRepoPath } from "../security/paths.ts";
 import { atomicWriteFile } from "./fs-durable.ts";
+import { withFileLock } from "./file-lock.ts";
 
 export interface SnapshotRecord {
   id: string;
@@ -34,6 +35,7 @@ function sha256Hex(text: string): string {
 
 export class SnapshotStore {
   private readonly baseDir: string;
+  private readonly pruneQueues = new Map<string, Promise<void>>();
 
   constructor(dataDir: string) {
     this.baseDir = path.join(dataDir, "snapshots");
@@ -146,38 +148,51 @@ export class SnapshotStore {
     const record = await this.get(repoId, id);
     if (!record) return { ok: false, error: "Snapshot not found" };
     const abs = await resolveRepoPath(repoRoot, record.relPath);
-    if (expectedCurrentSha256) {
-      const f = Bun.file(abs);
-      if (!(await f.exists())) {
-        return { ok: false, error: "Current file does not exist; SHA-256 check failed" };
+    return withFileLock(abs, async () => {
+      if (expectedCurrentSha256) {
+        const f = Bun.file(abs);
+        if (!(await f.exists())) {
+          return { ok: false, error: "Current file does not exist; SHA-256 check failed" };
+        }
+        const cur = utf8PreserveBom.decode(await f.arrayBuffer());
+        const actual = sha256Hex(cur);
+        if (actual.toLowerCase() !== expectedCurrentSha256.trim().toLowerCase()) {
+          return {
+            ok: false,
+            error: `SHA-256 mismatch (expected ${expectedCurrentSha256.slice(0, 12)}, got ${actual.slice(0, 12)})`,
+          };
+        }
       }
-      const cur = utf8PreserveBom.decode(await f.arrayBuffer());
-      const actual = sha256Hex(cur);
-      if (actual.toLowerCase() !== expectedCurrentSha256.trim().toLowerCase()) {
-        return {
-          ok: false,
-          error: `SHA-256 mismatch (expected ${expectedCurrentSha256.slice(0, 12)}, got ${actual.slice(0, 12)})`,
-        };
+      if (record.existed) {
+        await atomicWriteFile(abs, record.originalContent);
+        return { ok: true, path: record.relPath, restoredSha256: sha256Hex(record.originalContent) };
+      } else {
+        await rm(abs, { force: true, maxRetries: 4, retryDelay: 50 });
+        return { ok: true, path: record.relPath };
       }
-    }
-    if (record.existed) {
-      await atomicWriteFile(abs, record.originalContent);
-      return { ok: true, path: record.relPath, restoredSha256: sha256Hex(record.originalContent) };
-    } else {
-      await rm(abs, { force: true, maxRetries: 4, retryDelay: 50 });
-      return { ok: true, path: record.relPath };
-    }
+    });
   }
 
-  private async prune(repoId: string): Promise<void> {
-    const dir = this.repoDir(repoId);
-    try {
-      const files = (await readdir(dir)).filter((f) => f.endsWith(".json")).sort();
-      if (files.length <= MAX_SNAPSHOTS_PER_REPO) return;
-      const drop = files.slice(0, files.length - MAX_SNAPSHOTS_PER_REPO);
-      await Promise.all(drop.map((f) => rm(path.join(dir, f), { force: true })));
-    } catch {
-      // best effort cleanup
-    }
+  private prune(repoId: string): Promise<void> {
+    const prev = this.pruneQueues.get(repoId) ?? Promise.resolve();
+    const run = async () => {
+      const dir = this.repoDir(repoId);
+      try {
+        const files = (await readdir(dir)).filter((f) => f.endsWith(".json")).sort();
+        if (files.length <= MAX_SNAPSHOTS_PER_REPO) return;
+        const drop = files.slice(0, files.length - MAX_SNAPSHOTS_PER_REPO);
+        await Promise.all(drop.map((f) => rm(path.join(dir, f), { force: true })));
+      } catch {
+        // best effort cleanup
+      }
+    };
+    const next = prev.then(run, run);
+    this.pruneQueues.set(repoId, next);
+    void next.finally(() => {
+      if (this.pruneQueues.get(repoId) === next) {
+        this.pruneQueues.delete(repoId);
+      }
+    });
+    return next;
   }
 }

@@ -7,6 +7,7 @@ import { checkBlockedCommand } from "../../security/command-guard.ts";
 import { redactString } from "../../security/redact.ts";
 import type { ToolExecContext } from "./index.ts";
 import { resolveShell, type ShellKind } from "../../ops/binaries.ts";
+import { evaluateRestartBudget, waitForRestartDelay } from "../../ops/restart-policy.ts";
 import { asErrorMessage, auditTool, textResult } from "./shared.ts";
 
 export const DEFAULT_RUN_WAIT_MS = 10_000;
@@ -237,8 +238,22 @@ export interface CrashRestartRecord {
   at: string;
 }
 
+export interface SpawnManagedProcessSpec {
+  repoId: string;
+  label: string;
+  argv: string[];
+  cwdAbs: string;
+  cwdRel: string;
+  shell: ShellKind | null;
+  restartOnCrash?: boolean;
+  maxRestarts?: number;
+  restartDelayMs?: number;
+  onCrash?: ManagedProcess["onCrash"];
+}
+
 export interface ManagedProcess {
   id: string;
+  spec: SpawnManagedProcessSpec;
   repoId: string;
   label: string;
   argv: string[];
@@ -246,7 +261,7 @@ export interface ManagedProcess {
   cwdRel: string;
   shell: ShellKind | null;
   pid: number;
-  status: "running" | "exited";
+  status: "running" | "backoff" | "stopping" | "exited" | "fatal";
   exitCode: number | null;
   startedAt: number;
   endedAt?: number;
@@ -258,11 +273,13 @@ export interface ManagedProcess {
   restartOnCrash: boolean;
   maxRestarts: number;
   restartDelayMs: number;
+  stableUptimeMs: number;
   restartCount: number;
+  restartPending: boolean;
   stopRequested: boolean;
+  stopController: AbortController;
   lastCrashReason?: string;
   restartHistory: CrashRestartRecord[];
-  restartTimer?: ReturnType<typeof setTimeout>;
   onCrash?: (info: {
     processId: string;
     repoId: string;
@@ -278,7 +295,7 @@ const managed = new Map<string, ManagedProcess>();
 
 function pruneExited(): void {
   const exited = [...managed.values()]
-    .filter((p) => p.status === "exited")
+    .filter((p) => p.status === "exited" || p.status === "fatal")
     .sort((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0));
   while (managed.size > MAX_MANAGED_TOTAL && exited.length > 0) {
     const old = exited.shift()!;
@@ -339,6 +356,30 @@ function buildCrashReason(exitCode: number, stderr: TailBuffer): string {
   return detail ? `exited with code ${exitCode}: ${detail}` : `exited with code ${exitCode}`;
 }
 
+function emitCrashOutcome(
+  entry: ManagedProcess,
+  info: { exitCode: number; reason: string; attempt: number; exhausted: boolean },
+): void {
+  if (info.exhausted) {
+    console.error(
+      `[gmcp] proc_restart_limit_reached processId=${entry.id} repo=${entry.repoId} restarts=${info.attempt}/${entry.maxRestarts} reason=${info.reason}`,
+    );
+  } else {
+    console.warn(
+      `[gmcp] proc_crash_restarting processId=${entry.id} repo=${entry.repoId} attempt=${info.attempt}/${entry.maxRestarts} delayMs=${entry.restartDelayMs} reason=${info.reason}`,
+    );
+  }
+  entry.onCrash?.({
+    processId: entry.id,
+    repoId: entry.repoId,
+    exitCode: info.exitCode,
+    reason: info.reason,
+    attempt: info.attempt,
+    maxRestarts: entry.maxRestarts,
+    exhausted: info.exhausted,
+  });
+}
+
 function attachProcessLifecycle(entry: ManagedProcess, proc: ReturnType<typeof Bun.spawn<"pipe", "pipe", "pipe">>): void {
   entry.proc = proc;
   entry.pid = proc.pid;
@@ -354,60 +395,61 @@ function attachProcessLifecycle(entry: ManagedProcess, proc: ReturnType<typeof B
     proc.exited.catch(() => -1),
   ]).then(([, , code]) => {
     const exitCode = typeof code === "number" ? code : -1;
+    const uptimeMs = Date.now() - entry.startedAt;
     entry.exitCode = exitCode;
-    entry.status = "exited";
     entry.endedAt = Date.now();
     entry.stdinOpen = false;
 
-    if (entry.stopRequested || !entry.restartOnCrash || exitCode === 0) {
+    if (entry.status === "stopping" || entry.stopRequested || !entry.restartOnCrash || exitCode === 0) {
+      entry.status = "exited";
       return;
     }
 
     const reason = buildCrashReason(exitCode, entry.stderr);
     entry.lastCrashReason = reason;
-    const exhausted = entry.restartCount >= entry.maxRestarts;
-    const nextAttempt = exhausted ? entry.restartCount : entry.restartCount + 1;
+    const decision = evaluateRestartBudget({
+      restarts: entry.restartCount,
+      maxRestarts: entry.maxRestarts,
+      uptimeMs,
+      stableUptimeMs: entry.stableUptimeMs,
+    });
+    entry.restartCount = decision.restarts;
 
-    if (exhausted) {
-      console.error(
-        `[gmcp] proc_restart_limit_reached processId=${entry.id} repo=${entry.repoId} restarts=${entry.restartCount}/${entry.maxRestarts} reason=${reason}`,
-      );
-      entry.onCrash?.({
-        processId: entry.id,
-        repoId: entry.repoId,
+    if (!decision.shouldRestart) {
+      entry.status = "exited";
+      emitCrashOutcome(entry, {
         exitCode,
         reason,
-        attempt: entry.restartCount,
-        maxRestarts: entry.maxRestarts,
+        attempt: decision.attempt,
         exhausted: true,
       });
       return;
     }
 
-    console.warn(
-      `[gmcp] proc_crash_restarting processId=${entry.id} repo=${entry.repoId} attempt=${nextAttempt}/${entry.maxRestarts} delayMs=${entry.restartDelayMs} reason=${reason}`,
-    );
-    entry.onCrash?.({
-      processId: entry.id,
-      repoId: entry.repoId,
+    entry.status = "backoff";
+    entry.restartPending = true;
+    emitCrashOutcome(entry, {
       exitCode,
       reason,
-      attempt: nextAttempt,
-      maxRestarts: entry.maxRestarts,
+      attempt: decision.attempt,
       exhausted: false,
     });
 
-    entry.restartTimer = setTimeout(() => {
-      delete entry.restartTimer;
-      if (entry.stopRequested) return;
+    void (async () => {
+      const keepGoing = await waitForRestartDelay(entry.restartDelayMs, entry.stopController.signal);
+      entry.restartPending = false;
+      if (!keepGoing || entry.stopRequested || entry.status === "stopping") {
+        entry.status = "exited";
+        return;
+      }
       try {
-        entry.restartCount += 1;
         entry.restartHistory.push({
-          attempt: entry.restartCount,
+          attempt: decision.attempt,
           exitCode,
           reason,
           at: new Date().toISOString(),
         });
+        entry.stderr.push(new TextEncoder().encode(`\n[gmcp] --- restarted (attempt ${decision.attempt}) ---\n`));
         const nextProc = Bun.spawn(entry.argv, {
           cwd: entry.cwdAbs,
           stdin: "pipe",
@@ -419,29 +461,32 @@ function attachProcessLifecycle(entry: ManagedProcess, proc: ReturnType<typeof B
         attachProcessLifecycle(entry, nextProc);
       } catch (err) {
         const msg = asErrorMessage(err, entry.label);
-        entry.lastCrashReason = `restart failed: ${msg}`;
+        const failReason = `restart failed: ${msg}`;
+        entry.status = "fatal";
+        entry.endedAt = Date.now();
+        entry.lastCrashReason = failReason;
         console.error(`[gmcp] proc_restart_failed processId=${entry.id} repo=${entry.repoId} error=${msg}`);
+        emitCrashOutcome(entry, {
+          exitCode,
+          reason: failReason,
+          attempt: decision.attempt,
+          exhausted: true,
+        });
       }
-    }, entry.restartDelayMs);
+    })();
   });
 }
 
-export function spawnManagedProcess(params: {
-  repoId: string;
-  label: string;
-  argv: string[];
-  cwdAbs: string;
-  cwdRel: string;
-  shell: ShellKind | null;
-  stdout?: TailBuffer;
-  stderr?: TailBuffer;
-  restartOnCrash?: boolean;
-  maxRestarts?: number;
-  restartDelayMs?: number;
-  onCrash?: ManagedProcess["onCrash"];
-}): ManagedProcess {
+export function spawnManagedProcess(
+  params: SpawnManagedProcessSpec & {
+    stdout?: TailBuffer;
+    stderr?: TailBuffer;
+  },
+): ManagedProcess {
   pruneExited();
-  const runningForRepo = [...managed.values()].filter((p) => p.repoId === params.repoId && p.status === "running").length;
+  const runningForRepo = [...managed.values()].filter(
+    (p) => p.repoId === params.repoId && (p.status === "running" || p.status === "backoff"),
+  ).length;
   if (runningForRepo >= MAX_MANAGED_PER_REPO) {
     throw new Error(`Managed process limit reached for repo (${MAX_MANAGED_PER_REPO})`);
   }
@@ -458,11 +503,25 @@ export function spawnManagedProcess(params: {
     windowsHide: true,
   });
 
-  const entry: ManagedProcess = {
-    id,
+  const spec: SpawnManagedProcessSpec = {
     repoId: params.repoId,
     label: params.label,
-    argv: params.argv,
+    argv: [...params.argv],
+    cwdAbs: params.cwdAbs,
+    cwdRel: params.cwdRel,
+    shell: params.shell,
+    ...(params.restartOnCrash !== undefined ? { restartOnCrash: params.restartOnCrash } : {}),
+    ...(params.maxRestarts !== undefined ? { maxRestarts: params.maxRestarts } : {}),
+    ...(params.restartDelayMs !== undefined ? { restartDelayMs: params.restartDelayMs } : {}),
+    ...(params.onCrash ? { onCrash: params.onCrash } : {}),
+  };
+
+  const entry: ManagedProcess = {
+    id,
+    spec,
+    repoId: params.repoId,
+    label: params.label,
+    argv: spec.argv,
     cwdAbs: params.cwdAbs,
     cwdRel: params.cwdRel,
     shell: params.shell,
@@ -478,8 +537,11 @@ export function spawnManagedProcess(params: {
     restartOnCrash: Boolean(params.restartOnCrash),
     maxRestarts: Math.min(Math.max(1, params.maxRestarts ?? 3), 20),
     restartDelayMs: Math.min(Math.max(0, params.restartDelayMs ?? 500), 30_000),
+    stableUptimeMs: 60_000,
     restartCount: 0,
+    restartPending: false,
     stopRequested: false,
+    stopController: new AbortController(),
     restartHistory: [],
     ...(params.onCrash ? { onCrash: params.onCrash } : {}),
   };
@@ -503,11 +565,10 @@ export function listManagedProcesses(repoId: string): ManagedProcess[] {
 
 export async function stopManagedProcess(entry: ManagedProcess): Promise<void> {
   entry.stopRequested = true;
-  if (entry.restartTimer) {
-    clearTimeout(entry.restartTimer);
-    delete entry.restartTimer;
-  }
+  entry.stopController.abort("stopRequested");
+  entry.restartPending = false;
   if (entry.status === "running") {
+    entry.status = "stopping";
     try {
       if (entry.stdinOpen) {
         entry.stdinOpen = false;
@@ -518,12 +579,18 @@ export async function stopManagedProcess(entry: ManagedProcess): Promise<void> {
     }
     await killPidTreeSafe(entry.pid);
     await Promise.race([entry.drainPromise, Bun.sleep(2000)]);
+    // Move to "exited" after the process ends so pruneExited() can clean it up.
+    entry.status = "exited";
+    entry.endedAt ??= Date.now();
+  } else if (entry.status === "backoff") {
+    entry.status = "exited";
+    entry.endedAt ??= Date.now();
   }
 }
 
 export async function killAllManagedProcesses(): Promise<void> {
-  const running = [...managed.values()].filter((p) => p.status === "running");
-  await Promise.all(running.map((p) => stopManagedProcess(p)));
+  const active = [...managed.values()].filter((p) => p.status === "running" || p.status === "backoff");
+  await Promise.all(active.map((p) => stopManagedProcess(p)));
 }
 
 export async function killManagedPid(repoId: string, pid: number): Promise<boolean> {
@@ -559,7 +626,7 @@ export function registerProcManageTools(
     "proc_manage",
     {
       description:
-        "Manage long-running repo processes: start, restart, list, logs (48 KiB tail-protected), piped input, close_stdin, stop. Requires allowShell; unavailable on /ro.",
+        "Manage long-running repo processes: start, restart, list, logs (48 KiB tail-protected), piped input, close_stdin, stop. Status values: running, backoff, stopping, exited, fatal. Requires allowShell; unavailable on /ro.",
       inputSchema: procManageSchema,
       annotations: {
         readOnlyHint: false,
@@ -774,14 +841,7 @@ export function registerProcManageTools(
 
         // restart
         await stopManagedProcess(entry);
-        const restarted = spawnManagedProcess({
-          repoId: ctx.repoId,
-          label: entry.label,
-          argv: entry.argv,
-          cwdAbs: entry.cwdAbs,
-          cwdRel: entry.cwdRel,
-          shell: entry.shell,
-        });
+        const restarted = spawnManagedProcess(entry.spec);
         await auditTool(exec, ctx, "proc_manage", started, true, summary);
         return textResult(JSON.stringify({ ok: true, stoppedProcessId: entry.id, ...serializeProcess(restarted) }, null, 2));
       } catch (err) {

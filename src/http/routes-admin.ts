@@ -2,7 +2,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { AppConfig } from "../types.ts";
 import type { JsonStore } from "../store/json-store.ts";
-import { appConfigSchema } from "../config.ts";
+import { appConfigSchema, limitsPatchSchema } from "../config.ts";
 import { loadOrCreateAuthPin, rotateAuthPin, type OAuthStore } from "../auth/oauth.ts";
 import type { TokenStore } from "../auth/tokens.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
@@ -80,24 +80,13 @@ async function guardAdmin(req: Request, deps: AdminRouteDeps): Promise<Response 
   return guardAdminRequest(req, deps.tokens);
 }
 
+const publicConfigSchema = appConfigSchema.omit({
+  blockedCommandPatterns: true,
+});
+
 function redactConfig(config: AppConfig) {
-  // Config currently has no secrets; still return an explicit redacted view.
-  return {
-    schemaVersion: config.schemaVersion,
-    port: config.port,
-    bindHost: config.bindHost,
-    publicBaseUrl: config.publicBaseUrl,
-    activeRepoId: config.activeRepoId,
-    tailscaleHttpsPort: config.tailscaleHttpsPort,
-    autoStartTailscaleFunnel: config.autoStartTailscaleFunnel,
-    adminLocalOnly: config.adminLocalOnly,
-    defaultProfile: config.defaultProfile,
-    mcpTransportMode: config.mcpTransportMode,
-    localAuthMode: config.localAuthMode,
-    allowedRedirectHosts: config.allowedRedirectHosts,
-    allowedCorsOrigins: config.allowedCorsOrigins,
-    limits: config.limits,
-  };
+  // Single source of truth derived from appConfigSchema; strips any unknown keys automatically.
+  return publicConfigSchema.parse(config);
 }
 
 function mcpUrls(publicBaseUrl: string, repoId: string): { mcpUrl: string | null; mcpRoUrl: string | null } {
@@ -110,31 +99,19 @@ function mcpUrls(publicBaseUrl: string, repoId: string): { mcpUrl: string | null
 }
 
 const configUpdateSchema = z.object({
-  port: z.number().int().min(1).max(65535).optional(),
-  bindHost: z.string().min(1).optional(),
-  publicBaseUrl: z.string().optional(),
-  activeRepoId: z.string().optional(),
-  tailscaleHttpsPort: z.union([z.literal(443), z.literal(8443), z.literal(10000)]).optional(),
-  autoStartTailscaleFunnel: z.boolean().optional(),
-  defaultProfile: z.enum(["readonly", "standard", "power"]).optional(),
-  mcpTransportMode: z.enum(["stateless", "stateful"]).optional(),
-  localAuthMode: z.enum(["loopback_open", "require_token"]).optional(),
-  allowedRedirectHosts: z.array(z.string().min(1)).optional(),
-  allowedCorsOrigins: z.array(z.string().min(1)).optional(),
-  limits: z
-    .object({
-      maxJsonBodyBytes: z.number().int().positive().optional(),
-      maxToolArgBytes: z.number().int().positive().optional(),
-      maxFileReadBytes: z.number().int().positive().optional(),
-      maxFileWriteBytes: z.number().int().positive().optional(),
-      maxCmdOutputBytes: z.number().int().positive().optional(),
-      maxLogTailBytes: z.number().int().positive().optional(),
-      maxAuditFileBytes: z.number().int().positive().optional(),
-      maxConcurrentCmdPerRepo: z.number().int().positive().optional(),
-      requestTimeoutMs: z.number().int().positive().optional(),
-      cmdTimeoutMs: z.number().int().positive().optional(),
-    })
-    .optional(),
+  port: appConfigSchema.shape.port.unwrap().optional(),
+  bindHost: appConfigSchema.shape.bindHost.unwrap().optional(),
+  publicBaseUrl: appConfigSchema.shape.publicBaseUrl.unwrap().optional(),
+  activeRepoId: appConfigSchema.shape.activeRepoId.unwrap().optional(),
+  tailscaleHttpsPort: appConfigSchema.shape.tailscaleHttpsPort.unwrap().optional(),
+  autoStartTailscaleFunnel: appConfigSchema.shape.autoStartTailscaleFunnel.unwrap().optional(),
+  defaultProfile: appConfigSchema.shape.defaultProfile.unwrap().optional(),
+  mcpTransportMode: appConfigSchema.shape.mcpTransportMode.unwrap().optional(),
+  localAuthMode: appConfigSchema.shape.localAuthMode.unwrap().optional(),
+  allowEditsWithoutBackup: appConfigSchema.shape.allowEditsWithoutBackup.unwrap().optional(),
+  allowedRedirectHosts: appConfigSchema.shape.allowedRedirectHosts.unwrap().optional(),
+  allowedCorsOrigins: appConfigSchema.shape.allowedCorsOrigins.unwrap().optional(),
+  limits: limitsPatchSchema.optional(),
 });
 
 const repoActionSchema = z.discriminatedUnion("action", [
@@ -299,6 +276,9 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         ...(patch.defaultProfile !== undefined ? { defaultProfile: patch.defaultProfile } : {}),
         ...(patch.mcpTransportMode !== undefined ? { mcpTransportMode: patch.mcpTransportMode } : {}),
         ...(patch.localAuthMode !== undefined ? { localAuthMode: patch.localAuthMode } : {}),
+        ...(patch.allowEditsWithoutBackup !== undefined
+          ? { allowEditsWithoutBackup: patch.allowEditsWithoutBackup }
+          : {}),
         ...(patch.allowedRedirectHosts !== undefined
           ? { allowedRedirectHosts: patch.allowedRedirectHosts.map((h) => h.trim().toLowerCase()).filter(Boolean) }
           : {}),
@@ -322,6 +302,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     deps.config.defaultProfile = saved.defaultProfile;
     deps.config.mcpTransportMode = saved.mcpTransportMode;
     deps.config.localAuthMode = saved.localAuthMode;
+    deps.config.allowEditsWithoutBackup = saved.allowEditsWithoutBackup;
     deps.config.allowedRedirectHosts = [...saved.allowedRedirectHosts];
     deps.config.allowedCorsOrigins = [...saved.allowedCorsOrigins];
     deps.config.limits = { ...saved.limits };

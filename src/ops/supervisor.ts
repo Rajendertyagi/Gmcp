@@ -1,10 +1,12 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
 import path from "node:path";
 import { redactString } from "../security/redact.ts";
+import { evaluateRestartBudget, waitForRestartDelay } from "./restart-policy.ts";
 
 export const DEFAULT_MAX_CRASH_RESTARTS = 3;
 export const DEFAULT_RESTART_DELAY_MS = 1_000;
 export const DEFAULT_STABLE_UPTIME_MS = 60_000;
+const MAX_CRASH_LOG_BYTES = 1_048_576; // Rotate crash.log -> crash.log.1 above 1 MB
 
 export interface CrashLogEntry {
   ts?: string;
@@ -38,7 +40,16 @@ export function logCrashCause(dataDir: string, entry: CrashLogEntry): void {
       ...(entry.uptimeMs !== undefined ? { uptimeMs: entry.uptimeMs } : {}),
       ...(entry.error ? { error: redactString(entry.error).slice(0, 2000) } : {}),
     };
-    appendFileSync(getCrashLogPath(dataDir), `${JSON.stringify(payload)}\n`, "utf8");
+    const logPath = getCrashLogPath(dataDir);
+    try {
+      const st = statSync(logPath);
+      if (st.size >= MAX_CRASH_LOG_BYTES) {
+        renameSync(logPath, `${logPath}.1`);
+      }
+    } catch {
+      // File may not exist yet.
+    }
+    appendFileSync(logPath, `${JSON.stringify(payload)}\n`, "utf8");
   } catch {
     // Never mask the original crash if crash.log cannot be written.
   }
@@ -84,10 +95,15 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
   let stopRequested = false;
   let activeProc: ReturnType<typeof Bun.spawn> | null = null;
   let restarts = 0;
+  const stopController = new AbortController();
+  const stopSignal = options.signal
+    ? AbortSignal.any([stopController.signal, options.signal])
+    : stopController.signal;
 
   const requestStop = (reason: string) => {
     if (stopRequested) return;
     stopRequested = true;
+    stopController.abort(reason);
     console.log(`[gmcp-supervisor] stopping (${reason})`);
     if (activeProc) {
       try {
@@ -125,62 +141,49 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
         return 0;
       }
 
-      if (uptimeMs >= stableUptimeMs) {
-        restarts = 0;
-      }
+      const decision = evaluateRestartBudget({
+        restarts,
+        maxRestarts,
+        uptimeMs,
+        stableUptimeMs,
+      });
+      restarts = decision.restarts;
 
-      if (restarts >= maxRestarts) {
+      if (!decision.shouldRestart) {
         const entry: CrashLogEntry = {
           source: "supervisor",
           action: "restart_limit_reached",
           exitCode,
-          attempt: restarts,
+          attempt: decision.attempt,
           maxRestarts,
           uptimeMs,
-          error: `Worker crashed with exit code ${exitCode} after ${restarts}/${maxRestarts} restarts`,
+          error: `Worker crashed with exit code ${exitCode} after ${decision.attempt}/${maxRestarts} restarts`,
         };
         logCrashCause(options.dataDir, entry);
         options.onEvent?.(entry);
         console.error(
-          `[gmcp-supervisor] restart limit reached (${restarts}/${maxRestarts}) after exit code ${exitCode}; see ${getCrashLogPath(options.dataDir)}`,
+          `[gmcp-supervisor] restart limit reached (${decision.attempt}/${maxRestarts}) after exit code ${exitCode}; see ${getCrashLogPath(options.dataDir)}`,
         );
         return exitCode || 1;
       }
 
-      restarts += 1;
       const entry: CrashLogEntry = {
         source: "supervisor",
         action: "restarting",
         exitCode,
-        attempt: restarts,
+        attempt: decision.attempt,
         maxRestarts,
         uptimeMs,
-        error: `Worker crashed with exit code ${exitCode}; restarting (${restarts}/${maxRestarts})`,
+        error: `Worker crashed with exit code ${exitCode}; restarting (${decision.attempt}/${maxRestarts})`,
       };
       logCrashCause(options.dataDir, entry);
       options.onEvent?.(entry);
       console.warn(
-        `[gmcp-supervisor] worker exited with code ${exitCode}; restarting ${restarts}/${maxRestarts} in ${restartDelayMs}ms (see ${getCrashLogPath(options.dataDir)})`,
+        `[gmcp-supervisor] worker exited with code ${exitCode}; restarting ${decision.attempt}/${maxRestarts} in ${restartDelayMs}ms (see ${getCrashLogPath(options.dataDir)})`,
       );
 
-      if (restartDelayMs > 0) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, restartDelayMs);
-          if (stopRequested || options.signal?.aborted) {
-            clearTimeout(timer);
-            resolve();
-            return;
-          }
-          options.signal?.addEventListener(
-            "abort",
-            () => {
-              clearTimeout(timer);
-              resolve();
-            },
-            { once: true },
-          );
-        });
-      }
+      const keepGoing = await waitForRestartDelay(restartDelayMs, stopSignal);
+      if (!keepGoing) return 0;
     }
     return 0;
   } finally {

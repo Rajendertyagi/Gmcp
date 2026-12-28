@@ -25,6 +25,7 @@ export interface AppConfig {
   defaultProfile: "readonly" | "standard" | "power";
   mcpTransportMode: "stateless" | "stateful";
   localAuthMode: "loopback_open" | "require_token";
+  allowEditsWithoutBackup?: boolean;
   allowedRedirectHosts: string[];
   allowedCorsOrigins: string[];
   limits: AppLimits;

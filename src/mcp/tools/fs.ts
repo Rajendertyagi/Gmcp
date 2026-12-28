@@ -6,6 +6,10 @@ import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import { checkBlockedCommand } from "../../security/command-guard.ts";
 import { atomicWriteFile, withWindowsRetry } from "../../store/fs-durable.ts";
+import { withFileLock, withFileLocks } from "../../store/file-lock.ts";
+import { ensureBackupBeforeMutate } from "../../store/file-guard.ts";
+
+export { withFileLock };
 import type { ToolExecContext } from "./index.ts";
 import { trackActivePid, untrackActivePid } from "./cmd.ts";
 import { buildShellArgv, detectShell, runOneShotCommand } from "./proc.ts";
@@ -23,34 +27,11 @@ import {
   type DecodedTextFile,
 } from "./shared.ts";
 
-// Bounded idempotency cache for fs_write_batch operationId (per repo).
+// Bounded idempotency cache + in-flight singleflight map for fs_write_batch operationId (per repo).
 const OP_CACHE_MAX = 128;
 const OP_CACHE_TTL_MS = 10 * 60 * 1000;
 const opCache = new Map<string, { ts: number; result: Record<string, unknown>[] }>();
-
-// Per-file async mutex so concurrent edits/writes to the same file run strictly one at a time.
-const fileLocks = new Map<string, Promise<void>>();
-
-export async function withFileLock<T>(absPath: string, fn: () => Promise<T>): Promise<T> {
-  const resolved = path.resolve(absPath);
-  const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
-  const prev = fileLocks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const chain = prev.then(() => gate);
-  fileLocks.set(key, chain);
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (fileLocks.get(key) === chain) {
-      fileLocks.delete(key);
-    }
-  }
-}
+const inFlightOps = new Map<string, Promise<{ ok: boolean; results: Record<string, unknown>[] }>>();
 
 function getCachedOp(key: string): Record<string, unknown>[] | null {
   const entry = opCache.get(key);
@@ -458,14 +439,22 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
       const summary = `write ${files.slice(0, 3).map((f) => f.path).join(", ")}${files.length > 3 ? ` (+${files.length - 3})` : ""}`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "fs_write_batch", summary });
       try {
-        if (operationId) {
-          const cached = getCachedOp(`${ctx.repoId}:${operationId}`);
+        const opKey = operationId ? `${ctx.repoId}:${operationId}` : null;
+        if (opKey) {
+          const cached = getCachedOp(opKey);
           if (cached) {
             await auditTool(exec, ctx, "fs_write_batch", started, true, `${summary} (idempotent hit)`);
             return textResult(JSON.stringify({ replayed: true, operationId, results: cached }, null, 2));
           }
+          const inflight = inFlightOps.get(opKey);
+          if (inflight) {
+            const shared = await inflight;
+            await auditTool(exec, ctx, "fs_write_batch", started, shared.ok, `${summary} (idempotent coalesced)`);
+            return textResult(JSON.stringify({ replayed: true, operationId, results: shared.results }, null, 2), !shared.ok);
+          }
         }
 
+        const executeBatch = async (): Promise<{ ok: boolean; results: Array<Record<string, unknown>> }> => {
         const results: Array<Record<string, unknown>> = [];
         for (const file of files) {
           try {
@@ -547,41 +536,24 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             }
 
             // Never overwrite/append an existing file without a backup unless enabled by the user in server config.
-            const allowWithoutBackup = exec.allowEditsWithoutBackup === true;
-            let snap: { id: string } | null | undefined;
-            if (existed) {
-              if (!originalLoaded) {
-                if (!allowWithoutBackup) {
-                  results.push({
-                    path: relClean,
-                    ok: false,
-                    error: "Backup snapshot could not be created (existing file could not be read as text or exceeds maxFileReadBytes). Only the server owner can enable allowEditsWithoutBackup in config.json.",
-                  });
-                  return;
-                }
-              } else if (!exec.snapshots) {
-                if (!allowWithoutBackup) {
-                  results.push({
-                    path: relClean,
-                    ok: false,
-                    error: "Backup snapshot store is unavailable. Only the server owner can enable allowEditsWithoutBackup in config.json.",
-                  });
-                  return;
-                }
-              } else {
-                snap = await exec.snapshots.save({ repoId: ctx.repoId, relPath: relClean, existed, originalContent });
-                if (!snap && !allowWithoutBackup) {
-                  results.push({
-                    path: relClean,
-                    ok: false,
-                    error: "Backup snapshot could not be created (file exceeds 1 MB snapshot limit). Only the server owner can enable allowEditsWithoutBackup in config.json.",
-                  });
-                  return;
-                }
-              }
-            } else if (exec.snapshots && originalLoaded) {
-              snap = await exec.snapshots.save({ repoId: ctx.repoId, relPath: relClean, existed, originalContent });
+            const guardRes = await ensureBackupBeforeMutate({
+              snapshots: exec.snapshots,
+              repoId: ctx.repoId,
+              relPath: relClean,
+              existed,
+              originalLoaded,
+              originalContent,
+              allowEditsWithoutBackup: exec.allowEditsWithoutBackup,
+            });
+            if (!guardRes.ok) {
+              results.push({
+                path: relClean,
+                ok: false,
+                error: guardRes.error ?? "Backup snapshot required.",
+              });
+              return;
             }
+            const snap = guardRes.snapshot;
             await atomicWriteFile(abs, nextPayload);
             if (exec.events && originalLoaded) {
               let diff = "";
@@ -609,7 +581,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
               bytes: size,
               sha256: sha256Hex(nextContent),
               ...(snap ? { snapshotId: snap.id } : {}),
-              ...(!originalLoaded ? { warning: "Existing file exceeded maxFileReadBytes; snapshot and diff skipped." } : !snap && existed ? { warning: "Backup snapshot skipped (allowEditsWithoutBackup enabled in server config)." } : {}),
+              ...(guardRes.warning ? { warning: guardRes.warning } : {}),
             });
             });
           } catch (err) {
@@ -618,9 +590,25 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
         }
 
         const ok = results.every((r) => r.ok === true);
-        if (operationId && ok) {
-          setCachedOp(`${ctx.repoId}:${operationId}`, results);
+        if (opKey && ok) {
+          setCachedOp(opKey, results);
         }
+        return { ok, results };
+        };
+
+        const batchPromise = executeBatch();
+        if (opKey) {
+          inFlightOps.set(opKey, batchPromise);
+        }
+        let batchOutcome: { ok: boolean; results: Array<Record<string, unknown>> };
+        try {
+          batchOutcome = await batchPromise;
+        } finally {
+          if (opKey && inFlightOps.get(opKey) === batchPromise) {
+            inFlightOps.delete(opKey);
+          }
+        }
+        const { ok, results } = batchOutcome;
         await auditTool(exec, ctx, "fs_write_batch", started, ok, summary, ok ? undefined : "one or more writes failed");
         return textResult(JSON.stringify({ ...(operationId ? { operationId } : {}), results }, null, 2), !ok);
       } catch (err) {
@@ -834,19 +822,23 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
           );
         }
 
-        const allowWithoutBackup = exec.allowEditsWithoutBackup === true;
-        if (!exec.snapshots && !allowWithoutBackup) {
-          const msg = "Backup snapshot store is unavailable. Only the server owner can enable allowEditsWithoutBackup in config.json.";
+        const guardRes = await ensureBackupBeforeMutate({
+          snapshots: exec.snapshots,
+          repoId: ctx.repoId,
+          relPath: relClean,
+          existed: true,
+          originalLoaded: true,
+          originalContent: originalRaw,
+          allowEditsWithoutBackup: exec.allowEditsWithoutBackup,
+        });
+        if (!guardRes.ok) {
+          const msg = guardRes.error ?? "Backup snapshot could not be created.";
           await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
           return textResult(msg, true);
         }
-        const snap = exec.snapshots
-          ? await exec.snapshots.save({ repoId: ctx.repoId, relPath: relClean, existed: true, originalContent: originalRaw })
-          : undefined;
-        if (!snap && !allowWithoutBackup) {
-          const msg = "Backup snapshot could not be created (file exceeds 1 MB snapshot limit). Only the server owner can enable allowEditsWithoutBackup in config.json.";
-          await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
-          return textResult(msg, true);
+        const snap = guardRes.snapshot;
+        if (guardRes.warning) {
+          warnings.push(guardRes.warning);
         }
         await atomicWriteFile(abs, nextRawBytes);
 
@@ -999,6 +991,52 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
           return textResult(JSON.stringify({ ok: true, action, path: relClean }, null, 2));
         }
 
+        const backupExistingIfFile = async (
+          targetAbs: string,
+          targetRel: string,
+        ): Promise<{ ok: boolean; error?: string; snapshotId?: string; warning?: string }> => {
+          const targetFile = Bun.file(targetAbs);
+          if (!(await targetFile.exists())) return { ok: true };
+          let targetStat;
+          try {
+            targetStat = await stat(targetAbs);
+          } catch {
+            return { ok: true };
+          }
+          if (!targetStat.isFile()) return { ok: true };
+          let originalLoaded = false;
+          let originalContent = "";
+          if (targetStat.size <= limits.maxFileReadBytes) {
+            try {
+              const rawBytes = new Uint8Array(await targetFile.arrayBuffer());
+              if (isLikelyBinaryBytes(rawBytes)) {
+                return { ok: true, warning: "Backup snapshot skipped (binary file)." };
+              }
+              originalContent = new TextDecoder("utf-8", { ignoreBOM: true }).decode(rawBytes);
+              originalLoaded = true;
+            } catch {
+              originalLoaded = false;
+            }
+          }
+          const guardRes = await ensureBackupBeforeMutate({
+            snapshots: exec.snapshots,
+            repoId: ctx.repoId,
+            relPath: targetRel,
+            existed: true,
+            originalLoaded,
+            originalContent,
+            allowEditsWithoutBackup: exec.allowEditsWithoutBackup,
+          });
+          if (!guardRes.ok) {
+            return { ok: false, error: guardRes.error ?? "Backup snapshot could not be created." };
+          }
+          return {
+            ok: true,
+            ...(guardRes.snapshot ? { snapshotId: guardRes.snapshot.id } : {}),
+            ...(guardRes.warning ? { warning: guardRes.warning } : {}),
+          };
+        };
+
         if (action === "copy") {
           if (!newPath) {
             const msg = "newPath is required for copy";
@@ -1012,21 +1050,42 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
-          const srcSt = await stat(abs);
-          if (srcSt.isDirectory() && !recursive) {
-            const msg = "Set recursive:true to copy a directory";
-            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-            return textResult(msg, true);
-          }
-          if (srcSt.isDirectory() && isSameOrInside(abs, destAbs)) {
-            const msg = "Cannot copy a directory into itself or a subdirectory of itself";
-            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-            return textResult(msg, true);
-          }
-          await mkdir(path.dirname(destAbs), { recursive: true });
-          await cp(abs, destAbs, { recursive: srcSt.isDirectory() });
-          await auditTool(exec, ctx, "fs_manage", started, true, summary);
-          return textResult(JSON.stringify({ ok: true, action, from: relClean, to: destRel }, null, 2));
+          return await withFileLocks([abs, destAbs], async () => {
+            const srcSt = await stat(abs);
+            if (srcSt.isDirectory() && !recursive) {
+              const msg = "Set recursive:true to copy a directory";
+              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+              return textResult(msg, true);
+            }
+            if (srcSt.isDirectory() && isSameOrInside(abs, destAbs)) {
+              const msg = "Cannot copy a directory into itself or a subdirectory of itself";
+              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+              return textResult(msg, true);
+            }
+            const bk = await backupExistingIfFile(destAbs, destRel);
+            if (!bk.ok) {
+              const msg = bk.error ?? "Backup snapshot required before overwriting destination";
+              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+              return textResult(msg, true);
+            }
+            await mkdir(path.dirname(destAbs), { recursive: true });
+            await cp(abs, destAbs, { recursive: srcSt.isDirectory() });
+            await auditTool(exec, ctx, "fs_manage", started, true, summary);
+            return textResult(
+              JSON.stringify(
+                {
+                  ok: true,
+                  action,
+                  from: relClean,
+                  to: destRel,
+                  ...(bk.snapshotId ? { snapshotId: bk.snapshotId } : {}),
+                  ...(bk.warning ? { warning: bk.warning } : {}),
+                },
+                null,
+                2,
+              ),
+            );
+          });
         }
 
         if (action === "rename") {
@@ -1042,10 +1101,31 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
-          await mkdir(path.dirname(destAbs), { recursive: true });
-          await withWindowsRetry(() => rename(abs, destAbs));
-          await auditTool(exec, ctx, "fs_manage", started, true, summary);
-          return textResult(JSON.stringify({ ok: true, action, from: relClean, to: destRel }, null, 2));
+          return await withFileLocks([abs, destAbs], async () => {
+            const bk = await backupExistingIfFile(destAbs, destRel);
+            if (!bk.ok) {
+              const msg = bk.error ?? "Backup snapshot required before overwriting destination";
+              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+              return textResult(msg, true);
+            }
+            await mkdir(path.dirname(destAbs), { recursive: true });
+            await withWindowsRetry(() => rename(abs, destAbs));
+            await auditTool(exec, ctx, "fs_manage", started, true, summary);
+            return textResult(
+              JSON.stringify(
+                {
+                  ok: true,
+                  action,
+                  from: relClean,
+                  to: destRel,
+                  ...(bk.snapshotId ? { snapshotId: bk.snapshotId } : {}),
+                  ...(bk.warning ? { warning: bk.warning } : {}),
+                },
+                null,
+                2,
+              ),
+            );
+          });
         }
 
         if (action === "zip_create") {
@@ -1171,53 +1251,117 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
             return textResult(msg, true);
           }
           await mkdir(destAbs, { recursive: true });
-          const exRes = await runOneShotCommand({
-            cmd: [tarBin, "-xf", abs, "-C", destAbs],
-            timeoutMs: limits.cmdTimeoutMs,
-            maxStdoutBytes: 16_384,
-            maxStderrBytes: 16_384,
-          });
-          if (exRes.timedOut || exRes.exitCode !== 0) {
-            const msg = exRes.timedOut ? "tar -xf timed out" : (exRes.stderr.trim() || `tar -xf exited ${exRes.exitCode}`);
-            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-            return textResult(msg, true);
+          const resolvedTargets: Array<{ targetAbs: string; targetRel: string }> = [];
+          for (const entryName of entryNames) {
+            const targetAbs = await resolveRepoPath(ctx.root, path.posix.join(destRel === "." ? "" : destRel, entryName));
+            const targetRel = toRepoRelative(ctx.root, targetAbs).replaceAll("\\", "/");
+            resolvedTargets.push({ targetAbs, targetRel });
           }
-          await auditTool(exec, ctx, "fs_manage", started, true, summary);
-          return textResult(JSON.stringify({ ok: true, action, archive: relClean, destination: destRel, entries: entryNames.length }, null, 2));
+          return await withFileLocks(
+            resolvedTargets.map((t) => t.targetAbs),
+            async () => {
+              const zipWarnings: string[] = [];
+              for (const { targetAbs, targetRel } of resolvedTargets) {
+                const bk = await backupExistingIfFile(targetAbs, targetRel);
+                if (!bk.ok) {
+                  const msg = bk.error ?? `Backup snapshot required before extracting over ${targetRel}`;
+                  await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                  return textResult(msg, true);
+                }
+                if (bk.warning && !zipWarnings.includes(bk.warning)) {
+                  zipWarnings.push(bk.warning);
+                }
+              }
+              const exRes = await runOneShotCommand({
+                cmd: [tarBin, "-xf", abs, "-C", destAbs],
+                timeoutMs: limits.cmdTimeoutMs,
+                maxStdoutBytes: 16_384,
+                maxStderrBytes: 16_384,
+              });
+              if (exRes.timedOut || exRes.exitCode !== 0) {
+                const msg = exRes.timedOut ? "tar -xf timed out" : (exRes.stderr.trim() || `tar -xf exited ${exRes.exitCode}`);
+                await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                return textResult(msg, true);
+              }
+              await auditTool(exec, ctx, "fs_manage", started, true, summary);
+              return textResult(
+                JSON.stringify(
+                  {
+                    ok: true,
+                    action,
+                    archive: relClean,
+                    destination: destRel,
+                    entries: entryNames.length,
+                    ...(zipWarnings.length > 0 ? { warning: zipWarnings.join("; ") } : {}),
+                  },
+                  null,
+                  2,
+                ),
+              );
+            },
+          );
         }
 
         // delete (Windows Recycle Bin by default unless permanent:true)
+        return await withFileLock(abs, async () => {
         const st = await stat(abs);
         let snapId: string | undefined;
-        if (st.isFile() && st.size <= limits.maxFileReadBytes && exec.snapshots) {
-          try {
-            const rawBytes = new Uint8Array(await Bun.file(abs).arrayBuffer());
-            if (!isLikelyBinaryBytes(rawBytes)) {
-              const original = new TextDecoder("utf-8", { ignoreBOM: true }).decode(rawBytes);
-              const snap = await exec.snapshots.save({ repoId: ctx.repoId, relPath: relClean, existed: true, originalContent: original });
-              snapId = snap?.id;
-              if (original) {
-                let diff = "";
-                try {
-                  diff = Bun.diff.createPatch(original, "");
-                } catch {
-                  diff = "";
-                }
-                if (diff) {
-                  exec.events?.recordDiff({
-                    requestId: exec.requestId,
-                    repoId: ctx.repoId,
-                    path: relClean,
-                    action: "edit",
-                    diff,
-                    ...(snapId ? { snapshotId: snapId } : {}),
-                    bytes: 0,
-                  });
-                }
+        let deleteWarning: string | undefined;
+        if (st.isFile()) {
+          let isBinary = false;
+          let originalLoaded = false;
+          let originalContent = "";
+          if (st.size <= limits.maxFileReadBytes) {
+            try {
+              const rawBytes = new Uint8Array(await Bun.file(abs).arrayBuffer());
+              if (isLikelyBinaryBytes(rawBytes)) {
+                isBinary = true;
+              } else {
+                originalContent = new TextDecoder("utf-8", { ignoreBOM: true }).decode(rawBytes);
+                originalLoaded = true;
               }
+            } catch {
+              originalLoaded = false;
             }
-          } catch {
-            // Skip snapshot if file cannot be read cleanly.
+          }
+          if (isBinary) {
+            deleteWarning = "Backup snapshot skipped (binary file).";
+          } else {
+            const guardRes = await ensureBackupBeforeMutate({
+              snapshots: exec.snapshots,
+              repoId: ctx.repoId,
+              relPath: relClean,
+              existed: true,
+              originalLoaded,
+              originalContent,
+              allowEditsWithoutBackup: exec.allowEditsWithoutBackup,
+            });
+            if (!guardRes.ok) {
+              const msg = guardRes.error ?? "Backup snapshot required before deleting file";
+              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+              return textResult(msg, true);
+            }
+            snapId = guardRes.snapshot?.id;
+            deleteWarning = guardRes.warning;
+          }
+          if (originalLoaded && originalContent) {
+            let diff = "";
+            try {
+              diff = Bun.diff.createPatch(originalContent, "");
+            } catch {
+              diff = "";
+            }
+            if (diff) {
+              exec.events?.recordDiff({
+                requestId: exec.requestId,
+                repoId: ctx.repoId,
+                path: relClean,
+                action: "edit",
+                diff,
+                ...(snapId ? { snapshotId: snapId } : {}),
+                bytes: 0,
+              });
+            }
           }
         }
 
@@ -1252,7 +1396,21 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
         }
 
         await auditTool(exec, ctx, "fs_manage", started, true, summary);
-        return textResult(JSON.stringify({ ok: true, action, path: relClean, recycled, ...(snapId ? { snapshotId: snapId } : {}) }, null, 2));
+        return textResult(
+          JSON.stringify(
+            {
+              ok: true,
+              action,
+              path: relClean,
+              recycled,
+              ...(snapId ? { snapshotId: snapId } : {}),
+              ...(deleteWarning ? { warning: deleteWarning } : {}),
+            },
+            null,
+            2,
+          ),
+        );
+        });
       } catch (err) {
         const msg = asErrorMessage(err, rawTargetPath ?? archivePath ?? rawMultiPaths?.[0] ?? sources?.[0]);
         await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);

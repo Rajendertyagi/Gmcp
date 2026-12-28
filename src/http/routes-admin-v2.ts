@@ -15,6 +15,8 @@ import type { GoalsStore } from "../store/goals.ts";
 import type { SteerStore } from "../store/steer.ts";
 import { PathAccessError, resolveRepoPath, toRepoRelative } from "../security/paths.ts";
 import { atomicWriteFile } from "../store/fs-durable.ts";
+import { withFileLock } from "../store/file-lock.ts";
+import { ensureBackupBeforeMutate } from "../store/file-guard.ts";
 import { sha256Hex } from "../mcp/tools/shared.ts";
 import { killRepoPid } from "../mcp/tools/cmd.ts";
 import { buildPanelRawResponse } from "../util/panel-render.ts";
@@ -425,36 +427,53 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     try {
       const root = path.resolve(repo.path);
       const abs = await resolveRepoPath(root, parsed.data.path);
-      const st = await stat(abs);
-      if (!st.isFile()) return json({ ok: false, error: "Not a file" }, 400);
-
-      const currentBytes = new Uint8Array(await Bun.file(abs).arrayBuffer());
-      if (currentBytes.subarray(0, 8192).some((b) => b === 0)) {
-        return json({ ok: false, error: "Cannot edit binary file as text" }, 400);
-      }
-      const currentText = new TextDecoder("utf-8", { fatal: false }).decode(currentBytes);
-      const currentSha256 = sha256Hex(currentText);
-      if (parsed.data.expectedSha256 && parsed.data.expectedSha256 !== currentSha256) {
-        return json(
-          {
-            ok: false,
-            code: "SHA_CONFLICT",
-            error: "File changed on disk since it was opened",
-            currentSha256,
-          },
-          409,
-        );
-      }
-
-      await atomicWriteFile(abs, parsed.data.content);
-      const nextSha256 = sha256Hex(parsed.data.content);
       const relClean = toRepoRelative(root, abs).replaceAll("\\", "/");
-      return json({
-        ok: true,
-        repoId,
-        path: relClean,
-        size: byteLen,
-        sha256: nextSha256,
+      return await withFileLock(abs, async () => {
+        const st = await stat(abs);
+        if (!st.isFile()) return json({ ok: false, error: "Not a file" }, 400);
+
+        const currentBytes = new Uint8Array(await Bun.file(abs).arrayBuffer());
+        if (currentBytes.subarray(0, 8192).some((b) => b === 0)) {
+          return json({ ok: false, error: "Cannot edit binary file as text" }, 400);
+        }
+        const currentText = new TextDecoder("utf-8", { fatal: false }).decode(currentBytes);
+        const currentSha256 = sha256Hex(currentText);
+        if (parsed.data.expectedSha256 && parsed.data.expectedSha256 !== currentSha256) {
+          return json(
+            {
+              ok: false,
+              code: "SHA_CONFLICT",
+              error: "File changed on disk since it was opened",
+              currentSha256,
+            },
+            409,
+          );
+        }
+
+        const guardRes = await ensureBackupBeforeMutate({
+          snapshots: deps.snapshots,
+          repoId,
+          relPath: relClean,
+          existed: true,
+          originalLoaded: currentBytes.byteLength <= deps.config.limits.maxFileReadBytes,
+          originalContent: currentText,
+          allowEditsWithoutBackup: deps.config.allowEditsWithoutBackup,
+        });
+        if (!guardRes.ok) {
+          return json({ ok: false, error: guardRes.error ?? "Backup snapshot required" }, 409);
+        }
+
+        await atomicWriteFile(abs, parsed.data.content);
+        const nextSha256 = sha256Hex(parsed.data.content);
+        return json({
+          ok: true,
+          repoId,
+          path: relClean,
+          size: byteLen,
+          sha256: nextSha256,
+          ...(guardRes.snapshot ? { snapshotId: guardRes.snapshot.id } : {}),
+          ...(guardRes.warning ? { warning: guardRes.warning } : {}),
+        });
       });
     } catch (err) {
       if (err instanceof PathAccessError) return json({ ok: false, error: err.message }, 403);
@@ -1851,6 +1870,7 @@ function parseNumstatMap(raw: string): { addMap: Map<string, number>; delMap: Ma
     }
 
     let nextDisabled: string[] = [];
+    let sessionWarning: string | undefined;
     const run = async () => {
       const computeNext = (existing: string[] | undefined): string[] => {
         const current = new Set(existing ?? []);
@@ -1870,12 +1890,23 @@ function parseNumstatMap(raw: string): { addMap: Map<string, number>; delMap: Ma
         nextDisabled = computeNext(deps.config.disabledTools);
       }
       deps.config.disabledTools = nextDisabled;
-      await closeAllSessions();
+      try {
+        await closeAllSessions();
+      } catch (err) {
+        sessionWarning = "Saved, but failed to reset active MCP sessions";
+        console.warn("[gmcp] toggleTool closeAllSessions failed", err);
+      }
     };
     const task = toggleQueue.then(run, run);
     toggleQueue = task.catch(() => {});
     await task;
-    return json({ ok: true, tool: toolName, enabled: parsed.data.enabled, disabledTools: nextDisabled });
+    return json({
+      ok: true,
+      tool: toolName,
+      enabled: parsed.data.enabled,
+      disabledTools: nextDisabled,
+      ...(sessionWarning ? { warning: sessionWarning } : {}),
+    });
   };
 
   const ALLOWED_THEME_VAR_SET = new Set<string>(ALLOWED_THEME_VARS);

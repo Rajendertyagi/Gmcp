@@ -4,17 +4,32 @@ import type { AppConfig } from "./types.ts";
 import { JsonStore } from "./store/json-store.ts";
 import { DEFAULT_BLOCKED_COMMAND_PATTERNS } from "./security/command-guard.ts";
 
+const limitsBaseSchema = z.object({
+  maxJsonBodyBytes: z.number().int().positive(),
+  maxToolArgBytes: z.number().int().positive(),
+  maxFileReadBytes: z.number().int().positive(),
+  maxFileWriteBytes: z.number().int().positive(),
+  maxCmdOutputBytes: z.number().int().positive(),
+  maxLogTailBytes: z.number().int().positive(),
+  maxAuditFileBytes: z.number().int().positive(),
+  maxConcurrentCmdPerRepo: z.number().int().positive(),
+  requestTimeoutMs: z.number().int().positive(),
+  cmdTimeoutMs: z.number().int().positive(),
+});
+
+export const limitsPatchSchema = limitsBaseSchema.partial();
+
 const limitsSchema = z.object({
-  maxJsonBodyBytes: z.number().int().positive().default(2_097_152),
-  maxToolArgBytes: z.number().int().positive().default(1_048_576),
-  maxFileReadBytes: z.number().int().positive().default(5_242_880),
-  maxFileWriteBytes: z.number().int().positive().default(5_242_880),
-  maxCmdOutputBytes: z.number().int().positive().default(262_144),
-  maxLogTailBytes: z.number().int().positive().default(131_072),
-  maxAuditFileBytes: z.number().int().positive().default(10_485_760),
-  maxConcurrentCmdPerRepo: z.number().int().positive().default(3),
-  requestTimeoutMs: z.number().int().positive().default(60_000),
-  cmdTimeoutMs: z.number().int().positive().default(120_000),
+  maxJsonBodyBytes: limitsBaseSchema.shape.maxJsonBodyBytes.default(2_097_152),
+  maxToolArgBytes: limitsBaseSchema.shape.maxToolArgBytes.default(1_048_576),
+  maxFileReadBytes: limitsBaseSchema.shape.maxFileReadBytes.default(5_242_880),
+  maxFileWriteBytes: limitsBaseSchema.shape.maxFileWriteBytes.default(5_242_880),
+  maxCmdOutputBytes: limitsBaseSchema.shape.maxCmdOutputBytes.default(262_144),
+  maxLogTailBytes: limitsBaseSchema.shape.maxLogTailBytes.default(131_072),
+  maxAuditFileBytes: limitsBaseSchema.shape.maxAuditFileBytes.default(10_485_760),
+  maxConcurrentCmdPerRepo: limitsBaseSchema.shape.maxConcurrentCmdPerRepo.default(3),
+  requestTimeoutMs: limitsBaseSchema.shape.requestTimeoutMs.default(60_000),
+  cmdTimeoutMs: limitsBaseSchema.shape.cmdTimeoutMs.default(120_000),
 });
 
 export const DEFAULT_ALLOWED_REDIRECT_HOSTS: string[] = [

@@ -9,7 +9,7 @@ data/auth_pin.txt
 data/snapshots/
 .env
 gmcp.exe
-gmcp.new.exe
+gmcp.*.exe
 *.log
 .DS_Store
 Thumbs.db
