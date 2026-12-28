@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Download, Stethoscope, CheckCircle2, AlertTriangle, XCircle, Save, RotateCw, Power } from "lucide-react";
 import { toast } from "sonner";
-import { api, getAdminToken, type AdminState, type DoctorCheck } from "@/lib/api";
+import { api, fetchServerInstanceId, getAdminToken, waitForServerRestart, type AdminState, type DoctorCheck } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -82,8 +82,18 @@ export function SettingsPage({
 
   const restartServer = async () => {
     try {
-      const res = await api<{ message: string }>("/api/admin/server/restart", { method: "POST" });
+      const prevId = await fetchServerInstanceId();
+      const res = await api<{ message: string; scheduled?: boolean }>("/api/admin/server/restart", { method: "POST" });
       toast.success(res.message);
+      if (res.scheduled !== false) {
+        const back = await waitForServerRestart(prevId);
+        if (back) {
+          toast.success("GMcp is back online — reloading...");
+          window.location.reload();
+        } else {
+          toast.error("Restart timed out — refresh this page once GMcp starts.");
+        }
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Restart failed");
     }

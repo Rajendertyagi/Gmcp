@@ -515,3 +515,35 @@ export function subscribeRepoEvents(
     currentAc?.abort();
   };
 }
+
+export async function fetchServerInstanceId(): Promise<string | null> {
+  try {
+    const res = await fetch("/health", { cache: "no-store" });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { instanceId?: string };
+    return data.instanceId ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function waitForServerRestart(
+  previousInstanceId: string | null,
+  timeoutMs = 15_000,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 600));
+    try {
+      const res = await fetch("/health", { cache: "no-store" });
+      if (!res.ok) continue;
+      const data = (await res.json()) as { ok?: boolean; instanceId?: string };
+      if (data.ok && (!previousInstanceId || data.instanceId !== previousInstanceId)) {
+        return true;
+      }
+    } catch {
+      // server restarting
+    }
+  }
+  return false;
+}

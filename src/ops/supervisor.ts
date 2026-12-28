@@ -6,6 +6,7 @@ import { evaluateRestartBudget, waitForRestartDelay } from "./restart-policy.ts"
 export const DEFAULT_MAX_CRASH_RESTARTS = 3;
 export const DEFAULT_RESTART_DELAY_MS = 1_000;
 export const DEFAULT_STABLE_UPTIME_MS = 60_000;
+export const RESTART_EXIT_CODE = 75; // EX_TEMPFAIL: intentional worker self-restart requested
 const MAX_CRASH_LOG_BYTES = 1_048_576; // Rotate crash.log -> crash.log.1 above 1 MB
 
 export interface CrashLogEntry {
@@ -139,6 +140,14 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
 
       if (stopRequested || exitCode === 0) {
         return 0;
+      }
+
+      if (exitCode === RESTART_EXIT_CODE) {
+        restarts = 0;
+        console.log(`[gmcp-supervisor] restart requested (exit code ${RESTART_EXIT_CODE}); restarting worker`);
+        const keepGoing = await waitForRestartDelay(Math.min(restartDelayMs, 200), stopSignal);
+        if (!keepGoing) return 0;
+        continue;
       }
 
       const decision = evaluateRestartBudget({

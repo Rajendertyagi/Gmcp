@@ -21,7 +21,7 @@ import {
 import { useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { useTheme } from "@/lib/theme";
-import { api, type AdminState, type TunnelHealth } from "@/lib/api";
+import { api, fetchServerInstanceId, waitForServerRestart, type AdminState, type TunnelHealth } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/dialog";
@@ -56,44 +56,21 @@ export function AppShell({
   const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
   const [powerBusy, setPowerBusy] = useState<"restart" | "stop" | null>(null);
 
-  const waitForRestart = async (previousInstanceId: string | null) => {
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 600));
-      try {
-        const res = await fetch("/health", { cache: "no-store" });
-        if (!res.ok) continue;
-        const data = (await res.json()) as { ok?: boolean; instanceId?: string };
-        if (data.ok && (!previousInstanceId || data.instanceId !== previousInstanceId)) {
-          toast.success("GMcp is back online");
-          onRefresh();
-          return;
-        }
-      } catch {
-        // server restarting
-      }
-    }
-    toast.error("Restart timed out — refresh this page once GMcp starts.");
-  };
-
   const restartServer = async () => {
     if (powerBusy) return;
     setPowerBusy("restart");
     try {
-      let prevId: string | null = null;
-      try {
-        const h = await fetch("/health", { cache: "no-store" });
-        if (h.ok) {
-          const data = (await h.json()) as { instanceId?: string };
-          prevId = data.instanceId ?? null;
-        }
-      } catch {
-        // ignore
-      }
+      const prevId = await fetchServerInstanceId();
       const res = await api<{ message: string; scheduled?: boolean }>("/api/admin/server/restart", { method: "POST" });
       toast.success(res.message);
       if (res.scheduled !== false) {
-        await waitForRestart(prevId);
+        const back = await waitForServerRestart(prevId);
+        if (back) {
+          toast.success("GMcp is back online — reloading...");
+          window.location.reload();
+        } else {
+          toast.error("Restart timed out — refresh this page once GMcp starts.");
+        }
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Restart failed");

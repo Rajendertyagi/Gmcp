@@ -29,6 +29,7 @@ import {
 } from "../tunnel/tailscale.ts";
 import type { TailscaleHttpsPort } from "../types.ts";
 import { getAutostartStatus, setAutostartEnabled, scheduleSelfRestart } from "../ops/autostart.ts";
+import { RESTART_EXIT_CODE } from "../ops/supervisor.ts";
 import { resolveGitBin, resolveRgBin, resolveShell } from "../ops/binaries.ts";
 import { ALLOWED_THEME_VARS } from "../../web/src/lib/theme-override.ts";
 import { runOneShotCommand } from "../mcp/tools/proc.ts";
@@ -1095,12 +1096,20 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
   const restartServer = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
-    const scheduled = scheduleSelfRestart();
+    const supervised = process.env.GMCP_SUPERVISED === "1";
+    const scheduled = supervised ? true : scheduleSelfRestart();
+    const exitCode = supervised ? RESTART_EXIT_CODE : 0;
     setTimeout(() => {
-      if (deps.requestShutdown) deps.requestShutdown("restart", 0);
+      if (deps.requestShutdown) deps.requestShutdown("restart", exitCode);
+      else if (supervised) process.exit(RESTART_EXIT_CODE);
       else process.emit("SIGTERM", "SIGTERM");
     }, 250).unref();
-    return json({ ok: true, scheduled, message: scheduled ? "Restarting GMcp..." : "Stopping GMcp (manual restart needed)" });
+    return json({
+      ok: true,
+      scheduled,
+      mode: supervised ? "supervisor" : "detached",
+      message: scheduled ? "Restarting GMcp..." : "Stopping GMcp (manual restart needed)",
+    });
   };
 
   const repoGoalsGet = async (req: Request): Promise<Response> => {
