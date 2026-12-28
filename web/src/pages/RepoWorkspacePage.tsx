@@ -29,8 +29,6 @@ import {
   X,
   GitBranch,
   GitCompare,
-  History,
-  Shield,
 } from "lucide-react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { toast } from "sonner";
@@ -59,11 +57,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { FileTree, type FileTreeMutationEvent, type GitChangeFile } from "@/components/file-tree";
 import { FileViewer } from "@/components/file-viewer";
-import { DiffViewer } from "@/components/diff-viewer";
 import { ConnectClientModal } from "@/components/connect-client-modal";
 import { ToolParamsList, extractSchemaParams } from "@/components/tool-schema";
 import { ConfirmDialog } from "@/components/ui/dialog";
-import { GitPolicyEditor } from "@/components/git/GitPolicyEditor";
+import { GitPanel, type GitPanelTab } from "@/components/git/GitPanel";
+import { fetchRepoGitChanges } from "@/lib/api/git";
 import {
   ActiveCallsList,
   appendUniqueEvents,
@@ -77,10 +75,9 @@ import {
 import { cn, fmtTime } from "@/lib/utils";
 
 type InspectorTab = "file" | "tools" | "active" | "outputs" | "diffs" | "goals" | "preview";
-type DiffsMode = "git" | "commits" | "checkpoints" | "policy";
+type DiffsMode = "git" | "checkpoints";
 
 const VALID_TABS = new Set<InspectorTab>(["file", "tools", "active", "outputs", "diffs", "goals", "preview"]);
-const VALID_DIFFS_MODES = new Set<DiffsMode>(["git", "commits", "checkpoints", "policy"]);
 
 function readInitialTab(): InspectorTab {
   if (typeof window === "undefined") return "tools";
@@ -88,10 +85,13 @@ function readInitialTab(): InspectorTab {
   return raw && VALID_TABS.has(raw) ? raw : "tools";
 }
 
-function readInitialDiffsMode(): DiffsMode {
-  if (typeof window === "undefined") return "git";
-  const raw = new URLSearchParams(window.location.search).get("diffs") as DiffsMode | null;
-  return raw && VALID_DIFFS_MODES.has(raw) ? raw : "git";
+function readInitialDiffsMode(): { mode: DiffsMode; gitTab: GitPanelTab } {
+  if (typeof window === "undefined") return { mode: "git", gitTab: "changes" };
+  const raw = new URLSearchParams(window.location.search).get("diffs");
+  if (raw === "checkpoints") return { mode: "checkpoints", gitTab: "changes" };
+  if (raw === "commits") return { mode: "git", gitTab: "history" };
+  if (raw === "policy") return { mode: "git", gitTab: "policy" };
+  return { mode: "git", gitTab: "changes" };
 }
 
 const MUTATING_TOOLS = new Set([
@@ -103,64 +103,7 @@ const MUTATING_TOOLS = new Set([
   "git_commit",
 ]);
 
-interface GitChangesResponse {
-  ok: boolean;
-  isGit: boolean;
-  branch?: string;
-  counts?: { total: number; modified: number; added: number; deleted: number; untracked: number };
-  files: GitChangeFile[];
-}
 
-interface GitDiffResponse {
-  ok: boolean;
-  path: string;
-  scope: "all" | "unstaged" | "staged";
-  diff: string;
-  truncated?: boolean;
-  isUntracked?: boolean;
-  isBinary?: boolean;
-}
-
-interface GitCommitSummary {
-  hash: string;
-  shortHash: string;
-  author: string;
-  date: string;
-  subject: string;
-  refs?: string;
-}
-
-interface GitLogResponse {
-  ok: boolean;
-  isGit: boolean;
-  count: number;
-  truncated: boolean;
-  nextCursor?: string;
-  commits: GitCommitSummary[];
-}
-
-interface GitCommitFile {
-  path: string;
-  status: "M" | "A" | "D" | "R" | "C";
-  additions: number;
-  deletions: number;
-}
-
-interface GitCommitResponse {
-  ok: boolean;
-  commit: GitCommitSummary & { parents: string[] };
-  files: GitCommitFile[];
-}
-
-interface GitRangeDiffResponse {
-  ok: boolean;
-  sha?: string;
-  base?: string;
-  head?: string;
-  path: string;
-  diff: string;
-  truncated?: boolean;
-}
 
 const BINARY_PREVIEW_EXTS = new Set([
   ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico",
@@ -187,19 +130,7 @@ function isBinaryPreviewPath(p?: string): boolean {
 }
 
 
-function gitStatusColor(status: GitChangeFile["status"]): string {
-  if (status === "M") return "text-warning";
-  if (status === "A" || status === "?") return "text-success";
-  if (status === "D") return "text-destructive";
-  return "text-primary";
-}
 
-function commitStatusColor(status: GitCommitFile["status"]): string {
-  if (status === "M") return "text-warning";
-  if (status === "A") return "text-success";
-  if (status === "D") return "text-destructive";
-  return "text-primary";
-}
 
 export function RepoWorkspacePage({
   repoId,
@@ -234,43 +165,10 @@ export function RepoWorkspacePage({
   );
   const [gitChanges, setGitChanges] = useState<GitChangeFile[]>([]);
   const [gitBranch, setGitBranch] = useState<string | null>(null);
-  const [gitIsRepo, setGitIsRepo] = useState(true);
-  const [diffsMode, setDiffsMode] = useState<DiffsMode>(readInitialDiffsMode);
-  const [diffScope, setDiffScope] = useState<"all" | "unstaged" | "staged">("all");
-  const [commits, setCommits] = useState<GitCommitSummary[]>([]);
-  const [commitsLoaded, setCommitsLoaded] = useState(false);
-  const [commitsLoading, setCommitsLoading] = useState(false);
-  const [commitsIsGit, setCommitsIsGit] = useState(true);
-  const [commitsHasMore, setCommitsHasMore] = useState(false);
-  const [commitsCursor, setCommitsCursor] = useState<string | undefined>(undefined);
-  const [expandedCommits, setExpandedCommits] = useState<
-    Record<string, { loading: boolean; files: GitCommitFile[]; error?: string }>
-  >({});
-  const [expandedCommitDiffs, setExpandedCommitDiffs] = useState<
-    Record<string, { loading: boolean; diff: string; fullFile: boolean; truncated?: boolean }>
-  >({});
-  const [compareBase, setCompareBase] = useState("origin/master");
-  const [compareHead, setCompareHead] = useState("HEAD");
-  const [compareState, setCompareState] = useState<{
-    open: boolean;
-    loading: boolean;
-    diff: string;
-    fullFile: boolean;
-    truncated?: boolean;
-    error?: string;
-    label?: string;
-  }>({ open: false, loading: false, diff: "", fullFile: false });
-  const [expandedDiffs, setExpandedDiffs] = useState<
-    Record<
-      string,
-      {
-        loading: boolean;
-        diff: string;
-        fullFile: boolean;
-        meta: { truncated?: boolean; isUntracked?: boolean; isBinary?: boolean };
-      }
-    >
-  >({});
+  const initialDiffs = useMemo(() => readInitialDiffsMode(), []);
+  const [diffsMode, setDiffsMode] = useState<DiffsMode>(initialDiffs.mode);
+  const [gitFocusPath, setGitFocusPath] = useState<string | null>(null);
+  const [gitRefreshSignal, setGitRefreshSignal] = useState(0);
 
   // Live SSE event state (summaries for outputs/diffs; full payloads loaded on demand)
   const [active, setActive] = useState<ActiveCall[]>([]);
@@ -306,222 +204,21 @@ export function RepoWorkspacePage({
 
   const loadGitChanges = useCallback(async () => {
     try {
-      const res = await api<GitChangesResponse>(
-        `/api/admin/repos/${encodeURIComponent(repoId)}/git/changes`,
-      );
-      setGitIsRepo(res.isGit);
+      const res = await fetchRepoGitChanges(repoId);
       setGitBranch(res.branch ?? null);
       setGitChanges(res.files ?? []);
     } catch {
       setGitChanges([]);
     }
+    setGitRefreshSignal((n) => n + 1);
   }, [repoId]);
 
-  const fetchInlineDiff = useCallback(
-    async (relPath: string, scope: "all" | "unstaged" | "staged", full: boolean) => {
-      setExpandedDiffs((prev) => ({
-        ...prev,
-        [relPath]: {
-          loading: true,
-          diff: prev[relPath]?.diff ?? "",
-          fullFile: full,
-          meta: prev[relPath]?.meta ?? {},
-        },
-      }));
-      try {
-        const qs = new URLSearchParams({ scope, path: relPath });
-        if (full) qs.set("context", "full");
-        const res = await api<GitDiffResponse>(
-          `/api/admin/repos/${encodeURIComponent(repoId)}/git/diff?${qs.toString()}`,
-        );
-        setExpandedDiffs((prev) => {
-          if (!(relPath in prev)) return prev;
-          return {
-            ...prev,
-            [relPath]: {
-              loading: false,
-              diff: res.diff ?? "",
-              fullFile: full,
-              meta: {
-                truncated: res.truncated,
-                isUntracked: res.isUntracked,
-                isBinary: res.isBinary,
-              },
-            },
-          };
-        });
-      } catch (err) {
-        setExpandedDiffs((prev) => {
-          if (!(relPath in prev)) return prev;
-          return {
-            ...prev,
-            [relPath]: { loading: false, diff: "", fullFile: full, meta: {} },
-          };
-        });
-        toast.error(err instanceof Error ? err.message : "Failed to load git diff");
-      }
+  const handleGitStateChange = useCallback(
+    (next: { isGit: boolean; branch: string | null; files: GitChangeFile[] }) => {
+      setGitBranch(next.branch);
+      setGitChanges(next.files);
     },
-    [repoId],
-  );
-
-  const toggleInlineDiff = useCallback(
-    (relPath: string) => {
-      if (relPath in expandedDiffs) {
-        setExpandedDiffs((prev) => {
-          const next = { ...prev };
-          delete next[relPath];
-          return next;
-        });
-      } else {
-        void fetchInlineDiff(relPath, diffScope, false);
-      }
-    },
-    [expandedDiffs, fetchInlineDiff, diffScope],
-  );
-
-  const loadGitLog = useCallback(
-    async (opts?: { append?: boolean; cursor?: string }) => {
-      const append = Boolean(opts?.append && opts?.cursor);
-      setCommitsLoading(true);
-      try {
-        const qs = new URLSearchParams({ limit: "25" });
-        if (append && opts?.cursor) qs.set("cursor", opts.cursor);
-        const res = await api<GitLogResponse>(
-          `/api/admin/repos/${encodeURIComponent(repoId)}/git/log?${qs.toString()}`,
-        );
-        setCommitsIsGit(res.isGit);
-        setCommits((prev) => (append ? [...prev, ...(res.commits ?? [])] : (res.commits ?? [])));
-        setCommitsHasMore(Boolean(res.truncated));
-        setCommitsCursor(res.nextCursor);
-        setCommitsLoaded(true);
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Failed to load git log");
-        setCommitsLoaded(true);
-      } finally {
-        setCommitsLoading(false);
-      }
-    },
-    [repoId],
-  );
-
-  const toggleCommit = useCallback(
-    async (sha: string) => {
-      if (sha in expandedCommits) {
-        setExpandedCommits((prev) => {
-          const next = { ...prev };
-          delete next[sha];
-          return next;
-        });
-        return;
-      }
-      setExpandedCommits((prev) => ({ ...prev, [sha]: { loading: true, files: [] } }));
-      try {
-        const res = await api<GitCommitResponse>(
-          `/api/admin/repos/${encodeURIComponent(repoId)}/git/commit?sha=${encodeURIComponent(sha)}`,
-        );
-        setExpandedCommits((prev) => {
-          if (!(sha in prev)) return prev;
-          return { ...prev, [sha]: { loading: false, files: res.files ?? [] } };
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "Failed to load commit files";
-        setExpandedCommits((prev) => {
-          if (!(sha in prev)) return prev;
-          return { ...prev, [sha]: { loading: false, files: [], error: msg } };
-        });
-      }
-    },
-    [expandedCommits, repoId],
-  );
-
-  const fetchCommitFileDiff = useCallback(
-    async (sha: string, relPath: string, full: boolean) => {
-      const key = `${sha}:${relPath}`;
-      setExpandedCommitDiffs((prev) => ({
-        ...prev,
-        [key]: { loading: true, diff: prev[key]?.diff ?? "", fullFile: full },
-      }));
-      try {
-        const qs = new URLSearchParams({ sha, path: relPath });
-        if (full) qs.set("context", "full");
-        const res = await api<GitRangeDiffResponse>(
-          `/api/admin/repos/${encodeURIComponent(repoId)}/git/range-diff?${qs.toString()}`,
-        );
-        setExpandedCommitDiffs((prev) => {
-          if (!(key in prev)) return prev;
-          return {
-            ...prev,
-            [key]: { loading: false, diff: res.diff ?? "", fullFile: full, truncated: res.truncated },
-          };
-        });
-      } catch (err) {
-        setExpandedCommitDiffs((prev) => {
-          if (!(key in prev)) return prev;
-          return { ...prev, [key]: { loading: false, diff: "", fullFile: full } };
-        });
-        toast.error(err instanceof Error ? err.message : "Failed to load commit diff");
-      }
-    },
-    [repoId],
-  );
-
-  const toggleCommitFileDiff = useCallback(
-    (sha: string, relPath: string) => {
-      const key = `${sha}:${relPath}`;
-      if (key in expandedCommitDiffs) {
-        setExpandedCommitDiffs((prev) => {
-          const next = { ...prev };
-          delete next[key];
-          return next;
-        });
-      } else {
-        void fetchCommitFileDiff(sha, relPath, false);
-      }
-    },
-    [expandedCommitDiffs, fetchCommitFileDiff],
-  );
-
-  const runRangeCompare = useCallback(
-    async (full = false) => {
-      const base = compareBase.trim();
-      const head = compareHead.trim();
-      if (!base || !head) {
-        toast.error("Enter both base and head refs");
-        return;
-      }
-      setCompareState({
-        open: true,
-        loading: true,
-        diff: "",
-        fullFile: full,
-        label: `${base}..${head}`,
-      });
-      try {
-        const qs = new URLSearchParams({ base, head });
-        if (full) qs.set("context", "full");
-        const res = await api<GitRangeDiffResponse>(
-          `/api/admin/repos/${encodeURIComponent(repoId)}/git/range-diff?${qs.toString()}`,
-        );
-        setCompareState({
-          open: true,
-          loading: false,
-          diff: res.diff ?? "",
-          fullFile: full,
-          truncated: res.truncated,
-          label: `${base}..${head}`,
-        });
-      } catch (err) {
-        setCompareState({
-          open: true,
-          loading: false,
-          diff: "",
-          fullFile: full,
-          error: err instanceof Error ? err.message : "Failed to compare refs",
-          label: `${base}..${head}`,
-        });
-      }
-    },
-    [compareBase, compareHead, repoId],
+    [],
   );
 
   useEffect(() => {
@@ -539,12 +236,6 @@ export function RepoWorkspacePage({
       window.history.replaceState(null, "", next);
     }
   }, [tab, diffsMode]);
-
-  useEffect(() => {
-    if (tab === "diffs" && diffsMode === "commits" && !commitsLoaded && !commitsLoading) {
-      void loadGitLog();
-    }
-  }, [tab, diffsMode, commitsLoaded, commitsLoading, loadGitLog]);
 
   const loadToolsCatalog = useCallback(async () => {
     try {
@@ -645,16 +336,7 @@ export function RepoWorkspacePage({
     setFileDirty(false);
     setGitChanges([]);
     setGitBranch(null);
-    setGitIsRepo(true);
-    setExpandedDiffs({});
-    setCommits([]);
-    setCommitsLoaded(false);
-    setCommitsIsGit(true);
-    setCommitsHasMore(false);
-    setCommitsCursor(undefined);
-    setExpandedCommits({});
-    setExpandedCommitDiffs({});
-    setCompareState({ open: false, loading: false, diff: "", fullFile: false });
+    setGitFocusPath(null);
     setActive([]);
     setTools([]);
     setOutputs([]);
@@ -834,13 +516,6 @@ export function RepoWorkspacePage({
         toast.success(`Saved ${selectedFile.path}`);
         setTreeRefreshKey((k) => k + 1);
         void loadGitChanges();
-        if (selectedFile.path in expandedDiffs) {
-          void fetchInlineDiff(
-            selectedFile.path,
-            diffScope,
-            expandedDiffs[selectedFile.path]?.fullFile ?? false,
-          );
-        }
       } catch (err) {
         if (err instanceof ApiError && err.status === 409) {
           toast.error("File changed on disk since it was opened.", {
@@ -854,7 +529,7 @@ export function RepoWorkspacePage({
         toast.error(err instanceof Error ? err.message : "Failed to save file");
       }
     },
-    [selectedFile, repoId, loadGitChanges, expandedDiffs, fetchInlineDiff, diffScope, openFilePath],
+    [selectedFile, repoId, loadGitChanges, openFilePath],
   );
 
   const selectedGitChange = useMemo(
@@ -862,14 +537,11 @@ export function RepoWorkspacePage({
     [selectedFile, gitChanges],
   );
 
-  const openGitDiffFor = useCallback(
-    (relPath: string, scope: "all" | "unstaged" | "staged" = diffScope) => {
-      setTab("diffs");
-      setDiffsMode("git");
-      void fetchInlineDiff(relPath, scope, expandedDiffs[relPath]?.fullFile ?? false);
-    },
-    [fetchInlineDiff, diffScope, expandedDiffs],
-  );
+  const openGitDiffFor = useCallback((relPath: string) => {
+    setTab("diffs");
+    setDiffsMode("git");
+    setGitFocusPath(relPath);
+  }, []);
 
   const togglePause = async () => {
     if (!repo) return;
@@ -1445,7 +1117,7 @@ export function RepoWorkspacePage({
               </div>
             ) : null}
 
-            {/* DIFFS — Git Changes + Commits + Checkpoints */}
+            {/* GIT MANAGER & CHECKPOINTS */}
             {tab === "diffs" ? (
               <div className="space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1453,367 +1125,25 @@ export function RepoWorkspacePage({
                     <TabsList>
                       <TabsTrigger value="git" className="tabular-nums">
                         <GitCompare className="h-3.5 w-3.5" />
-                        Git Changes ({gitChanges.length})
-                      </TabsTrigger>
-                      <TabsTrigger value="commits" className="tabular-nums">
-                        <History className="h-3.5 w-3.5" />
-                        Commits{commitsLoaded ? ` (${commits.length}${commitsHasMore ? "+" : ""})` : ""}
+                        Git Manager ({gitChanges.length})
                       </TabsTrigger>
                       <TabsTrigger value="checkpoints" className="tabular-nums">
                         Checkpoints ({diffs.length})
                       </TabsTrigger>
-                      <TabsTrigger value="policy">
-                        <Shield className="h-3.5 w-3.5" />
-                        Git Policy
-                      </TabsTrigger>
                     </TabsList>
                   </Tabs>
-                  {diffsMode === "git" ? (
-                    <div className="flex items-center gap-1.5">
-                      <Tabs
-                        value={diffScope}
-                        onValueChange={(v) => {
-                          const next = v as "all" | "unstaged" | "staged";
-                          setDiffScope(next);
-                          for (const [p, entry] of Object.entries(expandedDiffs)) {
-                            void fetchInlineDiff(p, next, entry.fullFile);
-                          }
-                        }}
-                      >
-                        <TabsList>
-                          <TabsTrigger value="all">All</TabsTrigger>
-                          <TabsTrigger value="unstaged">Unstaged</TabsTrigger>
-                          <TabsTrigger value="staged">Staged</TabsTrigger>
-                        </TabsList>
-                      </Tabs>
-                      <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => void loadGitChanges()} title="Refresh git status">
-                        <RefreshCw className="h-3.5 w-3.5" />
-                      </Button>
-                    </div>
-                  ) : diffsMode === "commits" ? (
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8"
-                      onClick={() => void loadGitLog()}
-                      disabled={commitsLoading}
-                      title="Refresh commit history"
-                    >
-                      <RefreshCw className={cn("h-3.5 w-3.5", commitsLoading && "animate-spin")} />
-                    </Button>
-                  ) : null}
                 </div>
 
                 {diffsMode === "git" ? (
-                  !gitIsRepo ? (
-                    <div className="rounded-lg border border-border bg-card p-6 text-center text-xs text-muted-foreground">
-                      This directory is not a Git repository.
-                    </div>
-                  ) : gitChanges.length === 0 ? (
-                    <div className="rounded-lg border border-border bg-card p-6 text-center text-xs text-muted-foreground">
-                      Working tree is clean — no uncommitted changes.
-                    </div>
-                  ) : (
-                    <div className="rounded-xl border border-border bg-card divide-y divide-border/60 overflow-hidden">
-                      {gitChanges.map((f) => {
-                        const expanded = expandedDiffs[f.path];
-                        const isOpen = Boolean(expanded);
-                        return (
-                          <div key={f.path}>
-                            <div
-                              className={cn(
-                                "flex items-center gap-2 px-3 py-2 text-xs hover:bg-accent/50 transition-colors",
-                                isOpen && "bg-accent/40",
-                              )}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => toggleInlineDiff(f.path)}
-                                className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
-                              >
-                                {isOpen ? (
-                                  <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                                ) : (
-                                  <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                                )}
-                                <span className={cn("font-mono font-semibold w-4 shrink-0", gitStatusColor(f.status))}>
-                                  {f.status}
-                                </span>
-                                <span className="font-mono truncate flex-1">{f.path}</span>
-                                {f.staged ? <Badge variant="outline">staged</Badge> : null}
-                                <span className="font-mono tabular-nums text-success shrink-0">+{f.additions}</span>
-                                <span className="font-mono tabular-nums text-destructive shrink-0">-{f.deletions}</span>
-                              </button>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                className="h-7 px-2 text-xs shrink-0"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void openFilePath(f.path);
-                                }}
-                                title="Open full file in File tab"
-                              >
-                                View
-                              </Button>
-                            </div>
-                            {isOpen ? (
-                              <div className="border-t border-border/60 bg-background/70 p-3">
-                                {expanded.loading ? (
-                                  <div className="space-y-2 p-2">
-                                    <Skeleton className="h-4 w-1/3" />
-                                    <Skeleton className="h-4 w-full" />
-                                    <Skeleton className="h-4 w-5/6" />
-                                  </div>
-                                ) : expanded.meta.isBinary ? (
-                                  <div className="text-xs text-muted-foreground p-2">
-                                    Binary file — diff preview unavailable.
-                                  </div>
-                                ) : (
-                                  <div className="space-y-1.5">
-                                    <DiffViewer
-                                      diff={expanded.diff}
-                                      title={f.path}
-                                      fullFile={expanded.fullFile}
-                                      onToggleFullFile={() => {
-                                        const nextFull = !expanded.fullFile;
-                                        void fetchInlineDiff(f.path, diffScope, nextFull);
-                                      }}
-                                    />
-                                    {expanded.meta.truncated ? (
-                                      <p className="text-xs text-warning">Diff truncated at 512 KiB.</p>
-                                    ) : null}
-                                  </div>
-                                )}
-                              </div>
-                            ) : null}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )
-                ) : diffsMode === "commits" ? (
-                  <div className="space-y-3">
-                    {/* Quick range compare bar */}
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void runRangeCompare(false);
-                      }}
-                      className="flex items-center gap-2 flex-wrap rounded-lg border border-border bg-card p-2.5"
-                    >
-                      <span className="text-xs font-medium text-muted-foreground shrink-0">Compare</span>
-                      <Input
-                        value={compareBase}
-                        onChange={(e) => setCompareBase(e.target.value)}
-                        placeholder="base (e.g. origin/master)"
-                        className="h-7 text-xs font-mono w-40 flex-1 min-w-[120px]"
-                      />
-                      <span className="text-xs font-mono text-muted-foreground">..</span>
-                      <Input
-                        value={compareHead}
-                        onChange={(e) => setCompareHead(e.target.value)}
-                        placeholder="head (e.g. HEAD)"
-                        className="h-7 text-xs font-mono w-32 flex-1 min-w-[100px]"
-                      />
-                      <Button type="submit" size="sm" variant="outline" className="h-7 text-xs shrink-0" disabled={compareState.loading}>
-                        Diff range
-                      </Button>
-                      {compareState.open ? (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          className="h-7 w-7 p-0 shrink-0"
-                          onClick={() => setCompareState({ open: false, loading: false, diff: "", fullFile: false })}
-                          title="Close range diff"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </Button>
-                      ) : null}
-                    </form>
-
-                    {compareState.open ? (
-                      <div className="rounded-lg border border-border bg-background/70 p-3 space-y-2">
-                        {compareState.loading ? (
-                          <div className="space-y-2 p-2">
-                            <Skeleton className="h-4 w-1/3" />
-                            <Skeleton className="h-4 w-full" />
-                            <Skeleton className="h-4 w-5/6" />
-                          </div>
-                        ) : compareState.error ? (
-                          <div className="text-xs text-destructive p-2">{compareState.error}</div>
-                        ) : (
-                          <>
-                            <DiffViewer
-                              diff={compareState.diff}
-                              title={compareState.label}
-                              fullFile={compareState.fullFile}
-                              onToggleFullFile={() => void runRangeCompare(!compareState.fullFile)}
-                            />
-                            {compareState.truncated ? (
-                              <p className="text-xs text-warning">Diff truncated at 512 KiB.</p>
-                            ) : null}
-                          </>
-                        )}
-                      </div>
-                    ) : null}
-
-                    {!commitsIsGit ? (
-                      <div className="rounded-lg border border-border bg-card p-6 text-center text-xs text-muted-foreground">
-                        This directory is not a Git repository.
-                      </div>
-                    ) : commitsLoading && commits.length === 0 ? (
-                      <div className="space-y-2">
-                        <Skeleton className="h-12 w-full" />
-                        <Skeleton className="h-12 w-full" />
-                        <Skeleton className="h-12 w-full" />
-                      </div>
-                    ) : commits.length === 0 ? (
-                      <div className="rounded-lg border border-border bg-card p-6 text-center text-xs text-muted-foreground">
-                        No commits found in this repository.
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        <div className="rounded-xl border border-border bg-card divide-y divide-border/60 overflow-hidden">
-                          {commits.map((c) => {
-                            const detail = expandedCommits[c.hash];
-                            const isOpen = Boolean(detail);
-                            return (
-                              <div key={c.hash}>
-                                <button
-                                  type="button"
-                                  onClick={() => void toggleCommit(c.hash)}
-                                  className={cn(
-                                    "w-full flex items-center gap-2 px-3 py-2.5 text-xs hover:bg-accent/50 transition-colors text-left cursor-pointer",
-                                    isOpen && "bg-accent/40",
-                                  )}
-                                >
-                                  {isOpen ? (
-                                    <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                                  ) : (
-                                    <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                                  )}
-                                  <code className="font-mono text-primary font-medium shrink-0">{c.shortHash}</code>
-                                  <span className="truncate flex-1 font-medium">{c.subject}</span>
-                                  {c.refs ? (
-                                    <Badge variant="outline" className="hidden sm:inline-flex font-mono truncate max-w-[160px]">
-                                      {c.refs}
-                                    </Badge>
-                                  ) : null}
-                                  <span className="text-muted-foreground shrink-0 hidden md:inline">{c.author}</span>
-                                  <span className="font-mono tabular-nums text-muted-foreground shrink-0">
-                                    {c.date.slice(0, 10)}
-                                  </span>
-                                </button>
-                                {isOpen ? (
-                                  <div className="border-t border-border/60 bg-background/50 divide-y divide-border/50">
-                                    {detail.loading ? (
-                                      <div className="space-y-2 p-3">
-                                        <Skeleton className="h-4 w-1/3" />
-                                        <Skeleton className="h-4 w-2/3" />
-                                      </div>
-                                    ) : detail.error ? (
-                                      <div className="p-3 text-xs text-destructive">{detail.error}</div>
-                                    ) : detail.files.length === 0 ? (
-                                      <div className="p-3 text-xs text-muted-foreground">No file changes in this commit.</div>
-                                    ) : (
-                                      detail.files.map((cf) => {
-                                        const diffKey = `${c.hash}:${cf.path}`;
-                                        const fileDiff = expandedCommitDiffs[diffKey];
-                                        const fileOpen = Boolean(fileDiff);
-                                        return (
-                                          <div key={cf.path}>
-                                            <div
-                                              className={cn(
-                                                "flex items-center gap-2 pl-7 pr-3 py-1.5 text-xs hover:bg-accent/40 transition-colors",
-                                                fileOpen && "bg-accent/30",
-                                              )}
-                                            >
-                                              <button
-                                                type="button"
-                                                onClick={() => toggleCommitFileDiff(c.hash, cf.path)}
-                                                className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
-                                              >
-                                                {fileOpen ? (
-                                                  <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                                                ) : (
-                                                  <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                                                )}
-                                                <span className={cn("font-mono font-semibold w-4 shrink-0", commitStatusColor(cf.status))}>
-                                                  {cf.status}
-                                                </span>
-                                                <span className="font-mono truncate flex-1">{cf.path}</span>
-                                                <span className="font-mono tabular-nums text-success shrink-0">+{cf.additions}</span>
-                                                <span className="font-mono tabular-nums text-destructive shrink-0">-{cf.deletions}</span>
-                                              </button>
-                                              {cf.status !== "D" ? (
-                                                <Button
-                                                  variant="ghost"
-                                                  size="sm"
-                                                  className="h-7 px-2 text-xs shrink-0"
-                                                  onClick={(e) => {
-                                                    e.stopPropagation();
-                                                    void openFilePath(cf.path);
-                                                  }}
-                                                  title="Open current file in File tab"
-                                                >
-                                                  View
-                                                </Button>
-                                              ) : null}
-                                            </div>
-                                            {fileOpen ? (
-                                              <div className="border-t border-border/50 bg-background/80 p-3 pl-7">
-                                                {fileDiff.loading ? (
-                                                  <div className="space-y-2 p-2">
-                                                    <Skeleton className="h-4 w-1/3" />
-                                                    <Skeleton className="h-4 w-full" />
-                                                    <Skeleton className="h-4 w-5/6" />
-                                                  </div>
-                                                ) : (
-                                                  <div className="space-y-1.5">
-                                                    <DiffViewer
-                                                      diff={fileDiff.diff}
-                                                      title={`${c.shortHash} · ${cf.path}`}
-                                                      fullFile={fileDiff.fullFile}
-                                                      onToggleFullFile={() =>
-                                                        void fetchCommitFileDiff(c.hash, cf.path, !fileDiff.fullFile)
-                                                      }
-                                                    />
-                                                    {fileDiff.truncated ? (
-                                                      <p className="text-xs text-warning">Diff truncated at 512 KiB.</p>
-                                                    ) : null}
-                                                  </div>
-                                                )}
-                                              </div>
-                                            ) : null}
-                                          </div>
-                                        );
-                                      })
-                                    )}
-                                  </div>
-                                ) : null}
-                              </div>
-                            );
-                          })}
-                        </div>
-                        {commitsHasMore && commitsCursor ? (
-                          <div className="flex justify-center">
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              disabled={commitsLoading}
-                              onClick={() => void loadGitLog({ append: true, cursor: commitsCursor })}
-                            >
-                              {commitsLoading ? "Loading..." : "Load more commits"}
-                            </Button>
-                          </div>
-                        ) : null}
-                      </div>
-                    )}
-                  </div>
-                ) : diffsMode === "policy" ? (
-                  <GitPolicyEditor mode="repo" repoId={repoId} compact />
+                  <GitPanel
+                    repoId={repoId}
+                    initialTab={initialDiffs.gitTab}
+                    focusPath={gitFocusPath}
+                    onClearFocusPath={() => setGitFocusPath(null)}
+                    onOpenFile={(p) => void openFilePath(p)}
+                    onGitStateChange={handleGitStateChange}
+                    refreshSignal={gitRefreshSignal}
+                  />
                 ) : (
                   <DiffEventsList
                     items={diffs}

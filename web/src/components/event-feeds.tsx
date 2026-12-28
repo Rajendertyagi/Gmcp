@@ -23,7 +23,7 @@ import type {
 } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { DiffViewer } from "@/components/diff-viewer";
+import { PierreDiffView } from "@/components/code/PierreCodeView";
 import { cn, fmtBytes, fmtDateTime, fmtDuration, fmtTime } from "@/lib/utils";
 
 const LOAD_OLDER_SAFETY_CEILING = 5000;
@@ -524,7 +524,7 @@ export function DiffEventsList({
                   Diff detail is no longer available (aged out or trimmed by size limit).
                 </div>
               ) : (
-                <DiffViewer diff={detail.diff} className="max-h-72" />
+                <PierreDiffView diff={detail.diff} className="max-h-72" />
               )
             ) : null}
           </div>
