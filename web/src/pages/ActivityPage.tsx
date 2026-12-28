@@ -25,6 +25,8 @@ import {
   type AuditItem,
   type DiffEvent,
   type DiffEventSummary,
+  type EventHistoryMeta,
+  type EventPageResult,
   type GlobalEventsSnapshot,
   type GlobalToolsResponse,
   type OutputEvent,
@@ -42,13 +44,22 @@ import { cn, fmtBytes, fmtDateTime, fmtDuration, fmtTime } from "@/lib/utils";
 
 type ActivityTab = "live" | "outputs" | "diffs" | "history";
 
-const MAX_LIVE_TOOLS = 80;
-const MAX_LIVE_OUTPUTS = 40;
-const MAX_LIVE_DIFFS = 40;
-
-function prependCapped<T extends { id: string }>(prev: T[], item: T, cap: number): T[] {
+function prependUnique<T extends { id: string }>(prev: T[], item: T, cap: number): T[] {
   const deduped = prev.filter((x) => x.id !== item.id);
-  return [item, ...deduped].slice(0, cap);
+  const effectiveCap = Math.max(cap, prev.length + 1);
+  return [item, ...deduped].slice(0, effectiveCap);
+}
+
+function appendUnique<T extends { id: string }>(prev: T[], items: T[]): T[] {
+  const seen = new Set(prev.map((x) => x.id));
+  const out = [...prev];
+  for (const item of items) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      out.push(item);
+    }
+  }
+  return out;
 }
 
 export function ActivityPage({ state }: { state: AdminState | null }) {
@@ -64,6 +75,15 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
   const [liveTools, setLiveTools] = useState<ToolEvent[]>([]);
   const [outputs, setOutputs] = useState<OutputEventSummary[]>([]);
   const [diffs, setDiffs] = useState<DiffEventSummary[]>([]);
+  const [meta, setMeta] = useState<EventHistoryMeta | null>(null);
+  const [hasMore, setHasMore] = useState<{ tools: boolean; outputs: boolean; diffs: boolean }>({
+    tools: false,
+    outputs: false,
+    diffs: false,
+  });
+  const [loadingMore, setLoadingMore] = useState<"tool" | "output" | "diff" | null>(null);
+  const maxItemsPerRepoRef = useRef(state?.config.limits.eventMaxItemsPerRepo ?? 500);
+  maxItemsPerRepoRef.current = meta?.maxItemsPerRepo ?? state?.config.limits.eventMaxItemsPerRepo ?? 500;
 
   // On-demand expanded details (collapsed by default)
   const [expandedOutputs, setExpandedOutputs] = useState<Set<string>>(() => new Set());
@@ -96,6 +116,10 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
     setLiveTools(snap.tools ?? []);
     setOutputs(snap.outputs ?? []);
     setDiffs(snap.diffs ?? []);
+    if (snap.meta) {
+      setMeta(snap.meta);
+      setHasMore(snap.meta.hasMore);
+    }
   }, []);
 
   const loadSnapshot = useCallback(async () => {
@@ -140,11 +164,11 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
         } else if (evt.type === "active") {
           setActiveCalls(evt.active);
         } else if (evt.type === "tool") {
-          setLiveTools((prev) => prependCapped(prev, evt.item, MAX_LIVE_TOOLS));
+          setLiveTools((prev) => prependUnique(prev, evt.item, maxItemsPerRepoRef.current));
         } else if (evt.type === "output") {
-          setOutputs((prev) => prependCapped(prev, evt.item, MAX_LIVE_OUTPUTS));
+          setOutputs((prev) => prependUnique(prev, evt.item, maxItemsPerRepoRef.current));
         } else if (evt.type === "diff") {
-          setDiffs((prev) => prependCapped(prev, evt.item, MAX_LIVE_DIFFS));
+          setDiffs((prev) => prependUnique(prev, evt.item, maxItemsPerRepoRef.current));
         }
       },
       (connected) => {
@@ -236,6 +260,38 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
       setDiffDetails((prev) => ({ ...prev, [id]: res.item }));
     } catch {
       setDiffDetails((prev) => ({ ...prev, [id]: "missing" }));
+    }
+  };
+
+  const loadOlder = async (kind: "tool" | "output" | "diff") => {
+    if (loadingMore) return;
+    const list = kind === "tool" ? liveTools : kind === "output" ? outputs : diffs;
+    const last = list[list.length - 1];
+    if (!last) return;
+    setLoadingMore(kind);
+    try {
+      const qs = new URLSearchParams({
+        type: kind,
+        beforeTs: last.ts,
+        beforeId: last.id,
+      });
+      if (kind === "tool") {
+        const res = await api<EventPageResult<ToolEvent>>(`/api/admin/events/page?${qs.toString()}`);
+        setLiveTools((prev) => appendUnique(prev, res.items));
+        setHasMore((prev) => ({ ...prev, tools: res.hasMore }));
+      } else if (kind === "output") {
+        const res = await api<EventPageResult<OutputEventSummary>>(`/api/admin/events/page?${qs.toString()}`);
+        setOutputs((prev) => appendUnique(prev, res.items));
+        setHasMore((prev) => ({ ...prev, outputs: res.hasMore }));
+      } else {
+        const res = await api<EventPageResult<DiffEventSummary>>(`/api/admin/events/page?${qs.toString()}`);
+        setDiffs((prev) => appendUnique(prev, res.items));
+        setHasMore((prev) => ({ ...prev, diffs: res.hasMore }));
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to load older items");
+    } finally {
+      setLoadingMore(null);
     }
   };
 
@@ -332,7 +388,9 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
             {feedStatusBadge}
           </div>
           <p className="text-xs text-muted-foreground mt-0.5">
-            Live tool calls, outputs, diffs, and persisted history across all repositories.
+            Live tool calls, outputs, diffs, and persisted history across all repositories (up to{" "}
+            {meta?.retentionDays ?? state?.config.limits.eventRetentionDays ?? 7} days, limited by size
+            {meta?.evictedBySize ? " — oldest items trimmed to stay within budget" : ""}).
           </p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
@@ -555,6 +613,18 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
               </TableBody>
             </Table>
           </div>
+          {hasMore.tools ? (
+            <div className="border-t border-border p-2.5 flex justify-center">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={loadingMore === "tool"}
+                onClick={() => void loadOlder("tool")}
+              >
+                {loadingMore === "tool" ? "Loading..." : "Load older tool calls"}
+              </Button>
+            </div>
+          ) : null}
         </Card>
       ) : null}
 
@@ -617,7 +687,9 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
                               {detail === "loading" || !detail ? (
                                 <div className="text-xs text-muted-foreground">Loading output...</div>
                               ) : detail === "missing" ? (
-                                <div className="text-xs text-muted-foreground">Output detail is no longer available.</div>
+                                <div className="text-xs text-muted-foreground">
+                                  Output detail is no longer available (aged out or trimmed by size limit).
+                                </div>
                               ) : (
                                 <div className="space-y-2 text-xs">
                                   <div className="flex items-center gap-2 flex-wrap text-muted-foreground">
@@ -650,6 +722,18 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
               </TableBody>
             </Table>
           </div>
+          {hasMore.outputs ? (
+            <div className="border-t border-border p-2.5 flex justify-center">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={loadingMore === "output"}
+                onClick={() => void loadOlder("output")}
+              >
+                {loadingMore === "output" ? "Loading..." : "Load older outputs"}
+              </Button>
+            </div>
+          ) : null}
         </Card>
       ) : null}
 
@@ -709,7 +793,9 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
                               {detail === "loading" || !detail ? (
                                 <div className="text-xs text-muted-foreground">Loading diff...</div>
                               ) : detail === "missing" ? (
-                                <div className="text-xs text-muted-foreground">Diff detail is no longer available.</div>
+                                <div className="text-xs text-muted-foreground">
+                                  Diff detail is no longer available (aged out or trimmed by size limit).
+                                </div>
                               ) : (
                                 <pre className="max-h-96 overflow-auto rounded-md border border-border bg-background p-2 text-xs font-mono whitespace-pre-wrap break-words">
                                   {detail.diff || "(empty diff)"}
@@ -725,6 +811,18 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
               </TableBody>
             </Table>
           </div>
+          {hasMore.diffs ? (
+            <div className="border-t border-border p-2.5 flex justify-center">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={loadingMore === "diff"}
+                onClick={() => void loadOlder("diff")}
+              >
+                {loadingMore === "diff" ? "Loading..." : "Load older diffs"}
+              </Button>
+            </div>
+          ) : null}
         </Card>
       ) : null}
 

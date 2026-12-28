@@ -16,6 +16,13 @@ export interface AppLimits {
   maxConcurrentCmdPerRepo: number;
   requestTimeoutMs: number;
   cmdTimeoutMs: number;
+  eventRetentionDays: number;
+  eventMaxItemsPerRepo: number;
+  eventInitialPageSize: number;
+  eventTotalByteBudgetMb: number;
+  eventMaxOutputChars: number;
+  eventMaxDiffChars: number;
+  statefulSessionIdleMinutes: number;
 }
 
 export type TailscaleHttpsPort = 443 | 8443 | 10000;

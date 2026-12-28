@@ -76,9 +76,9 @@ async function main(): Promise<void> {
   await oauthStore.load();
   await loadOrCreateAuthPin(dataDir);
   const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-  const events = new RepoEventBus();
+  const events = new RepoEventBus(config.limits);
   await events.enablePersistence(dataDir);
-  events.hydrateFromAudit(await audit.query({ limit: 500 }));
+  events.hydrateFromAudit(await audit.query({ limit: config.limits.eventMaxItemsPerRepo }));
   const snapshots = new SnapshotStore(dataDir);
   const goals = new GoalsStore(dataDir);
   await goals.load();
@@ -147,6 +147,7 @@ async function main(): Promise<void> {
     tokens: tokenStore,
     repos,
     audit,
+    events,
     watchdog,
     tailscale,
     version: VERSION,

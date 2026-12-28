@@ -2,11 +2,13 @@ import path from "node:path";
 import { z } from "zod";
 import type { AppConfig } from "../types.ts";
 import type { JsonStore } from "../store/json-store.ts";
-import { appConfigSchema, limitsPatchSchema } from "../config.ts";
+import { appConfigSchema, clampLimitsPatch, LIMIT_SPECS, limitsPatchSchema } from "../config.ts";
 import { loadOrCreateAuthPin, rotateAuthPin, type OAuthStore } from "../auth/oauth.ts";
 import type { TokenStore } from "../auth/tokens.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
 import type { AuditLog } from "../security/audit.ts";
+import type { RepoEventBus } from "../mcp/events.ts";
+import { openFolderInExplorer } from "../mcp/tools/panel.ts";
 import { checkRepoAvailability, repoEntrySchema } from "../repos/registry.ts";
 import { checkOAuthDiscovery, checkPublicHealth } from "../tunnel/health-check.ts";
 import type { TailscaleFunnelController } from "../tunnel/tailscale.ts";
@@ -20,6 +22,7 @@ export interface AdminRouteDeps {
   tokens: TokenStore;
   repos: RepoRegistryStore;
   audit: AuditLog;
+  events?: RepoEventBus;
   watchdog?: TunnelWatchdog;
   tailscale?: TailscaleFunnelController;
   version: string;
@@ -177,6 +180,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
       auditPath: deps.audit.path,
       mcpTransportMode: deps.config.mcpTransportMode,
       config: redactConfig(deps.config),
+      limitSpecs: LIMIT_SPECS,
       repos,
     };
     return json(body);
@@ -260,6 +264,8 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
       }
     }
 
+    const clampedResult = patch.limits ? clampLimitsPatch(patch.limits) : { limits: {}, clamped: [] };
+
     const saved = await deps.configStore.update((current) => {
       const merged = {
         ...current,
@@ -287,7 +293,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
           : {}),
         limits: {
           ...current.limits,
-          ...(patch.limits ? Object.fromEntries(Object.entries(patch.limits).filter(([, v]) => v !== undefined)) : {}),
+          ...clampedResult.limits,
         },
       };
       return appConfigSchema.parse(merged);
@@ -315,8 +321,17 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         void deps.watchdog.resetAndProbe();
       }
     }
+    const pruned = deps.events
+      ? deps.events.applyPolicy(saved.limits).pruned
+      : { tools: 0, outputs: 0, diffs: 0 };
 
-    return json({ ok: true, restartRequired, config: redactConfig(saved) });
+    return json({
+      ok: true,
+      restartRequired,
+      config: redactConfig(saved),
+      clamped: clampedResult.clamped,
+      pruned,
+    });
   };
 
   const reposPost = async (req: Request): Promise<Response> => {
@@ -523,9 +538,23 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     return json({ ok: true, path: deps.audit.path });
   };
 
+  const dataDirOpen = async (req: Request): Promise<Response> => {
+    if (!isDirectLoopback(req)) {
+      return json({ ok: false, error: "Opening the data folder is only allowed from this computer" }, 403);
+    }
+    const denied = await guardAdmin(req, deps);
+    if (denied) return denied;
+    const res = await openFolderInExplorer(deps.dataDir);
+    if (!res.ok) {
+      return json({ ok: false, error: res.error ?? "Failed to open data folder" }, 500);
+    }
+    return json({ ok: true, dataDir: deps.dataDir });
+  };
+
   return {
     "/api/admin/state": { GET: state },
     "/api/admin/config": { POST: configPost },
+    "/api/admin/data-dir/open": { POST: dataDirOpen },
     "/api/admin/repos": { POST: reposPost },
     "/api/admin/oauth": { GET: oauthGet },
     "/api/admin/oauth/clients/remove": { POST: oauthRemoveClient },

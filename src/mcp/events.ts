@@ -1,8 +1,10 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { DEFAULT_LIMITS } from "../config.ts";
 import type { AuditEntry } from "../security/audit.ts";
 import { redactString } from "../security/redact.ts";
 import { atomicWriteFile } from "../store/fs-durable.ts";
+import type { AppLimits } from "../types.ts";
 
 export interface ActiveCall {
   id: string;
@@ -99,24 +101,98 @@ export interface DiffEventSummary {
   ts: string;
 }
 
+export type RepoLiveSummaryMessage =
+  | { type: "active"; active: ActiveCall[] }
+  | { type: "tool"; item: ToolEvent }
+  | { type: "output"; item: OutputEventSummary }
+  | { type: "diff"; item: DiffEventSummary }
+  | { type: "goals" }
+  | { type: "steer" }
+  | { type: "panel"; panel: PanelState | null };
+
 export type GlobalLiveMessage =
   | { type: "active"; active: ActiveCall[] }
   | { type: "tool"; item: ToolEvent }
   | { type: "output"; item: OutputEventSummary }
   | { type: "diff"; item: DiffEventSummary };
 
+export interface EventHistoryPolicy {
+  retentionDays: number;
+  maxItemsPerRepo: number;
+  initialPageSize: number;
+  totalByteBudgetMb: number;
+  maxOutputChars: number;
+  maxDiffChars: number;
+}
+
+export interface EventHistoryMeta {
+  retentionDays: number;
+  maxItemsPerRepo: number;
+  initialPageSize: number;
+  totalByteBudgetMb: number;
+  totalBytes: number;
+  evictedBySize: boolean;
+  totals: {
+    tools: number;
+    outputs: number;
+    diffs: number;
+  };
+  hasMore: {
+    tools: boolean;
+    outputs: boolean;
+    diffs: boolean;
+  };
+}
+
 export interface GlobalEventsSnapshot {
   active: ActiveCall[];
   tools: ToolEvent[];
   outputs: OutputEventSummary[];
   diffs: DiffEventSummary[];
+  meta: EventHistoryMeta;
+}
+
+export interface RepoEventsSummarySnapshot {
+  active: ActiveCall[];
+  tools: ToolEvent[];
+  outputs: OutputEventSummary[];
+  diffs: DiffEventSummary[];
+  panel: PanelState | null;
+  meta: EventHistoryMeta;
+}
+
+export interface EventPageCursor {
+  beforeTs: string;
+  beforeId: string;
+}
+
+export interface EventPageResult<T> {
+  items: T[];
+  hasMore: boolean;
+  nextCursor: EventPageCursor | null;
+  total: number;
+}
+
+export interface PrunedCounts {
+  tools: number;
+  outputs: number;
+  diffs: number;
 }
 
 export const GLOBAL_SNAPSHOT_DEFAULT_CAPS = {
-  tools: 80,
-  outputs: 40,
-  diffs: 40,
+  tools: Math.min(200, DEFAULT_LIMITS.eventInitialPageSize * 2),
+  outputs: DEFAULT_LIMITS.eventInitialPageSize,
+  diffs: DEFAULT_LIMITS.eventInitialPageSize,
 } as const;
+
+/**
+ * Deliberate change from 500 ms in Stage 0: enforce a minimum 5-second gap
+ * between events_history.json writes to reduce disk churn, skip writes when
+ * nothing changed, and flush immediately on shutdown and restart.
+ */
+export const PERSIST_MIN_INTERVAL_MS = 5_000;
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 export function summarizeOutputEvent(o: OutputEvent): OutputEventSummary {
   const stdoutBytes = Buffer.byteLength(o.stdout, "utf8");
@@ -160,35 +236,38 @@ export interface RepoEventsSnapshot {
   panel: PanelState | null;
 }
 
-const MAX_TOOLS = 200;
-const MAX_OUTPUTS_HARD = 500;
-const MAX_DIFFS_HARD = 500;
-const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-const PERSIST_DEBOUNCE_MS = 500;
-const MAX_OUTPUT_CHARS = 32_768;
-const MAX_DIFF_CHARS = 65_536;
-
-function pruneByAge<T extends { ts: string }>(arr: T[], max: number, cutoffMs = Date.now() - RETENTION_MS): T[] {
-  const out: T[] = [];
-  for (const item of arr) {
-    const t = Date.parse(item.ts);
-    if (!Number.isFinite(t) || t >= cutoffMs) {
-      out.push(item);
-      if (out.length >= max) break;
-    }
-  }
-  return out;
-}
-
 function clip(text: string, max: number): string {
   const safe = redactString(text);
   if (safe.length <= max) return safe;
   return `${safe.slice(0, max)}\n...[truncated]`;
 }
 
-function pushCapped<T>(arr: T[], item: T, max: number): void {
-  arr.unshift(item);
-  if (arr.length > max) arr.length = max;
+function compareDesc(a: { ts: string; id: string }, b: { ts: string; id: string }): number {
+  const cmp = b.ts.localeCompare(a.ts);
+  return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+}
+
+function isOlderThanCursor(item: { ts: string; id: string }, beforeTs: string, beforeId?: string): boolean {
+  const cmp = item.ts.localeCompare(beforeTs);
+  if (cmp < 0) return true;
+  if (cmp > 0) return false;
+  if (!beforeId) return false;
+  return item.id.localeCompare(beforeId) < 0;
+}
+
+function measureItemUtf8Bytes(item: ToolEvent | OutputEvent | DiffEvent): number {
+  return Buffer.byteLength(JSON.stringify(item), "utf8");
+}
+
+function buildPolicy(limits?: Partial<AppLimits>): EventHistoryPolicy {
+  return {
+    retentionDays: Math.max(1, Math.trunc(limits?.eventRetentionDays ?? DEFAULT_LIMITS.eventRetentionDays)),
+    maxItemsPerRepo: Math.max(1, Math.trunc(limits?.eventMaxItemsPerRepo ?? DEFAULT_LIMITS.eventMaxItemsPerRepo)),
+    initialPageSize: Math.max(1, Math.trunc(limits?.eventInitialPageSize ?? DEFAULT_LIMITS.eventInitialPageSize)),
+    totalByteBudgetMb: Math.max(1, Math.trunc(limits?.eventTotalByteBudgetMb ?? DEFAULT_LIMITS.eventTotalByteBudgetMb)),
+    maxOutputChars: Math.max(1, Math.trunc(limits?.eventMaxOutputChars ?? DEFAULT_LIMITS.eventMaxOutputChars)),
+    maxDiffChars: Math.max(1, Math.trunc(limits?.eventMaxDiffChars ?? DEFAULT_LIMITS.eventMaxDiffChars)),
+  };
 }
 
 export class RepoEventBus {
@@ -199,10 +278,194 @@ export class RepoEventBus {
   private readonly panelByRepo = new Map<string, PanelState>();
   private readonly listeners = new Map<string, Set<(msg: LiveRepoMessage) => void>>();
   private readonly globalListeners = new Set<(msg: GlobalLiveMessage) => void>();
+
+  // O(1) incremental UTF-8 byte accounting: measure each item once on insert,
+  // maintain a running total across all repos, and evict oldest items when over budget.
+  private readonly itemBytes = new Map<string, number>();
+  private totalBytes = 0;
+  private evictedBySize = false;
+
+  private policy: EventHistoryPolicy;
   private persistPath: string | null = null;
+  private persistMinIntervalMs = PERSIST_MIN_INTERVAL_MS;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private persistDirty = false;
+  private lastPersistAt = 0;
+  private persistWriteCount = 0;
   private persistQueue: Promise<void> = Promise.resolve();
+
+  constructor(limits?: Partial<AppLimits>) {
+    this.policy = buildPolicy(limits);
+  }
+
+  getPolicy(): EventHistoryPolicy {
+    return { ...this.policy };
+  }
+
+  getTotalBytes(): number {
+    return this.totalBytes;
+  }
+
+  getPersistWriteCount(): number {
+    return this.persistWriteCount;
+  }
+
+  /**
+   * Live-apply updated limits. Lowering maxOutputChars or maxDiffChars applies
+   * only to newly inserted items; existing items are only removed by retention,
+   * per-repo item caps, or the total UTF-8 byte budget.
+   */
+  applyPolicy(limits: Partial<AppLimits>): { pruned: PrunedCounts } {
+    this.policy = buildPolicy({
+      eventRetentionDays: limits.eventRetentionDays ?? this.policy.retentionDays,
+      eventMaxItemsPerRepo: limits.eventMaxItemsPerRepo ?? this.policy.maxItemsPerRepo,
+      eventInitialPageSize: limits.eventInitialPageSize ?? this.policy.initialPageSize,
+      eventTotalByteBudgetMb: limits.eventTotalByteBudgetMb ?? this.policy.totalByteBudgetMb,
+      eventMaxOutputChars: limits.eventMaxOutputChars ?? this.policy.maxOutputChars,
+      eventMaxDiffChars: limits.eventMaxDiffChars ?? this.policy.maxDiffChars,
+    });
+    const pruned = this.pruneAll();
+    if (pruned.outputs > 0 || pruned.diffs > 0) {
+      this.schedulePersist();
+    }
+    return { pruned };
+  }
+
+  private trackItemInsert(item: ToolEvent | OutputEvent | DiffEvent): void {
+    const bytes = measureItemUtf8Bytes(item);
+    const prev = this.itemBytes.get(item.id) ?? 0;
+    this.itemBytes.set(item.id, bytes);
+    this.totalBytes = Math.max(0, this.totalBytes - prev + bytes);
+  }
+
+  private trackItemRemove(id: string): void {
+    const bytes = this.itemBytes.get(id);
+    if (bytes === undefined) return;
+    this.itemBytes.delete(id);
+    this.totalBytes = Math.max(0, this.totalBytes - bytes);
+  }
+
+  private pruneListByAgeAndCap<T extends { id: string; ts: string }>(
+    list: T[],
+    cutoffMs: number,
+    maxItems: number,
+  ): { kept: T[]; removed: number } {
+    const kept: T[] = [];
+    let removed = 0;
+    for (const item of list) {
+      const t = Date.parse(item.ts);
+      const expired = Number.isFinite(t) && t < cutoffMs;
+      if (!expired && kept.length < maxItems) {
+        kept.push(item);
+      } else {
+        this.trackItemRemove(item.id);
+        removed++;
+      }
+    }
+    return { kept, removed };
+  }
+
+  private evictOverBudget(): PrunedCounts {
+    const budgetBytes = this.policy.totalByteBudgetMb * 1024 * 1024;
+    const pruned: PrunedCounts = { tools: 0, outputs: 0, diffs: 0 };
+
+    while (this.totalBytes > budgetBytes) {
+      let oldestKind: "tool" | "output" | "diff" | null = null;
+      let oldestRepoId = "";
+      let oldestItem: { id: string; ts: string } | null = null;
+
+      const consider = (
+        kind: "tool" | "output" | "diff",
+        map: Map<string, Array<{ id: string; ts: string }>>,
+      ) => {
+        for (const [repoId, list] of map.entries()) {
+          if (list.length === 0) continue;
+          const tail = list[list.length - 1]!;
+          if (
+            !oldestItem ||
+            tail.ts.localeCompare(oldestItem.ts) < 0 ||
+            (tail.ts === oldestItem.ts && tail.id.localeCompare(oldestItem.id) < 0)
+          ) {
+            oldestItem = tail;
+            oldestKind = kind;
+            oldestRepoId = repoId;
+          }
+        }
+      };
+
+      consider("tool", this.toolsByRepo);
+      consider("output", this.outputsByRepo);
+      consider("diff", this.diffsByRepo);
+
+      if (!oldestKind || !oldestItem) break;
+
+      if (oldestKind === "tool") {
+        const list = this.toolsByRepo.get(oldestRepoId);
+        const popped = list?.pop();
+        if (popped) {
+          this.trackItemRemove(popped.id);
+          pruned.tools++;
+        }
+        if (list && list.length === 0) this.toolsByRepo.delete(oldestRepoId);
+      } else if (oldestKind === "output") {
+        const list = this.outputsByRepo.get(oldestRepoId);
+        const popped = list?.pop();
+        if (popped) {
+          this.trackItemRemove(popped.id);
+          pruned.outputs++;
+        }
+        if (list && list.length === 0) this.outputsByRepo.delete(oldestRepoId);
+      } else {
+        const list = this.diffsByRepo.get(oldestRepoId);
+        const popped = list?.pop();
+        if (popped) {
+          this.trackItemRemove(popped.id);
+          pruned.diffs++;
+        }
+        if (list && list.length === 0) this.diffsByRepo.delete(oldestRepoId);
+      }
+
+      this.evictedBySize = true;
+    }
+
+    if (this.totalBytes === 0) {
+      this.evictedBySize = false;
+    }
+    return pruned;
+  }
+
+  private pruneAll(nowMs = Date.now()): PrunedCounts {
+    const cutoffMs = nowMs - this.policy.retentionDays * MS_PER_DAY;
+    const maxItems = this.policy.maxItemsPerRepo;
+    const pruned: PrunedCounts = { tools: 0, outputs: 0, diffs: 0 };
+
+    for (const [repoId, list] of this.toolsByRepo.entries()) {
+      const res = this.pruneListByAgeAndCap(list, cutoffMs, maxItems);
+      pruned.tools += res.removed;
+      if (res.kept.length === 0) this.toolsByRepo.delete(repoId);
+      else if (res.removed > 0) this.toolsByRepo.set(repoId, res.kept);
+    }
+
+    for (const [repoId, list] of this.outputsByRepo.entries()) {
+      const res = this.pruneListByAgeAndCap(list, cutoffMs, maxItems);
+      pruned.outputs += res.removed;
+      if (res.kept.length === 0) this.outputsByRepo.delete(repoId);
+      else if (res.removed > 0) this.outputsByRepo.set(repoId, res.kept);
+    }
+
+    for (const [repoId, list] of this.diffsByRepo.entries()) {
+      const res = this.pruneListByAgeAndCap(list, cutoffMs, maxItems);
+      pruned.diffs += res.removed;
+      if (res.kept.length === 0) this.diffsByRepo.delete(repoId);
+      else if (res.removed > 0) this.diffsByRepo.set(repoId, res.kept);
+    }
+
+    const evicted = this.evictOverBudget();
+    pruned.tools += evicted.tools;
+    pruned.outputs += evicted.outputs;
+    pruned.diffs += evicted.diffs;
+    return pruned;
+  }
 
   private emit(repoId: string, msg: LiveRepoMessage): void {
     const subs = this.listeners.get(repoId);
@@ -259,6 +522,18 @@ export class RepoEventBus {
     };
   }
 
+  subscribeSummary(repoId: string, fn: (msg: RepoLiveSummaryMessage) => void): () => void {
+    return this.subscribe(repoId, (msg) => {
+      if (msg.type === "output") {
+        fn({ type: "output", item: summarizeOutputEvent(msg.item) });
+      } else if (msg.type === "diff") {
+        fn({ type: "diff", item: summarizeDiffEvent(msg.item) });
+      } else {
+        fn(msg);
+      }
+    });
+  }
+
   getActiveForRepo(repoId: string): ActiveCall[] {
     const out: ActiveCall[] = [];
     for (const c of this.activeCalls.values()) {
@@ -297,74 +572,136 @@ export class RepoEventBus {
     this.emitGlobal({ type: "active", active: this.getAllActive() });
   }
 
-  recordTool(event: Omit<ToolEvent, "id" | "ts">): ToolEvent {
+  recordTool(event: Omit<ToolEvent, "id" | "ts"> & { ts?: string }): ToolEvent {
     const item: ToolEvent = {
       ...event,
       id: Bun.randomUUIDv7(),
       summary: clip(event.summary, 240),
       ...(event.error ? { error: clip(event.error, 500) } : {}),
-      ts: new Date().toISOString(),
+      ts: event.ts ?? new Date().toISOString(),
     };
     let list = this.toolsByRepo.get(event.repoId);
     if (!list) {
       list = [];
       this.toolsByRepo.set(event.repoId, list);
     }
-    pushCapped(list, item, MAX_TOOLS);
+    list.unshift(item);
+    this.trackItemInsert(item);
+    const cutoffMs = Date.now() - this.policy.retentionDays * MS_PER_DAY;
+    const pruned = this.pruneListByAgeAndCap(list, cutoffMs, this.policy.maxItemsPerRepo);
+    if (pruned.kept.length === 0) this.toolsByRepo.delete(event.repoId);
+    else this.toolsByRepo.set(event.repoId, pruned.kept);
+    this.evictOverBudget();
     this.emit(event.repoId, { type: "tool", item });
     this.emitGlobal({ type: "tool", item });
     return item;
   }
 
-  recordOutput(event: Omit<OutputEvent, "id" | "ts">): OutputEvent {
+  recordOutput(event: Omit<OutputEvent, "id" | "ts"> & { ts?: string }): OutputEvent {
     const item: OutputEvent = {
       ...event,
       id: Bun.randomUUIDv7(),
       command: clip(event.command, 300),
-      stdout: clip(event.stdout, MAX_OUTPUT_CHARS),
-      stderr: clip(event.stderr, MAX_OUTPUT_CHARS),
-      ts: new Date().toISOString(),
+      stdout: clip(event.stdout, this.policy.maxOutputChars),
+      stderr: clip(event.stderr, this.policy.maxOutputChars),
+      ts: event.ts ?? new Date().toISOString(),
     };
     let list = this.outputsByRepo.get(event.repoId);
     if (!list) {
       list = [];
       this.outputsByRepo.set(event.repoId, list);
     }
-    pushCapped(list, item, MAX_OUTPUTS_HARD);
-    this.outputsByRepo.set(event.repoId, pruneByAge(list, MAX_OUTPUTS_HARD));
+    list.unshift(item);
+    this.trackItemInsert(item);
+    const cutoffMs = Date.now() - this.policy.retentionDays * MS_PER_DAY;
+    const pruned = this.pruneListByAgeAndCap(list, cutoffMs, this.policy.maxItemsPerRepo);
+    if (pruned.kept.length === 0) this.outputsByRepo.delete(event.repoId);
+    else this.outputsByRepo.set(event.repoId, pruned.kept);
+    this.evictOverBudget();
     this.schedulePersist();
     this.emit(event.repoId, { type: "output", item });
     this.emitGlobal({ type: "output", item: summarizeOutputEvent(item) });
     return item;
   }
 
-  recordDiff(event: Omit<DiffEvent, "id" | "ts">): DiffEvent {
+  recordDiff(event: Omit<DiffEvent, "id" | "ts"> & { ts?: string }): DiffEvent {
     const item: DiffEvent = {
       ...event,
       id: Bun.randomUUIDv7(),
-      diff: clip(event.diff, MAX_DIFF_CHARS),
-      ts: new Date().toISOString(),
+      diff: clip(event.diff, this.policy.maxDiffChars),
+      ts: event.ts ?? new Date().toISOString(),
     };
     let list = this.diffsByRepo.get(event.repoId);
     if (!list) {
       list = [];
       this.diffsByRepo.set(event.repoId, list);
     }
-    pushCapped(list, item, MAX_DIFFS_HARD);
-    this.diffsByRepo.set(event.repoId, pruneByAge(list, MAX_DIFFS_HARD));
+    list.unshift(item);
+    this.trackItemInsert(item);
+    const cutoffMs = Date.now() - this.policy.retentionDays * MS_PER_DAY;
+    const pruned = this.pruneListByAgeAndCap(list, cutoffMs, this.policy.maxItemsPerRepo);
+    if (pruned.kept.length === 0) this.diffsByRepo.delete(event.repoId);
+    else this.diffsByRepo.set(event.repoId, pruned.kept);
+    this.evictOverBudget();
     this.schedulePersist();
     this.emit(event.repoId, { type: "diff", item });
     this.emitGlobal({ type: "diff", item: summarizeDiffEvent(item) });
     return item;
   }
 
+  /**
+   * Internal full snapshot kept intact for backend tests and in-process callers.
+   * SSE routes use getRepoSummarySnapshot() + on-demand detail lookup.
+   */
   getRepoSnapshot(repoId: string): RepoEventsSnapshot {
+    this.pruneAll();
     return {
       active: this.getActiveForRepo(repoId),
       tools: [...(this.toolsByRepo.get(repoId) ?? [])],
       outputs: [...(this.outputsByRepo.get(repoId) ?? [])],
       diffs: [...(this.diffsByRepo.get(repoId) ?? [])],
       panel: this.panelByRepo.get(repoId) ?? null,
+    };
+  }
+
+  getRepoSummarySnapshot(
+    repoId: string,
+    limits?: { tools?: number; outputs?: number; diffs?: number },
+  ): RepoEventsSummarySnapshot {
+    this.pruneAll();
+    const defaultToolCap = Math.min(200, this.policy.initialPageSize * 2);
+    const toolCap = Math.max(1, Math.min(200, limits?.tools ?? defaultToolCap));
+    const outputCap = Math.max(1, Math.min(200, limits?.outputs ?? this.policy.initialPageSize));
+    const diffCap = Math.max(1, Math.min(200, limits?.diffs ?? this.policy.initialPageSize));
+
+    const tools = [...(this.toolsByRepo.get(repoId) ?? [])].sort(compareDesc);
+    const outputs = [...(this.outputsByRepo.get(repoId) ?? [])].sort(compareDesc);
+    const diffs = [...(this.diffsByRepo.get(repoId) ?? [])].sort(compareDesc);
+
+    return {
+      active: this.getActiveForRepo(repoId),
+      tools: tools.slice(0, toolCap),
+      outputs: outputs.slice(0, outputCap).map(summarizeOutputEvent),
+      diffs: diffs.slice(0, diffCap).map(summarizeDiffEvent),
+      panel: this.panelByRepo.get(repoId) ?? null,
+      meta: {
+        retentionDays: this.policy.retentionDays,
+        maxItemsPerRepo: this.policy.maxItemsPerRepo,
+        initialPageSize: this.policy.initialPageSize,
+        totalByteBudgetMb: this.policy.totalByteBudgetMb,
+        totalBytes: this.totalBytes,
+        evictedBySize: this.evictedBySize,
+        totals: {
+          tools: tools.length,
+          outputs: outputs.length,
+          diffs: diffs.length,
+        },
+        hasMore: {
+          tools: tools.length > toolCap,
+          outputs: outputs.length > outputCap,
+          diffs: diffs.length > diffCap,
+        },
+      },
     };
   }
 
@@ -387,31 +724,131 @@ export class RepoEventBus {
   }
 
   getGlobalSnapshot(limits?: { tools?: number; outputs?: number; diffs?: number }): GlobalEventsSnapshot {
-    const toolCap = Math.max(1, Math.min(200, limits?.tools ?? GLOBAL_SNAPSHOT_DEFAULT_CAPS.tools));
-    const outputCap = Math.max(1, Math.min(200, limits?.outputs ?? GLOBAL_SNAPSHOT_DEFAULT_CAPS.outputs));
-    const diffCap = Math.max(1, Math.min(200, limits?.diffs ?? GLOBAL_SNAPSHOT_DEFAULT_CAPS.diffs));
+    this.pruneAll();
+    const defaultToolCap = Math.min(200, this.policy.initialPageSize * 2);
+    const toolCap = Math.max(1, Math.min(200, limits?.tools ?? defaultToolCap));
+    const outputCap = Math.max(1, Math.min(200, limits?.outputs ?? this.policy.initialPageSize));
+    const diffCap = Math.max(1, Math.min(200, limits?.diffs ?? this.policy.initialPageSize));
 
     const tools: ToolEvent[] = [];
     for (const list of this.toolsByRepo.values()) tools.push(...list);
-    tools.sort((a, b) => b.ts.localeCompare(a.ts));
+    tools.sort(compareDesc);
 
     const outputs: OutputEvent[] = [];
     for (const list of this.outputsByRepo.values()) outputs.push(...list);
-    outputs.sort((a, b) => b.ts.localeCompare(a.ts));
+    outputs.sort(compareDesc);
 
     const diffs: DiffEvent[] = [];
     for (const list of this.diffsByRepo.values()) diffs.push(...list);
-    diffs.sort((a, b) => b.ts.localeCompare(a.ts));
+    diffs.sort(compareDesc);
 
     return {
       active: this.getAllActive(),
       tools: tools.slice(0, toolCap),
       outputs: outputs.slice(0, outputCap).map(summarizeOutputEvent),
       diffs: diffs.slice(0, diffCap).map(summarizeDiffEvent),
+      meta: {
+        retentionDays: this.policy.retentionDays,
+        maxItemsPerRepo: this.policy.maxItemsPerRepo,
+        initialPageSize: this.policy.initialPageSize,
+        totalByteBudgetMb: this.policy.totalByteBudgetMb,
+        totalBytes: this.totalBytes,
+        evictedBySize: this.evictedBySize,
+        totals: {
+          tools: tools.length,
+          outputs: outputs.length,
+          diffs: diffs.length,
+        },
+        hasMore: {
+          tools: tools.length > toolCap,
+          outputs: outputs.length > outputCap,
+          diffs: diffs.length > diffCap,
+        },
+      },
+    };
+  }
+
+  getPage(params: {
+    kind: "tool" | "output" | "diff";
+    repoId?: string;
+    beforeTs?: string;
+    beforeId?: string;
+    limit?: number;
+  }): EventPageResult<ToolEvent | OutputEventSummary | DiffEventSummary> {
+    this.pruneAll();
+    const defaultCap =
+      params.kind === "tool"
+        ? Math.min(200, this.policy.initialPageSize * 2)
+        : this.policy.initialPageSize;
+    const cap = Math.max(1, Math.min(200, params.limit ?? defaultCap));
+
+    if (params.kind === "tool") {
+      const all: ToolEvent[] = [];
+      if (params.repoId) {
+        all.push(...(this.toolsByRepo.get(params.repoId) ?? []));
+      } else {
+        for (const list of this.toolsByRepo.values()) all.push(...list);
+      }
+      all.sort(compareDesc);
+      const filtered = params.beforeTs
+        ? all.filter((item) => isOlderThanCursor(item, params.beforeTs!, params.beforeId))
+        : all;
+      const items = filtered.slice(0, cap);
+      const hasMore = filtered.length > items.length;
+      const last = items[items.length - 1];
+      return {
+        items,
+        hasMore,
+        nextCursor: hasMore && last ? { beforeTs: last.ts, beforeId: last.id } : null,
+        total: all.length,
+      };
+    }
+
+    if (params.kind === "output") {
+      const all: OutputEvent[] = [];
+      if (params.repoId) {
+        all.push(...(this.outputsByRepo.get(params.repoId) ?? []));
+      } else {
+        for (const list of this.outputsByRepo.values()) all.push(...list);
+      }
+      all.sort(compareDesc);
+      const filtered = params.beforeTs
+        ? all.filter((item) => isOlderThanCursor(item, params.beforeTs!, params.beforeId))
+        : all;
+      const slice = filtered.slice(0, cap);
+      const hasMore = filtered.length > slice.length;
+      const last = slice[slice.length - 1];
+      return {
+        items: slice.map(summarizeOutputEvent),
+        hasMore,
+        nextCursor: hasMore && last ? { beforeTs: last.ts, beforeId: last.id } : null,
+        total: all.length,
+      };
+    }
+
+    const all: DiffEvent[] = [];
+    if (params.repoId) {
+      all.push(...(this.diffsByRepo.get(params.repoId) ?? []));
+    } else {
+      for (const list of this.diffsByRepo.values()) all.push(...list);
+    }
+    all.sort(compareDesc);
+    const filtered = params.beforeTs
+      ? all.filter((item) => isOlderThanCursor(item, params.beforeTs!, params.beforeId))
+      : all;
+    const slice = filtered.slice(0, cap);
+    const hasMore = filtered.length > slice.length;
+    const last = slice[slice.length - 1];
+    return {
+      items: slice.map(summarizeDiffEvent),
+      hasMore,
+      nextCursor: hasMore && last ? { beforeTs: last.ts, beforeId: last.id } : null,
+      total: all.length,
     };
   }
 
   getOutputById(id: string): OutputEvent | null {
+    this.pruneAll();
     for (const list of this.outputsByRepo.values()) {
       for (const item of list) {
         if (item.id === id) return item;
@@ -421,6 +858,7 @@ export class RepoEventBus {
   }
 
   getDiffById(id: string): DiffEvent | null {
+    this.pruneAll();
     for (const list of this.diffsByRepo.values()) {
       for (const item of list) {
         if (item.id === id) return item;
@@ -430,29 +868,37 @@ export class RepoEventBus {
   }
 
   getGlobalRecentTools(limit = 10): ToolEvent[] {
+    this.pruneAll();
     const all: ToolEvent[] = [];
     for (const list of this.toolsByRepo.values()) {
       all.push(...list);
     }
-    all.sort((a, b) => b.ts.localeCompare(a.ts));
+    all.sort(compareDesc);
     return all.slice(0, Math.max(1, limit));
   }
 
   /**
    * Populate recent tool history from newest-first persisted AuditLog entries on startup.
+   * Respects configured eventMaxItemsPerRepo, retentionDays, and total UTF-8 byte budget.
    * Does not emit SSE events.
    */
   hydrateFromAudit(entries: AuditEntry[]): number {
+    const cutoffMs = Date.now() - this.policy.retentionDays * MS_PER_DAY;
+    const maxItems = this.policy.maxItemsPerRepo;
     let count = 0;
     for (const entry of entries) {
       if (typeof entry.tool !== "string" || !entry.tool) continue;
       if (typeof entry.repoId !== "string" || !entry.repoId) continue;
+      const ts = typeof entry.ts === "string" ? entry.ts : new Date().toISOString();
+      const parsedTs = Date.parse(ts);
+      if (Number.isFinite(parsedTs) && parsedTs < cutoffMs) continue;
+
       let list = this.toolsByRepo.get(entry.repoId);
       if (!list) {
         list = [];
         this.toolsByRepo.set(entry.repoId, list);
       }
-      if (list.length >= MAX_TOOLS) continue;
+      if (list.length >= maxItems) continue;
       const item: ToolEvent = {
         id: Bun.randomUUIDv7(),
         requestId: typeof entry.requestId === "string" ? entry.requestId : "",
@@ -461,40 +907,63 @@ export class RepoEventBus {
         summary: clip(typeof entry.summary === "string" ? entry.summary : "", 240),
         ok: Boolean(entry.ok),
         durationMs: typeof entry.durationMs === "number" ? entry.durationMs : 0,
-        ts: typeof entry.ts === "string" ? entry.ts : new Date().toISOString(),
+        ts,
         ...(typeof entry.error === "string" && entry.error ? { error: clip(entry.error, 500) } : {}),
       };
       list.push(item);
+      this.trackItemInsert(item);
       count++;
     }
+    this.evictOverBudget();
     return count;
   }
 
-  async enablePersistence(dataDir: string): Promise<void> {
+  async enablePersistence(dataDir: string, options?: { minIntervalMs?: number }): Promise<void> {
     this.persistPath = path.join(dataDir, "events_history.json");
+    if (options?.minIntervalMs !== undefined && Number.isFinite(options.minIntervalMs) && options.minIntervalMs >= 0) {
+      this.persistMinIntervalMs = options.minIntervalMs;
+    }
     try {
       const raw = await readFile(this.persistPath, "utf8");
       const parsed = JSON.parse(raw) as {
         outputs?: Record<string, OutputEvent[]>;
         diffs?: Record<string, DiffEvent[]>;
       };
-      const cutoff = Date.now() - RETENTION_MS;
+      const cutoff = Date.now() - this.policy.retentionDays * MS_PER_DAY;
+      const maxItems = this.policy.maxItemsPerRepo;
       if (parsed.outputs && typeof parsed.outputs === "object") {
         for (const [repoId, list] of Object.entries(parsed.outputs)) {
           if (Array.isArray(list)) {
-            const pruned = pruneByAge(list, MAX_OUTPUTS_HARD, cutoff);
-            if (pruned.length > 0) this.outputsByRepo.set(repoId, pruned);
+            const kept: OutputEvent[] = [];
+            for (const item of list) {
+              if (!item || typeof item.id !== "string" || typeof item.ts !== "string") continue;
+              const t = Date.parse(item.ts);
+              if (Number.isFinite(t) && t < cutoff) continue;
+              if (kept.length >= maxItems) break;
+              kept.push(item);
+              this.trackItemInsert(item);
+            }
+            if (kept.length > 0) this.outputsByRepo.set(repoId, kept);
           }
         }
       }
       if (parsed.diffs && typeof parsed.diffs === "object") {
         for (const [repoId, list] of Object.entries(parsed.diffs)) {
           if (Array.isArray(list)) {
-            const pruned = pruneByAge(list, MAX_DIFFS_HARD, cutoff);
-            if (pruned.length > 0) this.diffsByRepo.set(repoId, pruned);
+            const kept: DiffEvent[] = [];
+            for (const item of list) {
+              if (!item || typeof item.id !== "string" || typeof item.ts !== "string") continue;
+              const t = Date.parse(item.ts);
+              if (Number.isFinite(t) && t < cutoff) continue;
+              if (kept.length >= maxItems) break;
+              kept.push(item);
+              this.trackItemInsert(item);
+            }
+            if (kept.length > 0) this.diffsByRepo.set(repoId, kept);
           }
         }
       }
+      this.evictOverBudget();
     } catch {
       // Missing or unreadable file on first run is fine.
     }
@@ -504,34 +973,44 @@ export class RepoEventBus {
     if (!this.persistPath) return;
     this.persistDirty = true;
     if (this.persistTimer) return;
+    const elapsed = this.lastPersistAt === 0 ? 0 : Date.now() - this.lastPersistAt;
+    const delay =
+      this.lastPersistAt === 0
+        ? this.persistMinIntervalMs
+        : Math.max(0, this.persistMinIntervalMs - elapsed);
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null;
       void this.writeSnapshot();
-    }, PERSIST_DEBOUNCE_MS);
+    }, delay);
     this.persistTimer.unref?.();
   }
 
   private writeSnapshot(): Promise<void> {
     if (!this.persistPath || !this.persistDirty) return this.persistQueue;
     this.persistDirty = false;
+    this.lastPersistAt = Date.now();
+    this.persistAllAndWrite();
+    return this.persistQueue;
+  }
+
+  private persistAllAndWrite(): void {
+    if (!this.persistPath) return;
     const filePath = this.persistPath;
-    const cutoff = Date.now() - RETENTION_MS;
+    this.pruneAll();
     const outputs: Record<string, OutputEvent[]> = {};
     for (const [repoId, list] of this.outputsByRepo.entries()) {
-      const pruned = pruneByAge(list, MAX_OUTPUTS_HARD, cutoff);
-      if (pruned.length > 0) outputs[repoId] = pruned;
+      if (list.length > 0) outputs[repoId] = list;
     }
     const diffs: Record<string, DiffEvent[]> = {};
     for (const [repoId, list] of this.diffsByRepo.entries()) {
-      const pruned = pruneByAge(list, MAX_DIFFS_HARD, cutoff);
-      if (pruned.length > 0) diffs[repoId] = pruned;
+      if (list.length > 0) diffs[repoId] = list;
     }
     const payload = JSON.stringify({ outputs, diffs });
+    this.persistWriteCount++;
     this.persistQueue = this.persistQueue.then(
       () => atomicWriteFile(filePath, payload).catch(() => {}),
       () => atomicWriteFile(filePath, payload).catch(() => {}),
     );
-    return this.persistQueue;
   }
 
   async flushPersistence(): Promise<void> {

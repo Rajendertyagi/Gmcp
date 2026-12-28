@@ -27,13 +27,36 @@ export interface McpHandleOptions {
   ignoreDisabledTools?: boolean;
 }
 
+/** Internal memory-safety ceiling for stateful MCP sessions. */
+export const MAX_STATEFUL_SESSIONS = 100;
+const STATEFUL_SWEEP_INTERVAL_MS = 30_000;
+
 type SessionEntry = {
   transport: WebStandardStreamableHTTPServerTransport;
   server: McpServer;
   repoKey: string;
+  lastSeenAt: number;
+  inFlight: number;
+  idleTimeoutMs: number;
 };
 
 const sessions = new Map<string, SessionEntry>();
+let sweepTimer: ReturnType<typeof setInterval> | null = null;
+
+function ensureSweepTimer(): void {
+  if (sweepTimer || sessions.size === 0) return;
+  sweepTimer = setInterval(() => {
+    void sweepIdleSessions();
+  }, STATEFUL_SWEEP_INTERVAL_MS);
+  sweepTimer.unref?.();
+}
+
+function stopSweepTimerIfEmpty(): void {
+  if (sessions.size === 0 && sweepTimer) {
+    clearInterval(sweepTimer);
+    sweepTimer = null;
+  }
+}
 
 function repoKey(repo: RepoContext): string {
   return `${repo.repoId}:${repo.readOnly ? "ro" : "rw"}`;
@@ -44,10 +67,16 @@ function getSessionIdFromRequest(request: Request): string | undefined {
   return value ? value : undefined;
 }
 
+function getIdleTimeoutMs(config: AppConfig): number {
+  const minutes = Math.max(1, config.limits.statefulSessionIdleMinutes ?? 30);
+  return minutes * 60_000;
+}
+
 async function closeSession(sessionId: string): Promise<void> {
   const entry = sessions.get(sessionId);
   if (!entry) return;
   sessions.delete(sessionId);
+  stopSweepTimerIfEmpty();
   try {
     await entry.transport.close();
   } catch {
@@ -60,17 +89,59 @@ async function closeSession(sessionId: string): Promise<void> {
   }
 }
 
+/**
+ * Expire stateful sessions that have no active in-flight requests and have been
+ * idle longer than their configured idle timeout.
+ *
+ * Note: Only active non-GET requests (POST/DELETE) are counted as in-flight.
+ * A long-lived GET SSE stream with no traffic for the idle time counts as idle.
+ */
+export async function sweepIdleSessions(nowMs = Date.now()): Promise<number> {
+  const expired: string[] = [];
+  for (const [id, entry] of sessions.entries()) {
+    if (entry.inFlight === 0 && nowMs - entry.lastSeenAt > entry.idleTimeoutMs) {
+      expired.push(id);
+    }
+  }
+  if (expired.length > 0) {
+    await Promise.all(expired.map((id) => closeSession(id)));
+  }
+  stopSweepTimerIfEmpty();
+  return expired.length;
+}
+
+function findOldestIdleSessionId(): string | null {
+  let oldestId: string | null = null;
+  let oldestAt = Number.POSITIVE_INFINITY;
+  for (const [id, entry] of sessions.entries()) {
+    if (entry.inFlight === 0 && entry.lastSeenAt < oldestAt) {
+      oldestAt = entry.lastSeenAt;
+      oldestId = id;
+    }
+  }
+  return oldestId;
+}
+
 async function createConnected(
   options: McpHandleOptions,
 ): Promise<{ transport: WebStandardStreamableHTTPServerTransport; server: McpServer }> {
   const ref: { server?: McpServer } = {};
   const isStateless = options.universalMode === true || options.config.mcpTransportMode === "stateless";
+  const idleTimeoutMs = getIdleTimeoutMs(options.config);
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: isStateless ? undefined : () => crypto.randomUUID(),
     enableJsonResponse: isStateless,
     onsessioninitialized: async (sessionId) => {
       if (!isStateless && ref.server) {
-        sessions.set(sessionId, { transport, server: ref.server, repoKey: repoKey(options.repo) });
+        sessions.set(sessionId, {
+          transport,
+          server: ref.server,
+          repoKey: repoKey(options.repo),
+          lastSeenAt: Date.now(),
+          inFlight: 0,
+          idleTimeoutMs,
+        });
+        ensureSweepTimer();
       }
     },
     onsessionclosed: async (sessionId) => {
@@ -132,6 +203,17 @@ async function bufferResponse(response: Response): Promise<Response> {
   });
 }
 
+function sessionNotFoundResponse(message = "Session not found"): Response {
+  return Response.json(
+    {
+      jsonrpc: "2.0",
+      error: { code: -32001, message },
+      id: null,
+    },
+    { status: 404 },
+  );
+}
+
 export async function handleMcpRequest(options: McpHandleOptions): Promise<Response> {
   const mode = options.universalMode === true ? "stateless" : options.config.mcpTransportMode;
   const method = options.request.method.toUpperCase();
@@ -160,32 +242,64 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
   if (mode === "stateful" && requestSessionId) {
     const entry = sessions.get(requestSessionId);
     if (!entry) {
-      return Response.json(
-        {
-          jsonrpc: "2.0",
-          error: { code: -32001, message: "Session not found" },
-          id: null,
-        },
-        { status: 404 },
-      );
+      return sessionNotFoundResponse();
+    }
+    const now = Date.now();
+    entry.idleTimeoutMs = getIdleTimeoutMs(options.config);
+    if (entry.inFlight === 0 && now - entry.lastSeenAt > entry.idleTimeoutMs) {
+      await closeSession(requestSessionId);
+      return sessionNotFoundResponse();
     }
     if (entry.repoKey !== repoKey(options.repo)) {
-      return Response.json(
-        {
-          jsonrpc: "2.0",
-          error: { code: -32001, message: "Session does not belong to this repo route" },
-          id: null,
-        },
-        { status: 404 },
-      );
+      return sessionNotFoundResponse("Session does not belong to this repo route");
     }
-    // Reuse existing session transport/server. Do not close here.
-    const response = await entry.transport.handleRequest(options.request);
-    // Defensive cleanup for DELETE when onsessionclosed is not triggered by SDK.
-    if (options.request.method.toUpperCase() === "DELETE") {
-      await closeSession(requestSessionId);
+
+    // Count only active requests (non-GET, e.g. POST/DELETE) as in-flight.
+    // A long-lived GET SSE stream with no traffic for the idle time counts as
+    // idle so it does not pin the session open indefinitely.
+    const countsAsInFlight = method !== "GET";
+    entry.lastSeenAt = now;
+    if (countsAsInFlight) {
+      entry.inFlight++;
     }
-    return response;
+    try {
+      // Reuse existing session transport/server. Do not close here.
+      const response = await entry.transport.handleRequest(options.request);
+      // Defensive cleanup for DELETE when onsessionclosed is not triggered by SDK.
+      if (method === "DELETE") {
+        await closeSession(requestSessionId);
+      }
+      return response;
+    } finally {
+      if (countsAsInFlight) {
+        entry.inFlight = Math.max(0, entry.inFlight - 1);
+      }
+      entry.lastSeenAt = Date.now();
+    }
+  }
+
+  // Enforce MAX_STATEFUL_SESSIONS cap before initializing a new stateful session.
+  // Evict the oldest idle session first; refuse with 503 only if all 100 are in-flight.
+  if (mode === "stateful" && !requestSessionId) {
+    await sweepIdleSessions();
+    if (sessions.size >= MAX_STATEFUL_SESSIONS) {
+      const victimId = findOldestIdleSessionId();
+      if (victimId) {
+        await closeSession(victimId);
+      } else {
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            error: {
+              code: -32000,
+              message: "All stateful MCP sessions are currently busy; try again shortly.",
+            },
+            id: null,
+          },
+          { status: 503 },
+        );
+      }
+    }
   }
 
   // Stateless mode (default) or stateful initialization request (no session id).
@@ -195,6 +309,10 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
     const response = await transport.handleRequest(options.request);
     if (mode === "stateful" && transport.sessionId) {
       keepStatefulSession = true;
+      const created = sessions.get(transport.sessionId);
+      if (created) {
+        created.lastSeenAt = Date.now();
+      }
       return response;
     }
     // Stateless: buffer fully, then close in finally.
@@ -205,6 +323,7 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
       const sid = transport.sessionId;
       if (sid) {
         sessions.delete(sid);
+        stopSweepTimerIfEmpty();
       }
       try {
         await transport.close();
@@ -221,6 +340,51 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
 }
 
 export async function closeAllSessions(): Promise<void> {
+  if (sweepTimer) {
+    clearInterval(sweepTimer);
+    sweepTimer = null;
+  }
   const ids = [...sessions.keys()];
   await Promise.all(ids.map((id) => closeSession(id)));
+}
+
+export function getStatefulSessionCount(): number {
+  return sessions.size;
+}
+
+export function _testGetSessionMeta(
+  sessionId: string,
+): { lastSeenAt: number; inFlight: number; idleTimeoutMs: number } | null {
+  const entry = sessions.get(sessionId);
+  if (!entry) return null;
+  return {
+    lastSeenAt: entry.lastSeenAt,
+    inFlight: entry.inFlight,
+    idleTimeoutMs: entry.idleTimeoutMs,
+  };
+}
+
+export function _testSetSessionLastSeen(sessionId: string, lastSeenAt: number): void {
+  const entry = sessions.get(sessionId);
+  if (entry) entry.lastSeenAt = lastSeenAt;
+}
+
+export function _testSetSessionInFlight(sessionId: string, inFlight: number): void {
+  const entry = sessions.get(sessionId);
+  if (entry) entry.inFlight = Math.max(0, inFlight);
+}
+
+export function _testRegisterDummySession(
+  sessionId: string,
+  opts?: { lastSeenAt?: number; inFlight?: number; idleTimeoutMs?: number; repoKey?: string },
+): void {
+  sessions.set(sessionId, {
+    transport: { close: async () => {} } as unknown as WebStandardStreamableHTTPServerTransport,
+    server: { close: async () => {} } as unknown as McpServer,
+    repoKey: opts?.repoKey ?? "dummy:rw",
+    lastSeenAt: opts?.lastSeenAt ?? Date.now(),
+    inFlight: opts?.inFlight ?? 0,
+    idleTimeoutMs: opts?.idleTimeoutMs ?? 30 * 60_000,
+  });
+  ensureSweepTimer();
 }

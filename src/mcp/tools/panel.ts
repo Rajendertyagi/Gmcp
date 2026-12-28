@@ -93,6 +93,41 @@ export async function revealPathInExplorer(absPath: string): Promise<{ ok: boole
   return { ok: true };
 }
 
+export async function openFolderInExplorer(absDir: string): Promise<{ ok: boolean; error?: string }> {
+  if (process.platform !== "win32") {
+    return { ok: false, error: "Open folder in Explorer is only supported on Windows" };
+  }
+  const ps = Bun.which("powershell") ?? Bun.which("pwsh");
+  if (!ps) {
+    return { ok: false, error: "PowerShell not found in PATH" };
+  }
+  const proc = Bun.spawn(
+    [
+      ps,
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `Start-Process explorer.exe -ArgumentList $env:GMCP_OPEN_PATH`,
+    ],
+    {
+      env: { ...process.env, GMCP_OPEN_PATH: absDir },
+      stdout: "ignore",
+      stderr: "pipe",
+      windowsHide: true,
+    },
+  );
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    void killPidTreeSafe(proc.pid);
+  }, 10_000);
+  const exitCode = await proc.exited.catch(() => -1);
+  clearTimeout(timer);
+  if (timedOut) return { ok: false, error: "Open folder in Explorer timed out" };
+  if (exitCode !== 0) return { ok: false, error: `Open folder in Explorer exited with code ${exitCode}` };
+  return { ok: true };
+}
+
 export function registerPanelReadTools(
   server: McpServer,
   ctx: RepoContext,

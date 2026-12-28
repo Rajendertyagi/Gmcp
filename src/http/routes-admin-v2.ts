@@ -9,7 +9,7 @@ import { checkRepoAvailability, toRepoContext } from "../repos/registry.ts";
 import type { TokenStore } from "../auth/tokens.ts";
 import type { OAuthStore } from "../auth/oauth.ts";
 import type { AuditLog } from "../security/audit.ts";
-import type { RepoEventBus, LiveRepoMessage, GlobalLiveMessage } from "../mcp/events.ts";
+import type { RepoEventBus, RepoLiveSummaryMessage, GlobalLiveMessage } from "../mcp/events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
 import type { SteerStore } from "../store/steer.ts";
@@ -187,17 +187,35 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     const limitRaw = Number(url.searchParams.get("limit") ?? "200");
     const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 1000) : 200;
 
-    const items = await deps.audit.query(
-      {
-        ...(repoId ? { repoId } : {}),
-        ...(tool ? { tool } : {}),
-        ...(ok !== undefined ? { ok } : {}),
-        ...(q ? { q } : {}),
-        limit,
+    const tzRaw = Number(url.searchParams.get("tzOffsetMinutes") ?? "0");
+    const tzOffsetMinutes = Number.isFinite(tzRaw) ? tzRaw : 0;
+    const daysRaw = Number(url.searchParams.get("days") ?? "7");
+    const days = Number.isFinite(daysRaw) && daysRaw > 0 ? Math.min(31, Math.trunc(daysRaw)) : 7;
+
+    const [items, daily] = await Promise.all([
+      deps.audit.query(
+        {
+          ...(repoId ? { repoId } : {}),
+          ...(tool ? { tool } : {}),
+          ...(ok !== undefined ? { ok } : {}),
+          ...(q ? { q } : {}),
+          limit,
+        },
+        Math.max(deps.config.limits.maxLogTailBytes, 524_288),
+      ),
+      deps.audit.dailyCounts(days, tzOffsetMinutes),
+    ]);
+    return json({
+      ok: true,
+      items,
+      recentLive: deps.events.getGlobalRecentTools(10),
+      dailyCounts: daily.days,
+      auditCoverage: {
+        earliestTs: daily.earliestTs,
+        coverageDays: daily.coverageDays,
+        hasFullCoverage: daily.hasFullCoverage,
       },
-      Math.max(deps.config.limits.maxLogTailBytes, 524_288),
-    );
-    return json({ ok: true, items, recentLive: deps.events.getGlobalRecentTools(10) });
+    });
   };
 
   const fsBrowse = async (req: Request): Promise<Response> => {
@@ -836,8 +854,8 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     return createSseResponse(
       req,
       server,
-      () => ({ type: "snapshot", ...deps.events.getRepoSnapshot(repoId) }),
-      (send) => deps.events.subscribe(repoId, (msg: LiveRepoMessage) => send(msg)),
+      () => ({ type: "snapshot", ...deps.events.getRepoSummarySnapshot(repoId) }),
+      (send) => deps.events.subscribeSummary(repoId, (msg: RepoLiveSummaryMessage) => send(msg)),
     );
   };
 
@@ -876,6 +894,33 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       return json({ ok: true, type: "diff", item });
     }
     return json({ ok: false, error: "type must be 'output' or 'diff'" }, 400);
+  };
+
+  const eventsPage = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const url = new URL(req.url);
+    const kind = url.searchParams.get("type");
+    if (kind !== "tool" && kind !== "output" && kind !== "diff") {
+      return json({ ok: false, error: "type must be 'tool', 'output', or 'diff'" }, 400);
+    }
+    const repoId = url.searchParams.get("repoId")?.trim() || undefined;
+    const beforeTs = url.searchParams.get("beforeTs")?.trim() || undefined;
+    const beforeId = url.searchParams.get("beforeId")?.trim() || undefined;
+    const limitRaw = url.searchParams.get("limit");
+    const limitNum = limitRaw !== null ? Number(limitRaw) : undefined;
+    const limit =
+      limitNum !== undefined && Number.isFinite(limitNum) && limitNum > 0
+        ? Math.min(200, Math.trunc(limitNum))
+        : undefined;
+    const page = deps.events.getPage({
+      kind,
+      ...(repoId ? { repoId } : {}),
+      ...(beforeTs ? { beforeTs } : {}),
+      ...(beforeId ? { beforeId } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return json({ ok: true, type: kind, ...page });
   };
 
   const repoKillCmd = async (req: Request): Promise<Response> => {
@@ -2316,6 +2361,7 @@ function parseNumstatMap(raw: string): { addMap: Map<string, number>; delMap: Ma
     "/api/admin/activity": { GET: activity },
     "/api/admin/events": { GET: globalEvents },
     "/api/admin/events/snapshot": { GET: globalEventsSnapshot },
+    "/api/admin/events/page": { GET: eventsPage },
     "/api/admin/events/detail": { GET: globalEventDetail },
     "/api/admin/theme": { GET: themeGet, POST: themePost, DELETE: themeDelete },
     "/api/admin/tools": { GET: globalTools },

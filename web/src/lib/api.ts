@@ -11,6 +11,54 @@ export interface AppLimits {
   maxConcurrentCmdPerRepo: number;
   requestTimeoutMs: number;
   cmdTimeoutMs: number;
+  eventRetentionDays: number;
+  eventMaxItemsPerRepo: number;
+  eventInitialPageSize: number;
+  eventTotalByteBudgetMb: number;
+  eventMaxOutputChars: number;
+  eventMaxDiffChars: number;
+  statefulSessionIdleMinutes: number;
+}
+
+export type LimitGroup = "Activity & History" | "MCP & Requests" | "Files & Logs";
+
+export interface LimitSpec {
+  key: keyof AppLimits;
+  label: string;
+  group: LimitGroup;
+  unit: string;
+  defaultValue: number;
+  min: number;
+  max: number;
+  applies: "live" | "restart";
+  description: string;
+  destructiveOnLower?: boolean;
+}
+
+export interface ClampedLimitInfo {
+  key: keyof AppLimits;
+  requested: number;
+  saved: number;
+  bound: "min" | "max";
+  limit: number;
+}
+
+export interface PrunedCounts {
+  tools: number;
+  outputs: number;
+  diffs: number;
+}
+
+export interface DailyAuditCount {
+  date: string;
+  ok: number;
+  fail: number;
+}
+
+export interface AuditCoverage {
+  earliestTs: string | null;
+  coverageDays: number;
+  hasFullCoverage: boolean;
 }
 
 export interface AppConfig {
@@ -55,6 +103,7 @@ export interface AdminState {
   auditPath: string;
   mcpTransportMode: "stateless" | "stateful";
   config: AppConfig;
+  limitSpecs?: LimitSpec[];
   repos: RepoRuntime[];
 }
 
@@ -116,12 +165,44 @@ export interface PanelState {
   updatedAt: string;
 }
 
+export interface EventHistoryMeta {
+  retentionDays: number;
+  maxItemsPerRepo: number;
+  initialPageSize: number;
+  totalByteBudgetMb: number;
+  totalBytes: number;
+  evictedBySize: boolean;
+  totals: {
+    tools: number;
+    outputs: number;
+    diffs: number;
+  };
+  hasMore: {
+    tools: boolean;
+    outputs: boolean;
+    diffs: boolean;
+  };
+}
+
+export interface EventPageCursor {
+  beforeTs: string;
+  beforeId: string;
+}
+
+export interface EventPageResult<T> {
+  items: T[];
+  hasMore: boolean;
+  nextCursor: EventPageCursor | null;
+  total: number;
+}
+
 export interface RepoEventsSnapshot {
   active: ActiveCall[];
   tools: ToolEvent[];
-  outputs: OutputEvent[];
-  diffs: DiffEvent[];
+  outputs: OutputEventSummary[];
+  diffs: DiffEventSummary[];
   panel?: PanelState | null;
+  meta?: EventHistoryMeta;
 }
 
 export interface AuditItem {
@@ -369,8 +450,8 @@ export type LiveRepoEvent =
   | ({ type: "snapshot" } & RepoEventsSnapshot)
   | { type: "active"; active: ActiveCall[] }
   | { type: "tool"; item: ToolEvent }
-  | { type: "output"; item: OutputEvent }
-  | { type: "diff"; item: DiffEvent }
+  | { type: "output"; item: OutputEventSummary }
+  | { type: "diff"; item: DiffEventSummary }
   | { type: "goals" }
   | { type: "steer" }
   | { type: "panel"; panel: PanelState | null };
@@ -408,6 +489,7 @@ export interface GlobalEventsSnapshot {
   tools: ToolEvent[];
   outputs: OutputEventSummary[];
   diffs: DiffEventSummary[];
+  meta?: EventHistoryMeta;
 }
 
 export type LiveGlobalEvent =

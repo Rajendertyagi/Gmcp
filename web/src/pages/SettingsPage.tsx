@@ -1,7 +1,30 @@
-import { useEffect, useState } from "react";
-import { Download, Stethoscope, CheckCircle2, AlertTriangle, XCircle, Save, RotateCw, Power } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  Download,
+  Stethoscope,
+  CheckCircle2,
+  AlertTriangle,
+  XCircle,
+  Save,
+  RotateCw,
+  Power,
+  RotateCcw,
+  FolderOpen,
+} from "lucide-react";
 import { toast } from "sonner";
-import { api, fetchServerInstanceId, getAdminToken, waitForServerRestart, type AdminState, type DoctorCheck } from "@/lib/api";
+import {
+  api,
+  fetchServerInstanceId,
+  getAdminToken,
+  waitForServerRestart,
+  type AdminState,
+  type AppLimits,
+  type ClampedLimitInfo,
+  type DoctorCheck,
+  type LimitGroup,
+  type LimitSpec,
+  type PrunedCounts,
+} from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -15,6 +38,35 @@ interface AutostartStatus {
   taskName: string;
   targetPath: string;
   detail?: string;
+}
+
+const GROUP_META: Array<{ id: LimitGroup; title: string; description: string }> = [
+  {
+    id: "Activity & History",
+    title: "Activity & History",
+    description:
+      "Controls how long tool calls, command outputs, and diffs are kept and how much memory/disk they may use.",
+  },
+  {
+    id: "MCP & Requests",
+    title: "MCP & Requests",
+    description: "Controls session idle timeouts, request/command timeouts, and payload ceilings.",
+  },
+  {
+    id: "Files & Logs",
+    title: "Files & Logs",
+    description: "Controls file read/write ceilings, command output size, and audit log rotation size.",
+  },
+];
+
+const PRUNING_LIMIT_KEYS: Array<keyof AppLimits> = [
+  "eventRetentionDays",
+  "eventMaxItemsPerRepo",
+  "eventTotalByteBudgetMb",
+];
+
+function formatNumber(n: number): string {
+  return n.toLocaleString();
 }
 
 export function SettingsPage({
@@ -33,15 +85,28 @@ export function SettingsPage({
   const [allowEditsWithoutBackup, setAllowEditsWithoutBackup] = useState(false);
   const [redirectHosts, setRedirectHosts] = useState("");
   const [corsOrigins, setCorsOrigins] = useState("");
-  const [limits, setLimits] = useState<Record<string, number>>({});
+  const [limits, setLimits] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  const [pruneConfirmOpen, setPruneConfirmOpen] = useState(false);
 
   const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
+  const [openingDataDir, setOpeningDataDir] = useState(false);
 
   const [doctorChecks, setDoctorChecks] = useState<DoctorCheck[] | null>(null);
   const [doctorBusy, setDoctorBusy] = useState(false);
+
+  const limitSpecs = useMemo<LimitSpec[]>(() => state?.limitSpecs ?? [], [state?.limitSpecs]);
+
+  const specsByGroup = useMemo(() => {
+    const map = new Map<LimitGroup, LimitSpec[]>();
+    for (const g of GROUP_META) map.set(g.id, []);
+    for (const spec of limitSpecs) {
+      map.get(spec.group)?.push(spec);
+    }
+    return map;
+  }, [limitSpecs]);
 
   useEffect(() => {
     void api<{ autostart: AutostartStatus }>("/api/admin/autostart")
@@ -61,8 +126,50 @@ export function SettingsPage({
     setAllowEditsWithoutBackup(Boolean(c.allowEditsWithoutBackup));
     setRedirectHosts(c.allowedRedirectHosts.join(", "));
     setCorsOrigins(c.allowedCorsOrigins.join(", "));
-    setLimits({ ...c.limits });
+    const nextLimits: Record<string, string> = {};
+    for (const [k, v] of Object.entries(c.limits)) {
+      nextLimits[k] = String(v);
+    }
+    setLimits(nextLimits);
   }, [state]);
+
+  const limitErrors = useMemo(() => {
+    const errs: Record<string, string> = {};
+    for (const spec of limitSpecs) {
+      const raw = (limits[spec.key] ?? "").trim();
+      if (!raw) {
+        errs[spec.key] = "Required";
+        continue;
+      }
+      const n = Number(raw);
+      if (!Number.isInteger(n)) {
+        errs[spec.key] = "Must be a whole number";
+        continue;
+      }
+      if (n < spec.min) {
+        errs[spec.key] = `Minimum is ${formatNumber(spec.min)} ${spec.unit}`;
+      } else if (n > spec.max) {
+        errs[spec.key] = `Maximum is ${formatNumber(spec.max)} ${spec.unit}`;
+      }
+    }
+    return errs;
+  }, [limitSpecs, limits]);
+
+  const hasLimitValidationErrors = Object.keys(limitErrors).length > 0;
+
+  const loweringPruneLimits = useMemo(() => {
+    const current = state?.config.limits;
+    if (!current) return [];
+    const lowered: string[] = [];
+    for (const key of PRUNING_LIMIT_KEYS) {
+      const spec = limitSpecs.find((s) => s.key === key);
+      const nextVal = Number((limits[key] ?? "").trim());
+      if (Number.isInteger(nextVal) && nextVal < current[key]) {
+        lowered.push(`${spec?.label ?? key}: ${formatNumber(current[key])} → ${formatNumber(nextVal)}`);
+      }
+    }
+    return lowered;
+  }, [limitSpecs, limits, state?.config.limits]);
 
   const toggleAutostart = async (enabled: boolean) => {
     setAutostartBusy(true);
@@ -77,6 +184,18 @@ export function SettingsPage({
       toast.error(err instanceof Error ? err.message : "Failed to update auto-start");
     } finally {
       setAutostartBusy(false);
+    }
+  };
+
+  const openDataFolder = async () => {
+    setOpeningDataDir(true);
+    try {
+      await api<{ ok: boolean; dataDir: string }>("/api/admin/data-dir/open", { method: "POST" });
+      toast.success("Opened data folder in Explorer");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to open data folder");
+    } finally {
+      setOpeningDataDir(false);
     }
   };
 
@@ -108,11 +227,29 @@ export function SettingsPage({
     }
   };
 
-  const save = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const resetAllLimitsToDefaults = () => {
+    const next: Record<string, string> = { ...limits };
+    for (const spec of limitSpecs) {
+      next[spec.key] = String(spec.defaultValue);
+    }
+    setLimits(next);
+    toast.info("Defaults filled in — click Save settings to apply.");
+  };
+
+  const commitSave = async () => {
     setSaving(true);
     try {
-      const res = await api<{ restartRequired: boolean }>("/api/admin/config", {
+      const numericLimits: Record<string, number> = {};
+      for (const [k, raw] of Object.entries(limits)) {
+        const n = Number(raw.trim());
+        if (Number.isInteger(n)) numericLimits[k] = n;
+      }
+
+      const res = await api<{
+        restartRequired: boolean;
+        clamped?: ClampedLimitInfo[];
+        pruned?: PrunedCounts;
+      }>("/api/admin/config", {
         method: "POST",
         body: JSON.stringify({
           publicBaseUrl: publicBaseUrl.trim(),
@@ -124,16 +261,50 @@ export function SettingsPage({
           allowEditsWithoutBackup,
           allowedRedirectHosts: redirectHosts.split(",").map((s) => s.trim()).filter(Boolean),
           allowedCorsOrigins: corsOrigins.split(",").map((s) => s.trim()).filter(Boolean),
-          limits,
+          limits: numericLimits,
         }),
       });
-      toast.success(res.restartRequired ? "Saved (restart required for port/bindHost)" : "Config saved & applied live");
+
+      const notes: string[] = [];
+      if (res.clamped && res.clamped.length > 0) {
+        for (const c of res.clamped) {
+          const spec = limitSpecs.find((s) => s.key === c.key);
+          const bound = c.bound === "max" ? "maximum" : "minimum";
+          notes.push(`${spec?.label ?? c.key} saved as ${formatNumber(c.saved)} (${bound})`);
+        }
+      }
+      if (res.pruned) {
+        const totalPruned = res.pruned.tools + res.pruned.outputs + res.pruned.diffs;
+        if (totalPruned > 0) {
+          notes.push(
+            `Pruned ${res.pruned.tools} tools, ${res.pruned.outputs} outputs, ${res.pruned.diffs} diffs`,
+          );
+        }
+      }
+
+      const baseMsg = res.restartRequired
+        ? "Saved (restart required for port/bindHost)"
+        : "Settings saved & applied live";
+      toast.success(notes.length > 0 ? `${baseMsg}. ${notes.join("; ")}.` : baseMsg);
       onSaved(res.restartRequired);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to save config");
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (hasLimitValidationErrors) {
+      toast.error("Fix highlighted limit values before saving.");
+      return;
+    }
+    if (loweringPruneLimits.length > 0) {
+      setPruneConfirmOpen(true);
+      return;
+    }
+    void commitSave();
   };
 
   const runDoctor = async () => {
@@ -167,28 +338,34 @@ export function SettingsPage({
     }
   };
 
-  const limitKeys = [
-    "maxJsonBodyBytes",
-    "maxToolArgBytes",
-    "maxFileReadBytes",
-    "maxFileWriteBytes",
-    "maxCmdOutputBytes",
-    "maxLogTailBytes",
-    "maxAuditFileBytes",
-    "maxConcurrentCmdPerRepo",
-    "requestTimeoutMs",
-    "cmdTimeoutMs",
-  ];
+  const effectiveRetention = Number(limits.eventRetentionDays) || state?.config.limits.eventRetentionDays || 7;
+  const effectivePerRepo = Number(limits.eventMaxItemsPerRepo) || state?.config.limits.eventMaxItemsPerRepo || 500;
+  const effectiveBudgetMb = Number(limits.eventTotalByteBudgetMb) || state?.config.limits.eventTotalByteBudgetMb || 16;
 
   return (
     <div className="p-6 max-w-5xl mx-auto space-y-5">
       <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div>
+        <div className="min-w-0">
           <h1 className="text-xl font-semibold tracking-tight">Settings</h1>
-          <p className="text-xs text-muted-foreground mt-0.5">
-            Runtime configuration stored in <code>data/config.json</code>. Data dir:{" "}
-            <code className="font-mono">{state?.dataDir}</code>
-          </p>
+          <div className="flex items-center gap-2 flex-wrap text-xs text-muted-foreground mt-1">
+            <span>
+              Data folder: <code className="font-mono break-all">{state?.dataDir ?? "-"}</code>
+            </span>
+            {state?.dataDir ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-6 px-2 text-xs"
+                disabled={openingDataDir}
+                onClick={() => void openDataFolder()}
+                title="Opens this folder in Windows Explorer on the local computer"
+              >
+                <FolderOpen className="h-3 w-3" />
+                {openingDataDir ? "Opening..." : "Open folder"}
+              </Button>
+            ) : null}
+          </div>
         </div>
         <div className="flex gap-2">
           <Button variant="outline" size="sm" onClick={() => void exportBackup()}>
@@ -225,7 +402,7 @@ export function SettingsPage({
         </Card>
       ) : null}
 
-      <form onSubmit={(e) => void save(e)} className="space-y-5">
+      <form onSubmit={handleSubmit} className="space-y-5">
         <Card>
           <CardHeader>
             <CardTitle>Server &amp; Transport</CardTitle>
@@ -316,26 +493,115 @@ export function SettingsPage({
         </Card>
 
         <Card>
-          <CardHeader>
-            <CardTitle>Limits &amp; Timeouts</CardTitle>
+          <CardHeader className="flex-row items-start justify-between gap-3 flex-wrap">
+            <div>
+              <CardTitle>Limits &amp; Retention</CardTitle>
+              <CardDescription>
+                All limits apply live when saved. Total history budget is measured in UTF-8 bytes (MB); per-item output and diff caps are measured in characters.
+              </CardDescription>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={resetAllLimitsToDefaults}
+              disabled={limitSpecs.length === 0}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset all to defaults
+            </Button>
           </CardHeader>
-          <CardContent className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {limitKeys.map((k) => (
-              <div key={k} className="space-y-1">
-                <label className="text-xs text-muted-foreground font-mono">{k}</label>
-                <Input
-                  type="number"
-                  min={1}
-                  value={limits[k] ?? 1}
-                  onChange={(e) => setLimits((prev) => ({ ...prev, [k]: Number(e.target.value) }))}
-                />
-              </div>
-            ))}
+          <CardContent className="space-y-6">
+            {GROUP_META.map((group) => {
+              const specs = specsByGroup.get(group.id) ?? [];
+              if (specs.length === 0) return null;
+              return (
+                <div key={group.id} className="space-y-3">
+                  <div className="border-b border-border pb-1.5">
+                    <h3 className="text-sm font-medium">{group.title}</h3>
+                    <p className="text-xs text-muted-foreground">{group.description}</p>
+                  </div>
+
+                  {group.id === "Activity & History" ? (
+                    <div className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                      <strong className="text-foreground">How limits interact:</strong> History keeps items for up to{" "}
+                      <span className="font-mono text-foreground">{effectiveRetention}d</span> and up to{" "}
+                      <span className="font-mono text-foreground">{formatNumber(effectivePerRepo)}</span> items per
+                      category per repo, bounded by the{" "}
+                      <span className="font-mono text-foreground">{effectiveBudgetMb} MB</span> total UTF-8 byte
+                      budget across all repos (oldest items drop first if the budget is reached). Lowering output or
+                      diff character limits applies only to new items.
+                    </div>
+                  ) : null}
+
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    {specs.map((spec) => {
+                      const raw = limits[spec.key] ?? "";
+                      const num = Number(raw.trim());
+                      const isModified = Number.isInteger(num) && num !== spec.defaultValue;
+                      const err = limitErrors[spec.key];
+                      return (
+                        <div
+                          key={spec.key}
+                          className="rounded-md border border-border bg-background p-3 space-y-1.5"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <label className="text-xs font-medium block">{spec.label}</label>
+                              <span className="text-xs font-mono text-muted-foreground">{spec.key}</span>
+                            </div>
+                            {isModified ? (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-6 px-1.5 text-xs text-muted-foreground"
+                                onClick={() =>
+                                  setLimits((prev) => ({ ...prev, [spec.key]: String(spec.defaultValue) }))
+                                }
+                                title={`Reset to default (${formatNumber(spec.defaultValue)})`}
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                Reset
+                              </Button>
+                            ) : null}
+                          </div>
+                          <p className="text-xs text-muted-foreground">{spec.description}</p>
+                          <div className="flex items-center gap-2">
+                            <Input
+                              type="number"
+                              step={1}
+                              min={spec.min}
+                              max={spec.max}
+                              value={raw}
+                              onChange={(e) =>
+                                setLimits((prev) => ({ ...prev, [spec.key]: e.target.value }))
+                              }
+                              className="font-mono text-xs"
+                              aria-invalid={Boolean(err)}
+                            />
+                            <span className="text-xs text-muted-foreground shrink-0">{spec.unit}</span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground flex-wrap">
+                            <span>
+                              Min {formatNumber(spec.min)} · Max {formatNumber(spec.max)} · Default{" "}
+                              {formatNumber(spec.defaultValue)}
+                            </span>
+                            <span>{spec.applies === "live" ? "Live" : "Restart"}</span>
+                          </div>
+                          {err ? <p className="text-xs text-destructive">{err}</p> : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
           </CardContent>
         </Card>
 
         <div className="flex justify-end">
-          <Button type="submit" disabled={saving}>
+          <Button type="submit" disabled={saving || hasLimitValidationErrors}>
             <Save className="h-4 w-4" />
             {saving ? "Saving..." : "Save settings"}
           </Button>
@@ -376,6 +642,19 @@ export function SettingsPage({
           </div>
         </CardContent>
       </Card>
+
+      <ConfirmDialog
+        open={pruneConfirmOpen}
+        title="Lower history limits?"
+        description={`Lowering these limits will immediately remove older history items that no longer fit: ${loweringPruneLimits.join(", ")}. Continue?`}
+        confirmLabel="Save & prune"
+        destructive
+        onClose={() => setPruneConfirmOpen(false)}
+        onConfirm={() => {
+          setPruneConfirmOpen(false);
+          void commitSave();
+        }}
+      />
 
       <ConfirmDialog
         open={stopConfirmOpen}

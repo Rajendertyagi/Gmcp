@@ -40,9 +40,13 @@ import {
   type ActiveCall,
   type AdminState,
   type DiffEvent,
+  type DiffEventSummary,
+  type EventHistoryMeta,
+  type EventPageResult,
   type GoalItem,
   type SteerNote,
   type OutputEvent,
+  type OutputEventSummary,
   type PanelState,
   type RepoToolsResponse,
   type ToolEvent,
@@ -57,10 +61,36 @@ import { FileViewer } from "@/components/file-viewer";
 import { DiffViewer } from "@/components/diff-viewer";
 import { ConnectClientModal } from "@/components/connect-client-modal";
 import { ToolParamsList, extractSchemaParams } from "@/components/tool-schema";
-import { cn, fmtDuration, fmtTime } from "@/lib/utils";
+import { cn, fmtBytes, fmtDuration, fmtTime } from "@/lib/utils";
 
 type InspectorTab = "file" | "tools" | "active" | "outputs" | "diffs" | "goals" | "preview";
 type DiffsMode = "git" | "commits" | "checkpoints";
+
+function ElapsedBadge({ startedAt }: { startedAt: number }) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 250);
+    return () => clearInterval(id);
+  }, []);
+  return <Badge variant="secondary">{fmtDuration(Math.max(0, nowMs - startedAt))}</Badge>;
+}
+
+function prependUniqueEvent<T extends { id: string }>(prev: T[], item: T, cap: number): T[] {
+  const deduped = prev.filter((x) => x.id !== item.id);
+  return [item, ...deduped].slice(0, Math.max(cap, prev.length + 1));
+}
+
+function appendUniqueEvents<T extends { id: string }>(prev: T[], items: T[]): T[] {
+  const seen = new Set(prev.map((x) => x.id));
+  const out = [...prev];
+  for (const item of items) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      out.push(item);
+    }
+  }
+  return out;
+}
 
 const VALID_TABS = new Set<InspectorTab>(["file", "tools", "active", "outputs", "diffs", "goals", "preview"]);
 const VALID_DIFFS_MODES = new Set<DiffsMode>(["git", "commits", "checkpoints"]);
@@ -258,11 +288,24 @@ export function RepoWorkspacePage({
     >
   >({});
 
-  // Live SSE event state
+  // Live SSE event state (summaries for outputs/diffs; full payloads loaded on demand)
   const [active, setActive] = useState<ActiveCall[]>([]);
   const [tools, setTools] = useState<ToolEvent[]>([]);
-  const [outputs, setOutputs] = useState<OutputEvent[]>([]);
-  const [diffs, setDiffs] = useState<DiffEvent[]>([]);
+  const [outputs, setOutputs] = useState<OutputEventSummary[]>([]);
+  const [diffs, setDiffs] = useState<DiffEventSummary[]>([]);
+  const [eventsMeta, setEventsMeta] = useState<EventHistoryMeta | null>(null);
+  const [eventsHasMore, setEventsHasMore] = useState<{ tools: boolean; outputs: boolean; diffs: boolean }>({
+    tools: false,
+    outputs: false,
+    diffs: false,
+  });
+  const [loadingMoreEvents, setLoadingMoreEvents] = useState<"tool" | "output" | "diff" | null>(null);
+  const [expandedOutputIds, setExpandedOutputIds] = useState<Set<string>>(() => new Set());
+  const [outputDetails, setOutputDetails] = useState<Record<string, OutputEvent | "loading" | "missing">>({});
+  const [expandedCheckpointDiffIds, setExpandedCheckpointDiffIds] = useState<Set<string>>(() => new Set());
+  const [checkpointDiffDetails, setCheckpointDiffDetails] = useState<
+    Record<string, DiffEvent | "loading" | "missing">
+  >({});
   const [goals, setGoals] = useState<GoalItem[]>([]);
   const [goalTitle, setGoalTitle] = useState("");
   const [goalNote, setGoalNote] = useState("");
@@ -274,14 +317,6 @@ export function RepoWorkspacePage({
   const [panelAddress, setPanelAddress] = useState<string>("");
   const [panelReloadKey, setPanelReloadKey] = useState<number>(0);
   const [expandedTool, setExpandedTool] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (active.length === 0) return;
-    setNowMs(Date.now());
-    const id = setInterval(() => setNowMs(Date.now()), 250);
-    return () => clearInterval(id);
-  }, [active.length]);
 
   const loadGitChanges = useCallback(async () => {
     try {
@@ -638,6 +673,12 @@ export function RepoWorkspacePage({
     setTools([]);
     setOutputs([]);
     setDiffs([]);
+    setEventsMeta(null);
+    setEventsHasMore({ tools: false, outputs: false, diffs: false });
+    setExpandedOutputIds(new Set());
+    setOutputDetails({});
+    setExpandedCheckpointDiffIds(new Set());
+    setCheckpointDiffDetails({});
     setGoals([]);
     setGoalTitle("");
     setGoalNote("");
@@ -662,6 +703,7 @@ export function RepoWorkspacePage({
       }, 350);
     };
 
+    const maxCap = state?.config.limits.eventMaxItemsPerRepo ?? 500;
     const unsub = subscribeRepoEvents(
       repoId,
       (evt) => {
@@ -670,6 +712,10 @@ export function RepoWorkspacePage({
           setTools(evt.tools);
           setOutputs(evt.outputs);
           setDiffs(evt.diffs);
+          if (evt.meta) {
+            setEventsMeta(evt.meta);
+            setEventsHasMore(evt.meta.hasMore);
+          }
           setPanelState(evt.panel ?? null);
           if (evt.panel) {
             setPanelAddress(evt.panel.mode === "url" ? (evt.panel.url ?? "") : (evt.panel.path ?? ""));
@@ -680,12 +726,12 @@ export function RepoWorkspacePage({
         } else if (evt.type === "active") {
           setActive(evt.active);
         } else if (evt.type === "tool") {
-          setTools((prev) => [evt.item, ...prev].slice(0, 200));
+          setTools((prev) => prependUniqueEvent(prev, evt.item, maxCap));
           if (MUTATING_TOOLS.has(evt.item.tool)) scheduleRefresh();
         } else if (evt.type === "output") {
-          setOutputs((prev) => [evt.item, ...prev].slice(0, 50));
+          setOutputs((prev) => prependUniqueEvent(prev, evt.item, maxCap));
         } else if (evt.type === "diff") {
-          setDiffs((prev) => [evt.item, ...prev].slice(0, 50));
+          setDiffs((prev) => prependUniqueEvent(prev, evt.item, maxCap));
           scheduleRefresh();
         } else if (evt.type === "goals") {
           void loadGoals();
@@ -933,7 +979,97 @@ export function RepoWorkspacePage({
     }
   };
 
-  const revert = async (d: DiffEvent) => {
+  const toggleOutputDetail = async (id: string) => {
+    setExpandedOutputIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    if (outputDetails[id]) return;
+    setOutputDetails((prev) => ({ ...prev, [id]: "loading" }));
+    try {
+      const res = await api<{ ok: boolean; item: OutputEvent }>(
+        `/api/admin/events/detail?type=output&id=${encodeURIComponent(id)}`,
+      );
+      setOutputDetails((prev) => ({ ...prev, [id]: res.item }));
+    } catch {
+      setOutputDetails((prev) => ({ ...prev, [id]: "missing" }));
+    }
+  };
+
+  const copyOutputDetail = async (id: string) => {
+    const existing = outputDetails[id];
+    if (existing && existing !== "loading" && existing !== "missing") {
+      void navigator.clipboard.writeText(existing.stdout + (existing.stderr ? `\n${existing.stderr}` : ""));
+      toast.success("Output copied");
+      return;
+    }
+    try {
+      const res = await api<{ ok: boolean; item: OutputEvent }>(
+        `/api/admin/events/detail?type=output&id=${encodeURIComponent(id)}`,
+      );
+      setOutputDetails((prev) => ({ ...prev, [id]: res.item }));
+      void navigator.clipboard.writeText(res.item.stdout + (res.item.stderr ? `\n${res.item.stderr}` : ""));
+      toast.success("Output copied");
+    } catch {
+      toast.error("Output detail is no longer available");
+    }
+  };
+
+  const toggleCheckpointDiffDetail = async (id: string) => {
+    setExpandedCheckpointDiffIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    if (checkpointDiffDetails[id]) return;
+    setCheckpointDiffDetails((prev) => ({ ...prev, [id]: "loading" }));
+    try {
+      const res = await api<{ ok: boolean; item: DiffEvent }>(
+        `/api/admin/events/detail?type=diff&id=${encodeURIComponent(id)}`,
+      );
+      setCheckpointDiffDetails((prev) => ({ ...prev, [id]: res.item }));
+    } catch {
+      setCheckpointDiffDetails((prev) => ({ ...prev, [id]: "missing" }));
+    }
+  };
+
+  const loadOlderRepoEvents = async (kind: "tool" | "output" | "diff") => {
+    if (loadingMoreEvents) return;
+    const list = kind === "tool" ? tools : kind === "output" ? outputs : diffs;
+    const last = list[list.length - 1];
+    if (!last) return;
+    setLoadingMoreEvents(kind);
+    try {
+      const qs = new URLSearchParams({
+        type: kind,
+        repoId,
+        beforeTs: last.ts,
+        beforeId: last.id,
+      });
+      if (kind === "tool") {
+        const res = await api<EventPageResult<ToolEvent>>(`/api/admin/events/page?${qs.toString()}`);
+        setTools((prev) => appendUniqueEvents(prev, res.items));
+        setEventsHasMore((prev) => ({ ...prev, tools: res.hasMore }));
+      } else if (kind === "output") {
+        const res = await api<EventPageResult<OutputEventSummary>>(`/api/admin/events/page?${qs.toString()}`);
+        setOutputs((prev) => appendUniqueEvents(prev, res.items));
+        setEventsHasMore((prev) => ({ ...prev, outputs: res.hasMore }));
+      } else {
+        const res = await api<EventPageResult<DiffEventSummary>>(`/api/admin/events/page?${qs.toString()}`);
+        setDiffs((prev) => appendUniqueEvents(prev, res.items));
+        setEventsHasMore((prev) => ({ ...prev, diffs: res.hasMore }));
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to load older items");
+    } finally {
+      setLoadingMoreEvents(null);
+    }
+  };
+
+  const revert = async (d: DiffEventSummary) => {
     if (!d.snapshotId) return;
     try {
       await api(`/api/admin/repos/${encodeURIComponent(repoId)}/snapshots/${encodeURIComponent(d.snapshotId)}/revert`, {
@@ -1339,7 +1475,7 @@ export function RepoWorkspacePage({
                         <div className="flex items-center gap-2">
                           <span className="h-2 w-2 rounded-full bg-warning animate-pulse" />
                           <code className="text-xs font-mono font-medium">{c.tool}</code>
-                          <Badge variant="secondary">{fmtDuration(Math.max(0, nowMs - c.startedAt))}</Badge>
+                          <ElapsedBadge startedAt={c.startedAt} />
                           {c.pid ? <Badge variant="outline">PID {c.pid}</Badge> : null}
                         </div>
                         <div className="text-xs text-muted-foreground truncate mt-0.5">{c.summary}</div>
@@ -1364,43 +1500,90 @@ export function RepoWorkspacePage({
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {outputs.map((o) => (
-                    <div key={o.id} className="rounded-lg border border-border bg-card p-3 space-y-2">
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Terminal className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                          <code className="text-xs font-mono font-medium truncate">{o.command}</code>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <Badge variant={o.exitCode === 0 && !o.timedOut && !o.overflow ? "success" : "destructive"}>
-                            {o.timedOut ? "timeout" : o.overflow ? "overflow" : `exit ${o.exitCode ?? "?"}`}
-                          </Badge>
-                          <span className="text-xs font-mono tabular-nums text-muted-foreground">{fmtDuration(o.durationMs)}</span>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-7 w-7"
-                            onClick={() => {
-                              void navigator.clipboard.writeText(o.stdout + (o.stderr ? `\n${o.stderr}` : ""));
-                              toast.success("Output copied");
-                            }}
+                  {outputs.map((o) => {
+                    const isOpen = expandedOutputIds.has(o.id);
+                    const detail = outputDetails[o.id];
+                    return (
+                      <div key={o.id} className="rounded-lg border border-border bg-card p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <button
+                            type="button"
+                            className="flex items-center gap-2 min-w-0 text-left flex-1"
+                            onClick={() => void toggleOutputDetail(o.id)}
                           >
-                            <Copy className="h-3.5 w-3.5" />
-                          </Button>
+                            {isOpen ? (
+                              <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                            )}
+                            <Terminal className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                            <code className="text-xs font-mono font-medium truncate">{o.command}</code>
+                          </button>
+                          <div className="flex items-center gap-1.5">
+                            <Badge variant={o.exitCode === 0 && !o.timedOut && !o.overflow ? "success" : "destructive"}>
+                              {o.timedOut ? "timeout" : o.overflow ? "overflow" : `exit ${o.exitCode ?? "?"}`}
+                            </Badge>
+                            <span className="text-xs font-mono tabular-nums text-muted-foreground">
+                              {fmtBytes(o.stdoutBytes + o.stderrBytes)}
+                            </span>
+                            <span className="text-xs font-mono tabular-nums text-muted-foreground">
+                              {fmtDuration(o.durationMs)}
+                            </span>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="h-7 w-7"
+                              onClick={() => void copyOutputDetail(o.id)}
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
                         </div>
+                        {isOpen ? (
+                          detail === "loading" || !detail ? (
+                            <div className="text-xs text-muted-foreground">Loading output...</div>
+                          ) : detail === "missing" ? (
+                            <div className="text-xs text-muted-foreground">
+                              Output detail is no longer available (aged out or trimmed by size limit).
+                            </div>
+                          ) : (
+                            <>
+                              {detail.stdout ? (
+                                <pre className="max-h-60 overflow-auto rounded-md border border-border bg-background p-2.5 text-xs font-mono whitespace-pre-wrap">
+                                  {detail.stdout}
+                                </pre>
+                              ) : null}
+                              {detail.stderr ? (
+                                <pre className="max-h-40 overflow-auto rounded-md border border-destructive/30 bg-destructive/10 p-2.5 text-xs font-mono text-destructive whitespace-pre-wrap">
+                                  {detail.stderr}
+                                </pre>
+                              ) : null}
+                              {!detail.stdout && !detail.stderr ? (
+                                <div className="text-xs text-muted-foreground">(no output)</div>
+                              ) : null}
+                            </>
+                          )
+                        ) : null}
                       </div>
-                      {o.stdout ? (
-                        <pre className="max-h-60 overflow-auto rounded-md border border-border bg-background p-2.5 text-xs font-mono whitespace-pre-wrap">
-                          {o.stdout}
-                        </pre>
-                      ) : null}
-                      {o.stderr ? (
-                        <pre className="max-h-40 overflow-auto rounded-md border border-destructive/30 bg-destructive/10 p-2.5 text-xs font-mono text-destructive whitespace-pre-wrap">
-                          {o.stderr}
-                        </pre>
-                      ) : null}
+                    );
+                  })}
+                  {eventsHasMore.outputs ? (
+                    <div className="flex justify-center pt-1">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={loadingMoreEvents === "output"}
+                        onClick={() => void loadOlderRepoEvents("output")}
+                      >
+                        {loadingMoreEvents === "output" ? "Loading..." : "Load older outputs"}
+                      </Button>
                     </div>
-                  ))}
+                  ) : null}
+                  {eventsMeta ? (
+                    <p className="text-xs text-muted-foreground text-center">
+                      History kept up to {eventsMeta.retentionDays} days, limited by size.
+                    </p>
+                  ) : null}
                 </div>
               )
             ) : null}
@@ -1774,29 +1957,69 @@ export function RepoWorkspacePage({
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    {diffs.map((d) => (
-                      <div key={d.id} className="rounded-lg border border-border bg-card p-3 space-y-2">
-                        <div className="flex items-center justify-between gap-2 flex-wrap">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <Badge variant="outline">{d.action}</Badge>
-                            <code className="text-xs font-mono font-medium truncate">{d.path}</code>
-                            <span className="text-xs font-mono tabular-nums text-muted-foreground">{fmtTime(d.ts)}</span>
-                          </div>
-                          {d.snapshotId ? (
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              onClick={() => void revert(d)}
-                              title="Restore pre-edit snapshot (1-way)"
+                    {diffs.map((d) => {
+                      const isOpen = expandedCheckpointDiffIds.has(d.id);
+                      const detail = checkpointDiffDetails[d.id];
+                      return (
+                        <div key={d.id} className="rounded-lg border border-border bg-card p-3 space-y-2">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <button
+                              type="button"
+                              className="flex items-center gap-2 min-w-0 text-left flex-1"
+                              onClick={() => void toggleCheckpointDiffDetail(d.id)}
                             >
-                              <RotateCcw className="h-3.5 w-3.5" />
-                              Revert
-                            </Button>
+                              {isOpen ? (
+                                <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                              )}
+                              <Badge variant="outline">{d.action}</Badge>
+                              <code className="text-xs font-mono font-medium truncate">{d.path}</code>
+                              <span className="text-xs font-mono tabular-nums text-muted-foreground">
+                                {fmtBytes(d.diffBytes)}
+                              </span>
+                              <span className="text-xs font-mono tabular-nums text-muted-foreground">
+                                {fmtTime(d.ts)}
+                              </span>
+                            </button>
+                            {d.snapshotId ? (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() => void revert(d)}
+                                title="Restore pre-edit snapshot (1-way)"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                                Revert
+                              </Button>
+                            ) : null}
+                          </div>
+                          {isOpen ? (
+                            detail === "loading" || !detail ? (
+                              <div className="text-xs text-muted-foreground">Loading diff...</div>
+                            ) : detail === "missing" ? (
+                              <div className="text-xs text-muted-foreground">
+                                Diff detail is no longer available (aged out or trimmed by size limit).
+                              </div>
+                            ) : (
+                              <DiffViewer diff={detail.diff} className="max-h-72" />
+                            )
                           ) : null}
                         </div>
-                        <DiffViewer diff={d.diff} className="max-h-72" />
+                      );
+                    })}
+                    {eventsHasMore.diffs ? (
+                      <div className="flex justify-center pt-1">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={loadingMoreEvents === "diff"}
+                          onClick={() => void loadOlderRepoEvents("diff")}
+                        >
+                          {loadingMoreEvents === "diff" ? "Loading..." : "Load older diffs"}
+                        </Button>
                       </div>
-                    ))}
+                    ) : null}
                   </div>
                 )}
               </div>

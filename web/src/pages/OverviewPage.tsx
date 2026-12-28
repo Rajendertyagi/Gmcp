@@ -1,54 +1,72 @@
 import { useEffect, useState } from "react";
 import { Link } from "wouter";
 import { ArrowRight, CheckCircle2, XCircle, Globe, FolderGit2, Activity, Zap, AlertTriangle } from "lucide-react";
-import { api, type AdminState, type AuditItem, type TunnelHealth } from "@/lib/api";
+import {
+  api,
+  type AdminState,
+  type AuditCoverage,
+  type AuditItem,
+  type DailyAuditCount,
+  type TunnelHealth,
+} from "@/lib/api";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { fmtDuration, fmtTime } from "@/lib/utils";
 
-function TrendChart({ items }: { items: AuditItem[] }) {
-  const days: Array<{ key: string; label: string; ok: number; fail: number }> = [];
-  const now = new Date();
-  for (let i = 6; i >= 0; i--) {
-    const d = new Date(now);
-    d.setDate(now.getDate() - i);
-    const key = d.toISOString().slice(0, 10);
-    const label = d.toLocaleDateString([], { weekday: "short" });
-    let ok = 0;
-    let fail = 0;
-    for (const it of items) {
-      if (it.ts.startsWith(key)) {
-        if (it.ok) ok++;
-        else fail++;
-      }
-    }
-    days.push({ key, label, ok, fail });
-  }
+function formatLocalWeekday(dateKey: string): string {
+  // Use local noon to avoid timezone/DST midnight shifts when formatting YYYY-MM-DD.
+  const d = new Date(`${dateKey}T12:00:00`);
+  if (Number.isNaN(d.getTime())) return dateKey.slice(5);
+  return d.toLocaleDateString([], { weekday: "short" });
+}
+
+function TrendChart({
+  dailyCounts,
+  coverage,
+}: {
+  dailyCounts: DailyAuditCount[];
+  coverage: AuditCoverage | null;
+}) {
+  const days = dailyCounts.map((d) => ({
+    key: d.date,
+    label: formatLocalWeekday(d.date),
+    ok: d.ok,
+    fail: d.fail,
+  }));
   const max = Math.max(1, ...days.map((d) => d.ok + d.fail));
 
   return (
-    <div className="flex items-end justify-between gap-2 h-24 pt-2">
-      {days.map((d) => {
-        const total = d.ok + d.fail;
-        const hPct = total === 0 ? 4 : Math.max(12, Math.round((total / max) * 100));
-        const failPct = total === 0 ? 0 : Math.round((d.fail / total) * 100);
-        return (
-          <div key={d.key} className="flex-1 flex flex-col items-center gap-1.5 h-full justify-end">
-            <div className="w-full max-w-8 flex flex-col justify-end rounded-sm overflow-hidden bg-muted h-full">
-              <div
-                style={{ height: `${hPct}%` }}
-                className="w-full flex flex-col justify-end transition-all"
-                title={`${d.label}: ${d.ok} ok, ${d.fail} failed`}
-              >
-                {failPct > 0 ? <div style={{ height: `${failPct}%` }} className="bg-destructive" /> : null}
-                <div className="flex-1 bg-primary/80" />
+    <div className="space-y-2">
+      <div className="flex items-end justify-between gap-2 h-24 pt-2">
+        {days.map((d) => {
+          const total = d.ok + d.fail;
+          const hPct = total === 0 ? 4 : Math.max(12, Math.round((total / max) * 100));
+          const failPct = total === 0 ? 0 : Math.round((d.fail / total) * 100);
+          return (
+            <div key={d.key} className="flex-1 flex flex-col items-center gap-1.5 h-full justify-end">
+              <div className="w-full max-w-8 flex flex-col justify-end rounded-sm overflow-hidden bg-muted h-full">
+                <div
+                  style={{ height: `${hPct}%` }}
+                  className="w-full flex flex-col justify-end transition-all"
+                  title={`${d.key} (${d.label}): ${d.ok} ok, ${d.fail} failed`}
+                >
+                  {failPct > 0 ? <div style={{ height: `${failPct}%` }} className="bg-destructive" /> : null}
+                  <div className="flex-1 bg-primary/80" />
+                </div>
               </div>
+              <span className="text-xs text-muted-foreground">{d.label}</span>
             </div>
-            <span className="text-xs text-muted-foreground">{d.label}</span>
-          </div>
-        );
-      })}
+          );
+        })}
+      </div>
+      {coverage && !coverage.hasFullCoverage ? (
+        <p className="text-xs text-muted-foreground">
+          {coverage.coverageDays === 0 || !coverage.earliestTs
+            ? "No audit history recorded yet — daily totals will appear as tool calls run."
+            : `Audit files cover ${coverage.coverageDays} of 7 days (since ${new Date(coverage.earliestTs).toLocaleDateString()}).`}
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -61,10 +79,21 @@ export function OverviewPage({
   tunnel: TunnelHealth | null;
 }) {
   const [activity, setActivity] = useState<AuditItem[]>([]);
+  const [dailyCounts, setDailyCounts] = useState<DailyAuditCount[]>([]);
+  const [auditCoverage, setAuditCoverage] = useState<AuditCoverage | null>(null);
 
   useEffect(() => {
-    void api<{ items: AuditItem[] }>("/api/admin/activity?limit=200")
-      .then((r) => setActivity(r.items))
+    const tzOffsetMinutes = new Date().getTimezoneOffset();
+    void api<{
+      items: AuditItem[];
+      dailyCounts?: DailyAuditCount[];
+      auditCoverage?: AuditCoverage;
+    }>(`/api/admin/activity?limit=200&tzOffsetMinutes=${encodeURIComponent(String(tzOffsetMinutes))}`)
+      .then((r) => {
+        setActivity(r.items);
+        if (Array.isArray(r.dailyCounts)) setDailyCounts(r.dailyCounts);
+        if (r.auditCoverage) setAuditCoverage(r.auditCoverage);
+      })
       .catch(() => {});
   }, [state?.instanceId]);
 
@@ -206,7 +235,7 @@ export function OverviewPage({
             <CardDescription>Tool calls (failed shown in red)</CardDescription>
           </CardHeader>
           <CardContent>
-            <TrendChart items={activity} />
+            <TrendChart dailyCounts={dailyCounts} coverage={auditCoverage} />
           </CardContent>
         </Card>
 
