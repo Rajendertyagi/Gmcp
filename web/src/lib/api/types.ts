@@ -1,0 +1,416 @@
+export interface AppLimits {
+  maxJsonBodyBytes: number;
+  maxToolArgBytes: number;
+  maxFileReadBytes: number;
+  maxFileWriteBytes: number;
+  maxCmdOutputBytes: number;
+  maxLogTailBytes: number;
+  maxAuditFileBytes: number;
+  maxConcurrentCmdPerRepo: number;
+  requestTimeoutMs: number;
+  cmdTimeoutMs: number;
+  eventRetentionDays: number;
+  eventMaxItemsPerRepo: number;
+  eventInitialPageSize: number;
+  eventTotalByteBudgetMb: number;
+  eventMaxOutputChars: number;
+  eventMaxDiffChars: number;
+  statefulSessionIdleMinutes: number;
+}
+
+export type LimitGroup = "Activity & History" | "MCP & Requests" | "Files & Logs";
+
+export interface LimitSpec {
+  key: keyof AppLimits;
+  label: string;
+  group: LimitGroup;
+  unit: string;
+  defaultValue: number;
+  min: number;
+  max: number;
+  applies: "live" | "restart";
+  description: string;
+  destructiveOnLower?: boolean;
+}
+
+export interface ClampedLimitInfo {
+  key: keyof AppLimits;
+  requested: number;
+  saved: number;
+  bound: "min" | "max";
+  limit: number;
+}
+
+export interface PrunedCounts {
+  tools: number;
+  outputs: number;
+  diffs: number;
+}
+
+export interface DailyAuditCount {
+  date: string;
+  ok: number;
+  fail: number;
+}
+
+export interface AuditCoverage {
+  earliestTs: string | null;
+  coverageDays: number;
+  hasFullCoverage: boolean;
+}
+
+export interface AppConfig {
+  schemaVersion: 1;
+  port: number;
+  bindHost: string;
+  publicBaseUrl: string;
+  activeRepoId: string;
+  tailscaleHttpsPort: 443 | 8443 | 10000;
+  autoStartTailscaleFunnel: boolean;
+  adminLocalOnly: boolean;
+  defaultProfile: "readonly" | "standard" | "power";
+  mcpTransportMode: "stateless" | "stateful";
+  localAuthMode: "loopback_open" | "require_token";
+  allowEditsWithoutBackup?: boolean;
+  allowedRedirectHosts: string[];
+  allowedCorsOrigins: string[];
+  limits: AppLimits;
+}
+
+export interface RepoRuntime {
+  id: string;
+  name: string;
+  path: string;
+  enabled: boolean;
+  profile: "readonly" | "standard" | "power";
+  allowWrite: boolean;
+  allowShell: boolean;
+  pausedWrites?: boolean;
+  available: boolean;
+  reason?: string;
+  mcpUrl: string | null;
+  mcpRoUrl: string | null;
+}
+
+export interface AdminState {
+  ok: boolean;
+  name: string;
+  version: string;
+  instanceId: string;
+  dataDir: string;
+  auditPath: string;
+  mcpTransportMode: "stateless" | "stateful";
+  config: AppConfig;
+  limitSpecs?: LimitSpec[];
+  repos: RepoRuntime[];
+}
+
+export interface ActiveCall {
+  id: string;
+  repoId: string;
+  tool: string;
+  summary: string;
+  startedAt: number;
+  pid?: number;
+}
+
+export interface ToolEvent {
+  id: string;
+  requestId: string;
+  repoId: string;
+  tool: string;
+  summary: string;
+  ok: boolean;
+  durationMs: number;
+  ts: string;
+  error?: string;
+}
+
+export interface OutputEvent {
+  id: string;
+  requestId: string;
+  repoId: string;
+  command: string;
+  cwd: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  overflow: boolean;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  ts: string;
+}
+
+export interface DiffEvent {
+  id: string;
+  requestId: string;
+  repoId: string;
+  path: string;
+  action: "edit" | "write";
+  diff: string;
+  snapshotId?: string;
+  bytes: number;
+  ts: string;
+}
+
+export interface OutputEventSummary {
+  id: string;
+  requestId: string;
+  repoId: string;
+  command: string;
+  cwd: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  overflow: boolean;
+  durationMs: number;
+  ts: string;
+  stdoutBytes: number;
+  stderrBytes: number;
+  hasOutput: boolean;
+}
+
+export interface DiffEventSummary {
+  id: string;
+  requestId: string;
+  repoId: string;
+  path: string;
+  action: "edit" | "write";
+  snapshotId?: string;
+  bytes: number;
+  diffBytes: number;
+  ts: string;
+}
+
+export interface PanelState {
+  repoId: string;
+  mode: "file" | "url";
+  path?: string;
+  url?: string;
+  title: string;
+  note?: string;
+  updatedAt: string;
+}
+
+export interface EventHistoryMeta {
+  retentionDays: number;
+  maxItemsPerRepo: number;
+  initialPageSize: number;
+  totalByteBudgetMb: number;
+  totalBytes: number;
+  evictedBySize: boolean;
+  totals: {
+    tools: number;
+    outputs: number;
+    diffs: number;
+  };
+  hasMore: {
+    tools: boolean;
+    outputs: boolean;
+    diffs: boolean;
+  };
+}
+
+export interface EventPageCursor {
+  beforeTs: string;
+  beforeId: string;
+}
+
+export interface EventPageResult<T> {
+  items: T[];
+  hasMore: boolean;
+  nextCursor: EventPageCursor | null;
+  total: number;
+}
+
+export interface RepoEventsSnapshot {
+  active: ActiveCall[];
+  tools: ToolEvent[];
+  outputs: OutputEventSummary[];
+  diffs: DiffEventSummary[];
+  panel?: PanelState | null;
+  meta?: EventHistoryMeta;
+}
+
+export interface GlobalEventsSnapshot {
+  active: ActiveCall[];
+  tools: ToolEvent[];
+  outputs: OutputEventSummary[];
+  diffs: DiffEventSummary[];
+  meta?: EventHistoryMeta;
+}
+
+export interface AuditItem {
+  ts: string;
+  requestId: string;
+  event: string;
+  repoId?: string;
+  tool?: string;
+  summary?: string;
+  ok: boolean;
+  durationMs?: number;
+  error?: string;
+}
+
+export interface WatchdogStatus {
+  state: "idle" | "healthy" | "degraded" | "offline";
+  consecutiveFailures: number;
+  zombieFunnelSuspected: boolean;
+  healAttempts: number;
+  maxHealAttempts: number;
+  lastCheckAt?: string;
+  lastOkAt?: string;
+  lastError?: string;
+  lastHealAttemptAt?: string;
+  lastHealResult?: string;
+}
+
+export interface TunnelHealth {
+  configured: boolean;
+  ok: boolean;
+  url?: string;
+  statusCode?: number;
+  matchedInstance?: boolean;
+  reason?: string;
+  latencyMs?: number;
+  oauthDiscovery?: { ok: boolean; statusCode?: number; detail: string };
+  watchdog?: WatchdogStatus;
+}
+
+export interface TailscaleStatus {
+  installed: boolean;
+  binPath?: string;
+  backendState: string;
+  ready: boolean;
+  detail: string;
+  running: boolean;
+  httpsPort: 443 | 8443 | 10000;
+  publicUrl?: string;
+  approvalUrl?: string;
+  operatorCommand?: string;
+  dnsAdminUrl?: string;
+  errorCode?: string;
+  error?: string;
+}
+
+export interface DoctorCheck {
+  name: string;
+  status: "ok" | "warn" | "error";
+  detail: string;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  type: "directory" | "file" | "other" | "drive";
+  size?: number;
+  mtimeMs?: number;
+}
+
+export interface OAuthClientSummary {
+  clientId: string;
+  redirectUris: string[];
+  createdAt: number;
+  authorizedAt?: number;
+  clientName?: string;
+  tokenEndpointAuthMethod?: string;
+}
+
+export interface TokenSummary {
+  id: string;
+  kind: "access" | "refresh";
+  clientId: string | null;
+  repoId: string | null;
+  readOnly: boolean;
+  resource: string | null;
+  expiresAt: number;
+}
+
+export interface McpToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
+export interface McpToolCatalogItem {
+  name: string;
+  title?: string;
+  description: string;
+  group: string;
+  enabled?: boolean;
+  availableOnRo: boolean;
+  inputSchema: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
+  enabledRepos: Array<{ id: string; name: string }>;
+}
+
+export interface RepoToolSummary {
+  id: string;
+  name: string;
+  enabled: boolean;
+  profile: string;
+  allowWrite: boolean;
+  allowShell: boolean;
+  pausedWrites: boolean;
+  activeCount: number;
+  roCount: number;
+  totalCount: number;
+  enabledTools: string[];
+  roTools: string[];
+}
+
+export interface GlobalToolsResponse {
+  ok: boolean;
+  totalCount: number;
+  disabledTools?: string[];
+  tools: McpToolCatalogItem[];
+  repos: RepoToolSummary[];
+}
+
+export interface RepoToolItem {
+  name: string;
+  title?: string;
+  description: string;
+  group: string;
+  enabled: boolean;
+  availableOnRo: boolean;
+  reason?: string;
+  inputSchema: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
+}
+
+export interface GoalItem {
+  id: string;
+  repoId: string;
+  title: string;
+  note: string;
+  status: "open" | "completed";
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface SteerNote {
+  id: string;
+  repoId: string;
+  text: string;
+  status: "queued" | "delivered";
+  createdAt: string;
+  deliveredAt?: string;
+  deliveredVia?: string;
+}
+
+export interface RepoToolsResponse {
+  ok: boolean;
+  repoId: string;
+  repoName: string;
+  profile: string;
+  allowWrite: boolean;
+  allowShell: boolean;
+  pausedWrites: boolean;
+  totalCount: number;
+  activeCount: number;
+  roCount: number;
+  tools: RepoToolItem[];
+}
