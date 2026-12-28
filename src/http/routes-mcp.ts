@@ -9,6 +9,7 @@ import type { GoalsStore } from "../store/goals.ts";
 import type { SteerStore } from "../store/steer.ts";
 import { handleMcpRequest } from "../mcp/transport.ts";
 import { isDirectLoopback } from "./loopback.ts";
+import { mergeGitPolicy } from "../git/policy.ts";
 import type { GitService } from "../git/service.ts";
 import type { GitApprovalQueue } from "../git/approvals.ts";
 
@@ -340,6 +341,10 @@ async function handleRepoMcpRequest(
           ...(deps.steer ? { steer: deps.steer } : {}),
           ...(deps.gitService ? { gitService: deps.gitService } : {}),
           ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),
+          getGitPolicy: async () => {
+            const latest = await deps.registry.getById(repoId);
+            return mergeGitPolicy(deps.config.gitPolicy, latest?.gitPolicyOverride);
+          },
         }),
     );
     return withCors(await maybeCompressResponse(req, res), origin);
@@ -494,6 +499,10 @@ async function handleUniversalMcpRequest(
           ...(deps.steer ? { steer: deps.steer } : {}),
           ...(deps.gitService ? { gitService: deps.gitService } : {}),
           ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),
+          getGitPolicy: async () => {
+            const latest = await deps.registry.getById(repoCtx.repoId);
+            return mergeGitPolicy(deps.config.gitPolicy, latest?.gitPolicyOverride);
+          },
         }),
     );
     return withCors(await maybeCompressResponse(req, res), origin);

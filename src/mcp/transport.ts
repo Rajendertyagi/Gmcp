@@ -8,6 +8,7 @@ import type { GoalsStore } from "../store/goals.ts";
 import type { SteerStore } from "../store/steer.ts";
 import { createRepoMcpServer, type UniversalRepoSummary } from "./server-factory.ts";
 import { mergeGitPolicy } from "../git/policy.ts";
+import type { GitPolicyConfig } from "../git/types.ts";
 import type { GitService } from "../git/service.ts";
 import type { GitApprovalQueue } from "../git/approvals.ts";
 
@@ -30,6 +31,7 @@ export interface McpHandleOptions {
   ignoreDisabledTools?: boolean;
   gitService?: GitService;
   gitApprovals?: GitApprovalQueue;
+  getGitPolicy?: () => Promise<GitPolicyConfig> | GitPolicyConfig;
 }
 
 /** Internal memory-safety ceiling for stateful MCP sessions. */
@@ -194,6 +196,9 @@ async function createConnected(
       ? { disabledTools: options.config.disabledTools }
       : {}),
     gitPolicy: mergeGitPolicy(options.config.gitPolicy, options.repo.gitPolicyOverride),
+    ...(options.getGitPolicy
+      ? { getGitPolicy: options.getGitPolicy }
+      : { getGitPolicy: () => mergeGitPolicy(options.config.gitPolicy, options.repo.gitPolicyOverride) }),
     ...(options.gitService ? { gitService: options.gitService } : {}),
     ...(options.gitApprovals ? { gitApprovals: options.gitApprovals } : {}),
   });

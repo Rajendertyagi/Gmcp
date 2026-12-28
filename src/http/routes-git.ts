@@ -9,6 +9,7 @@ import type { AppConfig } from "../types.ts";
 import type { JsonStore } from "../store/json-store.ts";
 import type { AuditLog } from "../security/audit.ts";
 import { GitService } from "../git/service.ts";
+import { parseNumstatMap, sanitizeRepoRelPath } from "../git/validators.ts";
 import { GitApprovalQueue } from "../git/approvals.ts";
 import { createAdminGitActionRoutes } from "./routes-git-actions.ts";
 
@@ -30,36 +31,6 @@ function param(req: Request, key: string): string | undefined {
   const anyReq = req as Request & { params?: Record<string, string> };
   const val = anyReq.params?.[key];
   return typeof val === "string" && val.length > 0 ? val : undefined;
-}
-
-function normalizeRepoRelPath(raw: string): string | null {
-  const normalized = raw.trim().replaceAll("\\", "/").replace(/^\.\//, "");
-  if (
-    !normalized ||
-    normalized.includes("\0") ||
-    normalized.startsWith("/") ||
-    /^[a-zA-Z]:/.test(normalized) ||
-    normalized.split("/").some((seg) => seg === "..")
-  ) {
-    return null;
-  }
-  return normalized;
-}
-
-function parseNumstatMap(raw: string): { addMap: Map<string, number>; delMap: Map<string, number> } {
-  const addMap = new Map<string, number>();
-  const delMap = new Map<string, number>();
-  for (const line of raw.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    const parts = line.split("\t");
-    if (parts.length < 3) continue;
-    const a = parts[0] === "-" ? 0 : Number.parseInt(parts[0]!, 10) || 0;
-    const d = parts[1] === "-" ? 0 : Number.parseInt(parts[1]!, 10) || 0;
-    const p = parts.slice(2).join("\t").replaceAll("\\", "/");
-    addMap.set(p, (addMap.get(p) ?? 0) + a);
-    delMap.set(p, (delMap.get(p) ?? 0) + d);
-  }
-  return { addMap, delMap };
 }
 
 export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
@@ -120,20 +91,12 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
 
     const addMap = new Map<string, number>();
     const delMap = new Map<string, number>();
-    const parseNumstat = (raw: string) => {
-      for (const line of raw.split(/\r?\n/)) {
-        if (!line.trim()) continue;
-        const parts = line.split("\t");
-        if (parts.length < 3) continue;
-        const a = parts[0] === "-" ? 0 : Number.parseInt(parts[0]!, 10) || 0;
-        const d = parts[1] === "-" ? 0 : Number.parseInt(parts[1]!, 10) || 0;
-        const p = parts.slice(2).join("\t").replaceAll("\\", "/");
-        addMap.set(p, (addMap.get(p) ?? 0) + a);
-        delMap.set(p, (delMap.get(p) ?? 0) + d);
-      }
-    };
-    if (unstagedStat.exitCode === 0) parseNumstat(unstagedStat.stdout);
-    if (stagedStat.exitCode === 0) parseNumstat(stagedStat.stdout);
+    for (const statRes of [unstagedStat, stagedStat]) {
+      if (statRes.exitCode !== 0) continue;
+      const parsed = parseNumstatMap(statRes.stdout);
+      for (const [k, v] of parsed.addMap) addMap.set(k, (addMap.get(k) ?? 0) + v);
+      for (const [k, v] of parsed.delMap) delMap.set(k, (delMap.get(k) ?? 0) + v);
+    }
 
     let branch: string | undefined;
     const files: typeof empty.files = [];
@@ -335,7 +298,7 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
 
     let relClean = "";
     if (rawRel) {
-      const checked = normalizeRepoRelPath(rawRel);
+      const checked = sanitizeRepoRelPath(rawRel);
       if (!checked) return json({ ok: false, error: "Invalid path" }, 403);
       relClean = checked;
     }
@@ -508,7 +471,7 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
 
     let relClean = "";
     if (rawRel) {
-      const checked = normalizeRepoRelPath(rawRel);
+      const checked = sanitizeRepoRelPath(rawRel);
       if (!checked) return json({ ok: false, error: "Invalid path" }, 403);
       relClean = checked;
     }

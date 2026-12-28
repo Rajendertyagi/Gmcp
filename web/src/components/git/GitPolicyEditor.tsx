@@ -84,24 +84,71 @@ const DECISION_OPTIONS: Array<{ value: GitPolicyDecision; label: string }> = [
   { value: "deny", label: "Deny" },
 ];
 
+function clampTimeout(raw: string, fallback: number): number {
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(15, Math.min(600, n));
+}
+
+function DecisionToggle({
+  value,
+  onChange,
+}: {
+  value: GitPolicyDecision;
+  onChange: (next: GitPolicyDecision) => void;
+}) {
+  return (
+    <div className="inline-flex rounded-md border border-border bg-muted p-0.5 shrink-0">
+      {DECISION_OPTIONS.map((opt) => {
+        const active = value === opt.value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            onClick={() => onChange(opt.value)}
+            className={cn(
+              "px-2.5 py-1 text-xs font-medium rounded-sm transition-colors",
+              active
+                ? opt.value === "allow"
+                  ? "bg-primary text-primary-foreground"
+                  : opt.value === "ask"
+                    ? "bg-warning text-warning-foreground"
+                    : "bg-destructive text-destructive-foreground"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function GitPolicyEditor({ mode, repoId, compact = false }: GitPolicyEditorProps) {
   const [policy, setPolicy] = useState<GitPolicyConfig | null>(null);
+  const [timeoutInput, setTimeoutInput] = useState("120");
   const [hasOverride, setHasOverride] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [newBranch, setNewBranch] = useState("");
 
+  const syncLoadedPolicy = (next: GitPolicyConfig) => {
+    setPolicy(next);
+    setTimeoutInput(String(next.approvalTimeoutSec));
+  };
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
       if (mode === "global") {
         const res = await fetchGlobalGitPolicy();
-        setPolicy(res.policy);
+        syncLoadedPolicy(res.policy);
         setHasOverride(false);
       } else if (repoId) {
         const res = await fetchRepoGitPolicy(repoId);
-        setPolicy(res.effective);
+        syncLoadedPolicy(res.effectivePolicy);
         setHasOverride(Boolean(res.override && Object.keys(res.override).length > 0));
       }
       setDirty(false);
@@ -140,8 +187,19 @@ export function GitPolicyEditor({ mode, repoId, compact = false }: GitPolicyEdit
     );
   };
 
+  const commitTimeoutInput = (): number => {
+    const fallback = policy?.approvalTimeoutSec ?? 120;
+    const clamped = clampTimeout(timeoutInput, fallback);
+    setTimeoutInput(String(clamped));
+    if (policy && clamped !== policy.approvalTimeoutSec) {
+      setField("approvalTimeoutSec", clamped);
+    }
+    return clamped;
+  };
+
   const save = async () => {
     if (!policy) return;
+    const timeoutSec = commitTimeoutInput();
     setSaving(true);
     try {
       const payload: GitPolicyOverride = {
@@ -155,15 +213,15 @@ export function GitPolicyEditor({ mode, repoId, compact = false }: GitPolicyEdit
         protectedCommit: policy.protectedCommit,
         protectedPush: policy.protectedPush,
         protectedMergeAndDelete: policy.protectedMergeAndDelete,
-        approvalTimeoutSec: policy.approvalTimeoutSec,
+        approvalTimeoutSec: timeoutSec,
       };
       if (mode === "global") {
         const res = await updateGlobalGitPolicy(payload);
-        setPolicy(res.policy);
+        syncLoadedPolicy(res.policy);
         toast.success("Global Agent Git permissions saved");
       } else if (repoId) {
         const res = await updateRepoGitPolicy(repoId, payload);
-        setPolicy(res.effective);
+        syncLoadedPolicy(res.effectivePolicy);
         setHasOverride(true);
         toast.success("Repository Git policy override saved");
       }
@@ -180,7 +238,7 @@ export function GitPolicyEditor({ mode, repoId, compact = false }: GitPolicyEdit
     setSaving(true);
     try {
       const res = await updateRepoGitPolicy(repoId, null);
-      setPolicy(res.effective);
+      syncLoadedPolicy(res.effectivePolicy);
       setHasOverride(false);
       setDirty(false);
       toast.success("Reset to global Git policy defaults");
@@ -276,30 +334,7 @@ export function GitPolicyEditor({ mode, repoId, compact = false }: GitPolicyEdit
                   <div className="text-xs font-medium text-foreground">{row.label}</div>
                   <div className="text-xs text-muted-foreground">{row.hint}</div>
                 </div>
-                <div className="inline-flex rounded-md border border-border bg-muted p-0.5 shrink-0">
-                  {DECISION_OPTIONS.map((opt) => {
-                    const active = policy[row.key] === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => setField(row.key, opt.value)}
-                        className={cn(
-                          "px-2.5 py-1 text-xs font-medium rounded-sm transition-colors",
-                          active
-                            ? opt.value === "allow"
-                              ? "bg-primary text-primary-foreground"
-                              : opt.value === "ask"
-                                ? "bg-warning text-warning-foreground"
-                                : "bg-destructive text-destructive-foreground"
-                            : "text-muted-foreground hover:text-foreground",
-                        )}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                <DecisionToggle value={policy[row.key]} onChange={(next) => setField(row.key, next)} />
               </div>
             ))}
           </div>
@@ -360,30 +395,7 @@ export function GitPolicyEditor({ mode, repoId, compact = false }: GitPolicyEdit
                   <div className="text-xs font-medium text-foreground">{row.label}</div>
                   <div className="text-xs text-muted-foreground">{row.hint}</div>
                 </div>
-                <div className="inline-flex rounded-md border border-border bg-muted p-0.5 shrink-0">
-                  {DECISION_OPTIONS.map((opt) => {
-                    const active = policy[row.key] === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => setField(row.key, opt.value)}
-                        className={cn(
-                          "px-2.5 py-1 text-xs font-medium rounded-sm transition-colors",
-                          active
-                            ? opt.value === "allow"
-                              ? "bg-primary text-primary-foreground"
-                              : opt.value === "ask"
-                                ? "bg-warning text-warning-foreground"
-                                : "bg-destructive text-destructive-foreground"
-                            : "text-muted-foreground hover:text-foreground",
-                        )}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                <DecisionToggle value={policy[row.key]} onChange={(next) => setField(row.key, next)} />
               </div>
             ))}
           </div>
@@ -396,11 +408,12 @@ export function GitPolicyEditor({ mode, repoId, compact = false }: GitPolicyEdit
               type="number"
               min={15}
               max={600}
-              value={policy.approvalTimeoutSec}
+              value={timeoutInput}
               onChange={(e) => {
-                const n = Number.parseInt(e.target.value, 10);
-                if (Number.isFinite(n)) setField("approvalTimeoutSec", Math.max(15, Math.min(600, n)));
+                setTimeoutInput(e.target.value);
+                setDirty(true);
               }}
+              onBlur={commitTimeoutInput}
               className="w-20 h-8 font-mono text-xs"
             />
             <span className="text-xs text-muted-foreground">seconds (15–600)</span>

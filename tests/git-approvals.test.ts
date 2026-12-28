@@ -115,4 +115,60 @@ describe("GitApprovalQueue", () => {
     expect(disposedOutcome.approved).toBe(false);
     expect(disposedOutcome.status).toBe("expired");
   });
+
+  test("enforces maxPending cap and keeps in-flight approval visible while executing", async () => {
+    const queue = new GitApprovalQueue(2);
+    let releaseExec!: () => void;
+    const execGate = new Promise<void>((r) => {
+      releaseExec = r;
+    });
+
+    const p1 = queue.requestApproval({
+      repoId: "demo",
+      repoName: "Demo",
+      operation: "git_commit",
+      group: "commit",
+      summary: "First",
+      timeoutSec: 30,
+      execute: async () => {
+        await execGate;
+        return { summary: "Done 1", data: {} };
+      },
+    });
+    const p2 = queue.requestApproval({
+      repoId: "demo",
+      repoName: "Demo",
+      operation: "git_commit",
+      group: "commit",
+      summary: "Second",
+      timeoutSec: 30,
+      execute: async () => ({ summary: "Done 2", data: {} }),
+    });
+
+    // 3rd exceeds maxPending=2 and is immediately rejected without leaking a timer
+    const overflow = await queue.requestApproval({
+      repoId: "demo",
+      repoName: "Demo",
+      operation: "git_commit",
+      group: "commit",
+      summary: "Overflow",
+      timeoutSec: 30,
+      execute: async () => ({ summary: "never", data: {} }),
+    });
+    expect(overflow.approved).toBe(false);
+    expect(overflow.status).toBe("rejected");
+    expect(overflow.error).toContain("full");
+
+    const firstId = queue.listPending().find((r) => r.summary === "First")!.id;
+    const approvePromise = queue.approve(firstId);
+    // While async execute() is awaiting execGate, getById and listAll still see it as "approved"
+    expect(queue.getById(firstId)?.status).toBe("approved");
+    expect(queue.listAll().some((r) => r.id === firstId && r.status === "approved")).toBe(true);
+
+    releaseExec();
+    await approvePromise;
+    await p1;
+    queue.dispose();
+    await p2;
+  });
 });

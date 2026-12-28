@@ -28,11 +28,18 @@ export interface RequestApprovalInput<T = unknown> {
 }
 
 const MAX_HISTORY = 100;
+const MAX_PENDING = 50;
 
 export class GitApprovalQueue {
   private readonly pending = new Map<string, PendingApprovalEntry<unknown>>();
+  private readonly inFlight = new Map<string, GitApprovalRecord>();
   private readonly history: GitApprovalRecord[] = [];
   private readonly listeners = new Set<(pending: GitApprovalRecord[]) => void>();
+  private readonly maxPending: number;
+
+  constructor(maxPending = MAX_PENDING) {
+    this.maxPending = Math.max(1, maxPending);
+  }
 
   onChange(listener: (pending: GitApprovalRecord[]) => void): () => void {
     this.listeners.add(listener);
@@ -66,19 +73,25 @@ export class GitApprovalQueue {
   }
 
   listAll(repoId?: string): GitApprovalRecord[] {
-    const all = [...this.listPending(repoId), ...this.history.filter((r) => !repoId || r.repoId === repoId)];
+    const executing = [...this.inFlight.values()]
+      .filter((r) => !repoId || r.repoId === repoId)
+      .map((r) => ({ ...r }));
+    const past = this.history.filter((r) => !repoId || r.repoId === repoId);
+    const all = [...this.listPending(repoId), ...executing, ...past];
     return all.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   getById(id: string): GitApprovalRecord | undefined {
     const active = this.pending.get(id);
     if (active) return { ...active.record };
+    const running = this.inFlight.get(id);
+    if (running) return { ...running };
     const past = this.history.find((r) => r.id === id);
     return past ? { ...past } : undefined;
   }
 
   requestApproval<T>(input: RequestApprovalInput<T>): Promise<ApprovalResolution<T>> {
-    const id = `apr_${Bun.randomUUIDv7().replaceAll("-", "").slice(0, 14)}`;
+    const id = `apr_${Bun.randomUUIDv7().replaceAll("-", "")}`;
     const now = Date.now();
     const timeoutMs = Math.max(15, Math.min(600, input.timeoutSec)) * 1000;
     const record: GitApprovalRecord = {
@@ -94,6 +107,19 @@ export class GitApprovalQueue {
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + timeoutMs).toISOString(),
     };
+
+    if (this.pending.size >= this.maxPending) {
+      record.status = "rejected";
+      record.resolvedAt = new Date(now).toISOString();
+      record.error = `Approval queue is full (max ${this.maxPending} pending requests)`;
+      this.pushHistory({ ...record });
+      return Promise.resolve({
+        approved: false,
+        status: "rejected",
+        record: { ...record },
+        error: record.error,
+      });
+    }
 
     return new Promise<ApprovalResolution<T>>((resolve) => {
       const timer = setTimeout(() => {
@@ -137,6 +163,7 @@ export class GitApprovalQueue {
     clearTimeout(entry.timer);
     this.pending.delete(id);
     entry.record.status = "approved";
+    this.inFlight.set(id, { ...entry.record });
     this.emit();
 
     try {
@@ -145,6 +172,7 @@ export class GitApprovalQueue {
       entry.record.resolvedAt = new Date().toISOString();
       entry.record.resultSummary = out.summary;
       const finalRecord = { ...entry.record };
+      this.inFlight.delete(id);
       this.pushHistory(finalRecord);
       this.emit();
       entry.resolve({
@@ -160,6 +188,7 @@ export class GitApprovalQueue {
       entry.record.resolvedAt = new Date().toISOString();
       entry.record.error = message;
       const finalRecord = { ...entry.record };
+      this.inFlight.delete(id);
       this.pushHistory(finalRecord);
       this.emit();
       entry.resolve({
@@ -214,6 +243,7 @@ export class GitApprovalQueue {
         error: entry.record.error,
       });
     }
+    this.inFlight.clear();
     this.listeners.clear();
   }
 }

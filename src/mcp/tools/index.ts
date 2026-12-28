@@ -32,6 +32,7 @@ export interface ToolExecContext {
   goals?: GoalsStore;
   steer?: SteerStore;
   gitPolicy?: GitPolicyConfig;
+  getGitPolicy?: () => Promise<GitPolicyConfig> | GitPolicyConfig;
   gitService?: GitService;
   gitApprovals?: GitApprovalQueue;
 }

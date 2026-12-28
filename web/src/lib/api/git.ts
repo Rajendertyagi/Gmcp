@@ -118,8 +118,7 @@ export interface GitApprovalRecord {
   error?: string;
 }
 
-export interface GitRepoStatusResponse {
-  ok: boolean;
+export interface GitRepoStatus {
   isGit: boolean;
   branch: string | null;
   oid: string | null;
@@ -150,31 +149,54 @@ export interface GitRepoStatusResponse {
   conflicted: string[];
 }
 
+export interface GitRepoStatusResponse {
+  ok: boolean;
+  status: GitRepoStatus;
+  effectivePolicy: GitPolicyConfig;
+}
+
 export interface GitBranchInfo {
   name: string;
   current: boolean;
   remote: boolean;
   commit: string;
   label: string;
-  upstream?: string;
-  ahead?: number;
-  behind?: number;
-  isProtected?: boolean;
+  isProtected: boolean;
 }
 
 export interface GitStashEntry {
   index: number;
   ref: string;
-  message: string;
   date: string;
-  hash: string;
+  message: string;
 }
 
 export interface GitActionResult {
   ok: boolean;
   summary: string;
+  branch?: string;
+  commit?: string;
+  conflicts?: string[];
   error?: string;
-  data?: unknown;
+}
+
+export interface RepoGitPolicyResponse {
+  ok: boolean;
+  repoId: string;
+  globalPolicy: GitPolicyConfig;
+  override: GitPolicyOverride | null;
+  effectivePolicy: GitPolicyConfig;
+}
+
+export interface GitCompareResponse {
+  ok: boolean;
+  base?: string;
+  head?: string;
+  ahead?: number;
+  behind?: number;
+  files?: Array<{ path: string; insertions: number; deletions: number }>;
+  commits?: Array<{ hash: string; shortHash: string; author: string; date: string; subject: string }>;
+  error?: string;
 }
 
 export function fetchRepoGitChanges(repoId: string): Promise<GitChangesResponse> {
@@ -241,36 +263,24 @@ export function updateGlobalGitPolicy(
   });
 }
 
-export function fetchRepoGitPolicy(repoId: string): Promise<{
-  ok: boolean;
-  repoId: string;
-  global: GitPolicyConfig;
-  override: GitPolicyOverride | null;
-  effective: GitPolicyConfig;
-}> {
-  return api(`/api/admin/repos/${encodeURIComponent(repoId)}/git/policy`);
+export function fetchRepoGitPolicy(repoId: string): Promise<RepoGitPolicyResponse> {
+  return api<RepoGitPolicyResponse>(`/api/admin/repos/${encodeURIComponent(repoId)}/git/policy`);
 }
 
 export function updateRepoGitPolicy(
   repoId: string,
   override: GitPolicyOverride | null,
-): Promise<{
-  ok: boolean;
-  repoId: string;
-  global: GitPolicyConfig;
-  override: GitPolicyOverride | null;
-  effective: GitPolicyConfig;
-}> {
-  return api(`/api/admin/repos/${encodeURIComponent(repoId)}/git/policy`, {
+): Promise<RepoGitPolicyResponse> {
+  return api<RepoGitPolicyResponse>(`/api/admin/repos/${encodeURIComponent(repoId)}/git/policy`, {
     method: "POST",
-    body: JSON.stringify(override === null ? { clear: true } : override),
+    body: JSON.stringify({ override }),
   });
 }
 
 export function fetchGitApprovals(params: {
   repoId?: string;
   includeHistory?: boolean;
-} = {}): Promise<{ ok: boolean; pendingCount: number; approvals: GitApprovalRecord[] }> {
+} = {}): Promise<{ ok: boolean; pendingCount: number; items: GitApprovalRecord[] }> {
   const qs = new URLSearchParams();
   if (params.repoId) qs.set("repoId", params.repoId);
   if (params.includeHistory) qs.set("history", "1");
@@ -314,11 +324,28 @@ export function gitCheckoutBranch(repoId: string, branch: string): Promise<GitAc
 export function gitCreateBranch(
   repoId: string,
   name: string,
-  fromRef?: string,
+  startPoint?: string,
+  checkout = true,
 ): Promise<GitActionResult> {
   return api(`/api/admin/repos/${encodeURIComponent(repoId)}/git/branch`, {
     method: "POST",
-    body: JSON.stringify({ action: "create", name, ...(fromRef ? { fromRef } : {}) }),
+    body: JSON.stringify({
+      action: "create",
+      name,
+      checkout,
+      ...(startPoint ? { startPoint } : {}),
+    }),
+  });
+}
+
+export function gitRenameBranch(
+  repoId: string,
+  name: string,
+  newName: string,
+): Promise<GitActionResult> {
+  return api(`/api/admin/repos/${encodeURIComponent(repoId)}/git/branch`, {
+    method: "POST",
+    body: JSON.stringify({ action: "rename", name, newName }),
   });
 }
 
@@ -335,23 +362,21 @@ export function gitDeleteBranch(
 
 export function gitStageFiles(
   repoId: string,
-  paths?: string[],
-  all = false,
+  paths: string[] | "all",
 ): Promise<GitActionResult> {
   return api(`/api/admin/repos/${encodeURIComponent(repoId)}/git/stage`, {
     method: "POST",
-    body: JSON.stringify({ ...(paths ? { paths } : {}), all }),
+    body: JSON.stringify({ paths }),
   });
 }
 
 export function gitUnstageFiles(
   repoId: string,
-  paths?: string[],
-  all = false,
+  paths: string[] | "all",
 ): Promise<GitActionResult> {
   return api(`/api/admin/repos/${encodeURIComponent(repoId)}/git/unstage`, {
     method: "POST",
-    body: JSON.stringify({ ...(paths ? { paths } : {}), all }),
+    body: JSON.stringify({ paths }),
   });
 }
 
@@ -377,20 +402,24 @@ export function gitCommitChanges(
   });
 }
 
-export function gitFetchRemote(repoId: string, remote?: string): Promise<GitActionResult> {
+export function gitFetchRemote(
+  repoId: string,
+  remote?: string,
+  prune = true,
+): Promise<GitActionResult> {
   return api(`/api/admin/repos/${encodeURIComponent(repoId)}/git/fetch`, {
     method: "POST",
-    body: JSON.stringify(remote ? { remote } : {}),
+    body: JSON.stringify({ ...(remote ? { remote } : {}), prune }),
   });
 }
 
 export function gitPullRemote(
   repoId: string,
-  mode: "ff-only" | "merge" | "rebase" = "ff-only",
+  params: { remote?: string; branch?: string; mode?: "ff-only" | "merge" | "rebase" } = {},
 ): Promise<GitActionResult> {
   return api(`/api/admin/repos/${encodeURIComponent(repoId)}/git/pull`, {
     method: "POST",
-    body: JSON.stringify({ mode }),
+    body: JSON.stringify({ mode: "ff-only", ...params }),
   });
 }
 
@@ -404,20 +433,24 @@ export function gitPushRemote(
   });
 }
 
-export function gitMergeBranch(repoId: string, sourceBranch: string): Promise<GitActionResult> {
+export function gitMergeBranch(
+  repoId: string,
+  source: string,
+  opts: { noFf?: boolean; squash?: boolean } = {},
+): Promise<GitActionResult> {
   return api(`/api/admin/repos/${encodeURIComponent(repoId)}/git/merge`, {
     method: "POST",
-    body: JSON.stringify({ sourceBranch }),
+    body: JSON.stringify({ source, ...opts }),
   });
 }
 
 export function gitAbortOperation(
   repoId: string,
-  operation: "merge" | "rebase" | "cherry-pick",
+  kind: "merge" | "rebase" | "cherry-pick",
 ): Promise<GitActionResult> {
   return api(`/api/admin/repos/${encodeURIComponent(repoId)}/git/abort`, {
     method: "POST",
-    body: JSON.stringify({ operation }),
+    body: JSON.stringify({ kind }),
   });
 }
 
@@ -430,11 +463,22 @@ export function fetchRepoGitStashes(
 export function gitStashAction(
   repoId: string,
   payload:
-    | { action: "create"; message?: string; includeUntracked?: boolean }
-    | { action: "apply" | "pop" | "drop"; index: number },
+    | { action: "push"; message?: string; includeUntracked?: boolean }
+    | { action: "apply" | "pop" | "drop"; ref: string },
 ): Promise<GitActionResult> {
   return api(`/api/admin/repos/${encodeURIComponent(repoId)}/git/stash`, {
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+export function fetchRepoGitCompare(
+  repoId: string,
+  base: string,
+  head: string,
+): Promise<GitCompareResponse> {
+  const qs = new URLSearchParams({ base, head });
+  return api<GitCompareResponse>(
+    `/api/admin/repos/${encodeURIComponent(repoId)}/git/compare?${qs.toString()}`,
+  );
 }

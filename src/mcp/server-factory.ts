@@ -40,6 +40,7 @@ export interface ServerBuildOptions {
   hasResolvedRepo?: boolean;
   disabledTools?: string[];
   gitPolicy?: GitPolicyConfig;
+  getGitPolicy?: () => Promise<GitPolicyConfig> | GitPolicyConfig;
   gitService?: GitService;
   gitApprovals?: GitApprovalQueue;
 }
@@ -159,6 +160,7 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
     ...(options.goals ? { goals: options.goals } : {}),
     ...(options.steer ? { steer: options.steer } : {}),
     ...(options.gitPolicy ? { gitPolicy: options.gitPolicy } : {}),
+    ...(options.getGitPolicy ? { getGitPolicy: options.getGitPolicy } : {}),
     ...(options.gitService ? { gitService: options.gitService } : {}),
     ...(options.gitApprovals ? { gitApprovals: options.gitApprovals } : {}),
   });

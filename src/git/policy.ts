@@ -48,7 +48,11 @@ export function mergeGitPolicy(
 }
 
 function matchBranchPattern(branch: string, pattern: string): boolean {
-  const cleanBranch = branch.trim().replace(/^refs\/heads\//, "").replace(/^origin\//, "");
+  const cleanBranch = branch
+    .trim()
+    .replace(/^refs\/heads\//, "")
+    .replace(/^refs\/remotes\/[^/]+\//, "")
+    .replace(/^origin\//, "");
   const cleanPattern = pattern.trim();
   if (!cleanBranch || !cleanPattern) return false;
   if (cleanPattern === cleanBranch) return true;

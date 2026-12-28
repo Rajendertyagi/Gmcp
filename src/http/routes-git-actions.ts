@@ -61,6 +61,7 @@ const pathsOrAllSchema = z.object({
 
 const discardSchema = z.object({
   paths: z.array(z.string().min(1)).min(1).max(200),
+  includeUntracked: z.boolean().optional(),
 });
 
 const commitSchema = z.object({
@@ -206,7 +207,7 @@ export function createAdminGitActionRoutes(deps: AdminGitActionsDeps) {
     if (!r.ok) return r.res;
     const body = await readJsonBody(req, discardSchema);
     if (!body.ok) return body.res;
-    const res = await gitService.discardFiles(r.repo.path, body.data.paths);
+    const res = await gitService.discardFiles(r.repo.path, body.data.paths, Boolean(body.data.includeUntracked));
     await logAction(r.repo.id, "admin_git_discard", res.summary || "discard files", res.ok, res.error);
     return json(res, res.ok ? 200 : 400);
   };
@@ -340,6 +341,7 @@ export function createAdminGitActionRoutes(deps: AdminGitActionsDeps) {
     if (!r.ok) return r.res;
     return json({
       ok: true,
+      repoId: r.repo.id,
       globalPolicy: deps.config.gitPolicy,
       override: r.repo.gitPolicyOverride ?? null,
       effectivePolicy: mergeGitPolicy(deps.config.gitPolicy, r.repo.gitPolicyOverride),
@@ -356,6 +358,8 @@ export function createAdminGitActionRoutes(deps: AdminGitActionsDeps) {
     const refreshed = await deps.repos.getById(r.repo.id);
     return json({
       ok: true,
+      repoId: r.repo.id,
+      globalPolicy: deps.config.gitPolicy,
       override: refreshed?.gitPolicyOverride ?? null,
       effectivePolicy: mergeGitPolicy(deps.config.gitPolicy, refreshed?.gitPolicyOverride),
     });

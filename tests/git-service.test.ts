@@ -119,4 +119,27 @@ describe("GitService", () => {
     const deleted = await service.deleteBranch(repoDir, "feat/demo");
     expect(deleted.ok).toBe(true);
   });
+
+  test("discardFiles respects includeUntracked and per-repo lock serializes parallel mutations", async () => {
+    await writeFile(path.join(repoDir, "temp-untracked.txt"), "scratch\n", "utf8");
+    const denied = await service.discardFiles(repoDir, ["temp-untracked.txt"], false);
+    expect(denied.ok).toBe(false);
+    expect(denied.error).toContain("includeUntracked");
+
+    const allowed = await service.discardFiles(repoDir, ["temp-untracked.txt"], true);
+    expect(allowed.ok).toBe(true);
+
+    // Concurrent stage calls on the same repo must serialize cleanly without index.lock failure
+    await writeFile(path.join(repoDir, "a.txt"), "a\n", "utf8");
+    await writeFile(path.join(repoDir, "b.txt"), "b\n", "utf8");
+    const [r1, r2] = await Promise.all([
+      service.stageFiles(repoDir, ["a.txt"]),
+      service.stageFiles(repoDir, ["b.txt"]),
+    ]);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+
+    await service.unstageFiles(repoDir, "all");
+    await service.discardFiles(repoDir, ["a.txt", "b.txt"], true);
+  });
 });

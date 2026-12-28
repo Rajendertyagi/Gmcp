@@ -6,26 +6,14 @@ import type { ToolExecContext } from "./index.ts";
 import { resolveGitBin } from "../../ops/binaries.ts";
 import { asErrorMessage, auditTool, textResult } from "./shared.ts";
 import { evaluateGitPolicy } from "../../git/policy.ts";
+import { sanitizeGitRange, sanitizeGitRef } from "../../git/validators.ts";
 
 function getGitBin(): string | null {
   return resolveGitBin();
 }
 
-const SAFE_RANGE_RE = /^[A-Za-z0-9._/~^@:+-]+$/;
-
-export function validateGitRange(range: string): string | null {
-  const trimmed = range.trim();
-  if (!trimmed || trimmed.startsWith("-")) return null;
-  if (!SAFE_RANGE_RE.test(trimmed)) return null;
-  return trimmed;
-}
-
-export function validateGitRef(ref: string): string | null {
-  const trimmed = ref.trim();
-  if (!trimmed || trimmed.startsWith("-") || trimmed.includes("..")) return null;
-  if (!SAFE_RANGE_RE.test(trimmed)) return null;
-  return trimmed;
-}
+export const validateGitRange = sanitizeGitRange;
+export const validateGitRef = sanitizeGitRef;
 
 const gitStatusSchema = z.object({});
 
@@ -238,8 +226,9 @@ export function registerGitTools(server: McpServer, ctx: RepoContext, limits: Ap
       const summary = "git status";
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "git_status", summary });
       try {
-        if (exec.gitPolicy) {
-          const check = evaluateGitPolicy({ policy: exec.gitPolicy, group: "read" });
+        const activePolicy = exec.getGitPolicy ? await exec.getGitPolicy() : exec.gitPolicy;
+        if (activePolicy) {
+          const check = evaluateGitPolicy({ policy: activePolicy, group: "read" });
           if (check.decision === "deny") {
             await auditTool(exec, ctx, "git_status", started, false, summary, check.reason);
             return textResult(JSON.stringify({ ok: false, policyBlocked: true, error: check.reason }, null, 2), true);
@@ -309,8 +298,9 @@ export function registerGitTools(server: McpServer, ctx: RepoContext, limits: Ap
       const summary = `git diff${staged ? " --cached" : ""}${range ? ` ${range}` : ""}${summaryOnly ? " --stat" : ""}${relPath ? ` ${relPath}` : ""}`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "git_diff", summary });
       try {
-        if (exec.gitPolicy) {
-          const check = evaluateGitPolicy({ policy: exec.gitPolicy, group: "read" });
+        const activePolicy = exec.getGitPolicy ? await exec.getGitPolicy() : exec.gitPolicy;
+        if (activePolicy) {
+          const check = evaluateGitPolicy({ policy: activePolicy, group: "read" });
           if (check.decision === "deny") {
             await auditTool(exec, ctx, "git_diff", started, false, summary, check.reason);
             return textResult(JSON.stringify({ ok: false, policyBlocked: true, error: check.reason }, null, 2), true);
@@ -403,8 +393,9 @@ export function registerGitTools(server: McpServer, ctx: RepoContext, limits: Ap
       const summary = `git log -n ${limit}${range ? ` ${range}` : ""}${relPath ? ` ${relPath}` : ""}`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "git_log", summary });
       try {
-        if (exec.gitPolicy) {
-          const check = evaluateGitPolicy({ policy: exec.gitPolicy, group: "read" });
+        const activePolicy = exec.getGitPolicy ? await exec.getGitPolicy() : exec.gitPolicy;
+        if (activePolicy) {
+          const check = evaluateGitPolicy({ policy: activePolicy, group: "read" });
           if (check.decision === "deny") {
             await auditTool(exec, ctx, "git_log", started, false, summary, check.reason);
             return textResult(JSON.stringify({ ok: false, policyBlocked: true, error: check.reason }, null, 2), true);
@@ -571,11 +562,12 @@ export function registerGitWriteTools(server: McpServer, ctx: RepoContext, limit
           };
         };
 
-        if (exec.gitPolicy) {
+        const activePolicy = exec.getGitPolicy ? await exec.getGitPolicy() : exec.gitPolicy;
+        if (activePolicy) {
           const branchRes = await runGit(ctx.root, ["rev-parse", "--abbrev-ref", "HEAD"], 4096, 4_000);
           const currentBranch = branchRes.ok ? branchRes.stdout.trim() : null;
           const check = evaluateGitPolicy({
-            policy: exec.gitPolicy,
+            policy: activePolicy,
             group: "commit",
             targetBranch: currentBranch && currentBranch !== "HEAD" ? currentBranch : null,
           });
@@ -603,7 +595,7 @@ export function registerGitWriteTools(server: McpServer, ctx: RepoContext, limit
               summary: `Commit ${safePaths.length} file${safePaths.length === 1 ? "" : "s"}: "${msgTrim.slice(0, 72)}"`,
               ...(currentBranch && currentBranch !== "HEAD" ? { targetBranch: currentBranch } : {}),
               details: { paths: safePaths, message: msgTrim },
-              timeoutSec: exec.gitPolicy.approvalTimeoutSec,
+              timeoutSec: activePolicy.approvalTimeoutSec,
               execute: async () => {
                 const res = await executeCommit();
                 if (!res.ok) {
