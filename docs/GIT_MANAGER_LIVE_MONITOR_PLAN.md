@@ -1,10 +1,10 @@
 # GMcp — Full Git Manager, Configurable Agent Git Policy & Live Monitor Dashboard Plan
 
-**Status:** Draft for Review (No code changes started)  
+**Status:** Phase 0 Complete (`de40e14` on `feat/git-manager-live-monitor`); ready for Phase 1 approval  
 **Target Repo:** `E:\GMcp` (`Rajendertyagi/Gmcp`)  
 **Baseline Branch:** `review/global-activity-events` (`fb353e3`)  
-**Target Branch for Execution:** `feat/git-manager-live-monitor` (branched from `review/global-activity-events`; `master` untouched)  
-**Date:** 2026-12-28
+**Active Execution Branch:** `feat/git-manager-live-monitor` (branched from `review/global-activity-events`; `master` untouched)  
+**Updated:** 2026-12-29
 
 ---
 
@@ -66,9 +66,16 @@ Before adding features, we audited `src/` (53 files, 19,605 lines) and `web/src/
   - **Theming & Token Guard:** Syncs to GMcp's light/dark theme (`pierre-light` / `pierre-dark`) and maps GMcp semantic tokens onto `--diffs-*` CSS variables on the host wrapper—zero raw hex colors or palette classes in `web/src/`, keeping `tests/ui-token-guard.test.ts` green.
   - **Memoization rule (per official docs):** Memoize `options`, `file`, `fileDiff`, and render callbacks (`useMemo` / `useCallback`) so Pierre does not unnecessarily re-parse or re-highlight.
 
-### C. Live Monitor Telemetry (Zero New Dependencies)
+### C. Live Monitor Telemetry (Zero New Dependencies — `paseo-top` & `paseo-plugin-helper` Patterns)
 - Built-in Bun/Node `node:os` + `process.memoryUsage()` + existing `RepoEventBus` SSE stream + `TunnelManager` + `ProcManager`.
-
+- **Three-tier host health thresholds** (adopted from `@xpufx/paseo-top`):
+  - **Normal:** `< 60%` CPU and `< 70%` RAM
+  - **Warning:** `60–84%` CPU or `70–84%` RAM
+  - **Critical:** `>= 85%` CPU or RAM
+- **Adaptive polling:** Throttle system telemetry refresh automatically when Overview is not active or `document.visibilityState === "hidden"` so monitoring never wastes host CPU.
+- **Bounded per-repo probes:** Max **1 in-flight probe per repo** with a `4s` per-repo timeout; slow or blocked repos render a `stale` badge cleanly instead of queuing or hanging concurrent probes.
+- **No misleading aggregation:** Operational counts (active calls, dirty repos, pending approvals, running processes) sum across repos; host CPU/RAM/uptime stay host-level and are never averaged across unrelated scopes.
+- **Strict theme-token conformance** (reinforced by `paseo-plugin-helper`'s UI guard approach): All new UI components use GMcp semantic tokens only, verified by `tests/ui-token-guard.test.ts`.
 ---
 
 ## 4. Target Modular File & Folder Structure
@@ -139,10 +146,10 @@ No agent Git permission is hardcoded. Stored in GMcp's `JsonStore` config (`gitP
 
 ## 6. Phased Execution & Verification Gates
 
-### Phase 0 — Targeted Structural Prep (Low-Risk Refactor)
-- Create `src/git/` folder skeleton and extract existing `/api/admin/repos/:id/git/*` routes from `src/http/routes-admin-v2.ts` into `src/http/routes-git.ts`.
-- Create `web/src/lib/api/` modular structure (`git.ts`, `monitor.ts`) re-exported from `web/src/lib/api.ts`.
-- **Gate:** `bun run check`, `bun --cwd web run typecheck`, `bun test` — 100% green, zero behavior change.
+### Phase 0 — Targeted Structural Prep (Completed — `de40e14`)
+- [x] Extracted the 5 existing `/api/admin/repos/:id/git/*` routes from `src/http/routes-admin-v2.ts` into `src/http/routes-git.ts` (`routes-admin-v2.ts`: `2,401 -> 1,873` lines).
+- [x] Modularized `web/src/lib/api.ts` (`693` lines) into `web/src/lib/api/{types,client,events,git}.ts` with a 5-line backwards-compatible barrel re-export.
+- [x] **Gate passed:** `bun run check`, `bun --cwd web run typecheck`, `bun run build:ui`, `bun test` (`162 pass, 0 fail`).
 
 ### Phase 1 — Shared `GitService` (`simple-git` v4.3.0), Configurable Policy & Approvals
 - Install `simple-git@^4.3.0` in root `package.json`.
@@ -160,12 +167,16 @@ No agent Git permission is hardcoded. Stored in GMcp's `JsonStore` config (`gitP
 - **Gate:** `bun run check`, `bun --cwd web run typecheck`, `bun run build:ui`, `bun test` (including `tests/ui-token-guard.test.ts`), side-by-side `gmcp.next.exe` compile.
 
 ### Phase 3 — Expanded **Overview** Live Monitor Dashboard
-- Build `src/monitor/telemetry.ts` and `src/http/routes-monitor.ts` (`/api/admin/monitor/fleet`, `/api/admin/monitor/telemetry`). Local-only Git status scan across registered repos (explicit **Fetch** / **Fetch All** buttons only—no background remote polling).
-- Build `web/src/components/monitor/*` (`SystemHealthStrip`, `ApprovalQueueBar`, `FleetTable`) and integrate into `OverviewPage.tsx` alongside existing KPIs, 7-day chart, and shared `event-feeds.tsx` live activity.
-- Wire real-time SSE updates so agent activity, Git actions, and approvals update the Fleet Table immediately.
+- Build `src/monitor/telemetry.ts` and `src/http/routes-monitor.ts` (`/api/admin/monitor/fleet`, `/api/admin/monitor/telemetry`). Local-only Git status scan across registered repos with **1 in-flight probe per repo + `4s` timeout (`stale` badge on timeout)** and explicit **Fetch** / **Fetch All** buttons only (no background remote polling).
+- Build `web/src/components/monitor/*`:
+  - `SystemHealthStrip.tsx` — Live CPU/RAM gauges with three-tier thresholds (`<60/70%` Normal, `60–84% / 70–84%` Warning, `>=85%` Critical), uptime, tunnel URL, active calls, running processes, and **adaptive polling** (slows/pauses when tab is hidden or Overview is inactive).
+  - `ApprovalQueueBar.tsx` — Pending agent Git approvals (Approve / Reject in 1 click; hidden when empty).
+  - `FleetTable.tsx` — All-repos live table showing live agent state (`running` / `idle` / `waiting for approval`), active branch switcher, dirty file count + `+additions / -deletions` shortstats, ahead/behind badges, `stale` probe indicator, and quick sync actions.
+- Integrate into `OverviewPage.tsx` alongside existing KPIs, 7-day chart, and shared `event-feeds.tsx` live activity, wired to real-time SSE updates.
 - **Gate:** Full `bun run check`, `bun --cwd web run typecheck`, `bun run build:ui`, `bun test`, end-to-end audit, and fresh `gmcp.next.exe` build.
 
 ### Optional Phase 4 (Deferred Until Needed)
 - Evaluate migrating `file-viewer.tsx` from CodeMirror to `@pierre/diffs/edit` (removes 16 `@codemirror/*` dependencies).
 - Git Worktree management (create/list/re-integrate/delete worktrees per repo).
+- Declarative Custom Metric Pills (`.jsonc` host probes for disk usage, GPU/VRAM, Docker containers with click-to-inspect drilldown, inspired by `@xpufx/paseo-top`).
 - Stage 2 items saved earlier (`gmcp.bootstrap.json` Data Folder UI, `maxSnapshotsPerRepo` setting, `master` merge).
