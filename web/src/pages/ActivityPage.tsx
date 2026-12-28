@@ -1,5 +1,4 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "wouter";
 import {
   Activity,
   CheckCircle2,
@@ -10,6 +9,7 @@ import {
   ListFilter,
   Pause,
   Play,
+  Radio,
   RefreshCw,
   Search,
   Terminal,
@@ -39,30 +39,24 @@ import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { ConfirmDialog, Dialog } from "@/components/ui/dialog";
-import { cn, fmtBytes, fmtDateTime, fmtDuration, fmtTime } from "@/lib/utils";
+import { ConfirmDialog } from "@/components/ui/dialog";
+import {
+  ActiveCallsList,
+  appendUniqueEvents,
+  DiffEventsList,
+  OutputEventsList,
+  prependUniqueEvent,
+  RepoBadgeLink,
+  ToolCallsList,
+  UnderlineTabBar,
+  type UnderlineTabItem,
+} from "@/components/event-feeds";
+import { fmtBytes, fmtDateTime, fmtDuration, fmtTime } from "@/lib/utils";
 
-type ActivityTab = "live" | "outputs" | "diffs" | "history";
-
-function prependUnique<T extends { id: string }>(prev: T[], item: T, cap: number): T[] {
-  const deduped = prev.filter((x) => x.id !== item.id);
-  return [item, ...deduped].slice(0, Math.max(1, cap));
-}
-
-function appendUnique<T extends { id: string }>(prev: T[], items: T[]): T[] {
-  const seen = new Set(prev.map((x) => x.id));
-  const out = [...prev];
-  for (const item of items) {
-    if (!seen.has(item.id)) {
-      seen.add(item.id);
-      out.push(item);
-    }
-  }
-  return out;
-}
+type ActivityTab = "tools" | "active" | "outputs" | "diffs" | "history";
 
 export function ActivityPage({ state }: { state: AdminState | null }) {
-  const [tab, setTab] = useState<ActivityTab>("live");
+  const [tab, setTab] = useState<ActivityTab>("tools");
   const [historyMode, setHistoryMode] = useState<"table" | "raw">("table");
   const [paused, setPaused] = useState(false);
   const pausedRef = useRef(false);
@@ -81,10 +75,15 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
     diffs: false,
   });
   const [loadingMore, setLoadingMore] = useState<"tool" | "output" | "diff" | null>(null);
-  const maxItemsPerRepoRef = useRef(state?.config.limits.eventMaxItemsPerRepo ?? 500);
-  maxItemsPerRepoRef.current = meta?.maxItemsPerRepo ?? state?.config.limits.eventMaxItemsPerRepo ?? 500;
 
-  // On-demand expanded details (collapsed by default)
+  const liveGlobalCapRef = useRef(500);
+  const repoCount = Math.max(1, state?.repos.length ?? 1);
+  liveGlobalCapRef.current =
+    (meta?.maxItemsPerRepo ?? state?.config.limits.eventMaxItemsPerRepo ?? 500) * repoCount;
+
+  // On-demand expanded details (all inline, collapsed by default)
+  const [expandedToolId, setExpandedToolId] = useState<string | null>(null);
+  const [expandedHistoryKey, setExpandedHistoryKey] = useState<string | null>(null);
   const [expandedOutputs, setExpandedOutputs] = useState<Set<string>>(() => new Set());
   const [expandedDiffs, setExpandedDiffs] = useState<Set<string>>(() => new Set());
   const [outputDetails, setOutputDetails] = useState<Record<string, OutputEvent | "loading" | "missing">>({});
@@ -93,9 +92,8 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
   // Persistent audit.jsonl history tab
   const [historyItems, setHistoryItems] = useState<AuditItem[]>([]);
   const [rawLog, setRawLog] = useState("");
-  const [selectedHistory, setSelectedHistory] = useState<AuditItem | null>(null);
-  const [selectedTool, setSelectedTool] = useState<ToolEvent | null>(null);
   const [clearOpen, setClearOpen] = useState(false);
+  const [revertTarget, setRevertTarget] = useState<DiffEventSummary | null>(null);
 
   // Shared filters
   const [repoFilter, setRepoFilter] = useState("");
@@ -163,11 +161,11 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
         } else if (evt.type === "active") {
           setActiveCalls(evt.active);
         } else if (evt.type === "tool") {
-          setLiveTools((prev) => prependUnique(prev, evt.item, maxItemsPerRepoRef.current));
+          setLiveTools((prev) => prependUniqueEvent(prev, evt.item, liveGlobalCapRef.current));
         } else if (evt.type === "output") {
-          setOutputs((prev) => prependUnique(prev, evt.item, maxItemsPerRepoRef.current));
+          setOutputs((prev) => prependUniqueEvent(prev, evt.item, liveGlobalCapRef.current));
         } else if (evt.type === "diff") {
-          setDiffs((prev) => prependUnique(prev, evt.item, maxItemsPerRepoRef.current));
+          setDiffs((prev) => prependUniqueEvent(prev, evt.item, liveGlobalCapRef.current));
         }
       },
       (connected) => {
@@ -191,7 +189,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
     return () => clearInterval(id);
   }, [paused, sseConnected, loadSnapshot]);
 
-  // Prune cached full details once rows age out of the capped live lists
+  // Prune cached full details once rows age out of the live lists
   useEffect(() => {
     const keep = new Set(outputs.map((o) => o.id));
     setOutputDetails((prev) => {
@@ -243,6 +241,25 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
     }
   };
 
+  const copyOutput = async (id: string) => {
+    const existing = outputDetails[id];
+    if (existing && existing !== "loading" && existing !== "missing") {
+      void navigator.clipboard.writeText(existing.stdout + (existing.stderr ? `\n${existing.stderr}` : ""));
+      toast.success("Output copied");
+      return;
+    }
+    try {
+      const res = await api<{ ok: boolean; item: OutputEvent }>(
+        `/api/admin/events/detail?type=output&id=${encodeURIComponent(id)}`,
+      );
+      setOutputDetails((prev) => ({ ...prev, [id]: res.item }));
+      void navigator.clipboard.writeText(res.item.stdout + (res.item.stderr ? `\n${res.item.stderr}` : ""));
+      toast.success("Output copied");
+    } catch {
+      toast.error("Output detail is no longer available");
+    }
+  };
+
   const toggleDiff = async (id: string) => {
     setExpandedDiffs((prev) => {
       const next = new Set(prev);
@@ -262,45 +279,33 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
     }
   };
 
-  const loadOlder = async (kind: "tool" | "output" | "diff") => {
-    if (loadingMore) return;
-    const list = kind === "tool" ? liveTools : kind === "output" ? outputs : diffs;
-    const last = list[list.length - 1];
-    if (!last) return;
-    setLoadingMore(kind);
+  const killPid = async (targetRepoId: string, pid: number) => {
     try {
-      const qs = new URLSearchParams({
-        type: kind,
-        beforeTs: last.ts,
-        beforeId: last.id,
-      });
-      if (kind === "tool") {
-        const res = await api<EventPageResult<ToolEvent>>(`/api/admin/events/page?${qs.toString()}`);
-        setLiveTools((prev) => appendUnique(prev, res.items));
-        setHasMore((prev) => ({ ...prev, tools: res.hasMore }));
-      } else if (kind === "output") {
-        const res = await api<EventPageResult<OutputEventSummary>>(`/api/admin/events/page?${qs.toString()}`);
-        setOutputs((prev) => appendUnique(prev, res.items));
-        setHasMore((prev) => ({ ...prev, outputs: res.hasMore }));
-      } else {
-        const res = await api<EventPageResult<DiffEventSummary>>(`/api/admin/events/page?${qs.toString()}`);
-        setDiffs((prev) => appendUnique(prev, res.items));
-        setHasMore((prev) => ({ ...prev, diffs: res.hasMore }));
-      }
+      const res = await api<{ killed: boolean }>(
+        `/api/admin/repos/${encodeURIComponent(targetRepoId)}/cmd/kill`,
+        {
+          method: "POST",
+          body: JSON.stringify({ pid }),
+        },
+      );
+      if (res.killed) toast.success(`Terminated PID ${pid}`);
+      else toast.error(`PID ${pid} is no longer running`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to load older items");
-    } finally {
-      setLoadingMore(null);
+      toast.error(err instanceof Error ? err.message : "Kill failed");
     }
   };
 
-  const clearLogs = async () => {
+  const confirmRevertDiff = async () => {
+    const target = revertTarget;
+    if (!target?.snapshotId) return;
     try {
-      await api("/api/admin/logs/clear", { method: "POST" });
-      toast.success("Audit log rotated to audit.1.jsonl");
-      void loadHistory();
+      await api(
+        `/api/admin/repos/${encodeURIComponent(target.repoId)}/snapshots/${encodeURIComponent(target.snapshotId)}/revert`,
+        { method: "POST" },
+      );
+      toast.success(`Reverted ${target.path} in ${target.repoId}`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Clear failed");
+      toast.error(err instanceof Error ? err.message : "Revert failed");
     }
   };
 
@@ -337,8 +342,8 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
     () =>
       outputs.filter((o) => {
         if (repoFilter && o.repoId !== repoFilter) return false;
-        if (statusFilter === "true" && (o.exitCode !== 0 || o.timedOut)) return false;
-        if (statusFilter === "false" && o.exitCode === 0 && !o.timedOut) return false;
+        if (statusFilter === "true" && (o.exitCode !== 0 || o.timedOut || o.overflow)) return false;
+        if (statusFilter === "false" && o.exitCode === 0 && !o.timedOut && !o.overflow) return false;
         if (qLower && !`${o.repoId} ${o.command} ${o.cwd}`.toLowerCase().includes(qLower)) return false;
         return true;
       }),
@@ -355,16 +360,116 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
     [diffs, repoFilter, qLower],
   );
 
-  const kpiSource = tab === "history" ? historyItems : filteredTools;
-  const okCount = kpiSource.filter((i) => i.ok).length;
-  const failCount = kpiSource.length - okCount;
-  const avgMs =
-    kpiSource.length > 0
-      ? Math.round(kpiSource.reduce((a, b) => a + (b.durationMs ?? 0), 0) / kpiSource.length)
-      : 0;
+  const loadOlder = async (kind: "tool" | "output" | "diff") => {
+    if (loadingMore) return;
+    const baseList = kind === "tool" ? liveTools : kind === "output" ? outputs : diffs;
+    const scopedList = repoFilter ? baseList.filter((item) => item.repoId === repoFilter) : baseList;
+    const last = scopedList[scopedList.length - 1] ?? baseList[baseList.length - 1];
+    if (!last) return;
+    setLoadingMore(kind);
+    try {
+      const qs = new URLSearchParams({
+        type: kind,
+        beforeTs: last.ts,
+        beforeId: last.id,
+      });
+      if (repoFilter) qs.set("repoId", repoFilter);
+      if (kind === "tool") {
+        const res = await api<EventPageResult<ToolEvent>>(`/api/admin/events/page?${qs.toString()}`);
+        setLiveTools((prev) => appendUniqueEvents(prev, res.items));
+        setHasMore((prev) => ({ ...prev, tools: res.hasMore }));
+      } else if (kind === "output") {
+        const res = await api<EventPageResult<OutputEventSummary>>(`/api/admin/events/page?${qs.toString()}`);
+        setOutputs((prev) => appendUniqueEvents(prev, res.items));
+        setHasMore((prev) => ({ ...prev, outputs: res.hasMore }));
+      } else {
+        const res = await api<EventPageResult<DiffEventSummary>>(`/api/admin/events/page?${qs.toString()}`);
+        setDiffs((prev) => appendUniqueEvents(prev, res.items));
+        setHasMore((prev) => ({ ...prev, diffs: res.hasMore }));
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to load older items");
+    } finally {
+      setLoadingMore(null);
+    }
+  };
 
-  const tabs: Array<{ id: ActivityTab; label: string; count: number; icon: typeof Activity }> = [
-    { id: "live", label: "Live Tools", count: filteredTools.length, icon: Activity },
+  const clearLogs = async () => {
+    try {
+      await api("/api/admin/logs/clear", { method: "POST" });
+      toast.success("Audit log rotated to audit.1.jsonl");
+      void loadHistory();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Clear failed");
+    }
+  };
+
+  // Tab-aware KPI cards so stats always match the currently viewed tab
+  const kpiCards = useMemo<
+    Array<{ label: string; value: string | number; tone?: "default" | "success" | "destructive" }>
+  >(() => {
+    if (tab === "active") {
+      const withPid = filteredActive.filter((c) => typeof c.pid === "number").length;
+      const activeRepos = new Set(filteredActive.map((c) => c.repoId)).size;
+      return [
+        { label: "Running now", value: filteredActive.length },
+        { label: "With PID", value: withPid },
+        { label: "Active repos", value: activeRepos },
+        { label: "Live tools", value: filteredTools.length },
+      ];
+    }
+    if (tab === "outputs") {
+      const okCount = filteredOutputs.filter((o) => o.exitCode === 0 && !o.timedOut && !o.overflow).length;
+      const failCount = filteredOutputs.length - okCount;
+      const avgMs =
+        filteredOutputs.length > 0
+          ? Math.round(filteredOutputs.reduce((a, b) => a + (b.durationMs ?? 0), 0) / filteredOutputs.length)
+          : 0;
+      return [
+        { label: "Showing", value: filteredOutputs.length },
+        { label: "Exit 0", value: okCount, tone: "success" },
+        { label: "Errors / Timeouts", value: failCount, tone: "destructive" },
+        { label: "Avg duration", value: fmtDuration(avgMs) },
+      ];
+    }
+    if (tab === "diffs") {
+      const edits = filteredDiffs.filter((d) => d.action === "edit").length;
+      const writes = filteredDiffs.length - edits;
+      const totalBytes = filteredDiffs.reduce((a, b) => a + (b.diffBytes ?? 0), 0);
+      return [
+        { label: "Showing", value: filteredDiffs.length },
+        { label: "Edits", value: edits },
+        { label: "Writes", value: writes },
+        { label: "Total diff size", value: fmtBytes(totalBytes) },
+      ];
+    }
+    const source = tab === "history" ? historyItems : filteredTools;
+    const okCount = source.filter((i) => i.ok).length;
+    const failCount = source.length - okCount;
+    const avgMs =
+      source.length > 0
+        ? Math.round(source.reduce((a, b) => a + (b.durationMs ?? 0), 0) / source.length)
+        : 0;
+    return [
+      { label: "Showing", value: source.length },
+      { label: "Succeeded", value: okCount, tone: "success" },
+      { label: "Failed", value: failCount, tone: "destructive" },
+      { label: "Avg latency", value: fmtDuration(avgMs) },
+    ];
+  }, [tab, filteredActive, filteredTools, filteredOutputs, filteredDiffs, historyItems]);
+
+  const showToolFilter = tab === "tools" || tab === "active" || tab === "history";
+  const showStatusFilter = tab === "tools" || tab === "outputs" || tab === "history";
+
+  const tabs: Array<UnderlineTabItem<ActivityTab>> = [
+    { id: "tools", label: "Tools", count: filteredTools.length, icon: Activity },
+    {
+      id: "active",
+      label: "Active",
+      count: filteredActive.length,
+      icon: Radio,
+      pulse: filteredActive.length > 0,
+    },
     { id: "outputs", label: "Outputs", count: filteredOutputs.length, icon: Terminal },
     { id: "diffs", label: "Diffs", count: filteredDiffs.length, icon: FileDiff },
     { id: "history", label: "History", count: historyItems.length, icon: FileText },
@@ -379,7 +484,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
   );
 
   return (
-    <div className="p-4 sm:p-6 max-w-6xl mx-auto space-y-4">
+    <div className="p-6 max-w-6xl mx-auto space-y-5">
       <div className="flex items-start justify-between gap-3 flex-wrap">
         <div className="min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
@@ -387,7 +492,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
             {feedStatusBadge}
           </div>
           <p className="text-xs text-muted-foreground mt-0.5">
-            Live tool calls, outputs, diffs, and persisted history across all repositories (up to{" "}
+            Live tool calls, active runs, outputs, MCP edit diffs, and persisted history across all repositories (up to{" "}
             {meta?.retentionDays ?? state?.config.limits.eventRetentionDays ?? 7} days, limited by size
             {meta?.evictedBySize ? " — oldest items trimmed to stay within budget" : ""}).
           </p>
@@ -427,66 +532,31 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
         </div>
       </div>
 
-      {/* Running now strip (responsive down to ~400px) */}
-      <Card className="p-3">
-        <div className="flex items-center justify-between gap-2 mb-2">
-          <div className="flex items-center gap-2 text-xs font-medium">
-            <span
-              className={cn(
-                "h-2 w-2 rounded-full shrink-0",
-                filteredActive.length > 0 ? "bg-success animate-pulse" : "bg-muted-foreground/40",
-              )}
-            />
-            <span>Running now</span>
-            <Badge variant="outline" className="tabular-nums">
-              {filteredActive.length}
-            </Badge>
-          </div>
-        </div>
-        {filteredActive.length === 0 ? (
-          <div className="text-xs text-muted-foreground">No active tool calls across repositories.</div>
-        ) : (
-          <div className="flex flex-wrap gap-2">
-            {filteredActive.map((call) => (
-              <Link
-                key={call.id}
-                href={`/admin/repos/${encodeURIComponent(call.repoId)}`}
-                className="flex items-center gap-1.5 rounded-md border border-border bg-secondary/40 px-2 py-1 text-xs hover:bg-accent transition-colors min-w-0 max-w-full"
-              >
-                <Badge variant="outline" className="shrink-0">
-                  {call.repoId}
-                </Badge>
-                <span className="font-mono font-medium shrink-0">{call.tool}</span>
-                {call.summary ? (
-                  <span className="text-muted-foreground truncate min-w-0">{call.summary}</span>
-                ) : null}
-              </Link>
-            ))}
-          </div>
-        )}
-      </Card>
-
-      {/* KPIs */}
+      {/* Tab-aware KPIs */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <Card>
-          <CardHeader className="pb-1"><CardDescription>Showing</CardDescription></CardHeader>
-          <CardContent><div className="text-2xl font-semibold tabular-nums">{kpiSource.length}</div></CardContent>
-        </Card>
-        <Card>
-          <CardHeader className="pb-1"><CardDescription>Succeeded</CardDescription></CardHeader>
-          <CardContent><div className="text-2xl font-semibold text-success tabular-nums">{okCount}</div></CardContent>
-        </Card>
-        <Card>
-          <CardHeader className="pb-1"><CardDescription>Failed</CardDescription></CardHeader>
-          <CardContent><div className="text-2xl font-semibold text-destructive tabular-nums">{failCount}</div></CardContent>
-        </Card>
-        <Card>
-          <CardHeader className="pb-1"><CardDescription>Avg latency</CardDescription></CardHeader>
-          <CardContent><div className="text-2xl font-semibold tabular-nums">{fmtDuration(avgMs)}</div></CardContent>
-        </Card>
+        {kpiCards.map((kpi) => (
+          <Card key={kpi.label}>
+            <CardHeader className="pb-1">
+              <CardDescription>{kpi.label}</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <div
+                className={
+                  kpi.tone === "success"
+                    ? "text-2xl font-semibold text-success tabular-nums"
+                    : kpi.tone === "destructive"
+                      ? "text-2xl font-semibold text-destructive tabular-nums"
+                      : "text-2xl font-semibold tabular-nums"
+                }
+              >
+                {kpi.value}
+              </div>
+            </CardContent>
+          </Card>
+        ))}
       </div>
 
-      {/* Filters */}
+      {/* Tab-aware Filters */}
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
         <div className="relative sm:col-span-2">
           <Search className="h-3.5 w-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -507,325 +577,96 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
             ...(state?.repos ?? []).map((r) => ({ value: r.id, label: `${r.name} (${r.id})` })),
           ]}
         />
-        <div className="flex gap-2">
-          <Select
-            value={toolFilter}
-            onValueChange={setToolFilter}
-            className="text-xs"
-            ariaLabel="Filter by tool"
-            options={[
-              { value: "", label: "All tools" },
-              ...toolNames.map((t) => ({ value: t, label: t })),
-            ]}
-          />
-          <Select
-            value={statusFilter}
-            onValueChange={setStatusFilter}
-            className="text-xs"
-            ariaLabel="Filter by status"
-            options={[
-              { value: "", label: "All" },
-              { value: "true", label: "OK" },
-              { value: "false", label: "Fail" },
-            ]}
-          />
-        </div>
-      </div>
-
-      {/* Scrollable Tabs (works cleanly down to ~400px) */}
-      <div className="flex items-center gap-1 border-b border-border overflow-x-auto">
-        {tabs.map((t) => {
-          const Icon = t.icon;
-          const active = tab === t.id;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              className={cn(
-                "relative inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer",
-                active ? "text-foreground" : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              <Icon className="h-3.5 w-3.5 shrink-0" />
-              <span>{t.label}</span>
-              <span className="text-xs font-mono tabular-nums text-muted-foreground">({t.count})</span>
-              {active ? <span className="absolute inset-x-0 bottom-0 h-0.5 bg-primary" /> : null}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* LIVE TOOLS TAB */}
-      {tab === "live" ? (
-        <Card className="overflow-hidden">
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHeader>
-                <TableRow className="bg-secondary/40 hover:bg-secondary/40">
-                  <TableHead>Time</TableHead>
-                  <TableHead>Repo</TableHead>
-                  <TableHead>Tool</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead>Summary</TableHead>
-                  <TableHead className="text-right">Duration</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {filteredTools.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={6} className="px-4 py-10 text-center text-muted-foreground">
-                      No live tool calls yet.
-                    </TableCell>
-                  </TableRow>
-                ) : (
-                  filteredTools.map((item) => (
-                    <TableRow key={item.id} onClick={() => setSelectedTool(item)} className="cursor-pointer">
-                      <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap tabular-nums">
-                        {fmtTime(item.ts)}
-                      </TableCell>
-                      <TableCell>
-                        <Link
-                          href={`/admin/repos/${encodeURIComponent(item.repoId)}`}
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <Badge variant="outline">{item.repoId}</Badge>
-                        </Link>
-                      </TableCell>
-                      <TableCell className="font-mono text-xs font-medium whitespace-nowrap">{item.tool}</TableCell>
-                      <TableCell>
-                        {item.ok ? (
-                          <Badge variant="success"><CheckCircle2 className="h-3 w-3" /> ok</Badge>
-                        ) : (
-                          <Badge variant="destructive"><XCircle className="h-3 w-3" /> fail</Badge>
-                        )}
-                      </TableCell>
-                      <TableCell className="text-muted-foreground max-w-md truncate">
-                        {item.summary || item.error || "-"}
-                      </TableCell>
-                      <TableCell className="font-mono text-xs text-muted-foreground text-right whitespace-nowrap tabular-nums">
-                        {fmtDuration(item.durationMs)}
-                      </TableCell>
-                    </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
+        {showToolFilter || showStatusFilter ? (
+          <div className="flex gap-2">
+            {showToolFilter ? (
+              <Select
+                value={toolFilter}
+                onValueChange={setToolFilter}
+                className="text-xs"
+                ariaLabel="Filter by tool"
+                options={[
+                  { value: "", label: "All tools" },
+                  ...toolNames.map((t) => ({ value: t, label: t })),
+                ]}
+              />
+            ) : null}
+            {showStatusFilter ? (
+              <Select
+                value={statusFilter}
+                onValueChange={setStatusFilter}
+                className="text-xs"
+                ariaLabel="Filter by status"
+                options={[
+                  { value: "", label: "All" },
+                  { value: "true", label: "OK" },
+                  { value: "false", label: "Fail" },
+                ]}
+              />
+            ) : null}
           </div>
-          {hasMore.tools ? (
-            <div className="border-t border-border p-2.5 flex justify-center">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={loadingMore === "tool"}
-                onClick={() => void loadOlder("tool")}
-              >
-                {loadingMore === "tool" ? "Loading..." : "Load older tool calls"}
-              </Button>
-            </div>
-          ) : null}
-        </Card>
+        ) : null}
+      </div>
+
+      {/* Unified Tabs */}
+      <UnderlineTabBar tabs={tabs} activeTab={tab} onSelect={setTab} />
+
+      {/* TOOLS TAB (inline expandable, shared with Repo Workspace) */}
+      {tab === "tools" ? (
+        <ToolCallsList
+          items={filteredTools}
+          showRepo
+          expandedId={expandedToolId}
+          onToggle={(id) => setExpandedToolId((prev) => (prev === id ? null : id))}
+          hasMore={hasMore.tools}
+          loadingMore={loadingMore === "tool"}
+          onLoadOlder={() => void loadOlder("tool")}
+        />
       ) : null}
 
-      {/* OUTPUTS TAB (collapsed by default, loads full output on demand) */}
+      {/* ACTIVE TAB (shared with Repo Workspace, with live ElapsedBadge + PID + Kill) */}
+      {tab === "active" ? (
+        <ActiveCallsList
+          items={filteredActive}
+          showRepo
+          onKillPid={(targetRepoId, pid) => void killPid(targetRepoId, pid)}
+          emptyMessage="No active tool calls across repositories."
+        />
+      ) : null}
+
+      {/* OUTPUTS TAB (shared with Repo Workspace, inline expandable + Copy) */}
       {tab === "outputs" ? (
-        <Card className="overflow-hidden">
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHeader>
-                <TableRow className="bg-secondary/40 hover:bg-secondary/40">
-                  <TableHead className="w-8" />
-                  <TableHead>Time</TableHead>
-                  <TableHead>Repo</TableHead>
-                  <TableHead>Command</TableHead>
-                  <TableHead>Exit</TableHead>
-                  <TableHead className="text-right">Size</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {filteredOutputs.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={6} className="px-4 py-10 text-center text-muted-foreground">
-                      No command outputs recorded yet.
-                    </TableCell>
-                  </TableRow>
-                ) : (
-                  filteredOutputs.map((out) => {
-                    const isOpen = expandedOutputs.has(out.id);
-                    const detail = outputDetails[out.id];
-                    const ok = out.exitCode === 0 && !out.timedOut;
-                    return (
-                      <Fragment key={out.id}>
-                        <TableRow onClick={() => void toggleOutput(out.id)} className="cursor-pointer">
-                          <TableCell className="pr-0">
-                            {isOpen ? (
-                              <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                            ) : (
-                              <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
-                            )}
-                          </TableCell>
-                          <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap tabular-nums">
-                            {fmtTime(out.ts)}
-                          </TableCell>
-                          <TableCell>
-                            <Badge variant="outline">{out.repoId}</Badge>
-                          </TableCell>
-                          <TableCell className="font-mono text-xs max-w-md truncate">{out.command}</TableCell>
-                          <TableCell>
-                            <Badge variant={ok ? "success" : "destructive"}>
-                              {out.timedOut ? "timeout" : out.exitCode === null ? "-" : `exit ${out.exitCode}`}
-                            </Badge>
-                          </TableCell>
-                          <TableCell className="font-mono text-xs text-muted-foreground text-right whitespace-nowrap tabular-nums">
-                            {fmtBytes(out.stdoutBytes + out.stderrBytes)}
-                          </TableCell>
-                        </TableRow>
-                        {isOpen ? (
-                          <TableRow className="bg-secondary/20 hover:bg-secondary/20">
-                            <TableCell colSpan={6} className="p-3">
-                              {detail === "loading" || !detail ? (
-                                <div className="text-xs text-muted-foreground">Loading output...</div>
-                              ) : detail === "missing" ? (
-                                <div className="text-xs text-muted-foreground">
-                                  Output detail is no longer available (aged out or trimmed by size limit).
-                                </div>
-                              ) : (
-                                <div className="space-y-2 text-xs">
-                                  <div className="flex items-center gap-2 flex-wrap text-muted-foreground">
-                                    <span className="font-mono">cwd: {detail.cwd || "."}</span>
-                                    <span className="font-mono tabular-nums">{fmtDuration(detail.durationMs)}</span>
-                                    {detail.overflow ? <Badge variant="warning">truncated</Badge> : null}
-                                  </div>
-                                  {detail.stdout ? (
-                                    <pre className="max-h-72 overflow-auto rounded-md border border-border bg-background p-2 font-mono whitespace-pre-wrap break-words">
-                                      {detail.stdout}
-                                    </pre>
-                                  ) : null}
-                                  {detail.stderr ? (
-                                    <pre className="max-h-72 overflow-auto rounded-md border border-destructive/30 bg-destructive/10 p-2 font-mono text-destructive whitespace-pre-wrap break-words">
-                                      {detail.stderr}
-                                    </pre>
-                                  ) : null}
-                                  {!detail.stdout && !detail.stderr ? (
-                                    <div className="text-muted-foreground">(no output)</div>
-                                  ) : null}
-                                </div>
-                              )}
-                            </TableCell>
-                          </TableRow>
-                        ) : null}
-                      </Fragment>
-                    );
-                  })
-                )}
-              </TableBody>
-            </Table>
-          </div>
-          {hasMore.outputs ? (
-            <div className="border-t border-border p-2.5 flex justify-center">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={loadingMore === "output"}
-                onClick={() => void loadOlder("output")}
-              >
-                {loadingMore === "output" ? "Loading..." : "Load older outputs"}
-              </Button>
-            </div>
-          ) : null}
-        </Card>
+        <OutputEventsList
+          items={filteredOutputs}
+          showRepo
+          expandedIds={expandedOutputs}
+          details={outputDetails}
+          onToggle={(id) => void toggleOutput(id)}
+          onCopy={(id) => void copyOutput(id)}
+          hasMore={hasMore.outputs}
+          loadingMore={loadingMore === "output"}
+          onLoadOlder={() => void loadOlder("output")}
+          emptyMessage="No command outputs recorded yet."
+        />
       ) : null}
 
-      {/* DIFFS TAB (collapsed by default, loads full diff on demand) */}
+      {/* DIFFS TAB (shared with Repo Workspace, color DiffViewer + Revert) */}
       {tab === "diffs" ? (
-        <Card className="overflow-hidden">
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHeader>
-                <TableRow className="bg-secondary/40 hover:bg-secondary/40">
-                  <TableHead className="w-8" />
-                  <TableHead>Time</TableHead>
-                  <TableHead>Repo</TableHead>
-                  <TableHead>File</TableHead>
-                  <TableHead>Action</TableHead>
-                  <TableHead className="text-right">Diff Size</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {filteredDiffs.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={6} className="px-4 py-10 text-center text-muted-foreground">
-                      No file diffs recorded yet.
-                    </TableCell>
-                  </TableRow>
-                ) : (
-                  filteredDiffs.map((d) => {
-                    const isOpen = expandedDiffs.has(d.id);
-                    const detail = diffDetails[d.id];
-                    return (
-                      <Fragment key={d.id}>
-                        <TableRow onClick={() => void toggleDiff(d.id)} className="cursor-pointer">
-                          <TableCell className="pr-0">
-                            {isOpen ? (
-                              <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                            ) : (
-                              <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
-                            )}
-                          </TableCell>
-                          <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap tabular-nums">
-                            {fmtTime(d.ts)}
-                          </TableCell>
-                          <TableCell>
-                            <Badge variant="outline">{d.repoId}</Badge>
-                          </TableCell>
-                          <TableCell className="font-mono text-xs max-w-md truncate">{d.path}</TableCell>
-                          <TableCell>
-                            <Badge variant="outline">{d.action}</Badge>
-                          </TableCell>
-                          <TableCell className="font-mono text-xs text-muted-foreground text-right whitespace-nowrap tabular-nums">
-                            {fmtBytes(d.diffBytes)}
-                          </TableCell>
-                        </TableRow>
-                        {isOpen ? (
-                          <TableRow className="bg-secondary/20 hover:bg-secondary/20">
-                            <TableCell colSpan={6} className="p-3">
-                              {detail === "loading" || !detail ? (
-                                <div className="text-xs text-muted-foreground">Loading diff...</div>
-                              ) : detail === "missing" ? (
-                                <div className="text-xs text-muted-foreground">
-                                  Diff detail is no longer available (aged out or trimmed by size limit).
-                                </div>
-                              ) : (
-                                <pre className="max-h-96 overflow-auto rounded-md border border-border bg-background p-2 text-xs font-mono whitespace-pre-wrap break-words">
-                                  {detail.diff || "(empty diff)"}
-                                </pre>
-                              )}
-                            </TableCell>
-                          </TableRow>
-                        ) : null}
-                      </Fragment>
-                    );
-                  })
-                )}
-              </TableBody>
-            </Table>
-          </div>
-          {hasMore.diffs ? (
-            <div className="border-t border-border p-2.5 flex justify-center">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={loadingMore === "diff"}
-                onClick={() => void loadOlder("diff")}
-              >
-                {loadingMore === "diff" ? "Loading..." : "Load older diffs"}
-              </Button>
-            </div>
-          ) : null}
-        </Card>
+        <DiffEventsList
+          items={filteredDiffs}
+          showRepo
+          expandedIds={expandedDiffs}
+          details={diffDetails}
+          onToggle={(id) => void toggleDiff(id)}
+          onRevert={(d) => setRevertTarget(d)}
+          hasMore={hasMore.diffs}
+          loadingMore={loadingMore === "diff"}
+          onLoadOlder={() => void loadOlder("diff")}
+          emptyMessage="No MCP file edits or checkpoint diffs recorded yet."
+        />
       ) : null}
 
-      {/* HISTORY TAB (persisted audit.jsonl) */}
+      {/* HISTORY TAB (persisted audit.jsonl, inline expandable rows) */}
       {tab === "history" ? (
         historyMode === "raw" ? (
           <Card className="p-3">
@@ -839,6 +680,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
               <Table>
                 <TableHeader>
                   <TableRow className="bg-secondary/40 hover:bg-secondary/40">
+                    <TableHead className="w-8" />
                     <TableHead>Time</TableHead>
                     <TableHead>Repo</TableHead>
                     <TableHead>Tool</TableHead>
@@ -850,39 +692,92 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
                 <TableBody>
                   {historyItems.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={6} className="px-4 py-10 text-center text-muted-foreground">
+                      <TableCell colSpan={7} className="px-4 py-10 text-center text-muted-foreground">
                         No matching tool calls found.
                       </TableCell>
                     </TableRow>
                   ) : (
-                    historyItems.map((item, idx) => (
-                      <TableRow
-                        key={`${item.requestId}-${idx}`}
-                        onClick={() => setSelectedHistory(item)}
-                        className="cursor-pointer"
-                      >
-                        <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap tabular-nums">
-                          {fmtTime(item.ts)}
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant="outline">{item.repoId ?? "-"}</Badge>
-                        </TableCell>
-                        <TableCell className="font-mono text-xs font-medium">{item.tool ?? item.event}</TableCell>
-                        <TableCell>
-                          {item.ok ? (
-                            <Badge variant="success"><CheckCircle2 className="h-3 w-3" /> ok</Badge>
-                          ) : (
-                            <Badge variant="destructive"><XCircle className="h-3 w-3" /> fail</Badge>
-                          )}
-                        </TableCell>
-                        <TableCell className="text-muted-foreground max-w-md truncate">
-                          {item.summary || item.error || "-"}
-                        </TableCell>
-                        <TableCell className="font-mono text-xs text-muted-foreground text-right whitespace-nowrap tabular-nums">
-                          {fmtDuration(item.durationMs)}
-                        </TableCell>
-                      </TableRow>
-                    ))
+                    historyItems.map((item, idx) => {
+                      const rowKey = `${item.requestId}-${idx}`;
+                      const isOpen = expandedHistoryKey === rowKey;
+                      return (
+                        <Fragment key={rowKey}>
+                          <TableRow
+                            onClick={() => setExpandedHistoryKey(isOpen ? null : rowKey)}
+                            className="cursor-pointer"
+                          >
+                            <TableCell className="pr-0">
+                              {isOpen ? (
+                                <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                              )}
+                            </TableCell>
+                            <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap tabular-nums">
+                              {fmtTime(item.ts)}
+                            </TableCell>
+                            <TableCell>
+                              {item.repoId ? (
+                                <RepoBadgeLink repoId={item.repoId} />
+                              ) : (
+                                <Badge variant="outline">-</Badge>
+                              )}
+                            </TableCell>
+                            <TableCell className="font-mono text-xs font-medium">{item.tool ?? item.event}</TableCell>
+                            <TableCell>
+                              {item.ok ? (
+                                <Badge variant="success">
+                                  <CheckCircle2 className="h-3 w-3" /> ok
+                                </Badge>
+                              ) : (
+                                <Badge variant="destructive">
+                                  <XCircle className="h-3 w-3" /> fail
+                                </Badge>
+                              )}
+                            </TableCell>
+                            <TableCell className="text-muted-foreground max-w-md truncate">
+                              {item.summary || item.error || "-"}
+                            </TableCell>
+                            <TableCell className="font-mono text-xs text-muted-foreground text-right whitespace-nowrap tabular-nums">
+                              {fmtDuration(item.durationMs)}
+                            </TableCell>
+                          </TableRow>
+                          {isOpen ? (
+                            <TableRow className="bg-secondary/20 hover:bg-secondary/20">
+                              <TableCell colSpan={7} className="p-3">
+                                <div className="space-y-2 text-xs">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <Badge variant={item.ok ? "success" : "destructive"}>
+                                      {item.ok ? "Succeeded" : "Failed"}
+                                    </Badge>
+                                    <span className="font-mono text-muted-foreground">{fmtDateTime(item.ts)}</span>
+                                    <span className="font-mono text-muted-foreground tabular-nums">
+                                      {fmtDuration(item.durationMs)}
+                                    </span>
+                                    <span className="font-mono text-muted-foreground ml-auto">
+                                      req={item.requestId}
+                                    </span>
+                                  </div>
+                                  {item.summary ? (
+                                    <pre className="rounded-md border border-border bg-background p-2 font-mono whitespace-pre-wrap break-words">
+                                      {item.summary}
+                                    </pre>
+                                  ) : null}
+                                  {item.error ? (
+                                    <pre className="rounded-md border border-destructive/30 bg-destructive/10 p-2 font-mono text-destructive whitespace-pre-wrap break-words">
+                                      {item.error}
+                                    </pre>
+                                  ) : null}
+                                  <pre className="max-h-60 overflow-auto rounded-md border border-border bg-background p-2 text-xs font-mono">
+                                    {JSON.stringify(item, null, 2)}
+                                  </pre>
+                                </div>
+                              </TableCell>
+                            </TableRow>
+                          ) : null}
+                        </Fragment>
+                      );
+                    })
                   )}
                 </TableBody>
               </Table>
@@ -890,79 +785,6 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
           </Card>
         )
       ) : null}
-
-      <Dialog
-        open={!!selectedTool}
-        onClose={() => setSelectedTool(null)}
-        title={selectedTool ? `${selectedTool.tool} — ${selectedTool.repoId}` : ""}
-        description={selectedTool ? fmtDateTime(selectedTool.ts) : undefined}
-      >
-        {selectedTool ? (
-          <div className="space-y-3 text-xs">
-            <div className="flex items-center gap-2 flex-wrap">
-              <Badge variant={selectedTool.ok ? "success" : "destructive"}>
-                {selectedTool.ok ? "Succeeded" : "Failed"}
-              </Badge>
-              <span className="font-mono text-muted-foreground">{fmtDuration(selectedTool.durationMs)}</span>
-              <span className="font-mono text-muted-foreground ml-auto">{selectedTool.requestId}</span>
-            </div>
-            {selectedTool.summary ? (
-              <div>
-                <div className="text-xs font-medium text-muted-foreground mb-1">Summary</div>
-                <pre className="rounded-md border border-border bg-background p-2 font-mono whitespace-pre-wrap">
-                  {selectedTool.summary}
-                </pre>
-              </div>
-            ) : null}
-            {selectedTool.error ? (
-              <div>
-                <div className="text-xs font-medium text-destructive mb-1">Error</div>
-                <pre className="rounded-md border border-destructive/30 bg-destructive/10 p-2 font-mono text-destructive whitespace-pre-wrap">
-                  {selectedTool.error}
-                </pre>
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-      </Dialog>
-
-      <Dialog
-        open={!!selectedHistory}
-        onClose={() => setSelectedHistory(null)}
-        title={selectedHistory ? `${selectedHistory.tool ?? selectedHistory.event} — ${selectedHistory.repoId ?? ""}` : ""}
-        description={selectedHistory ? fmtDateTime(selectedHistory.ts) : undefined}
-      >
-        {selectedHistory ? (
-          <div className="space-y-3 text-xs">
-            <div className="flex items-center gap-2 flex-wrap">
-              <Badge variant={selectedHistory.ok ? "success" : "destructive"}>
-                {selectedHistory.ok ? "Succeeded" : "Failed"}
-              </Badge>
-              <span className="font-mono text-muted-foreground">{fmtDuration(selectedHistory.durationMs)}</span>
-              <span className="font-mono text-muted-foreground ml-auto">{selectedHistory.requestId}</span>
-            </div>
-            {selectedHistory.summary ? (
-              <div>
-                <div className="text-xs font-medium text-muted-foreground mb-1">Summary</div>
-                <pre className="rounded-md border border-border bg-background p-2 font-mono whitespace-pre-wrap">
-                  {selectedHistory.summary}
-                </pre>
-              </div>
-            ) : null}
-            {selectedHistory.error ? (
-              <div>
-                <div className="text-xs font-medium text-destructive mb-1">Error</div>
-                <pre className="rounded-md border border-destructive/30 bg-destructive/10 p-2 font-mono text-destructive whitespace-pre-wrap">
-                  {selectedHistory.error}
-                </pre>
-              </div>
-            ) : null}
-            <pre className="rounded-md border border-border bg-background p-2 text-xs font-mono overflow-auto">
-              {JSON.stringify(selectedHistory, null, 2)}
-            </pre>
-          </div>
-        ) : null}
-      </Dialog>
 
       <ConfirmDialog
         open={clearOpen}
@@ -972,6 +794,20 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
         destructive
         onClose={() => setClearOpen(false)}
         onConfirm={clearLogs}
+      />
+
+      <ConfirmDialog
+        open={!!revertTarget}
+        title={revertTarget ? `Revert ${revertTarget.path}?` : "Revert file?"}
+        description={
+          revertTarget
+            ? `This will restore the pre-edit snapshot in repository "${revertTarget.repoId}". This action is 1-way.`
+            : ""
+        }
+        confirmLabel="Revert file"
+        destructive
+        onClose={() => setRevertTarget(null)}
+        onConfirm={confirmRevertDiff}
       />
     </div>
   );

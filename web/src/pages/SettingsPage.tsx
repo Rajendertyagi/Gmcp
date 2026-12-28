@@ -366,7 +366,7 @@ export function SettingsPage({
   const effectiveBudgetMb = Number(limits.eventTotalByteBudgetMb) || state?.config.limits.eventTotalByteBudgetMb || 16;
 
   return (
-    <div className="p-6 max-w-5xl mx-auto space-y-5">
+    <div className="p-6 max-w-6xl mx-auto space-y-5">
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div className="min-w-0">
           <h1 className="text-xl font-semibold tracking-tight">Settings</h1>

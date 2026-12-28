@@ -67,4 +67,24 @@ describe("UI token guard", () => {
 
     expect(violations).toEqual([]);
   });
+  test("components and pages contain no native browser dialogs (alert/confirm/prompt)", async () => {
+    const files = await listFiles(WEB_SRC);
+    const nativeDialogRe = /\b(?:window\.)?(?:alert|confirm|prompt)\s*\(/g;
+    const violations: string[] = [];
+
+    for (const file of files) {
+      const rel = path.relative(WEB_SRC, file).replace(/\\/g, "/");
+      const text = await readFile(file, "utf8");
+      const lines = text.split(/\r?\n/);
+      lines.forEach((line, idx) => {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("//") || trimmed.startsWith("*")) return;
+        nativeDialogRe.lastIndex = 0;
+        const m = nativeDialogRe.exec(line);
+        if (m) violations.push(`${rel}:${idx + 1} [native-dialog] ${m[0]}`);
+      });
+    }
+
+    expect(violations).toEqual([]);
+  });
 });

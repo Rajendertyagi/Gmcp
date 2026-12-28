@@ -5,12 +5,12 @@
 GMcp is a lean, single-process local MCP server in **`E:\GMcp`** built with **Bun + TypeScript** that exposes multiple local repositories to Gemini Web, Claude, ChatGPT, and local MCP clients behind a single HTTPS tunnel, with an embedded local-only React/Radix web admin UI (`gmcp.exe`).
 
 ### Current Verified Baseline (as of 2026-12-28)
-- **Active review branch:** `review/global-activity-events` (`master` at `97e5521516f3dc75885e091f2fcdfa484792bc5f`; Stage 0 at `32e118c`; Stage 1 implementation at `1969f33`).
+- **Active review branch:** `review/global-activity-events` (`master` at `97e5521516f3dc75885e091f2fcdfa484792bc5f`; Stage 0 at `32e118c`; Stage 1 + re-audit at `5600e04`; plus unified UI consistency pass).
 - **Latest test & build status (2026-12-28):**
   - `bun run check`: 0 errors in 92 files
   - `bun --cwd web run typecheck`: 0 errors
-  - `bun run build:ui`: `web/dist/index.html` `1,485.18 kB` (gzip `473.05 kB`)
-  - `bun test`: **159 pass, 0 fail, 1,635 `expect()` calls across 38 files** (2026-12-28)
+  - `bun run build:ui`: `web/dist/index.html` `1,483.22 kB` (gzip `474.17 kB`)
+  - `bun test`: **162 pass, 0 fail, 1,652 `expect()` calls across 38 files** (2026-12-28)
   - Side-by-side binary: `gmcp.next.exe` **`121.0 MB`** (live `gmcp.exe` untouched)
 - **Live MCP tool surface:** **27** repo-scoped tools + `list_repos` = **28 tools** on universal `/mcp` (plus per-repo `/mcp/:repoId` and read-only `/mcp/ro`, `/mcp/:repoId/ro`). Includes full Phase 12 file & Git tools (`fs_manage` `mkdir`/`rename`/`delete`/`copy`/`zip_create`/`zip_extract`, `fs_edit_file` `replaceAll`/`matchCount`/`expectedSha256`, `git_status`, `git_diff`, `git_log`, `git_commit`, default ignore patterns) and Phase 14 media/OS tools (`harvest_clipboard_image`, `capture_screenshot`, `preview_grid`, `read_media_file`).
 
@@ -79,7 +79,7 @@ GMcp Bun server (single process + self-restart supervisor)
 
 ## 3) Active work (Stage 1)
 
-**Status:** Implemented and verified on `review/global-activity-events` (commit `1969f33`, 2026-12-28). Live `gmcp.exe` untouched; side-by-side `gmcp.next.exe` built and ready for review.
+**Status:** Implemented and verified on `review/global-activity-events` (Stage 1 + re-audit at `5600e04`, followed by unified UI consistency pass, 2026-12-28). Live `gmcp.exe` untouched; side-by-side `gmcp.next.exe` built and ready for review.
 
 ### Guardrails
 - Zero new dependencies (`package.json` and `web/package.json` untouched).
@@ -152,4 +152,4 @@ GMcp Bun server (single process + self-restart supervisor)
 - **Phase 13 — Seamless Always-On, Universal `/mcp` & Reliability Hardening (Completed, 2026-12-27 to 2026-12-28):** Universal `/mcp` & `/mcp/ro`, `localAuthMode`, self-restart supervisor (`RESTART_EXIT_CODE = 75`), per-file edit serialization, server-owned backup-before-edit guard, 5-state managed process auto-restart, tunnel watchdog, mid-run steer notes, custom theme importer, tool toggles, design-token guard (`tests/ui-token-guard.test.ts`), and admin file-tree context menu.
 - **Phase 14 — Remaining V1 Media & OS Tools (Completed, 2026-12-27, commits `e5ab962`, `3f32d59`, `a96bfd6`, `0296015`):** Added `harvest_clipboard_image`, `capture_screenshot`, `preview_grid`, and `read_media_file` (`unpdf` + `@p10node/convert` + CSV/TSV + OCR). Verified at milestone (2026-12-27): 96/96 tests passing, compiled `gmcp.exe` `118.9 MB`.
 - **Stage 0 — Global Activity Events Baseline (Completed & Pushed, 2026-12-28, commit `32e118c`):** All-repos live activity stream with summary snapshots and on-demand detail loading. Verified (2026-12-28): 152 pass, 0 fail, 1,563 `expect()` calls across 37 files; `gmcp.next.exe` `120.9 MB`.
-- **Stage 1 — Lean Events, Settings-Driven Limits & Durability (Completed, 2026-12-28, commit `1969f33`):** Items A–E implemented and verified (2026-12-28): 159 pass, 0 fail, 1,635 `expect()` calls across 38 files; `gmcp.next.exe` `121.0 MB`.
+- **Stage 1 — Lean Events, Settings-Driven Limits, Re-Audit & Unified UI Consistency (Completed, 2026-12-28, `5600e04` + UI consistency pass):** Items A–E, 5 re-audit fixes, shared event-feed components across Activity & Repo Workspace, live Overview refresh, and zero-native-dialog guard verified (2026-12-28): 162 pass, 0 fail, 1,652 `expect()` calls across 38 files; `gmcp.next.exe` `121.0 MB`.

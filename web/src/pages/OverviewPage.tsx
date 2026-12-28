@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link } from "wouter";
 import { ArrowRight, CheckCircle2, XCircle, Globe, FolderGit2, Activity, Zap, AlertTriangle } from "lucide-react";
 import {
   api,
+  subscribeGlobalEvents,
   type AdminState,
   type AuditCoverage,
   type AuditItem,
@@ -12,6 +13,7 @@ import {
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { RepoBadgeLink } from "@/components/event-feeds";
 import { fmtDuration, fmtTime } from "@/lib/utils";
 
 function formatLocalWeekday(dateKey: string): string {
@@ -82,7 +84,7 @@ export function OverviewPage({
   const [dailyCounts, setDailyCounts] = useState<DailyAuditCount[]>([]);
   const [auditCoverage, setAuditCoverage] = useState<AuditCoverage | null>(null);
 
-  useEffect(() => {
+  const loadOverviewActivity = useCallback(() => {
     const tzOffsetMinutes = new Date().getTimezoneOffset();
     void api<{
       items: AuditItem[];
@@ -95,7 +97,28 @@ export function OverviewPage({
         if (r.auditCoverage) setAuditCoverage(r.auditCoverage);
       })
       .catch(() => {});
-  }, [state?.instanceId]);
+  }, []);
+
+  useEffect(() => {
+    loadOverviewActivity();
+  }, [state?.instanceId, loadOverviewActivity]);
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const stop = subscribeGlobalEvents((evt) => {
+      if (evt.type !== "tool") return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (document.visibilityState === "visible") {
+          loadOverviewActivity();
+        }
+      }, 600);
+    });
+    return () => {
+      if (timer) clearTimeout(timer);
+      stop();
+    };
+  }, [loadOverviewActivity]);
 
   const repos = state?.repos ?? [];
   const enabled = repos.filter((r) => r.enabled);
@@ -108,7 +131,7 @@ export function OverviewPage({
       : 0;
 
   return (
-    <div className="p-6 max-w-7xl mx-auto space-y-6">
+    <div className="p-6 max-w-6xl mx-auto space-y-5">
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Overview</h1>
@@ -206,8 +229,11 @@ export function OverviewPage({
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <div className="text-3xl font-semibold tracking-tight tabular-nums">{activity.length}</div>
+            <div className="text-3xl font-semibold tracking-tight tabular-nums">
+              {activity.length >= 200 ? "200+" : activity.length}
+            </div>
             <p className="text-xs text-muted-foreground mt-1 tabular-nums">
+              {activity.length >= 200 ? "last 200 · " : ""}
               {okCount} ok · {failCount} failed
             </p>
           </CardContent>
@@ -319,9 +345,11 @@ export function OverviewPage({
                     <XCircle className="h-3.5 w-3.5 text-destructive shrink-0" />
                   )}
                   <span className="font-mono text-muted-foreground w-16 shrink-0">{fmtTime(item.ts)}</span>
-                  <Badge variant="outline" className="shrink-0">
-                    {item.repoId ?? "-"}
-                  </Badge>
+                  {item.repoId ? (
+                    <RepoBadgeLink repoId={item.repoId} />
+                  ) : (
+                    <Badge variant="outline" className="shrink-0">-</Badge>
+                  )}
                   <code className="font-mono font-medium shrink-0">{item.tool ?? item.event}</code>
                   <span className="text-muted-foreground truncate flex-1">{item.summary || item.error || ""}</span>
                   <span className="font-mono text-muted-foreground shrink-0">{fmtDuration(item.durationMs)}</span>

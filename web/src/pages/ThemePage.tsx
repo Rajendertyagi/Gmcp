@@ -140,7 +140,7 @@ export function ThemePage() {
   const previewDark = parsed?.ok ? parsed.data.dark : saved.dark;
 
   return (
-    <div className="p-6 max-w-5xl mx-auto space-y-5">
+    <div className="p-6 max-w-6xl mx-auto space-y-5">
       <div className="flex items-start justify-between gap-4 flex-wrap">
         <div>
           <h1 className="text-xl font-semibold tracking-tight flex items-center gap-2">

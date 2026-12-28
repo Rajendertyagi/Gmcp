@@ -61,36 +61,21 @@ import { FileViewer } from "@/components/file-viewer";
 import { DiffViewer } from "@/components/diff-viewer";
 import { ConnectClientModal } from "@/components/connect-client-modal";
 import { ToolParamsList, extractSchemaParams } from "@/components/tool-schema";
-import { cn, fmtBytes, fmtDuration, fmtTime } from "@/lib/utils";
+import { ConfirmDialog } from "@/components/ui/dialog";
+import {
+  ActiveCallsList,
+  appendUniqueEvents,
+  DiffEventsList,
+  OutputEventsList,
+  prependUniqueEvent,
+  toolIcon,
+  ToolCallsList,
+  UnderlineTabBar,
+} from "@/components/event-feeds";
+import { cn, fmtTime } from "@/lib/utils";
 
 type InspectorTab = "file" | "tools" | "active" | "outputs" | "diffs" | "goals" | "preview";
 type DiffsMode = "git" | "commits" | "checkpoints";
-
-function ElapsedBadge({ startedAt }: { startedAt: number }) {
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 250);
-    return () => clearInterval(id);
-  }, []);
-  return <Badge variant="secondary">{fmtDuration(Math.max(0, nowMs - startedAt))}</Badge>;
-}
-
-function prependUniqueEvent<T extends { id: string }>(prev: T[], item: T, cap: number): T[] {
-  const deduped = prev.filter((x) => x.id !== item.id);
-  return [item, ...deduped].slice(0, Math.max(1, cap));
-}
-
-function appendUniqueEvents<T extends { id: string }>(prev: T[], items: T[]): T[] {
-  const seen = new Set(prev.map((x) => x.id));
-  const out = [...prev];
-  for (const item of items) {
-    if (!seen.has(item.id)) {
-      seen.add(item.id);
-      out.push(item);
-    }
-  }
-  return out;
-}
 
 const VALID_TABS = new Set<InspectorTab>(["file", "tools", "active", "outputs", "diffs", "goals", "preview"]);
 const VALID_DIFFS_MODES = new Set<DiffsMode>(["git", "commits", "checkpoints"]);
@@ -199,12 +184,6 @@ function isBinaryPreviewPath(p?: string): boolean {
   return BINARY_PREVIEW_EXTS.has(p.slice(idx).toLowerCase());
 }
 
-function toolIcon(tool: string) {
-  if (tool === "run_cmd") return Terminal;
-  if (tool === "fs_edit_file" || tool === "fs_write_batch" || tool === "fs_manage") return Pencil;
-  if (tool === "search_files") return Search;
-  return FileText;
-}
 
 function gitStatusColor(status: GitChangeFile["status"]): string {
   if (status === "M") return "text-warning";
@@ -248,6 +227,9 @@ export function RepoWorkspacePage({
   } | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileDirty, setFileDirty] = useState(false);
+  const [discardConfirm, setDiscardConfirm] = useState<{ kind: "open"; path: string } | { kind: "close" } | null>(
+    null,
+  );
   const [gitChanges, setGitChanges] = useState<GitChangeFile[]>([]);
   const [gitBranch, setGitBranch] = useState<string | null>(null);
   const [gitIsRepo, setGitIsRepo] = useState(true);
@@ -796,8 +778,8 @@ export function RepoWorkspacePage({
   const openFilePath = useCallback(
     async (relPath: string, opts?: { force?: boolean }) => {
       if (fileDirty && !opts?.force && selectedFile?.path !== relPath) {
-        const ok = window.confirm("You have unsaved changes. Discard them and open the new file?");
-        if (!ok) return;
+        setDiscardConfirm({ kind: "open", path: relPath });
+        return;
       }
       setFileLoading(true);
       setTab("file");
@@ -1228,40 +1210,26 @@ export function RepoWorkspacePage({
 
         {/* RIGHT PANE — Live Tabbed Inspector */}
         <Panel defaultSize="68%" minSize="30%" className="flex flex-col min-h-0 bg-card/20">
-          <div className="flex items-center border-b border-border px-2 shrink-0 gap-1 overflow-x-auto">
-            {(
-              [
-                { id: "file", label: "File", count: 0 },
-                { id: "tools", label: "Tools", count: tools.length },
-                { id: "active", label: "Active", count: active.length },
-                { id: "outputs", label: "Outputs", count: outputs.length },
-                { id: "diffs", label: "Diffs", count: totalDiffCount },
-                { id: "goals", label: "Goals", count: goals.filter((g) => g.status === "open").length + steerNotes.filter((n) => n.status === "queued").length },
-                { id: "preview", label: "Preview", count: panelState ? 1 : 0 },
-              ] as Array<{ id: InspectorTab; label: string; count: number }>
-            ).map((t) => (
-              <button
-                type="button"
-                key={t.id}
-                onClick={() => setTab(t.id)}
-                className={cn(
-                  "relative px-3 py-2.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer inline-flex items-center gap-1.5",
-                  tab === t.id ? "text-foreground" : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                <span>{t.label}</span>
-                {t.id === "file" && fileDirty ? (
-                  <span className="h-1.5 w-1.5 rounded-full bg-warning" title="Unsaved changes" />
-                ) : null}
-                {t.count > 0 ? (
-                  <span className="text-xs font-mono tabular-nums text-muted-foreground">{t.count}</span>
-                ) : null}
-                {tab === t.id ? (
-                  <span className="absolute bottom-0 left-2 right-2 h-[2px] rounded-full bg-primary" />
-                ) : null}
-              </button>
-            ))}
-          </div>
+          <UnderlineTabBar
+            className="px-2 shrink-0"
+            activeTab={tab}
+            onSelect={setTab}
+            tabs={[
+              { id: "file", label: "File", count: 0, dirty: fileDirty },
+              { id: "tools", label: "Tools", count: tools.length },
+              { id: "active", label: "Active", count: active.length, pulse: active.length > 0 },
+              { id: "outputs", label: "Outputs", count: outputs.length },
+              { id: "diffs", label: "Diffs", count: totalDiffCount },
+              {
+                id: "goals",
+                label: "Goals",
+                count:
+                  goals.filter((g) => g.status === "open").length +
+                  steerNotes.filter((n) => n.status === "queued").length,
+              },
+              { id: "preview", label: "Preview", count: panelState ? 1 : 0 },
+            ]}
+          />
 
           <div className="flex-1 overflow-y-auto p-4">
             {/* FILE VIEWER */}
@@ -1295,7 +1263,10 @@ export function RepoWorkspacePage({
                   onDirtyChange={setFileDirty}
                   onViewDiff={selectedGitChange ? () => openGitDiffFor(selectedFile.path) : undefined}
                   onClose={() => {
-                    if (fileDirty && !window.confirm("You have unsaved changes. Discard and close?")) return;
+                    if (fileDirty) {
+                      setDiscardConfirm({ kind: "close" });
+                      return;
+                    }
                     setSelectedFile(null);
                     setFileDirty(false);
                   }}
@@ -1429,203 +1400,47 @@ export function RepoWorkspacePage({
                     ) : null}
                   </div>
                 ) : (
-                  <div className="relative pl-6 space-y-2 before:absolute before:left-[11px] before:top-2 before:bottom-2 before:w-[1px] before:bg-border">
-                    {tools.map((item) => {
-                      const Icon = toolIcon(item.tool);
-                      const open = expandedTool === item.id;
-                      return (
-                        <div key={item.id} className="relative">
-                          <span
-                            className={cn(
-                              "absolute -left-[21px] top-2.5 flex h-4 w-4 items-center justify-center rounded-full border bg-background",
-                              item.ok ? "border-success/50 text-success" : "border-destructive/60 text-destructive",
-                            )}
-                          >
-                            <span className={cn("h-1.5 w-1.5 rounded-full", item.ok ? "bg-success" : "bg-destructive")} />
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setExpandedTool(open ? null : item.id)}
-                            className="w-full rounded-lg border border-border bg-card p-2.5 text-left hover:bg-accent/40 transition-colors cursor-pointer"
-                          >
-                            <div className="flex items-center gap-2 text-xs">
-                              <Icon className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                              <code className="font-mono font-medium shrink-0">{item.tool}</code>
-                              <span className="text-muted-foreground truncate flex-1">{item.summary}</span>
-                              <span className="font-mono text-xs tabular-nums text-muted-foreground shrink-0">
-                                {fmtDuration(item.durationMs)}
-                              </span>
-                              <span className="font-mono text-xs tabular-nums text-muted-foreground shrink-0">
-                                {fmtTime(item.ts)}
-                              </span>
-                            </div>
-                            {open ? (
-                              <div className="mt-2 pt-2 border-t border-border/60 text-xs space-y-1">
-                                <div className="flex items-center gap-2">
-                                  {item.ok ? (
-                                    <span className="inline-flex items-center gap-1 text-success">
-                                      <CheckCircle2 className="h-3.5 w-3.5" /> Succeeded
-                                    </span>
-                                  ) : (
-                                    <span className="inline-flex items-center gap-1 text-destructive">
-                                      <XCircle className="h-3.5 w-3.5" /> Failed
-                                    </span>
-                                  )}
-                                  <span className="text-muted-foreground font-mono">req={item.requestId}</span>
-                                </div>
-                                {item.error ? (
-                                  <pre className="rounded bg-destructive/10 p-2 text-destructive whitespace-pre-wrap">
-                                    {item.error}
-                                  </pre>
-                                ) : null}
-                              </div>
-                            ) : null}
-                          </button>
-                        </div>
-                      );
-                    })}
-                    {eventsHasMore.tools ? (
-                      <div className="flex justify-center pt-1">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={loadingMoreEvents === "tool"}
-                          onClick={() => void loadOlderRepoEvents("tool")}
-                        >
-                          {loadingMoreEvents === "tool" ? "Loading..." : "Load older tool calls"}
-                        </Button>
-                      </div>
-                    ) : null}
-                  </div>
+                  <ToolCallsList
+                    items={tools}
+                    expandedId={expandedTool}
+                    onToggle={(id) => setExpandedTool((prev) => (prev === id ? null : id))}
+                    hasMore={eventsHasMore.tools}
+                    loadingMore={loadingMoreEvents === "tool"}
+                    onLoadOlder={() => void loadOlderRepoEvents("tool")}
+                  />
                 )}
               </div>
             ) : null}
 
             {/* ACTIVE */}
             {tab === "active" ? (
-              active.length === 0 ? (
-                <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
-                  No tool calls running right now.
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {active.map((c) => (
-                    <div key={c.id} className="flex items-center justify-between gap-3 rounded-lg border border-border bg-card p-3">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="h-2 w-2 rounded-full bg-warning animate-pulse" />
-                          <code className="text-xs font-mono font-medium">{c.tool}</code>
-                          <ElapsedBadge startedAt={c.startedAt} />
-                          {c.pid ? <Badge variant="outline">PID {c.pid}</Badge> : null}
-                        </div>
-                        <div className="text-xs text-muted-foreground truncate mt-0.5">{c.summary}</div>
-                      </div>
-                      {c.pid ? (
-                        <Button variant="destructive" size="sm" onClick={() => void killPid(c.pid!)}>
-                          <StopCircle className="h-3.5 w-3.5" />
-                          Kill
-                        </Button>
-                      ) : null}
-                    </div>
-                  ))}
-                </div>
-              )
+              <ActiveCallsList
+                items={active}
+                fullHeight
+                onKillPid={(_targetRepoId, pid) => void killPid(pid)}
+              />
             ) : null}
 
             {/* OUTPUTS */}
             {tab === "outputs" ? (
-              outputs.length === 0 ? (
-                <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
-                  No command outputs captured yet.
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {outputs.map((o) => {
-                    const isOpen = expandedOutputIds.has(o.id);
-                    const detail = outputDetails[o.id];
-                    return (
-                      <div key={o.id} className="rounded-lg border border-border bg-card p-3 space-y-2">
-                        <div className="flex items-center justify-between gap-2 flex-wrap">
-                          <button
-                            type="button"
-                            className="flex items-center gap-2 min-w-0 text-left flex-1"
-                            onClick={() => void toggleOutputDetail(o.id)}
-                          >
-                            {isOpen ? (
-                              <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                            ) : (
-                              <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                            )}
-                            <Terminal className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                            <code className="text-xs font-mono font-medium truncate">{o.command}</code>
-                          </button>
-                          <div className="flex items-center gap-1.5">
-                            <Badge variant={o.exitCode === 0 && !o.timedOut && !o.overflow ? "success" : "destructive"}>
-                              {o.timedOut ? "timeout" : o.overflow ? "overflow" : `exit ${o.exitCode ?? "?"}`}
-                            </Badge>
-                            <span className="text-xs font-mono tabular-nums text-muted-foreground">
-                              {fmtBytes(o.stdoutBytes + o.stderrBytes)}
-                            </span>
-                            <span className="text-xs font-mono tabular-nums text-muted-foreground">
-                              {fmtDuration(o.durationMs)}
-                            </span>
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              className="h-7 w-7"
-                              onClick={() => void copyOutputDetail(o.id)}
-                            >
-                              <Copy className="h-3.5 w-3.5" />
-                            </Button>
-                          </div>
-                        </div>
-                        {isOpen ? (
-                          detail === "loading" || !detail ? (
-                            <div className="text-xs text-muted-foreground">Loading output...</div>
-                          ) : detail === "missing" ? (
-                            <div className="text-xs text-muted-foreground">
-                              Output detail is no longer available (aged out or trimmed by size limit).
-                            </div>
-                          ) : (
-                            <>
-                              {detail.stdout ? (
-                                <pre className="max-h-60 overflow-auto rounded-md border border-border bg-background p-2.5 text-xs font-mono whitespace-pre-wrap">
-                                  {detail.stdout}
-                                </pre>
-                              ) : null}
-                              {detail.stderr ? (
-                                <pre className="max-h-40 overflow-auto rounded-md border border-destructive/30 bg-destructive/10 p-2.5 text-xs font-mono text-destructive whitespace-pre-wrap">
-                                  {detail.stderr}
-                                </pre>
-                              ) : null}
-                              {!detail.stdout && !detail.stderr ? (
-                                <div className="text-xs text-muted-foreground">(no output)</div>
-                              ) : null}
-                            </>
-                          )
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                  {eventsHasMore.outputs ? (
-                    <div className="flex justify-center pt-1">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={loadingMoreEvents === "output"}
-                        onClick={() => void loadOlderRepoEvents("output")}
-                      >
-                        {loadingMoreEvents === "output" ? "Loading..." : "Load older outputs"}
-                      </Button>
-                    </div>
-                  ) : null}
-                  {eventsMeta ? (
-                    <p className="text-xs text-muted-foreground text-center">
-                      History kept up to {eventsMeta.retentionDays} days, limited by size.
-                    </p>
-                  ) : null}
-                </div>
-              )
+              <div className={cn("space-y-3", outputs.length === 0 && "h-full")}>
+                <OutputEventsList
+                  items={outputs}
+                  fullHeight
+                  expandedIds={expandedOutputIds}
+                  details={outputDetails}
+                  onToggle={(id) => void toggleOutputDetail(id)}
+                  onCopy={(id) => void copyOutputDetail(id)}
+                  hasMore={eventsHasMore.outputs}
+                  loadingMore={loadingMoreEvents === "output"}
+                  onLoadOlder={() => void loadOlderRepoEvents("output")}
+                />
+                {outputs.length > 0 && eventsMeta ? (
+                  <p className="text-xs text-muted-foreground text-center">
+                    History kept up to {eventsMeta.retentionDays} days, limited by size.
+                  </p>
+                ) : null}
+              </div>
             ) : null}
 
             {/* DIFFS — Git Changes + Commits + Checkpoints */}
@@ -1991,76 +1806,17 @@ export function RepoWorkspacePage({
                       </div>
                     )}
                   </div>
-                ) : diffs.length === 0 ? (
-                  <div className="rounded-lg border border-border bg-card p-6 text-center text-xs text-muted-foreground">
-                    No MCP file edits or checkpoint diffs recorded yet.
-                  </div>
                 ) : (
-                  <div className="space-y-3">
-                    {diffs.map((d) => {
-                      const isOpen = expandedCheckpointDiffIds.has(d.id);
-                      const detail = checkpointDiffDetails[d.id];
-                      return (
-                        <div key={d.id} className="rounded-lg border border-border bg-card p-3 space-y-2">
-                          <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <button
-                              type="button"
-                              className="flex items-center gap-2 min-w-0 text-left flex-1"
-                              onClick={() => void toggleCheckpointDiffDetail(d.id)}
-                            >
-                              {isOpen ? (
-                                <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                              ) : (
-                                <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                              )}
-                              <Badge variant="outline">{d.action}</Badge>
-                              <code className="text-xs font-mono font-medium truncate">{d.path}</code>
-                              <span className="text-xs font-mono tabular-nums text-muted-foreground">
-                                {fmtBytes(d.diffBytes)}
-                              </span>
-                              <span className="text-xs font-mono tabular-nums text-muted-foreground">
-                                {fmtTime(d.ts)}
-                              </span>
-                            </button>
-                            {d.snapshotId ? (
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                onClick={() => void revert(d)}
-                                title="Restore pre-edit snapshot (1-way)"
-                              >
-                                <RotateCcw className="h-3.5 w-3.5" />
-                                Revert
-                              </Button>
-                            ) : null}
-                          </div>
-                          {isOpen ? (
-                            detail === "loading" || !detail ? (
-                              <div className="text-xs text-muted-foreground">Loading diff...</div>
-                            ) : detail === "missing" ? (
-                              <div className="text-xs text-muted-foreground">
-                                Diff detail is no longer available (aged out or trimmed by size limit).
-                              </div>
-                            ) : (
-                              <DiffViewer diff={detail.diff} className="max-h-72" />
-                            )
-                          ) : null}
-                        </div>
-                      );
-                    })}
-                    {eventsHasMore.diffs ? (
-                      <div className="flex justify-center pt-1">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={loadingMoreEvents === "diff"}
-                          onClick={() => void loadOlderRepoEvents("diff")}
-                        >
-                          {loadingMoreEvents === "diff" ? "Loading..." : "Load older diffs"}
-                        </Button>
-                      </div>
-                    ) : null}
-                  </div>
+                  <DiffEventsList
+                    items={diffs}
+                    expandedIds={expandedCheckpointDiffIds}
+                    details={checkpointDiffDetails}
+                    onToggle={(id) => void toggleCheckpointDiffDetail(id)}
+                    onRevert={(d) => void revert(d)}
+                    hasMore={eventsHasMore.diffs}
+                    loadingMore={loadingMoreEvents === "diff"}
+                    onLoadOlder={() => void loadOlderRepoEvents("diff")}
+                  />
                 )}
               </div>
             ) : null}
@@ -2376,6 +2132,29 @@ export function RepoWorkspacePage({
       </Group>
 
       <ConnectClientModal open={connectOpen} repo={repo} onClose={() => setConnectOpen(false)} />
+      <ConfirmDialog
+        open={!!discardConfirm}
+        title="Discard unsaved changes?"
+        description={
+          discardConfirm?.kind === "open"
+            ? `You have unsaved edits in ${selectedFile?.path ?? "this file"}. Discard them and open ${discardConfirm.path}?`
+            : `You have unsaved edits in ${selectedFile?.path ?? "this file"}. Discard them and close?`
+        }
+        confirmLabel="Discard"
+        destructive
+        onClose={() => setDiscardConfirm(null)}
+        onConfirm={() => {
+          const action = discardConfirm;
+          setDiscardConfirm(null);
+          if (!action) return;
+          if (action.kind === "open") {
+            void openFilePath(action.path, { force: true });
+          } else {
+            setSelectedFile(null);
+            setFileDirty(false);
+          }
+        }}
+      />
     </div>
   );
 }
