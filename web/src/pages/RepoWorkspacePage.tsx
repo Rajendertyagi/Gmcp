@@ -77,7 +77,7 @@ function ElapsedBadge({ startedAt }: { startedAt: number }) {
 
 function prependUniqueEvent<T extends { id: string }>(prev: T[], item: T, cap: number): T[] {
   const deduped = prev.filter((x) => x.id !== item.id);
-  return [item, ...deduped].slice(0, Math.max(cap, prev.length + 1));
+  return [item, ...deduped].slice(0, Math.max(1, cap));
 }
 
 function appendUniqueEvents<T extends { id: string }>(prev: T[], items: T[]): T[] {

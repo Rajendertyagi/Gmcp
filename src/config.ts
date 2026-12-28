@@ -263,27 +263,11 @@ const limitsBaseSchema = z.object({
 
 // Settings PATCH accepts any finite integer per key so out-of-range edits can be clamped
 // and reported cleanly; NaN / non-integers still fail validation with HTTP 400.
-export const limitsPatchSchema = z
-  .object({
-    maxJsonBodyBytes: z.number().int(),
-    maxToolArgBytes: z.number().int(),
-    maxFileReadBytes: z.number().int(),
-    maxFileWriteBytes: z.number().int(),
-    maxCmdOutputBytes: z.number().int(),
-    maxLogTailBytes: z.number().int(),
-    maxAuditFileBytes: z.number().int(),
-    maxConcurrentCmdPerRepo: z.number().int(),
-    requestTimeoutMs: z.number().int(),
-    cmdTimeoutMs: z.number().int(),
-    eventRetentionDays: z.number().int(),
-    eventMaxItemsPerRepo: z.number().int(),
-    eventInitialPageSize: z.number().int(),
-    eventTotalByteBudgetMb: z.number().int(),
-    eventMaxOutputChars: z.number().int(),
-    eventMaxDiffChars: z.number().int(),
-    statefulSessionIdleMinutes: z.number().int(),
-  })
-  .partial();
+// Derived directly from LIMIT_SPECS so there is a single source of truth.
+const limitsPatchShape = Object.fromEntries(
+  LIMIT_SPECS.map((s) => [s.key, z.number().int()]),
+) as Record<keyof AppLimits, z.ZodNumber>;
+export const limitsPatchSchema = z.object(limitsPatchShape).partial();
 
 export function clampLimitsPatch(
   patch: Partial<Record<keyof AppLimits, number | undefined>>,

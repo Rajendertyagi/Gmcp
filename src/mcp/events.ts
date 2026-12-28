@@ -179,11 +179,6 @@ export interface PrunedCounts {
   diffs: number;
 }
 
-export const GLOBAL_SNAPSHOT_DEFAULT_CAPS = {
-  tools: Math.min(200, DEFAULT_LIMITS.eventInitialPageSize * 2),
-  outputs: DEFAULT_LIMITS.eventInitialPageSize,
-  diffs: DEFAULT_LIMITS.eventInitialPageSize,
-} as const;
 
 /**
  * Deliberate change from 500 ms in Stage 0: enforce a minimum 5-second gap
@@ -245,6 +240,29 @@ function clip(text: string, max: number): string {
 function compareDesc(a: { ts: string; id: string }, b: { ts: string; id: string }): number {
   const cmp = b.ts.localeCompare(a.ts);
   return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+}
+
+/**
+ * Insert into a descending-sorted (newest-first) list. Fast-paths unshift for the
+ * common monotonic case while keeping evictOverBudget()'s tail-pop invariant exact
+ * even when callers supply an explicit out-of-order timestamp.
+ */
+function insertSortedDesc<T extends { ts: string; id: string }>(list: T[], item: T): void {
+  if (list.length === 0 || compareDesc(item, list[0]!) <= 0) {
+    list.unshift(item);
+    return;
+  }
+  let lo = 1;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (compareDesc(item, list[mid]!) <= 0) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  list.splice(lo, 0, item);
 }
 
 function isOlderThanCursor(item: { ts: string; id: string }, beforeTs: string, beforeId?: string): boolean {
@@ -324,7 +342,11 @@ export class RepoEventBus {
       eventMaxOutputChars: limits.eventMaxOutputChars ?? this.policy.maxOutputChars,
       eventMaxDiffChars: limits.eventMaxDiffChars ?? this.policy.maxDiffChars,
     });
+    const budgetBytes = this.policy.totalByteBudgetMb * 1024 * 1024;
     const pruned = this.pruneAll();
+    if (this.totalBytes <= budgetBytes && pruned.tools === 0 && pruned.outputs === 0 && pruned.diffs === 0) {
+      this.evictedBySize = false;
+    }
     if (pruned.outputs > 0 || pruned.diffs > 0) {
       this.schedulePersist();
     }
@@ -585,7 +607,7 @@ export class RepoEventBus {
       list = [];
       this.toolsByRepo.set(event.repoId, list);
     }
-    list.unshift(item);
+    insertSortedDesc(list, item);
     this.trackItemInsert(item);
     const cutoffMs = Date.now() - this.policy.retentionDays * MS_PER_DAY;
     const pruned = this.pruneListByAgeAndCap(list, cutoffMs, this.policy.maxItemsPerRepo);
@@ -611,7 +633,7 @@ export class RepoEventBus {
       list = [];
       this.outputsByRepo.set(event.repoId, list);
     }
-    list.unshift(item);
+    insertSortedDesc(list, item);
     this.trackItemInsert(item);
     const cutoffMs = Date.now() - this.policy.retentionDays * MS_PER_DAY;
     const pruned = this.pruneListByAgeAndCap(list, cutoffMs, this.policy.maxItemsPerRepo);
@@ -636,7 +658,7 @@ export class RepoEventBus {
       list = [];
       this.diffsByRepo.set(event.repoId, list);
     }
-    list.unshift(item);
+    insertSortedDesc(list, item);
     this.trackItemInsert(item);
     const cutoffMs = Date.now() - this.policy.retentionDays * MS_PER_DAY;
     const pruned = this.pruneListByAgeAndCap(list, cutoffMs, this.policy.maxItemsPerRepo);
@@ -914,6 +936,9 @@ export class RepoEventBus {
       this.trackItemInsert(item);
       count++;
     }
+    for (const list of this.toolsByRepo.values()) {
+      list.sort(compareDesc);
+    }
     this.evictOverBudget();
     return count;
   }
@@ -934,9 +959,11 @@ export class RepoEventBus {
       if (parsed.outputs && typeof parsed.outputs === "object") {
         for (const [repoId, list] of Object.entries(parsed.outputs)) {
           if (Array.isArray(list)) {
+            const sorted = list
+              .filter((item): item is OutputEvent => Boolean(item && typeof item.id === "string" && typeof item.ts === "string"))
+              .sort(compareDesc);
             const kept: OutputEvent[] = [];
-            for (const item of list) {
-              if (!item || typeof item.id !== "string" || typeof item.ts !== "string") continue;
+            for (const item of sorted) {
               const t = Date.parse(item.ts);
               if (Number.isFinite(t) && t < cutoff) continue;
               if (kept.length >= maxItems) break;
@@ -950,9 +977,11 @@ export class RepoEventBus {
       if (parsed.diffs && typeof parsed.diffs === "object") {
         for (const [repoId, list] of Object.entries(parsed.diffs)) {
           if (Array.isArray(list)) {
+            const sorted = list
+              .filter((item): item is DiffEvent => Boolean(item && typeof item.id === "string" && typeof item.ts === "string"))
+              .sort(compareDesc);
             const kept: DiffEvent[] = [];
-            for (const item of list) {
-              if (!item || typeof item.id !== "string" || typeof item.ts !== "string") continue;
+            for (const item of sorted) {
               const t = Date.parse(item.ts);
               if (Number.isFinite(t) && t < cutoff) continue;
               if (kept.length >= maxItems) break;

@@ -133,10 +133,13 @@ export function SettingsPage({
     setLimits(nextLimits);
   }, [state]);
 
-  const limitErrors = useMemo(() => {
+  const { limitErrors, legacyOutOfRange } = useMemo(() => {
     const errs: Record<string, string> = {};
+    const legacy: Record<string, boolean> = {};
+    const current = state?.config.limits;
     for (const spec of limitSpecs) {
       const raw = (limits[spec.key] ?? "").trim();
+      const unchanged = current !== undefined && raw === String(current[spec.key]);
       if (!raw) {
         errs[spec.key] = "Required";
         continue;
@@ -146,14 +149,20 @@ export function SettingsPage({
         errs[spec.key] = "Must be a whole number";
         continue;
       }
+      const outOfRange = n < spec.min || n > spec.max;
+      if (outOfRange && unchanged) {
+        // Preserve legacy config.json values untouched until the user edits the field.
+        legacy[spec.key] = true;
+        continue;
+      }
       if (n < spec.min) {
         errs[spec.key] = `Minimum is ${formatNumber(spec.min)} ${spec.unit}`;
       } else if (n > spec.max) {
         errs[spec.key] = `Maximum is ${formatNumber(spec.max)} ${spec.unit}`;
       }
     }
-    return errs;
-  }, [limitSpecs, limits]);
+    return { limitErrors: errs, legacyOutOfRange: legacy };
+  }, [limitSpecs, limits, state?.config.limits]);
 
   const hasLimitValidationErrors = Object.keys(limitErrors).length > 0;
 
@@ -163,7 +172,9 @@ export function SettingsPage({
     const lowered: string[] = [];
     for (const key of PRUNING_LIMIT_KEYS) {
       const spec = limitSpecs.find((s) => s.key === key);
-      const nextVal = Number((limits[key] ?? "").trim());
+      const raw = (limits[key] ?? "").trim();
+      if (raw === String(current[key])) continue;
+      const nextVal = Number(raw);
       if (Number.isInteger(nextVal) && nextVal < current[key]) {
         lowered.push(`${spec?.label ?? key}: ${formatNumber(current[key])} → ${formatNumber(nextVal)}`);
       }
@@ -239,10 +250,14 @@ export function SettingsPage({
   const commitSave = async () => {
     setSaving(true);
     try {
-      const numericLimits: Record<string, number> = {};
+      const currentLimits = state?.config.limits;
+      const modifiedLimits: Record<string, number> = {};
       for (const [k, raw] of Object.entries(limits)) {
-        const n = Number(raw.trim());
-        if (Number.isInteger(n)) numericLimits[k] = n;
+        const trimmed = raw.trim();
+        const prev = currentLimits?.[k as keyof AppLimits];
+        if (prev !== undefined && trimmed === String(prev)) continue;
+        const n = Number(trimmed);
+        if (Number.isInteger(n)) modifiedLimits[k] = n;
       }
 
       const res = await api<{
@@ -261,7 +276,7 @@ export function SettingsPage({
           allowEditsWithoutBackup,
           allowedRedirectHosts: redirectHosts.split(",").map((s) => s.trim()).filter(Boolean),
           allowedCorsOrigins: corsOrigins.split(",").map((s) => s.trim()).filter(Boolean),
-          limits: numericLimits,
+          ...(Object.keys(modifiedLimits).length > 0 ? { limits: modifiedLimits } : {}),
         }),
       });
 
@@ -402,7 +417,7 @@ export function SettingsPage({
         </Card>
       ) : null}
 
-      <form onSubmit={handleSubmit} className="space-y-5">
+      <form onSubmit={handleSubmit} noValidate className="space-y-5">
         <Card>
           <CardHeader>
             <CardTitle>Server &amp; Transport</CardTitle>
@@ -540,6 +555,8 @@ export function SettingsPage({
                       const num = Number(raw.trim());
                       const isModified = Number.isInteger(num) && num !== spec.defaultValue;
                       const err = limitErrors[spec.key];
+                      const isLegacy = Boolean(legacyOutOfRange[spec.key]);
+                      const inputId = `limit-${spec.key}`;
                       return (
                         <div
                           key={spec.key}
@@ -547,7 +564,9 @@ export function SettingsPage({
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="min-w-0">
-                              <label className="text-xs font-medium block">{spec.label}</label>
+                              <label htmlFor={inputId} className="text-xs font-medium block">
+                                {spec.label}
+                              </label>
                               <span className="text-xs font-mono text-muted-foreground">{spec.key}</span>
                             </div>
                             {isModified ? (
@@ -569,6 +588,7 @@ export function SettingsPage({
                           <p className="text-xs text-muted-foreground">{spec.description}</p>
                           <div className="flex items-center gap-2">
                             <Input
+                              id={inputId}
                               type="number"
                               step={1}
                               min={spec.min}
@@ -589,7 +609,13 @@ export function SettingsPage({
                             </span>
                             <span>{spec.applies === "live" ? "Live" : "Restart"}</span>
                           </div>
-                          {err ? <p className="text-xs text-destructive">{err}</p> : null}
+                          {err ? (
+                            <p className="text-xs text-destructive">{err}</p>
+                          ) : isLegacy ? (
+                            <p className="text-xs text-warning">
+                              Legacy value outside Settings range (kept as-is unless you edit this field).
+                            </p>
+                          ) : null}
                         </div>
                       );
                     })}

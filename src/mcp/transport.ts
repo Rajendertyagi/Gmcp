@@ -41,6 +41,7 @@ type SessionEntry = {
 };
 
 const sessions = new Map<string, SessionEntry>();
+let pendingInits = 0;
 let sweepTimer: ReturnType<typeof setInterval> | null = null;
 
 function ensureSweepTimer(): void {
@@ -280,9 +281,11 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
 
   // Enforce MAX_STATEFUL_SESSIONS cap before initializing a new stateful session.
   // Evict the oldest idle session first; refuse with 503 only if all 100 are in-flight.
+  // Reserve pendingInits synchronously so concurrent initialize requests cannot overshoot the cap.
+  let reservedInitSlot = false;
   if (mode === "stateful" && !requestSessionId) {
     await sweepIdleSessions();
-    if (sessions.size >= MAX_STATEFUL_SESSIONS) {
+    if (sessions.size + pendingInits >= MAX_STATEFUL_SESSIONS) {
       const victimId = findOldestIdleSessionId();
       if (victimId) {
         await closeSession(victimId);
@@ -300,12 +303,18 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
         );
       }
     }
+    pendingInits++;
+    reservedInitSlot = true;
   }
 
   // Stateless mode (default) or stateful initialization request (no session id).
-  const { transport, server } = await createConnected(options);
   let keepStatefulSession = false;
+  let transport: WebStandardStreamableHTTPServerTransport | undefined;
+  let server: McpServer | undefined;
   try {
+    const connected = await createConnected(options);
+    transport = connected.transport;
+    server = connected.server;
     const response = await transport.handleRequest(options.request);
     if (mode === "stateful" && transport.sessionId) {
       keepStatefulSession = true;
@@ -318,7 +327,10 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
     // Stateless: buffer fully, then close in finally.
     return await bufferResponse(response);
   } finally {
-    if (!keepStatefulSession) {
+    if (reservedInitSlot) {
+      pendingInits = Math.max(0, pendingInits - 1);
+    }
+    if (!keepStatefulSession && transport && server) {
       // Stateless: always close. Stateful init that did not produce a session: close.
       const sid = transport.sessionId;
       if (sid) {
