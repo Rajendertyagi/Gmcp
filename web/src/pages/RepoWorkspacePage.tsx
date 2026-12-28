@@ -1106,7 +1106,7 @@ export function RepoWorkspacePage({
     );
   }
 
-  const totalDiffCount = gitChanges.length;
+  const totalDiffCount = diffsMode === "checkpoints" ? diffs.length : gitChanges.length || diffs.length;
 
   return (
     <div className="flex h-full flex-col overflow-hidden">

@@ -74,7 +74,11 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
     outputs: false,
     diffs: false,
   });
+  const [repoHasMore, setRepoHasMore] = useState<
+    Record<string, { tools?: boolean; outputs?: boolean; diffs?: boolean }>
+  >({});
   const [loadingMore, setLoadingMore] = useState<"tool" | "output" | "diff" | null>(null);
+  const historyReqSeqRef = useRef(0);
 
   const liveGlobalCapRef = useRef(500);
   const repoCount = Math.max(1, state?.repos.length ?? 1);
@@ -116,6 +120,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
     if (snap.meta) {
       setMeta(snap.meta);
       setHasMore(snap.meta.hasMore);
+      setRepoHasMore({});
     }
   }, []);
 
@@ -129,6 +134,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
   }, [applySnapshot]);
 
   const loadHistory = useCallback(async () => {
+    const seq = ++historyReqSeqRef.current;
     try {
       const qs = new URLSearchParams();
       if (repoFilter) qs.set("repoId", repoFilter);
@@ -140,9 +146,11 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
         api<{ items: AuditItem[] }>(`/api/admin/activity?${qs.toString()}`),
         api<{ tail: string }>("/api/admin/logs"),
       ]);
+      if (seq !== historyReqSeqRef.current) return;
       setHistoryItems(act.items);
       setRawLog(raw.tail);
     } catch (err) {
+      if (seq !== historyReqSeqRef.current) return;
       toast.error(err instanceof Error ? err.message : "Failed to load activity");
     }
   }, [repoFilter, toolFilter, statusFilter, query]);
@@ -360,32 +368,50 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
     [diffs, repoFilter, qLower],
   );
 
+  const activeHasMore = {
+    tools: repoFilter ? (repoHasMore[repoFilter]?.tools ?? hasMore.tools) : hasMore.tools,
+    outputs: repoFilter ? (repoHasMore[repoFilter]?.outputs ?? hasMore.outputs) : hasMore.outputs,
+    diffs: repoFilter ? (repoHasMore[repoFilter]?.diffs ?? hasMore.diffs) : hasMore.diffs,
+  };
+
   const loadOlder = async (kind: "tool" | "output" | "diff") => {
     if (loadingMore) return;
+    const targetRepo = repoFilter;
     const baseList = kind === "tool" ? liveTools : kind === "output" ? outputs : diffs;
-    const scopedList = repoFilter ? baseList.filter((item) => item.repoId === repoFilter) : baseList;
-    const last = scopedList[scopedList.length - 1] ?? baseList[baseList.length - 1];
-    if (!last) return;
+    const scopedList = targetRepo ? baseList.filter((item) => item.repoId === targetRepo) : baseList;
+    const last = scopedList[scopedList.length - 1];
+    if (!targetRepo && !last) return;
     setLoadingMore(kind);
     try {
-      const qs = new URLSearchParams({
-        type: kind,
-        beforeTs: last.ts,
-        beforeId: last.id,
-      });
-      if (repoFilter) qs.set("repoId", repoFilter);
+      const qs = new URLSearchParams({ type: kind });
+      if (targetRepo) qs.set("repoId", targetRepo);
+      if (last) {
+        qs.set("beforeTs", last.ts);
+        qs.set("beforeId", last.id);
+      }
+      const key = kind === "tool" ? "tools" : kind === "output" ? "outputs" : "diffs";
+      const updateHasMore = (nextMore: boolean) => {
+        if (targetRepo) {
+          setRepoHasMore((prev) => ({
+            ...prev,
+            [targetRepo]: { ...prev[targetRepo], [key]: nextMore },
+          }));
+        } else {
+          setHasMore((prev) => ({ ...prev, [key]: nextMore }));
+        }
+      };
       if (kind === "tool") {
         const res = await api<EventPageResult<ToolEvent>>(`/api/admin/events/page?${qs.toString()}`);
         setLiveTools((prev) => appendUniqueEvents(prev, res.items));
-        setHasMore((prev) => ({ ...prev, tools: res.hasMore }));
+        updateHasMore(res.hasMore);
       } else if (kind === "output") {
         const res = await api<EventPageResult<OutputEventSummary>>(`/api/admin/events/page?${qs.toString()}`);
         setOutputs((prev) => appendUniqueEvents(prev, res.items));
-        setHasMore((prev) => ({ ...prev, outputs: res.hasMore }));
+        updateHasMore(res.hasMore);
       } else {
         const res = await api<EventPageResult<DiffEventSummary>>(`/api/admin/events/page?${qs.toString()}`);
         setDiffs((prev) => appendUniqueEvents(prev, res.items));
-        setHasMore((prev) => ({ ...prev, diffs: res.hasMore }));
+        updateHasMore(res.hasMore);
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to load older items");
@@ -618,7 +644,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
           showRepo
           expandedId={expandedToolId}
           onToggle={(id) => setExpandedToolId((prev) => (prev === id ? null : id))}
-          hasMore={hasMore.tools}
+          hasMore={activeHasMore.tools}
           loadingMore={loadingMore === "tool"}
           onLoadOlder={() => void loadOlder("tool")}
         />
@@ -643,7 +669,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
           details={outputDetails}
           onToggle={(id) => void toggleOutput(id)}
           onCopy={(id) => void copyOutput(id)}
-          hasMore={hasMore.outputs}
+          hasMore={activeHasMore.outputs}
           loadingMore={loadingMore === "output"}
           onLoadOlder={() => void loadOlder("output")}
           emptyMessage="No command outputs recorded yet."
@@ -659,7 +685,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
           details={diffDetails}
           onToggle={(id) => void toggleDiff(id)}
           onRevert={(d) => setRevertTarget(d)}
-          hasMore={hasMore.diffs}
+          hasMore={activeHasMore.diffs}
           loadingMore={loadingMore === "diff"}
           onLoadOlder={() => void loadOlder("diff")}
           emptyMessage="No MCP file edits or checkpoint diffs recorded yet."

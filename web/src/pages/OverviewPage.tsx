@@ -105,17 +105,28 @@ export function OverviewPage({
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let dirtyWhileHidden = false;
     const stop = subscribeGlobalEvents((evt) => {
       if (evt.type !== "tool") return;
+      if (document.visibilityState !== "visible") {
+        dirtyWhileHidden = true;
+        return;
+      }
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
-        if (document.visibilityState === "visible") {
-          loadOverviewActivity();
-        }
+        loadOverviewActivity();
       }, 600);
     });
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && dirtyWhileHidden) {
+        dirtyWhileHidden = false;
+        loadOverviewActivity();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
       stop();
     };
   }, [loadOverviewActivity]);

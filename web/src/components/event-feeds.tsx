@@ -246,19 +246,19 @@ export function ToolCallsList({
               <span className={cn("h-1.5 w-1.5 rounded-full", item.ok ? "bg-success" : "bg-destructive")} />
             </span>
             <div className="w-full rounded-lg border border-border bg-card hover:bg-accent/40 transition-colors">
-              <button
-                type="button"
-                onClick={() => onToggle(item.id)}
-                className="w-full p-2.5 text-left cursor-pointer"
-              >
-                <div className="flex items-center gap-2 text-xs">
+              <div className="flex items-center gap-2 p-2.5 text-xs">
+                {showRepo ? <RepoBadgeLink repoId={item.repoId} /> : null}
+                <button
+                  type="button"
+                  onClick={() => onToggle(item.id)}
+                  className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                >
                   {open ? (
                     <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
                   ) : (
                     <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
                   )}
                   <Icon className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                  {showRepo ? <RepoBadgeLink repoId={item.repoId} /> : null}
                   <code className="font-mono font-medium shrink-0">{item.tool}</code>
                   <span className="text-muted-foreground truncate flex-1">
                     {item.summary || item.error || "-"}
@@ -269,8 +269,8 @@ export function ToolCallsList({
                   <span className="font-mono text-xs tabular-nums text-muted-foreground shrink-0">
                     {fmtTime(item.ts)}
                   </span>
-                </div>
-              </button>
+                </button>
+              </div>
               {open ? (
                 <div className="px-3 pb-3 pt-2 border-t border-border/60 text-xs space-y-2">
                   <div className="flex items-center gap-2 flex-wrap">
@@ -359,20 +359,22 @@ export function OutputEventsList({
         return (
           <div key={o.id} className="rounded-lg border border-border bg-card p-3 space-y-2">
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <button
-                type="button"
-                className="flex items-center gap-2 min-w-0 text-left flex-1 cursor-pointer"
-                onClick={() => onToggle(o.id)}
-              >
-                {isOpen ? (
-                  <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                ) : (
-                  <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                )}
-                <Terminal className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+              <div className="flex items-center gap-2 min-w-0 flex-1">
                 {showRepo ? <RepoBadgeLink repoId={o.repoId} /> : null}
-                <code className="text-xs font-mono font-medium truncate">{o.command}</code>
-              </button>
+                <button
+                  type="button"
+                  className="flex items-center gap-2 min-w-0 text-left flex-1 cursor-pointer"
+                  onClick={() => onToggle(o.id)}
+                >
+                  {isOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                  )}
+                  <Terminal className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                  <code className="text-xs font-mono font-medium truncate">{o.command}</code>
+                </button>
+              </div>
               <div className="flex items-center gap-1.5 shrink-0">
                 <Badge variant={o.exitCode === 0 && !o.timedOut && !o.overflow ? "success" : "destructive"}>
                   {o.timedOut ? "timeout" : o.overflow ? "overflow" : `exit ${o.exitCode ?? "?"}`}
@@ -480,26 +482,28 @@ export function DiffEventsList({
         return (
           <div key={d.id} className="rounded-lg border border-border bg-card p-3 space-y-2">
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <button
-                type="button"
-                className="flex items-center gap-2 min-w-0 text-left flex-1 cursor-pointer"
-                onClick={() => onToggle(d.id)}
-              >
-                {isOpen ? (
-                  <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                ) : (
-                  <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                )}
+              <div className="flex items-center gap-2 min-w-0 flex-1">
                 {showRepo ? <RepoBadgeLink repoId={d.repoId} /> : null}
-                <Badge variant="outline">{d.action}</Badge>
-                <code className="text-xs font-mono font-medium truncate">{d.path}</code>
-                <span className="text-xs font-mono tabular-nums text-muted-foreground">
-                  {fmtBytes(d.diffBytes)}
-                </span>
-                <span className="text-xs font-mono tabular-nums text-muted-foreground">
-                  {fmtTime(d.ts)}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  className="flex items-center gap-2 min-w-0 text-left flex-1 cursor-pointer"
+                  onClick={() => onToggle(d.id)}
+                >
+                  {isOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                  )}
+                  <Badge variant="outline">{d.action}</Badge>
+                  <code className="text-xs font-mono font-medium truncate">{d.path}</code>
+                  <span className="text-xs font-mono tabular-nums text-muted-foreground">
+                    {fmtBytes(d.diffBytes)}
+                  </span>
+                  <span className="text-xs font-mono tabular-nums text-muted-foreground">
+                    {fmtTime(d.ts)}
+                  </span>
+                </button>
+              </div>
               {d.snapshotId && onRevert ? (
                 <Button
                   variant="outline"
