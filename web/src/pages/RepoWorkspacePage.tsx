@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "wouter";
 import {
   ArrowLeft,
@@ -306,6 +306,8 @@ export function RepoWorkspacePage({
   const [checkpointDiffDetails, setCheckpointDiffDetails] = useState<
     Record<string, DiffEvent | "loading" | "missing">
   >({});
+  const maxItemsPerRepoRef = useRef(state?.config.limits.eventMaxItemsPerRepo ?? 500);
+  maxItemsPerRepoRef.current = eventsMeta?.maxItemsPerRepo ?? state?.config.limits.eventMaxItemsPerRepo ?? 500;
   const [goals, setGoals] = useState<GoalItem[]>([]);
   const [goalTitle, setGoalTitle] = useState("");
   const [goalNote, setGoalNote] = useState("");
@@ -703,7 +705,6 @@ export function RepoWorkspacePage({
       }, 350);
     };
 
-    const maxCap = state?.config.limits.eventMaxItemsPerRepo ?? 500;
     const unsub = subscribeRepoEvents(
       repoId,
       (evt) => {
@@ -726,12 +727,12 @@ export function RepoWorkspacePage({
         } else if (evt.type === "active") {
           setActive(evt.active);
         } else if (evt.type === "tool") {
-          setTools((prev) => prependUniqueEvent(prev, evt.item, maxCap));
+          setTools((prev) => prependUniqueEvent(prev, evt.item, maxItemsPerRepoRef.current));
           if (MUTATING_TOOLS.has(evt.item.tool)) scheduleRefresh();
         } else if (evt.type === "output") {
-          setOutputs((prev) => prependUniqueEvent(prev, evt.item, maxCap));
+          setOutputs((prev) => prependUniqueEvent(prev, evt.item, maxItemsPerRepoRef.current));
         } else if (evt.type === "diff") {
-          setDiffs((prev) => prependUniqueEvent(prev, evt.item, maxCap));
+          setDiffs((prev) => prependUniqueEvent(prev, evt.item, maxItemsPerRepoRef.current));
           scheduleRefresh();
         } else if (evt.type === "goals") {
           void loadGoals();
@@ -764,6 +765,33 @@ export function RepoWorkspacePage({
       unsub();
     };
   }, [repoId, loadGitChanges, loadGoals, loadSteerNotes, loadPanelFile]);
+
+  // Prune cached full details once rows age out of the capped live lists
+  useEffect(() => {
+    const keep = new Set(outputs.map((o) => o.id));
+    setOutputDetails((prev) => {
+      let changed = false;
+      const next: typeof prev = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (keep.has(k)) next[k] = v;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [outputs]);
+
+  useEffect(() => {
+    const keep = new Set(diffs.map((d) => d.id));
+    setCheckpointDiffDetails((prev) => {
+      let changed = false;
+      const next: typeof prev = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (keep.has(k)) next[k] = v;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [diffs]);
 
   const openFilePath = useCallback(
     async (relPath: string, opts?: { force?: boolean }) => {
@@ -1456,6 +1484,18 @@ export function RepoWorkspacePage({
                         </div>
                       );
                     })}
+                    {eventsHasMore.tools ? (
+                      <div className="flex justify-center pt-1">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={loadingMoreEvents === "tool"}
+                          onClick={() => void loadOlderRepoEvents("tool")}
+                        >
+                          {loadingMoreEvents === "tool" ? "Loading..." : "Load older tool calls"}
+                        </Button>
+                      </div>
+                    ) : null}
                   </div>
                 )}
               </div>

@@ -107,7 +107,7 @@ export async function openFolderInExplorer(absDir: string): Promise<{ ok: boolea
       "-NoProfile",
       "-NonInteractive",
       "-Command",
-      `Start-Process explorer.exe -ArgumentList $env:GMCP_OPEN_PATH`,
+      `Start-Process explorer.exe -ArgumentList ('"' + $env:GMCP_OPEN_PATH + '"')`,
     ],
     {
       env: { ...process.env, GMCP_OPEN_PATH: absDir },

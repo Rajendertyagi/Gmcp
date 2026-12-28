@@ -14,6 +14,7 @@ import {
   _testSetSessionLastSeen,
   closeAllSessions,
   getStatefulSessionCount,
+  handleMcpRequest,
   MAX_STATEFUL_SESSIONS,
   sweepIdleSessions,
 } from "../src/mcp/transport.ts";
@@ -528,9 +529,9 @@ describe("Stage 1: Stateful MCP session idle expiry, GET SSE idle rule, 100-cap 
             name: "Demo",
             path: repoRoot,
             enabled: true,
-            profile: "standard",
-            allowWrite: false,
-            allowShell: false,
+            profile: "power",
+            allowWrite: true,
+            allowShell: true,
           },
         ],
       }),
@@ -571,7 +572,15 @@ describe("Stage 1: Stateful MCP session idle expiry, GET SSE idle rule, 100-cap 
       }),
     });
     servers.push(server);
-    return { base: server.url.toString().replace(/\/$/, ""), config };
+    const repo = {
+      repoId: "demo",
+      root: repoRoot,
+      profile: "power" as const,
+      readOnly: false,
+      allowWrite: true,
+      allowShell: true,
+    };
+    return { base: server.url.toString().replace(/\/$/, ""), config, repo };
   }
 
   function initPayload() {
@@ -617,6 +626,7 @@ describe("Stage 1: Stateful MCP session idle expiry, GET SSE idle rule, 100-cap 
     expect(initRes.status).toBe(200);
     const sessionId = initRes.headers.get("mcp-session-id");
     expect(sessionId).toBeTruthy();
+    await initRes.text();
 
     // 3. Open a long-lived GET SSE stream on that session -> inFlight must remain 0 (counts as idle)
     const sseAc = new AbortController();
@@ -690,5 +700,106 @@ describe("Stage 1: Stateful MCP session idle expiry, GET SSE idle rule, 100-cap 
       body: initPayload(),
     });
     expect(res503.status).toBe(503);
+  });
+
+  test("keeps inFlight > 0 while a stateful POST SSE tool call is streaming and resets it on completion", async () => {
+    const { base } = await startStatefulServer();
+    const mcpUrl = `${base}/mcp/demo`;
+
+    const initRes = await fetch(mcpUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: initPayload(),
+    });
+    expect(initRes.status).toBe(200);
+    const sessionId = initRes.headers.get("mcp-session-id")!;
+    expect(sessionId).toBeTruthy();
+    await initRes.text();
+
+    // Start a real stateful POST SSE tool call that sleeps briefly so the stream stays open.
+    const postRes = await fetch(mcpUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-session-id": sessionId,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: {
+          name: "run_cmd",
+          arguments: {
+            cmd: [process.execPath, "-e", "await Bun.sleep(250); console.log('done')"],
+            waitMs: 5000,
+          },
+        },
+      }),
+    });
+    expect(postRes.status).toBe(200);
+    expect(postRes.headers.get("content-type")?.toLowerCase()).toContain("text/event-stream");
+
+    // While the POST SSE stream has not completed, inFlight must remain 1 and resist idle sweeping.
+    expect(_testGetSessionMeta(sessionId)?.inFlight).toBe(1);
+    _testSetSessionLastSeen(sessionId, Date.now() - 10 * 60_000);
+    expect(await sweepIdleSessions()).toBe(0);
+    expect(_testGetSessionMeta(sessionId)).not.toBeNull();
+
+    // Drain the SSE response to completion -> inFlight must return to 0.
+    const bodyText = await postRes.text();
+    expect(bodyText).toContain("done");
+    expect(_testGetSessionMeta(sessionId)?.inFlight).toBe(0);
+
+    // Once idle, sweeping expires the session cleanly.
+    _testSetSessionLastSeen(sessionId, Date.now() - 10 * 60_000);
+    expect(await sweepIdleSessions()).toBe(1);
+    expect(_testGetSessionMeta(sessionId)).toBeNull();
+  });
+
+  test("concurrent stateful initialize requests cannot overshoot MAX_STATEFUL_SESSIONS", async () => {
+    const { base, config, repo } = await startStatefulServer();
+    const mcpUrl = `${base}/mcp/demo`;
+    const now = Date.now();
+
+    // Fill 99 busy slots so exactly 1 slot remains free.
+    for (let i = 0; i < MAX_STATEFUL_SESSIONS - 1; i++) {
+      _testRegisterDummySession(`busy-${i}`, { lastSeenAt: now, inFlight: 1 });
+    }
+    expect(getStatefulSessionCount()).toBe(MAX_STATEFUL_SESSIONS - 1);
+
+    // Fire 5 initialize requests in the exact same turn so all 5 race before any await resolves.
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, (_, i) =>
+        handleMcpRequest({
+          config,
+          repo,
+          request: new Request(mcpUrl, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+            },
+            body: initPayload(),
+          }),
+          serverName: "gmcp-test",
+          serverVersion: "0.1.0",
+          requestId: `concurrent-init-${i}`,
+        }),
+      ),
+    );
+    const statuses = responses.map((r) => r.status).sort((a, b) => a - b);
+    expect(statuses.filter((s) => s === 200).length).toBe(1);
+    expect(statuses.filter((s) => s === 503).length).toBe(4);
+    expect(getStatefulSessionCount()).toBe(MAX_STATEFUL_SESSIONS);
+
+    // Drain the admitted initialize SSE response so its inFlight drops back to 0.
+    const admitted = responses.find((r) => r.status === 200)!;
+    const admittedSid = admitted.headers.get("mcp-session-id")!;
+    await admitted.text();
+    expect(_testGetSessionMeta(admittedSid)?.inFlight).toBe(0);
   });
 });

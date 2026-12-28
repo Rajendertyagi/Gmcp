@@ -125,6 +125,7 @@ function findOldestIdleSessionId(): string | null {
 
 async function createConnected(
   options: McpHandleOptions,
+  onSessionRegistered?: () => void,
 ): Promise<{ transport: WebStandardStreamableHTTPServerTransport; server: McpServer }> {
   const ref: { server?: McpServer } = {};
   const isStateless = options.universalMode === true || options.config.mcpTransportMode === "stateless";
@@ -139,9 +140,10 @@ async function createConnected(
           server: ref.server,
           repoKey: repoKey(options.repo),
           lastSeenAt: Date.now(),
-          inFlight: 0,
+          inFlight: 1,
           idleTimeoutMs,
         });
+        onSessionRegistered?.();
         ensureSweepTimer();
       }
     },
@@ -215,6 +217,54 @@ function sessionNotFoundResponse(message = "Session not found"): Response {
   );
 }
 
+function trackSseStreamInFlight(
+  response: Response,
+  entry: SessionEntry,
+  onRelease: () => void,
+): Response | null {
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (!contentType.includes("text/event-stream") || !response.body) {
+    return null;
+  }
+  const reader = response.body.getReader();
+  let released = false;
+  const releaseOnce = () => {
+    if (released) return;
+    released = true;
+    onRelease();
+  };
+  const trackedBody = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          releaseOnce();
+          controller.close();
+          return;
+        }
+        entry.lastSeenAt = Date.now();
+        controller.enqueue(value);
+      } catch (err) {
+        releaseOnce();
+        controller.error(err);
+      }
+    },
+    async cancel(reason) {
+      releaseOnce();
+      try {
+        await reader.cancel(reason);
+      } catch {
+        // ignore
+      }
+    },
+  });
+  return new Response(trackedBody, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: new Headers(response.headers),
+  });
+}
+
 export async function handleMcpRequest(options: McpHandleOptions): Promise<Response> {
   const mode = options.universalMode === true ? "stateless" : options.config.mcpTransportMode;
   const method = options.request.method.toUpperCase();
@@ -258,11 +308,20 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
     // Count only active requests (non-GET, e.g. POST/DELETE) as in-flight.
     // A long-lived GET SSE stream with no traffic for the idle time counts as
     // idle so it does not pin the session open indefinitely.
+    // For stateful POST SSE responses (enableJsonResponse: false), keep inFlight
+    // incremented until the response ReadableStream finishes or is cancelled.
     const countsAsInFlight = method !== "GET";
     entry.lastSeenAt = now;
     if (countsAsInFlight) {
       entry.inFlight++;
     }
+    let releaseOnStreamEnd = false;
+    const releaseInFlight = () => {
+      if (countsAsInFlight) {
+        entry.inFlight = Math.max(0, entry.inFlight - 1);
+      }
+      entry.lastSeenAt = Date.now();
+    };
     try {
       // Reuse existing session transport/server. Do not close here.
       const response = await entry.transport.handleRequest(options.request);
@@ -270,49 +329,63 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
       if (method === "DELETE") {
         await closeSession(requestSessionId);
       }
+      if (countsAsInFlight) {
+        const tracked = trackSseStreamInFlight(response, entry, releaseInFlight);
+        if (tracked) {
+          releaseOnStreamEnd = true;
+          return tracked;
+        }
+      }
       return response;
     } finally {
-      if (countsAsInFlight) {
-        entry.inFlight = Math.max(0, entry.inFlight - 1);
+      if (!releaseOnStreamEnd) {
+        releaseInFlight();
       }
-      entry.lastSeenAt = Date.now();
     }
   }
 
   // Enforce MAX_STATEFUL_SESSIONS cap before initializing a new stateful session.
   // Evict the oldest idle session first; refuse with 503 only if all 100 are in-flight.
-  // Reserve pendingInits synchronously so concurrent initialize requests cannot overshoot the cap.
+  // Reserve pendingInits synchronously BEFORE any await so concurrent initialize
+  // requests cannot interleave and overshoot the cap, and release it as soon as
+  // onsessioninitialized registers the session (avoiding double-counting).
   let reservedInitSlot = false;
-  if (mode === "stateful" && !requestSessionId) {
-    await sweepIdleSessions();
-    if (sessions.size + pendingInits >= MAX_STATEFUL_SESSIONS) {
-      const victimId = findOldestIdleSessionId();
-      if (victimId) {
-        await closeSession(victimId);
-      } else {
-        return Response.json(
-          {
-            jsonrpc: "2.0",
-            error: {
-              code: -32000,
-              message: "All stateful MCP sessions are currently busy; try again shortly.",
-            },
-            id: null,
-          },
-          { status: 503 },
-        );
-      }
-    }
-    pendingInits++;
-    reservedInitSlot = true;
-  }
+  const releaseInitSlot = () => {
+    if (!reservedInitSlot) return;
+    reservedInitSlot = false;
+    pendingInits = Math.max(0, pendingInits - 1);
+  };
 
   // Stateless mode (default) or stateful initialization request (no session id).
   let keepStatefulSession = false;
   let transport: WebStandardStreamableHTTPServerTransport | undefined;
   let server: McpServer | undefined;
   try {
-    const connected = await createConnected(options);
+    if (mode === "stateful" && !requestSessionId) {
+      pendingInits++;
+      reservedInitSlot = true;
+      await sweepIdleSessions();
+      while (sessions.size + pendingInits > MAX_STATEFUL_SESSIONS) {
+        const victimId = findOldestIdleSessionId();
+        if (victimId) {
+          await closeSession(victimId);
+        } else {
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              error: {
+                code: -32000,
+                message: "All stateful MCP sessions are currently busy; try again shortly.",
+              },
+              id: null,
+            },
+            { status: 503 },
+          );
+        }
+      }
+    }
+
+    const connected = await createConnected(options, releaseInitSlot);
     transport = connected.transport;
     server = connected.server;
     const response = await transport.handleRequest(options.request);
@@ -321,15 +394,21 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
       const created = sessions.get(transport.sessionId);
       if (created) {
         created.lastSeenAt = Date.now();
+        const tracked = trackSseStreamInFlight(response, created, () => {
+          created.inFlight = Math.max(0, created.inFlight - 1);
+          created.lastSeenAt = Date.now();
+        });
+        if (tracked) {
+          return tracked;
+        }
+        created.inFlight = Math.max(0, created.inFlight - 1);
       }
       return response;
     }
     // Stateless: buffer fully, then close in finally.
     return await bufferResponse(response);
   } finally {
-    if (reservedInitSlot) {
-      pendingInits = Math.max(0, pendingInits - 1);
-    }
+    releaseInitSlot();
     if (!keepStatefulSession && transport && server) {
       // Stateless: always close. Stateful init that did not produce a session: close.
       const sid = transport.sessionId;

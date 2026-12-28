@@ -311,6 +311,14 @@ export function SettingsPage({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!bindHost.trim()) {
+      toast.error("Bind Host is required.");
+      return;
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      toast.error("Port must be a whole number between 1 and 65535.");
+      return;
+    }
     if (hasLimitValidationErrors) {
       toast.error("Fix highlighted limit values before saving.");
       return;

@@ -343,8 +343,8 @@ export class RepoEventBus {
       eventMaxDiffChars: limits.eventMaxDiffChars ?? this.policy.maxDiffChars,
     });
     const budgetBytes = this.policy.totalByteBudgetMb * 1024 * 1024;
-    const pruned = this.pruneAll();
-    if (this.totalBytes <= budgetBytes && pruned.tools === 0 && pruned.outputs === 0 && pruned.diffs === 0) {
+    const { pruned, sizeEvicted } = this.pruneAllWithStats();
+    if (sizeEvicted === 0 && this.totalBytes <= budgetBytes) {
       this.evictedBySize = false;
     }
     if (pruned.outputs > 0 || pruned.diffs > 0) {
@@ -456,7 +456,7 @@ export class RepoEventBus {
     return pruned;
   }
 
-  private pruneAll(nowMs = Date.now()): PrunedCounts {
+  private pruneAllWithStats(nowMs = Date.now()): { pruned: PrunedCounts; sizeEvicted: number } {
     const cutoffMs = nowMs - this.policy.retentionDays * MS_PER_DAY;
     const maxItems = this.policy.maxItemsPerRepo;
     const pruned: PrunedCounts = { tools: 0, outputs: 0, diffs: 0 };
@@ -483,10 +483,15 @@ export class RepoEventBus {
     }
 
     const evicted = this.evictOverBudget();
+    const sizeEvicted = evicted.tools + evicted.outputs + evicted.diffs;
     pruned.tools += evicted.tools;
     pruned.outputs += evicted.outputs;
     pruned.diffs += evicted.diffs;
-    return pruned;
+    return { pruned, sizeEvicted };
+  }
+
+  private pruneAll(nowMs = Date.now()): PrunedCounts {
+    return this.pruneAllWithStats(nowMs).pruned;
   }
 
   private emit(repoId: string, msg: LiveRepoMessage): void {
