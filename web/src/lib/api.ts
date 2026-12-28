@@ -375,12 +375,54 @@ export type LiveRepoEvent =
   | { type: "steer" }
   | { type: "panel"; panel: PanelState | null };
 
+export interface OutputEventSummary {
+  id: string;
+  requestId: string;
+  repoId: string;
+  command: string;
+  cwd: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  overflow: boolean;
+  durationMs: number;
+  ts: string;
+  stdoutBytes: number;
+  stderrBytes: number;
+  hasOutput: boolean;
+}
+
+export interface DiffEventSummary {
+  id: string;
+  requestId: string;
+  repoId: string;
+  path: string;
+  action: "edit" | "write";
+  snapshotId?: string;
+  bytes: number;
+  diffBytes: number;
+  ts: string;
+}
+
+export interface GlobalEventsSnapshot {
+  active: ActiveCall[];
+  tools: ToolEvent[];
+  outputs: OutputEventSummary[];
+  diffs: DiffEventSummary[];
+}
+
+export type LiveGlobalEvent =
+  | ({ type: "snapshot" } & GlobalEventsSnapshot)
+  | { type: "active"; active: ActiveCall[] }
+  | { type: "tool"; item: ToolEvent }
+  | { type: "output"; item: OutputEventSummary }
+  | { type: "diff"; item: DiffEventSummary };
+
 const SSE_STALL_TIMEOUT_MS = 45_000;
 const SSE_BACKOFF_STEPS_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const;
 
-export function subscribeRepoEvents(
-  repoId: string,
-  onEvent: (evt: LiveRepoEvent) => void,
+function subscribeSseStream<T>(
+  url: string,
+  onEvent: (evt: T) => void,
   onStatus?: (connected: boolean) => void,
 ): () => void {
   let stopped = false;
@@ -448,7 +490,7 @@ export function subscribeRepoEvents(
 
       try {
         resetStallTimer();
-        const res = await fetch(`/api/admin/repos/${encodeURIComponent(repoId)}/events`, {
+        const res = await fetch(url, {
           headers: { authorization: `Bearer ${getAdminToken()}` },
           signal: ac.signal,
         });
@@ -479,7 +521,7 @@ export function subscribeRepoEvents(
               .map((l) => l.slice(5).trimStart());
             if (dataLines.length > 0) {
               try {
-                onEvent(JSON.parse(dataLines.join("\n")) as LiveRepoEvent);
+                onEvent(JSON.parse(dataLines.join("\n")) as T);
               } catch {
                 // ignore malformed chunk
               }
@@ -514,6 +556,25 @@ export function subscribeRepoEvents(
     clearBackoff();
     currentAc?.abort();
   };
+}
+
+export function subscribeRepoEvents(
+  repoId: string,
+  onEvent: (evt: LiveRepoEvent) => void,
+  onStatus?: (connected: boolean) => void,
+): () => void {
+  return subscribeSseStream<LiveRepoEvent>(
+    `/api/admin/repos/${encodeURIComponent(repoId)}/events`,
+    onEvent,
+    onStatus,
+  );
+}
+
+export function subscribeGlobalEvents(
+  onEvent: (evt: LiveGlobalEvent) => void,
+  onStatus?: (connected: boolean) => void,
+): () => void {
+  return subscribeSseStream<LiveGlobalEvent>("/api/admin/events", onEvent, onStatus);
 }
 
 export async function fetchServerInstanceId(): Promise<string | null> {

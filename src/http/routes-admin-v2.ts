@@ -9,7 +9,7 @@ import { checkRepoAvailability, toRepoContext } from "../repos/registry.ts";
 import type { TokenStore } from "../auth/tokens.ts";
 import type { OAuthStore } from "../auth/oauth.ts";
 import type { AuditLog } from "../security/audit.ts";
-import type { RepoEventBus, LiveRepoMessage } from "../mcp/events.ts";
+import type { RepoEventBus, LiveRepoMessage, GlobalLiveMessage } from "../mcp/events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
 import type { SteerStore } from "../store/steer.ts";
@@ -748,11 +748,12 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     }
   };
 
-  const repoEvents = async (req: Request, server: BunServer): Promise<Response> => {
-    const denied = await guard(req);
-    if (denied) return denied;
-    const repoId = param(req, "repoId");
-    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+  const createSseResponse = (
+    req: Request,
+    server: BunServer,
+    getInitial: () => unknown,
+    subscribe: (send: (payload: unknown) => void) => () => void,
+  ): Response => {
     try {
       server.timeout(req, 0);
     } catch {
@@ -802,8 +803,8 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
             cleanup();
           }
         };
-        send({ type: "snapshot", ...deps.events.getRepoSnapshot(repoId) });
-        unsubscribe = deps.events.subscribe(repoId, (msg: LiveRepoMessage) => send(msg));
+        send(getInitial());
+        unsubscribe = subscribe(send);
         heartbeat = setInterval(() => {
           if (cleaned) return;
           try {
@@ -825,6 +826,56 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
         connection: "keep-alive",
       },
     });
+  };
+
+  const repoEvents = async (req: Request, server: BunServer): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    return createSseResponse(
+      req,
+      server,
+      () => ({ type: "snapshot", ...deps.events.getRepoSnapshot(repoId) }),
+      (send) => deps.events.subscribe(repoId, (msg: LiveRepoMessage) => send(msg)),
+    );
+  };
+
+  const globalEvents = async (req: Request, server: BunServer): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    return createSseResponse(
+      req,
+      server,
+      () => ({ type: "snapshot", ...deps.events.getGlobalSnapshot() }),
+      (send) => deps.events.subscribeAll((msg: GlobalLiveMessage) => send(msg)),
+    );
+  };
+
+  const globalEventsSnapshot = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    return json({ ok: true, ...deps.events.getGlobalSnapshot() });
+  };
+
+  const globalEventDetail = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const url = new URL(req.url);
+    const kind = url.searchParams.get("type");
+    const id = url.searchParams.get("id")?.trim() ?? "";
+    if (!id) return json({ ok: false, error: "Missing id" }, 400);
+    if (kind === "output") {
+      const item = deps.events.getOutputById(id);
+      if (!item) return json({ ok: false, error: "Output event not found" }, 404);
+      return json({ ok: true, type: "output", item });
+    }
+    if (kind === "diff") {
+      const item = deps.events.getDiffById(id);
+      if (!item) return json({ ok: false, error: "Diff event not found" }, 404);
+      return json({ ok: true, type: "diff", item });
+    }
+    return json({ ok: false, error: "type must be 'output' or 'diff'" }, 400);
   };
 
   const repoKillCmd = async (req: Request): Promise<Response> => {
@@ -2263,6 +2314,9 @@ function parseNumstatMap(raw: string): { addMap: Map<string, number>; delMap: Ma
 
   return {
     "/api/admin/activity": { GET: activity },
+    "/api/admin/events": { GET: globalEvents },
+    "/api/admin/events/snapshot": { GET: globalEventsSnapshot },
+    "/api/admin/events/detail": { GET: globalEventDetail },
     "/api/admin/theme": { GET: themeGet, POST: themePost, DELETE: themeDelete },
     "/api/admin/tools": { GET: globalTools },
     "/api/admin/tools/toggle": { POST: toggleTool },

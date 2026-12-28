@@ -71,6 +71,87 @@ export type LiveRepoMessage =
   | { type: "steer" }
   | { type: "panel"; panel: PanelState | null };
 
+export interface OutputEventSummary {
+  id: string;
+  requestId: string;
+  repoId: string;
+  command: string;
+  cwd: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  overflow: boolean;
+  durationMs: number;
+  ts: string;
+  stdoutBytes: number;
+  stderrBytes: number;
+  hasOutput: boolean;
+}
+
+export interface DiffEventSummary {
+  id: string;
+  requestId: string;
+  repoId: string;
+  path: string;
+  action: "edit" | "write";
+  snapshotId?: string;
+  bytes: number;
+  diffBytes: number;
+  ts: string;
+}
+
+export type GlobalLiveMessage =
+  | { type: "active"; active: ActiveCall[] }
+  | { type: "tool"; item: ToolEvent }
+  | { type: "output"; item: OutputEventSummary }
+  | { type: "diff"; item: DiffEventSummary };
+
+export interface GlobalEventsSnapshot {
+  active: ActiveCall[];
+  tools: ToolEvent[];
+  outputs: OutputEventSummary[];
+  diffs: DiffEventSummary[];
+}
+
+export const GLOBAL_SNAPSHOT_DEFAULT_CAPS = {
+  tools: 80,
+  outputs: 40,
+  diffs: 40,
+} as const;
+
+export function summarizeOutputEvent(o: OutputEvent): OutputEventSummary {
+  const stdoutBytes = Buffer.byteLength(o.stdout, "utf8");
+  const stderrBytes = Buffer.byteLength(o.stderr, "utf8");
+  return {
+    id: o.id,
+    requestId: o.requestId,
+    repoId: o.repoId,
+    command: o.command,
+    cwd: o.cwd,
+    exitCode: o.exitCode,
+    timedOut: o.timedOut,
+    overflow: o.overflow,
+    durationMs: o.durationMs,
+    ts: o.ts,
+    stdoutBytes,
+    stderrBytes,
+    hasOutput: stdoutBytes > 0 || stderrBytes > 0,
+  };
+}
+
+export function summarizeDiffEvent(d: DiffEvent): DiffEventSummary {
+  return {
+    id: d.id,
+    requestId: d.requestId,
+    repoId: d.repoId,
+    path: d.path,
+    action: d.action,
+    ...(d.snapshotId ? { snapshotId: d.snapshotId } : {}),
+    bytes: d.bytes,
+    diffBytes: Buffer.byteLength(d.diff, "utf8"),
+    ts: d.ts,
+  };
+}
+
 export interface RepoEventsSnapshot {
   active: ActiveCall[];
   tools: ToolEvent[];
@@ -117,6 +198,7 @@ export class RepoEventBus {
   private readonly diffsByRepo = new Map<string, DiffEvent[]>();
   private readonly panelByRepo = new Map<string, PanelState>();
   private readonly listeners = new Map<string, Set<(msg: LiveRepoMessage) => void>>();
+  private readonly globalListeners = new Set<(msg: GlobalLiveMessage) => void>();
   private persistPath: string | null = null;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private persistDirty = false;
@@ -132,6 +214,36 @@ export class RepoEventBus {
         // listener failure must not affect MCP calls
       }
     }
+  }
+
+  private emitGlobal(msg: GlobalLiveMessage): void {
+    if (this.globalListeners.size === 0) return;
+    for (const fn of this.globalListeners) {
+      try {
+        fn(msg);
+      } catch {
+        // listener failure must not affect MCP calls
+      }
+    }
+  }
+
+  subscribeAll(fn: (msg: GlobalLiveMessage) => void): () => void {
+    this.globalListeners.add(fn);
+    return () => {
+      this.globalListeners.delete(fn);
+    };
+  }
+
+  getGlobalListenerCount(): number {
+    return this.globalListeners.size;
+  }
+
+  getAllActive(): ActiveCall[] {
+    const out: ActiveCall[] = [];
+    for (const c of this.activeCalls.values()) {
+      out.push({ ...c });
+    }
+    return out.sort((a, b) => b.startedAt - a.startedAt);
   }
 
   subscribe(repoId: string, fn: (msg: LiveRepoMessage) => void): () => void {
@@ -165,6 +277,7 @@ export class RepoEventBus {
       startedAt: Date.now(),
     });
     this.emit(params.repoId, { type: "active", active: this.getActiveForRepo(params.repoId) });
+    this.emitGlobal({ type: "active", active: this.getAllActive() });
     return id;
   }
 
@@ -173,6 +286,7 @@ export class RepoEventBus {
     if (!c) return;
     c.pid = pid;
     this.emit(c.repoId, { type: "active", active: this.getActiveForRepo(c.repoId) });
+    this.emitGlobal({ type: "active", active: this.getAllActive() });
   }
 
   endCall(callId: string): void {
@@ -180,6 +294,7 @@ export class RepoEventBus {
     if (!c) return;
     this.activeCalls.delete(callId);
     this.emit(c.repoId, { type: "active", active: this.getActiveForRepo(c.repoId) });
+    this.emitGlobal({ type: "active", active: this.getAllActive() });
   }
 
   recordTool(event: Omit<ToolEvent, "id" | "ts">): ToolEvent {
@@ -197,6 +312,7 @@ export class RepoEventBus {
     }
     pushCapped(list, item, MAX_TOOLS);
     this.emit(event.repoId, { type: "tool", item });
+    this.emitGlobal({ type: "tool", item });
     return item;
   }
 
@@ -218,6 +334,7 @@ export class RepoEventBus {
     this.outputsByRepo.set(event.repoId, pruneByAge(list, MAX_OUTPUTS_HARD));
     this.schedulePersist();
     this.emit(event.repoId, { type: "output", item });
+    this.emitGlobal({ type: "output", item: summarizeOutputEvent(item) });
     return item;
   }
 
@@ -237,6 +354,7 @@ export class RepoEventBus {
     this.diffsByRepo.set(event.repoId, pruneByAge(list, MAX_DIFFS_HARD));
     this.schedulePersist();
     this.emit(event.repoId, { type: "diff", item });
+    this.emitGlobal({ type: "diff", item: summarizeDiffEvent(item) });
     return item;
   }
 
@@ -266,6 +384,49 @@ export class RepoEventBus {
 
   notifySteerChanged(repoId: string): void {
     this.emit(repoId, { type: "steer" });
+  }
+
+  getGlobalSnapshot(limits?: { tools?: number; outputs?: number; diffs?: number }): GlobalEventsSnapshot {
+    const toolCap = Math.max(1, Math.min(200, limits?.tools ?? GLOBAL_SNAPSHOT_DEFAULT_CAPS.tools));
+    const outputCap = Math.max(1, Math.min(200, limits?.outputs ?? GLOBAL_SNAPSHOT_DEFAULT_CAPS.outputs));
+    const diffCap = Math.max(1, Math.min(200, limits?.diffs ?? GLOBAL_SNAPSHOT_DEFAULT_CAPS.diffs));
+
+    const tools: ToolEvent[] = [];
+    for (const list of this.toolsByRepo.values()) tools.push(...list);
+    tools.sort((a, b) => b.ts.localeCompare(a.ts));
+
+    const outputs: OutputEvent[] = [];
+    for (const list of this.outputsByRepo.values()) outputs.push(...list);
+    outputs.sort((a, b) => b.ts.localeCompare(a.ts));
+
+    const diffs: DiffEvent[] = [];
+    for (const list of this.diffsByRepo.values()) diffs.push(...list);
+    diffs.sort((a, b) => b.ts.localeCompare(a.ts));
+
+    return {
+      active: this.getAllActive(),
+      tools: tools.slice(0, toolCap),
+      outputs: outputs.slice(0, outputCap).map(summarizeOutputEvent),
+      diffs: diffs.slice(0, diffCap).map(summarizeDiffEvent),
+    };
+  }
+
+  getOutputById(id: string): OutputEvent | null {
+    for (const list of this.outputsByRepo.values()) {
+      for (const item of list) {
+        if (item.id === id) return item;
+      }
+    }
+    return null;
+  }
+
+  getDiffById(id: string): DiffEvent | null {
+    for (const list of this.diffsByRepo.values()) {
+      for (const item of list) {
+        if (item.id === id) return item;
+      }
+    }
+    return null;
   }
 
   getGlobalRecentTools(limit = 10): ToolEvent[] {
