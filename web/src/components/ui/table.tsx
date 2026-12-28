@@ -40,7 +40,7 @@ export const TableRow = React.forwardRef<HTMLTableRowElement, React.HTMLAttribut
     <tr
       ref={ref}
       className={cn(
-        "h-11 transition-colors hover:bg-muted/50 data-[state=selected]:bg-muted",
+        "h-11 transition-colors motion-reduce:transition-none hover:bg-muted/50 data-[state=selected]:bg-muted",
         className,
       )}
       {...props}

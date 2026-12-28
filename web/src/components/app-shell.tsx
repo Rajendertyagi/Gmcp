@@ -123,7 +123,7 @@ export function AppShell({
       {/* Sidebar */}
       <aside
         className={cn(
-          "flex flex-col bg-sidebar shadow-sm transition-all duration-150 shrink-0",
+          "flex flex-col bg-sidebar shadow-elev-sm transition-all motion-reduce:transition-none duration-150 shrink-0",
           collapsed ? "w-14" : "w-60",
         )}
       >

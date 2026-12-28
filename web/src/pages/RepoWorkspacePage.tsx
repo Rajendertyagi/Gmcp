@@ -1973,7 +1973,7 @@ export function RepoWorkspacePage({
                           className={cn(
                             "flex items-start justify-between gap-2 rounded-md border px-2.5 py-2 text-xs",
                             n.status === "queued"
-                              ? "border-amber-500/40 bg-amber-500/5"
+                              ? "border-warning/40 bg-warning/5"
                               : "border-border/60 bg-background/40 opacity-75",
                           )}
                         >

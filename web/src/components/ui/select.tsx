@@ -41,7 +41,7 @@ export function Select({
       <SelectPrimitive.Trigger
         aria-label={ariaLabel}
         className={cn(
-          "flex h-9 w-full items-center justify-between gap-2 rounded-lg bg-muted/80 px-3 py-1.5 text-sm text-foreground transition-colors cursor-pointer hover:bg-muted",
+          "flex h-9 w-full items-center justify-between gap-2 rounded-lg bg-muted/80 px-3 py-1.5 text-sm text-foreground transition-colors motion-reduce:transition-none cursor-pointer hover:bg-muted",
           "data-[placeholder]:text-muted-foreground",
           "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
           "disabled:cursor-not-allowed disabled:opacity-50",
@@ -59,7 +59,7 @@ export function Select({
           position="popper"
           sideOffset={4}
           className={cn(
-            "z-50 max-h-72 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-xl bg-popover text-popover-foreground shadow-xl",
+            "z-popover max-h-72 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-xl bg-popover text-popover-foreground shadow-elev-xl",
           )}
         >
           <SelectPrimitive.Viewport className="p-1">

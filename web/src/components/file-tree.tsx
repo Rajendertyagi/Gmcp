@@ -148,9 +148,9 @@ export function FileTree({
             )}
             {isDir ? (
               isOpen ? (
-                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-warning" />
               ) : (
-                <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <Folder className="h-3.5 w-3.5 shrink-0 text-warning" />
               )
             ) : (
               <FileCode className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
