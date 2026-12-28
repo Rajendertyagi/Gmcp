@@ -52,7 +52,7 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { FileTree, type GitChangeFile } from "@/components/file-tree";
+import { FileTree, type FileTreeMutationEvent, type GitChangeFile } from "@/components/file-tree";
 import { FileViewer } from "@/components/file-viewer";
 import { DiffViewer } from "@/components/diff-viewer";
 import { ConnectClientModal } from "@/components/connect-client-modal";
@@ -1032,9 +1032,30 @@ export function RepoWorkspacePage({
         <Panel defaultSize="32%" minSize="18%" className="flex flex-col min-h-0 bg-background">
           <FileTree
             repoId={repoId}
+            repoPath={repo.path}
             gitFiles={gitChanges}
             selectedPath={selectedFile?.path ?? null}
+            selectedDirty={fileDirty}
+            canWrite={Boolean(repo.allowWrite && !repo.pausedWrites && repo.profile !== "readonly")}
             onSelectFile={(rel) => void openFilePath(rel)}
+            onFileMutated={(ev: FileTreeMutationEvent) => {
+              if (ev.action === "rename" && ev.newPath) {
+                setSelectedFile((cur) => {
+                  if (!cur) return cur;
+                  if (cur.path === ev.path) return { ...cur, path: ev.newPath! };
+                  if (cur.path.startsWith(`${ev.path}/`)) {
+                    return { ...cur, path: `${ev.newPath!}${cur.path.slice(ev.path.length)}` };
+                  }
+                  return cur;
+                });
+              } else if (ev.action === "delete") {
+                if (selectedFile && (selectedFile.path === ev.path || selectedFile.path.startsWith(`${ev.path}/`))) {
+                  setFileDirty(false);
+                  setSelectedFile(null);
+                }
+              }
+              void loadGitChanges();
+            }}
             refreshKey={treeRefreshKey}
           />
         </Panel>

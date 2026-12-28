@@ -1,4 +1,4 @@
-import { readdir, stat } from "node:fs/promises";
+import { mkdir, readdir, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { AppConfig } from "../types.ts";
@@ -14,11 +14,19 @@ import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
 import type { SteerStore } from "../store/steer.ts";
 import { PathAccessError, resolveRepoPath, toRepoRelative } from "../security/paths.ts";
-import { atomicWriteFile } from "../store/fs-durable.ts";
+import { atomicWriteFile, withWindowsRetry } from "../store/fs-durable.ts";
 import { withFileLock } from "../store/file-lock.ts";
 import { ensureBackupBeforeMutate } from "../store/file-guard.ts";
 import { sha256Hex } from "../mcp/tools/shared.ts";
 import { killRepoPid } from "../mcp/tools/cmd.ts";
+import {
+  checkDirectoryCopyLimit,
+  executeFsManage,
+  findUniqueDuplicatePath,
+  validateEntryName,
+} from "../mcp/tools/fs.ts";
+import { revealPathInExplorer } from "../mcp/tools/panel.ts";
+import { isDirectLoopback } from "./loopback.ts";
 import { buildPanelRawResponse } from "../util/panel-render.ts";
 import { closeAllSessions, handleMcpRequest } from "../mcp/transport.ts";
 import { checkOAuthDiscovery, checkPublicHealth } from "../tunnel/health-check.ts";
@@ -382,6 +390,264 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       });
     } catch (err) {
       if (err instanceof PathAccessError) return json({ ok: false, error: err.message }, 403);
+      return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  };
+
+  const repoFilesManageSchema = z.object({
+    action: z.enum(["create", "mkdir", "rename", "duplicate", "delete", "reveal"]),
+    path: z.string().min(1),
+    newPath: z.string().min(1).optional(),
+    recursive: z.boolean().optional(),
+  });
+
+  const repoFilesManage = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    const repo = await deps.repos.getById(repoId);
+    if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+
+    let rawBody: unknown;
+    try {
+      rawBody = await req.json();
+    } catch {
+      return json({ ok: false, error: "Invalid JSON body" }, 400);
+    }
+    const parsed = repoFilesManageSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return json({ ok: false, error: parsed.error.issues[0]?.message ?? "Invalid file manage payload" }, 400);
+    }
+    const { action, path: targetPath, newPath, recursive } = parsed.data;
+    const root = path.resolve(repo.path);
+
+    if (action === "reveal") {
+      if (!isDirectLoopback(req)) {
+        return json({ ok: false, error: "Reveal in Explorer is only allowed from localhost" }, 403);
+      }
+      try {
+        const abs = await resolveRepoPath(root, targetPath);
+        const relClean = toRepoRelative(root, abs).replaceAll("\\", "/");
+        await stat(abs);
+        const res = await revealPathInExplorer(abs);
+        await deps.audit.append({
+          ts: new Date().toISOString(),
+          requestId: Bun.randomUUIDv7(),
+          event: "admin_file_manage",
+          repoId: repo.id,
+          tool: "admin_file_manage",
+          readOnly: true,
+          ok: res.ok,
+          durationMs: 0,
+          summary: `reveal ${relClean}`,
+          ...(res.error ? { error: res.error } : {}),
+        });
+        if (!res.ok) return json({ ok: false, error: res.error ?? "Failed to reveal path" }, 500);
+        return json({ ok: true, action, path: relClean });
+      } catch (err) {
+        if (err instanceof PathAccessError) return json({ ok: false, error: err.message }, 403);
+        const code = (err as { code?: string }).code;
+        if (code === "ENOENT") return json({ ok: false, error: `Not found: ${targetPath}` }, 404);
+        return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    }
+
+    if (repo.pausedWrites) {
+      return json({ ok: false, error: "Writes are currently paused for this repository" }, 403);
+    }
+    if (!repo.allowWrite) {
+      return json({ ok: false, error: "Repository is read-only (allowWrite is disabled)" }, 403);
+    }
+
+    const requestId = Bun.randomUUIDv7();
+    const ctx = toRepoContext(repo, false);
+    if (ctx.readOnly) {
+      return json({ ok: false, error: "Repository is read-only (profile is readonly)" }, 403);
+    }
+    const exec = {
+      audit: deps.audit,
+      events: deps.events,
+      snapshots: deps.snapshots,
+      requestId,
+      allowEditsWithoutBackup: deps.config.allowEditsWithoutBackup,
+    };
+
+    const validateRelSegments = (rel: string): string | null => {
+      const clean = rel.replaceAll("\\", "/");
+      const parts = clean.split("/").filter((p) => p.length > 0 && p !== ".");
+      if (parts.length === 0) return "Name cannot be empty";
+      for (const seg of parts) {
+        const err = validateEntryName(seg);
+        if (err) return err;
+      }
+      return null;
+    };
+
+    if (action === "create") {
+      const started = Date.now();
+      try {
+        const abs = await resolveRepoPath(root, targetPath);
+        const relClean = toRepoRelative(root, abs).replaceAll("\\", "/");
+        if (relClean === ".") return json({ ok: false, error: "Cannot create file at repo root" }, 400);
+        const nameErr = validateRelSegments(relClean);
+        if (nameErr) return json({ ok: false, error: nameErr }, 400);
+        return await withFileLock(abs, async () => {
+          await mkdir(path.dirname(abs), { recursive: true });
+          try {
+            await writeFile(abs, "", { encoding: "utf-8", flag: "wx" });
+          } catch (err) {
+            if ((err as { code?: string }).code === "EEXIST") {
+              return json({ ok: false, error: `Already exists: ${relClean}` }, 409);
+            }
+            throw err;
+          }
+          await deps.audit.append({
+            ts: new Date().toISOString(),
+            requestId,
+            event: "admin_file_manage",
+            repoId: repo.id,
+            tool: "admin_file_manage",
+            readOnly: false,
+            ok: true,
+            durationMs: Date.now() - started,
+            summary: `create ${relClean}`,
+          });
+          return json({ ok: true, action: "create", path: relClean });
+        });
+      } catch (err) {
+        if (err instanceof PathAccessError) return json({ ok: false, error: err.message }, 403);
+        const msg = err instanceof Error ? err.message : String(err);
+        await deps.audit.append({
+          ts: new Date().toISOString(),
+          requestId,
+          event: "admin_file_manage",
+          repoId: repo.id,
+          tool: "admin_file_manage",
+          readOnly: false,
+          ok: false,
+          durationMs: Date.now() - started,
+          summary: `create ${targetPath}`,
+          error: msg,
+        });
+        return json({ ok: false, error: msg }, 400);
+      }
+    }
+
+    try {
+      let manageInput: Parameters<typeof executeFsManage>[3];
+      if (action === "duplicate") {
+        const srcAbs = await resolveRepoPath(root, targetPath);
+        const srcRel = toRepoRelative(root, srcAbs).replaceAll("\\", "/");
+        if (srcRel === ".") return json({ ok: false, error: "Cannot duplicate repository root" }, 400);
+        const srcSt = await stat(srcAbs);
+        if (srcSt.isDirectory()) {
+          const limitRes = await checkDirectoryCopyLimit(srcAbs);
+          if (!limitRes.ok) {
+            return json({ ok: false, error: limitRes.error ?? "Folder is too large to duplicate." }, 413);
+          }
+        }
+        const dupRel = await findUniqueDuplicatePath(root, targetPath);
+        manageInput = {
+          action: "copy",
+          path: targetPath,
+          newPath: dupRel,
+          recursive: true,
+          permanent: false,
+        };
+      } else if (action === "delete") {
+        // Always send to Recycle Bin from Web UI (never permanent delete).
+        manageInput = {
+          action: "delete",
+          path: targetPath,
+          recursive: recursive ?? true,
+          permanent: false,
+        };
+      } else if (action === "rename") {
+        if (!newPath) return json({ ok: false, error: "newPath is required for rename" }, 400);
+        const fromAbs = await resolveRepoPath(root, targetPath);
+        const toAbs = await resolveRepoPath(root, newPath);
+        const fromRel = toRepoRelative(root, fromAbs).replaceAll("\\", "/");
+        const destRel = toRepoRelative(root, toAbs).replaceAll("\\", "/");
+        const reqNewRel = path.posix
+          .normalize(newPath.replaceAll("\\", "/"))
+          .replace(/^\.\/+/, "")
+          .replace(/\/+$/, "");
+        if (fromRel === ".") return json({ ok: false, error: "Cannot rename repository root" }, 400);
+        if (destRel === ".") return json({ ok: false, error: "Cannot rename onto repo root" }, 400);
+        const nameErr = validateRelSegments(reqNewRel);
+        if (nameErr) return json({ ok: false, error: nameErr }, 400);
+        // Compare against requested casing because realpath() on Windows returns existing on-disk casing.
+        const sameIgnoreCase = fromRel !== reqNewRel && fromRel.toLowerCase() === reqNewRel.toLowerCase();
+        const sameParent = path.posix.dirname(fromRel) === path.posix.dirname(reqNewRel);
+        if (sameIgnoreCase && !sameParent) {
+          return json(
+            { ok: false, error: "To change a parent folder's casing, rename that folder directly." },
+            400,
+          );
+        }
+        if (sameIgnoreCase && sameParent) {
+          const started = Date.now();
+          const destExactAbs = path.join(path.dirname(fromAbs), path.posix.basename(reqNewRel));
+          return await withFileLock(fromAbs, async () => {
+            await withWindowsRetry(() => rename(fromAbs, destExactAbs));
+            await deps.audit.append({
+              ts: new Date().toISOString(),
+              requestId,
+              event: "admin_file_manage",
+              repoId: repo.id,
+              tool: "admin_file_manage",
+              readOnly: false,
+              ok: true,
+              durationMs: Date.now() - started,
+              summary: `rename ${fromRel} -> ${reqNewRel}`,
+            });
+            return json({ ok: true, action: "rename", from: fromRel, to: reqNewRel });
+          });
+        }
+        let destExists = false;
+        try {
+          await stat(toAbs);
+          destExists = true;
+        } catch (err) {
+          if ((err as { code?: string }).code !== "ENOENT") throw err;
+        }
+        if (destExists) {
+          return json({ ok: false, error: `Already exists: ${destRel}` }, 409);
+        }
+        manageInput = {
+          action: "rename",
+          path: targetPath,
+          newPath: destRel,
+          recursive: false,
+          permanent: false,
+        };
+      } else {
+        const abs = await resolveRepoPath(root, targetPath);
+        const relClean = toRepoRelative(root, abs).replaceAll("\\", "/");
+        if (relClean === ".") return json({ ok: false, error: "Cannot create folder at repo root" }, 400);
+        const nameErr = validateRelSegments(relClean);
+        if (nameErr) return json({ ok: false, error: nameErr }, 400);
+        manageInput = {
+          action: "mkdir",
+          path: targetPath,
+          recursive: false,
+          permanent: false,
+        };
+      }
+
+      const res = await executeFsManage(ctx, deps.config.limits, exec, manageInput);
+      const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+      if (res.isError) {
+        const status = text.toLowerCase().includes("not found") ? 404 : 400;
+        return json({ ok: false, error: text || "File operation failed" }, status);
+      }
+      const data = JSON.parse(text) as Record<string, unknown>;
+      return json({ ...data, action });
+    } catch (err) {
+      if (err instanceof PathAccessError) return json({ ok: false, error: err.message }, 403);
+      const code = (err as { code?: string }).code;
+      if (code === "ENOENT") return json({ ok: false, error: `Not found: ${targetPath}` }, 404);
       return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
     }
   };
@@ -2003,6 +2269,7 @@ function parseNumstatMap(raw: string): { addMap: Map<string, number>; delMap: Ma
     "/api/admin/fs/browse": { GET: fsBrowse },
     "/api/admin/fs/pick-native": { POST: fsPickNative },
     "/api/admin/repos/:repoId/files": { GET: repoFiles },
+    "/api/admin/repos/:repoId/files/manage": { POST: repoFilesManage },
     "/api/admin/repos/:repoId/file": { GET: repoFilePreview, POST: repoFileSave },
     "/api/admin/repos/:repoId/git/changes": { GET: repoGitChanges },
     "/api/admin/repos/:repoId/git/diff": { GET: repoGitDiff },

@@ -1,4 +1,4 @@
-import { cp, mkdir, rename, rm, stat } from "node:fs/promises";
+import { cp, lstat, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/server";
@@ -945,21 +945,128 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
       }
     },
   );
+  registerFsManageTool(server, ctx, limits, exec);
+}
 
-  server.registerTool(
-    "fs_manage",
-    {
-      description:
-        "Mutating filesystem operations: mkdir, copy, rename/move, delete (Windows Recycle Bin by default; permanent:true to skip), zip_create (use archivePath + sources/path), and zip_extract (use archivePath/path + destination/newPath; zip-slip & ADS safe). Unavailable on /ro.",
-      inputSchema: manageWriteInputSchema,
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-    },
-    async ({ action, path: rawTargetPath, newPath: rawNewPath, destination, archivePath, paths: rawMultiPaths, sources, recursive, permanent }) => {
+export const MAX_DUPLICATE_DIR_ENTRIES = 1000;
+export const MAX_DUPLICATE_DIR_BYTES = 100 * 1024 * 1024; // 100 MiB
+
+const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+const WINDOWS_INVALID_CHARS = /[<>:"|?*\x00-\x1f]/;
+
+/**
+ * Validate a single file or folder name (not a path).
+ * Returns a human-readable error message, or null if valid.
+ */
+export function validateEntryName(name: string): string | null {
+  const trimmed = name.trim();
+  if (!trimmed) return "Name cannot be empty";
+  if (name !== trimmed) return "Name cannot start or end with a space";
+  if (trimmed.includes("/") || trimmed.includes("\\")) {
+    return "Name cannot contain path separators (/ or \\)";
+  }
+  if (trimmed === "." || trimmed === "..") {
+    return "Name cannot be '.' or '..'";
+  }
+  if (WINDOWS_INVALID_CHARS.test(trimmed)) {
+    return 'Name contains invalid characters (< > : " | ? * or control characters)';
+  }
+  if (/[. ]$/.test(trimmed)) {
+    return "Name cannot end with a dot or space";
+  }
+  if (WINDOWS_RESERVED_NAMES.test(trimmed)) {
+    return `"${trimmed}" is a reserved Windows device name`;
+  }
+  return null;
+}
+
+export async function checkDirectoryCopyLimit(
+  dirAbs: string,
+  maxEntries = MAX_DUPLICATE_DIR_ENTRIES,
+  maxBytes = MAX_DUPLICATE_DIR_BYTES,
+): Promise<{ ok: boolean; error?: string; entries: number; bytes: number }> {
+  const stack: string[] = [dirAbs];
+  let entries = 0;
+  let bytes = 0;
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    const dirents = await readdir(cur, { withFileTypes: true });
+    for (const d of dirents) {
+      entries += 1;
+      if (entries > maxEntries) {
+        return {
+          ok: false,
+          entries,
+          bytes,
+          error: `Folder is too large to duplicate (exceeds ${maxEntries} items).`,
+        };
+      }
+      const full = path.join(cur, d.name);
+      if (d.isSymbolicLink()) continue;
+      if (d.isDirectory()) {
+        stack.push(full);
+      } else if (d.isFile()) {
+        const st = await lstat(full);
+        bytes += st.size;
+        if (bytes > maxBytes) {
+          const mb = Math.round(maxBytes / (1024 * 1024));
+          return {
+            ok: false,
+            entries,
+            bytes,
+            error: `Folder is too large to duplicate (exceeds ${mb} MB).`,
+          };
+        }
+      }
+    }
+  }
+  return { ok: true, entries, bytes };
+}
+
+export async function findUniqueDuplicatePath(root: string, relPath: string): Promise<string> {
+  const abs = await resolveRepoPath(root, relPath);
+  const relClean = toRepoRelative(root, abs).replaceAll("\\", "/");
+  const dir = path.posix.dirname(relClean);
+  const base = path.posix.basename(relClean);
+  const st = await stat(abs);
+  const isDir = st.isDirectory();
+
+  let stem = base;
+  let ext = "";
+  if (!isDir) {
+    const dot = base.lastIndexOf(".");
+    if (dot > 0) {
+      stem = base.slice(0, dot);
+      ext = base.slice(dot);
+    }
+  }
+
+  for (let i = 1; i <= 1000; i++) {
+    const suffix = i === 1 ? ".copy" : `.copy${i}`;
+    const candidateName = `${stem}${suffix}${ext}`;
+    const candidateRel = dir === "." ? candidateName : `${dir}/${candidateName}`;
+    const candidateAbs = await resolveRepoPath(root, candidateRel);
+    try {
+      await stat(candidateAbs);
+    } catch (err) {
+      if ((err as { code?: string }).code === "ENOENT") {
+        return candidateRel;
+      }
+      throw err;
+    }
+  }
+  throw new Error(`Could not find an unused duplicate name for ${relClean}`);
+}
+
+export type FsManageInput = z.infer<typeof manageWriteInputSchema>;
+
+export async function executeFsManage(
+  ctx: RepoContext,
+  limits: AppLimits,
+  exec: ToolExecContext,
+  input: FsManageInput,
+): Promise<ReturnType<typeof textResult>> {
+  const { action, path: rawTargetPath, newPath: rawNewPath, destination, archivePath, paths: rawMultiPaths, sources, recursive, permanent } = input;
       const started = Date.now();
       const targetPath = action === "zip_extract" ? (archivePath ?? rawTargetPath) : rawTargetPath;
       const newPath = action === "zip_create" ? (archivePath ?? rawNewPath) : (destination ?? rawNewPath);
@@ -1418,6 +1525,27 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
       } finally {
         if (callId) exec.events?.endCall(callId);
       }
+}
+
+export function registerFsManageTool(
+  server: McpServer,
+  ctx: RepoContext,
+  limits: AppLimits,
+  exec: ToolExecContext,
+): void {
+  server.registerTool(
+    "fs_manage",
+    {
+      description:
+        "Mutating filesystem operations: mkdir, copy, rename/move, delete (Windows Recycle Bin by default; permanent:true to skip), zip_create (use archivePath + sources/path), and zip_extract (use archivePath/path + destination/newPath; zip-slip & ADS safe). Unavailable on /ro.",
+      inputSchema: manageWriteInputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
     },
+    async (input) => executeFsManage(ctx, limits, exec, input),
   );
 }

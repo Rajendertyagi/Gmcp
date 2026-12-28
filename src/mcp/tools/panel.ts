@@ -58,6 +58,41 @@ const openFileSchema = z.object({
   action: z.enum(["reveal", "open"]).default("reveal").describe("reveal in Windows Explorer or open safe file in default OS app"),
 });
 
+export async function revealPathInExplorer(absPath: string): Promise<{ ok: boolean; error?: string }> {
+  if (process.platform !== "win32") {
+    return { ok: false, error: "Reveal in Explorer is only supported on Windows" };
+  }
+  const ps = Bun.which("powershell") ?? Bun.which("pwsh");
+  if (!ps) {
+    return { ok: false, error: "PowerShell not found in PATH" };
+  }
+  const proc = Bun.spawn(
+    [
+      ps,
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `Start-Process explorer.exe -ArgumentList ('/select,"' + $env:GMCP_OPEN_PATH + '"')`,
+    ],
+    {
+      env: { ...process.env, GMCP_OPEN_PATH: absPath },
+      stdout: "ignore",
+      stderr: "pipe",
+      windowsHide: true,
+    },
+  );
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    void killPidTreeSafe(proc.pid);
+  }, 10_000);
+  const exitCode = await proc.exited.catch(() => -1);
+  clearTimeout(timer);
+  if (timedOut) return { ok: false, error: "Reveal in Explorer timed out" };
+  if (exitCode !== 0) return { ok: false, error: `Reveal in Explorer exited with code ${exitCode}` };
+  return { ok: true };
+}
+
 export function registerPanelReadTools(
   server: McpServer,
   ctx: RepoContext,
