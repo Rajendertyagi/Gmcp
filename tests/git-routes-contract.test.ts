@@ -151,10 +151,16 @@ describe("Admin Git Actions HTTP Contract", () => {
       makeReq("/api/admin/repos/demo/git/status", { params: { repoId: "demo" } }),
     );
     expect(stRes.status).toBe(200);
-    const stBody = (await stRes.json()) as { ok: boolean; status: { isGit: boolean; branch: string }; effectivePolicy: unknown };
+    const stBody = (await stRes.json()) as {
+      ok: boolean;
+      status: { isGit: boolean; branch: string };
+      effectivePolicy: unknown;
+      isProtected: boolean;
+    };
     expect(stBody.ok).toBe(true);
     expect(stBody.status.isGit).toBe(true);
     expect(stBody.status.branch).toBe("main");
+    expect(stBody.isProtected).toBe(true);
 
     const stageRes = await routes["/api/admin/repos/:repoId/git/stage"].POST(
       makeReq("/api/admin/repos/demo/git/stage", {

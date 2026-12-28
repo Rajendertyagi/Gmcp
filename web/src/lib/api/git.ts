@@ -153,6 +153,7 @@ export interface GitRepoStatusResponse {
   ok: boolean;
   status: GitRepoStatus;
   effectivePolicy: GitPolicyConfig;
+  isProtected: boolean;
 }
 
 export interface GitBranchInfo {

@@ -1,20 +1,29 @@
-import { Component, type ReactNode, useCallback, useMemo, useState } from "react";
-import { PatchDiff, UnresolvedFile, type FileDiffOptions, type UnresolvedFileReactOptions } from "@pierre/diffs/react";
+import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { parsePatchFiles, UnresolvedFile, type UnresolvedFileOptions } from "@pierre/diffs";
+import { PatchDiff, type FileDiffOptions } from "@pierre/diffs/react";
 import { AlignJustify, Check, Columns2, Copy, WrapText } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 
-function countDiffStats(diff: string): { additions: number; deletions: number } {
-  let additions = 0;
-  let deletions = 0;
-  for (const line of diff.split(/\r?\n/)) {
-    if (line.startsWith("+++") || line.startsWith("---")) continue;
-    if (line.startsWith("+")) additions++;
-    else if (line.startsWith("-")) deletions++;
+function countDiffStats(patch: string): { additions: number; deletions: number } {
+  if (!patch) return { additions: 0, deletions: 0 };
+  try {
+    let additions = 0;
+    let deletions = 0;
+    for (const parsed of parsePatchFiles(patch)) {
+      for (const file of parsed.files) {
+        for (const hunk of file.hunks) {
+          additions += hunk.additionLines;
+          deletions += hunk.deletionLines;
+        }
+      }
+    }
+    return { additions, deletions };
+  } catch {
+    return { additions: 0, deletions: 0 };
   }
-  return { additions, deletions };
 }
 
 function normalizePatch(diff: string, fileName?: string): string {
@@ -77,8 +86,8 @@ export function PierreDiffView({
   const [wrap, setWrap] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  const stats = useMemo(() => countDiffStats(diff), [diff]);
   const normalizedPatch = useMemo(() => normalizePatch(diff, filePath ?? title), [diff, filePath, title]);
+  const stats = useMemo(() => countDiffStats(normalizedPatch), [normalizedPatch]);
 
   const options = useMemo<FileDiffOptions<undefined, undefined>>(
     () => ({
@@ -192,6 +201,7 @@ export function PierreDiffView({
 export interface PierreConflictViewProps {
   filePath: string;
   contents: string;
+  resetKey?: string;
   onResolved: (nextContents: string) => void;
   className?: string;
 }
@@ -199,66 +209,72 @@ export interface PierreConflictViewProps {
 export function PierreConflictView({
   filePath,
   contents,
+  resetKey,
   onResolved,
   className,
 }: PierreConflictViewProps) {
   const { theme } = useTheme();
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const instanceRef = useRef<UnresolvedFile | null>(null);
+  const onResolvedRef = useRef(onResolved);
+  const contentsRef = useRef(contents);
+  const themeRef = useRef(theme);
+  const [renderFailed, setRenderFailed] = useState(false);
 
-  const file = useMemo(() => ({ name: filePath, contents }), [filePath, contents]);
+  onResolvedRef.current = onResolved;
+  contentsRef.current = contents;
+  themeRef.current = theme;
 
-  const options = useMemo<UnresolvedFileReactOptions<undefined>>(
-    () => ({
+  const buildOptions = useCallback(
+    (themeType: "dark" | "light"): UnresolvedFileOptions<undefined> => ({
       preferredHighlighter: "highlights",
       theme: { dark: "pierre-dark", light: "pierre-light" },
-      themeType: theme,
+      themeType,
       overflow: "scroll",
       disableFileHeader: true,
-      mergeConflictActionsType: "custom",
+      mergeConflictActionsType: "default",
+      onMergeConflictResolve: (resolvedFile) => {
+        onResolvedRef.current(resolvedFile.contents);
+      },
     }),
-    [theme],
+    [],
   );
 
-  const renderMergeConflictUtility = useCallback(
-    (
-      action: { conflictIndex: number },
-      getInstance: () => { resolveConflict: (idx: number, res: "current" | "incoming" | "both") => { file: { contents: string } } | undefined } | undefined,
-    ) => {
-      const apply = (choice: "current" | "incoming" | "both") => {
-        const res = getInstance()?.resolveConflict(action.conflictIndex, choice);
-        if (res?.file?.contents !== undefined) {
-          onResolved(res.file.contents);
-        }
-      };
-      return (
-        <div className="flex items-center gap-1.5 py-1 px-2 text-xs">
-          <Button variant="secondary" size="sm" className="h-6 px-2 text-xs" onClick={() => apply("current")}>
-            Accept Current
-          </Button>
-          <Button variant="secondary" size="sm" className="h-6 px-2 text-xs" onClick={() => apply("incoming")}>
-            Accept Incoming
-          </Button>
-          <Button variant="outline" size="sm" className="h-6 px-2 text-xs" onClick={() => apply("both")}>
-            Accept Both
-          </Button>
-        </div>
-      );
-    },
-    [onResolved],
-  );
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    setRenderFailed(false);
+    let instance: UnresolvedFile | null = null;
+    try {
+      instance = new UnresolvedFile(buildOptions(themeRef.current));
+      instance.render({
+        file: { name: filePath, contents: contentsRef.current },
+        containerWrapper: container,
+      });
+      instanceRef.current = instance;
+    } catch {
+      setRenderFailed(true);
+    }
+    return () => {
+      instance?.cleanUp();
+      instanceRef.current = null;
+    };
+  }, [filePath, resetKey, buildOptions]);
+
+  useEffect(() => {
+    const instance = instanceRef.current;
+    if (!instance || instance.options.themeType === theme) return;
+    instance.setOptions(buildOptions(theme));
+    instance.rerender();
+  }, [theme, buildOptions]);
 
   return (
     <div className={cn("pierre-host rounded-lg border border-border bg-background overflow-auto max-h-130", className)}>
-      <PierreErrorBoundary
-        resetKey={`${filePath}:${contents.length}:${theme}`}
-        fallback={<pre className="p-3 font-mono text-xs whitespace-pre">{contents}</pre>}
-      >
-        <UnresolvedFile
-          file={file}
-          options={options}
-          renderMergeConflictUtility={renderMergeConflictUtility}
-          disableWorkerPool
-        />
-      </PierreErrorBoundary>
+      {renderFailed ? (
+        <pre className="p-3 font-mono text-xs whitespace-pre">{contents}</pre>
+      ) : (
+        <div ref={containerRef} />
+      )}
     </div>
   );
 }

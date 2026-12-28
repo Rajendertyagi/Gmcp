@@ -14,7 +14,6 @@ import {
   gitFetchRemote,
   gitPullRemote,
   gitPushRemote,
-  type GitPolicyConfig,
   type GitRepoStatus,
 } from "@/lib/api/git";
 import { Badge } from "@/components/ui/badge";
@@ -28,22 +27,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
 
-function isBranchProtected(branch: string | null, patterns: string[]): boolean {
-  if (!branch) return false;
-  for (const pat of patterns) {
-    if (pat.endsWith("/*")) {
-      if (branch.startsWith(pat.slice(0, -1))) return true;
-    } else if (branch === pat) {
-      return true;
-    }
-  }
-  return false;
-}
-
 export interface GitSyncBarProps {
   repoId: string;
   status: GitRepoStatus;
-  effectivePolicy: GitPolicyConfig | null;
+  isProtected: boolean;
   loading: boolean;
   onRefresh: () => Promise<void> | void;
 }
@@ -51,14 +38,13 @@ export interface GitSyncBarProps {
 export function GitSyncBar({
   repoId,
   status,
-  effectivePolicy,
+  isProtected,
   loading,
   onRefresh,
 }: GitSyncBarProps) {
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmPushOpen, setConfirmPushOpen] = useState(false);
 
-  const isProtected = isBranchProtected(status.branch, effectivePolicy?.protectedBranches ?? ["main", "master"]);
   const hasUpstream = Boolean(status.tracking);
 
   const runFetch = async () => {

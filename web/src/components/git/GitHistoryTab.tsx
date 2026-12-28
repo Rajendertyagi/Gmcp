@@ -14,19 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
-
-function commitStatusColor(status: GitCommitFile["status"]): string {
-  switch (status) {
-    case "M":
-      return "text-warning";
-    case "A":
-      return "text-success";
-    case "D":
-      return "text-destructive";
-    default:
-      return "text-primary";
-  }
-}
+import { gitStatusColor } from "./git-ui-utils";
 
 export interface GitHistoryTabProps {
   repoId: string;
@@ -236,7 +224,7 @@ export function GitHistoryTab({ repoId, onOpenFile }: GitHistoryTabProps) {
                                   ) : (
                                     <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
                                   )}
-                                  <span className={cn("font-mono font-semibold w-4 shrink-0", commitStatusColor(cf.status))}>
+                                  <span className={cn("font-mono font-semibold w-4 shrink-0", gitStatusColor(cf.status))}>
                                     {cf.status}
                                   </span>
                                   <span className="font-mono truncate flex-1">{cf.path}</span>

@@ -1,19 +1,18 @@
 import { useState } from "react";
+import {
+  MERGE_CONFLICT_BASE_MARKER_REGEX,
+  MERGE_CONFLICT_END_MARKER_REGEX,
+  MERGE_CONFLICT_SEPARATOR_MARKER_REGEX,
+  MERGE_CONFLICT_START_MARKER_REGEX,
+} from "@pierre/diffs";
 import { AlertTriangle, Check, Save, X } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "@/lib/api/client";
+import { fetchRepoFile, saveRepoFile } from "@/lib/api/files";
 import { gitAbortOperation, gitStageFiles, type GitRepoStatus } from "@/lib/api/git";
 import { PierreConflictView } from "@/components/code/PierreCodeView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/dialog";
-
-interface RepoFilePayload {
-  ok: boolean;
-  path: string;
-  content: string;
-  sha256: string;
-}
 
 export interface GitConflictBannerProps {
   repoId: string;
@@ -50,9 +49,7 @@ export function GitConflictBanner({ repoId, status, onRefresh }: GitConflictBann
   const openConflictFile = async (filePath: string) => {
     setLoadingFile(filePath);
     try {
-      const res = await api<RepoFilePayload>(
-        `/api/admin/repos/${encodeURIComponent(repoId)}/file?path=${encodeURIComponent(filePath)}`,
-      );
+      const res = await fetchRepoFile(repoId, filePath);
       setActiveConflict({
         path: filePath,
         contents: res.content,
@@ -70,17 +67,11 @@ export function GitConflictBanner({ repoId, status, onRefresh }: GitConflictBann
     if (!activeConflict) return;
     setSaving(true);
     try {
-      const saveRes = await api<{ ok: boolean; sha256?: string; error?: string }>(
-        `/api/admin/repos/${encodeURIComponent(repoId)}/file`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            path: activeConflict.path,
-            content: activeConflict.contents,
-            expectedSha256: activeConflict.sha256,
-          }),
-        },
-      );
+      const saveRes = await saveRepoFile(repoId, {
+        path: activeConflict.path,
+        content: activeConflict.contents,
+        expectedSha256: activeConflict.sha256,
+      });
       if (!saveRes.ok) throw new Error(saveRes.error || "Failed to save file");
 
       if (andStage) {
@@ -120,7 +111,15 @@ export function GitConflictBanner({ repoId, status, onRefresh }: GitConflictBann
   };
 
   const hasRemainingMarkers = activeConflict
-    ? /^(<<<<<<<|=======|>>>>>>>)/m.test(activeConflict.contents)
+    ? activeConflict.contents
+        .split(/\r?\n/)
+        .some(
+          (line) =>
+            MERGE_CONFLICT_START_MARKER_REGEX.test(line) ||
+            MERGE_CONFLICT_BASE_MARKER_REGEX.test(line) ||
+            MERGE_CONFLICT_SEPARATOR_MARKER_REGEX.test(line) ||
+            MERGE_CONFLICT_END_MARKER_REGEX.test(line),
+        )
     : false;
 
   return (
@@ -215,6 +214,7 @@ export function GitConflictBanner({ repoId, status, onRefresh }: GitConflictBann
             <PierreConflictView
               filePath={activeConflict.path}
               contents={activeConflict.contents}
+              resetKey={activeConflict.sha256}
               onResolved={(nextContents) =>
                 setActiveConflict((cur) => (cur ? { ...cur, contents: nextContents, dirty: true } : null))
               }

@@ -22,8 +22,10 @@ import { PierreDiffView } from "@/components/code/PierreCodeView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/dialog";
+import { Textarea } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
+import { gitStatusColor } from "./git-ui-utils";
 
 interface ExpandedDiffState {
   loading: boolean;
@@ -35,21 +37,6 @@ interface ExpandedDiffState {
   error?: string;
 }
 
-function statusLetterColor(status: string): string {
-  switch (status) {
-    case "M":
-      return "text-warning";
-    case "A":
-    case "?":
-      return "text-success";
-    case "D":
-      return "text-destructive";
-    case "U":
-      return "text-destructive";
-    default:
-      return "text-primary";
-  }
-}
 
 export interface GitChangesTabProps {
   repoId: string;
@@ -274,7 +261,7 @@ export function GitChangesTab({
                     ) : (
                       <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
                     )}
-                    <span className={cn("font-mono font-semibold w-4 shrink-0", statusLetterColor(f.status))}>
+                    <span className={cn("font-mono font-semibold w-4 shrink-0", gitStatusColor(f.status))}>
                       {f.status}
                     </span>
                     <span className="font-mono truncate flex-1">{f.path}</span>
@@ -383,12 +370,12 @@ export function GitChangesTab({
       <div className="space-y-3">
         {/* Commit composer */}
         <div className="rounded-xl border border-border bg-card p-3 space-y-2">
-          <textarea
+          <Textarea
             value={commitMessage}
             onChange={(e) => setCommitMessage(e.target.value)}
             placeholder="Commit message (e.g. feat: add git manager panel)"
             rows={2}
-            className="w-full rounded-md border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring resize-y font-mono"
+            className="min-h-14 text-xs font-mono"
           />
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <span className="text-xs text-muted-foreground">

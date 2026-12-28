@@ -4,7 +4,7 @@ import type { JsonStore } from "../store/json-store.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
 import type { AuditLog } from "../security/audit.ts";
 import { GitService } from "../git/service.ts";
-import { mergeGitPolicy } from "../git/policy.ts";
+import { isProtectedBranch, mergeGitPolicy } from "../git/policy.ts";
 import { GitApprovalQueue } from "../git/approvals.ts";
 import { gitPolicyPatchSchema, gitPolicySchema } from "../git/types.ts";
 
@@ -141,7 +141,10 @@ export function createAdminGitActionRoutes(deps: AdminGitActionsDeps) {
     if (!r.ok) return r.res;
     const status = await gitService.getStatus(r.repo.path);
     const effectivePolicy = mergeGitPolicy(deps.config.gitPolicy, r.repo.gitPolicyOverride);
-    return json({ ok: true, status, effectivePolicy });
+    const isProtected = status.branch
+      ? isProtectedBranch(status.branch, effectivePolicy.protectedBranches)
+      : false;
+    return json({ ok: true, status, effectivePolicy, isProtected });
   };
 
   const repoGitBranches = async (req: Request): Promise<Response> => {

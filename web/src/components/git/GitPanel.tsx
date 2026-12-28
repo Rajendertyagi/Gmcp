@@ -11,7 +11,6 @@ import {
   fetchRepoGitChanges,
   fetchRepoGitStatus,
   type GitChangeFile,
-  type GitPolicyConfig,
   type GitRepoStatus,
 } from "@/lib/api/git";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -48,7 +47,7 @@ export function GitPanel({
 }: GitPanelProps) {
   const [subTab, setSubTab] = useState<GitPanelTab>(initialTab);
   const [status, setStatus] = useState<GitRepoStatus | null>(null);
-  const [effectivePolicy, setEffectivePolicy] = useState<GitPolicyConfig | null>(null);
+  const [isProtected, setIsProtected] = useState(false);
   const [changeFiles, setChangeFiles] = useState<GitChangeFile[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -66,7 +65,7 @@ export function GitPanel({
         fetchRepoGitChanges(repoId).catch(() => null),
       ]);
       setStatus(statusRes.status);
-      setEffectivePolicy(statusRes.effectivePolicy);
+      setIsProtected(Boolean(statusRes.isProtected));
       const files = changesRes?.files ?? [];
       setChangeFiles(files);
       onGitStateChange?.({
@@ -122,7 +121,7 @@ export function GitPanel({
         <GitSyncBar
           repoId={repoId}
           status={status}
-          effectivePolicy={effectivePolicy}
+          isProtected={isProtected}
           loading={loading}
           onRefresh={loadState}
         />
