@@ -159,6 +159,45 @@ function migrateV1Note(raw: unknown, expectedRepoId: string, index: number): Ste
   );
 }
 
+function validateV2Note(raw: unknown, expectedRepoId: string, index: number): void {
+  const loc = `repos["${expectedRepoId}"][${index}]`;
+  if (!isPlainObject(raw)) {
+    throw new Error(`Invalid steer store v2 record at ${loc}: expected an object`);
+  }
+  if (typeof raw.id !== "string" || raw.id.trim().length === 0) {
+    throw new Error(`Invalid steer store v2 record at ${loc}: missing or invalid "id"`);
+  }
+  const id = raw.id.trim();
+  if (typeof raw.repoId !== "string" || raw.repoId !== expectedRepoId) {
+    throw new Error(
+      `Invalid steer store v2 record "${id}" at ${loc}: repoId "${String(raw.repoId)}" does not match containing repository key "${expectedRepoId}"`,
+    );
+  }
+  if (typeof raw.text !== "string" || raw.text.trim().length === 0) {
+    throw new Error(`Invalid steer store v2 record "${id}" at ${loc}: missing or invalid "text"`);
+  }
+  if (raw.status !== "pending" && raw.status !== "shown" && raw.status !== "acked") {
+    throw new Error(
+      `Invalid steer store v2 record "${id}" at ${loc}: invalid status "${String(raw.status)}"`,
+    );
+  }
+  if (!isValidTimestamp(raw.createdAt)) {
+    throw new Error(`Invalid steer store v2 record "${id}" at ${loc}: missing or invalid "createdAt" timestamp`);
+  }
+  if (typeof raw.shownCount !== "number" || !Number.isInteger(raw.shownCount) || raw.shownCount < 0) {
+    throw new Error(`Invalid steer store v2 record "${id}" at ${loc}: invalid "shownCount"`);
+  }
+  if (raw.lastShownAt !== undefined && !isValidTimestamp(raw.lastShownAt)) {
+    throw new Error(`Invalid steer store v2 record "${id}" at ${loc}: invalid "lastShownAt" timestamp`);
+  }
+  if (raw.lastShownVia !== undefined && (typeof raw.lastShownVia !== "string" || raw.lastShownVia.trim().length === 0)) {
+    throw new Error(`Invalid steer store v2 record "${id}" at ${loc}: invalid "lastShownVia"`);
+  }
+  if (raw.ackedAt !== undefined && !isValidTimestamp(raw.ackedAt)) {
+    throw new Error(`Invalid steer store v2 record "${id}" at ${loc}: invalid "ackedAt" timestamp`);
+  }
+}
+
 export class SteerStore {
   private readonly store: JsonStore<SteerFile>;
   private ready = false;
@@ -184,6 +223,23 @@ export class SteerStore {
       if (!isPlainObject(loaded.repos)) {
         throw new Error("Invalid steer store format (schemaVersion 2): repos must be an object");
       }
+      for (const [repoId, entries] of Object.entries(loaded.repos)) {
+        if (repoId.trim().length === 0) {
+          throw new Error("Invalid steer store format (schemaVersion 2): repository key must be non-empty");
+        }
+        if (!Array.isArray(entries)) {
+          throw new Error(`Invalid steer store format (schemaVersion 2): repos["${repoId}"] must be an array`);
+        }
+        const seenIds = new Set<string>();
+        for (let i = 0; i < entries.length; i++) {
+          validateV2Note(entries[i], repoId, i);
+          const id = ((entries[i] as Record<string, unknown>).id as string).trim();
+          if (seenIds.has(id)) {
+            throw new Error(`Invalid steer store v2 record "${id}" at repos["${repoId}"][${i}]: duplicate note id`);
+          }
+          seenIds.add(id);
+        }
+      }
       this.ready = true;
       return;
     }
@@ -201,8 +257,16 @@ export class SteerStore {
           throw new Error(`Invalid steer store format (schemaVersion 1): repos["${repoId}"] must be an array`);
         }
         const migratedList: SteerNote[] = [];
+        const seenIds = new Set<string>();
         for (let i = 0; i < entries.length; i++) {
-          migratedList.push(migrateV1Note(entries[i], repoId, i));
+          const migrated = migrateV1Note(entries[i], repoId, i);
+          if (seenIds.has(migrated.id)) {
+            throw new Error(
+              `Invalid steer store v1 record "${migrated.id}" at repos["${repoId}"][${i}]: duplicate note id`,
+            );
+          }
+          seenIds.add(migrated.id);
+          migratedList.push(migrated);
         }
         migratedRepos[repoId] = migratedList;
       }

@@ -290,6 +290,11 @@ describe("WP2 SteerStore & JsonStore", () => {
         entry: { ...validNote, id: "v1-bad-8", text: "   " },
         errorPattern: /missing or invalid "text"/i,
       },
+      {
+        name: "duplicate note id",
+        entry: { ...validNote },
+        errorPattern: /duplicate note id/i,
+      },
     ];
 
     for (const tc of cases) {
@@ -317,6 +322,36 @@ describe("WP2 SteerStore & JsonStore", () => {
       const onDisk = await readFile(steerPath, "utf-8");
       expect(onDisk).toBe(original);
     }
+  });
+
+  test("v2 load rejects malformed records or repo ownership mismatch and preserves file on disk", async () => {
+    const dir = await makeTempDir();
+    const steerPath = path.join(dir, "steer.json");
+    const original = JSON.stringify(
+      {
+        schemaVersion: 2,
+        repos: {
+          repo1: [
+            {
+              id: "v2-bad-owner",
+              repoId: "other-repo",
+              text: "Wrong owner",
+              status: "pending",
+              createdAt: "2026-01-01T00:00:00.000Z",
+              shownCount: 0,
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    );
+    await writeFile(steerPath, original, "utf-8");
+
+    const store = new SteerStore(dir);
+    await expect(store.load()).rejects.toThrow(/does not match containing repository key "repo1"/i);
+    await expect(store.list("repo1")).rejects.toThrow(/not loaded/i);
+    expect(await readFile(steerPath, "utf-8")).toBe(original);
   });
 
   test("never prunes unacknowledged notes even when total notes exceed 50", async () => {

@@ -1593,19 +1593,27 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     const parsed = schema.safeParse(body);
     if (!parsed.success) return json({ ok: false, error: "Invalid steer action payload" }, 400);
 
+    const safeNotifySteer = () => {
+      try {
+        deps.events.notifySteerChanged(repoId);
+      } catch (notifyErr) {
+        console.warn("[gmcp] steer SSE notification failed:", notifyErr);
+      }
+    };
+
     const d = parsed.data;
     if (d.action === "add") {
       const res = await deps.steer.add(repoId, d.text);
-      if (res.ok) deps.events.notifySteerChanged(repoId);
+      if (res.ok) safeNotifySteer();
       return json(res, res.ok ? 200 : 400);
     }
     if (d.action === "delete") {
       const res = await deps.steer.remove(repoId, d.id);
-      if (res.ok) deps.events.notifySteerChanged(repoId);
+      if (res.ok) safeNotifySteer();
       return json(res, res.ok ? 200 : 404);
     }
     const res = await deps.steer.clear(repoId, d.scope ?? "all");
-    if (res.removedCount > 0) deps.events.notifySteerChanged(repoId);
+    if (res.removedCount > 0) safeNotifySteer();
     return json(res);
   };
 
