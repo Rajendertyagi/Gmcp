@@ -92,7 +92,7 @@ Bootstrap `config.json` holds **only** settings needed before opening SQLite (de
 | `GMCP_DATA_DIR`, `GMCP_SUPERVISED`, `GMCP_NO_SUPERVISOR`, `GMCP_TAILSCALE_BIN`, `GMCP_CHROME_BIN`, `GMCP_OBSCURA_BIN`, `GMCP_WEB_DEBUG_LOCAL_ONLY` | Process env only | N/A | N/A | Never written to disk |
 
 - Preserve the existing admin config DTO by composing bootstrap `config.json` + DB `settings`.
-- Reject mixed bootstrap + runtime updates in a single mutation unless explicitly split into ordered operations; never pretend filesystem and SQLite writes share a transaction.
+- Reject mixed bootstrap + runtime mutations only when **changed** bootstrap fields (`bindHost`/`port`) and **changed** runtime fields are combined in a single request (`web/src/pages/SettingsPage.tsx:264–282` currently submits `bindHost` and `port` on every save); treat unchanged bootstrap values as no-ops on `POST /api/admin/config`, and update `SettingsPage.tsx` to send only changed fields or split listener settings into a dedicated save action. Never pretend filesystem and SQLite writes share a transaction.
 - Bootstrap updates use `fs-durable.ts`: same-directory unique temp, fsync, close, atomic validated `.bak` refresh without removing primary first, and bounded Windows retry. Invalid primary → validate `.bak` and report recovery; both invalid → local recovery mode only, never silent defaults. Fresh defaults apply only when positively identified as a new installation (no DB, no archive, no legacy files).
 
 ---
@@ -266,7 +266,7 @@ CREATE TABLE migration_manifest (
 ```
 
 ### Verified schema decisions
-- **Auth:** `oauth_codes` is intentionally omitted because `src/auth/oauth.ts:159–160` holds PKCE auth codes and 2-minute pairing codes in memory only. `oauth_access_tokens` and `oauth_refresh_tokens` preserve SHA-256 token hashes (`token_hash`), nullable universal `repo_id`, `read_only`, `expires_ms`, and `refresh_token_id` linkage. Legacy unhashed keys in `tokens.json` (if any) are hashed via the existing SHA-256 rule during migration. Explicit revocation transactions handle repo disable/remove and refresh rotation while preserving WP1 grant identity.
+- **Auth:** `oauth_codes` is intentionally omitted because `src/auth/oauth.ts:159–160` holds PKCE auth codes and 2-minute pairing codes in memory only. `oauth_access_tokens` and `oauth_refresh_tokens` preserve SHA-256 token hashes (`token_hash`), nullable universal `repo_id`, `read_only`, `expires_ms`, and `refresh_token_id` linkage. Legacy unhashed keys in `tokens.json` (if any) are hashed via the existing SHA-256 rule during migration. Explicit revocation transactions handle repo disable/remove, while `TokenStore.refreshAccessToken()` (`src/auth/tokens.ts:235–260`) preserves **non-rotating** refresh token renewal (keeping the same `refresh_token` and extending its sliding 90-day expiry while issuing a new `access_token` linked via `refresh_token_id` for Google Gemini Persistent Linking) and WP1 grant identity.
 - **Secrets (`app_secrets`):** Stores `admin_token` (from `tokens.json`) and `auth_pin` (from `data/auth_pin.txt`). Never log secret values in audit, errors, or backup manifests.
 - **Goals (`seq`):** `src/store/goals.ts:44–63` returns goals in stored array order with numeric offset cursors (`"0"`, `"50"`). Storing monotonic `seq` per repo preserves exact insertion/list ordering and offset cursor compatibility.
 - **Snapshots:** `src/store/snapshots.ts:8–29` is strictly single-file-per-snapshot (`id`, `repoId`, `relPath`, `existed`, `originalContent`, `createdAt`, cap 50/repo, 1 MB/snapshot). No multi-file child table is needed. `content` is `NULL` when `existed = 0` and UTF-8 bytes (`Uint8Array`) when `existed = 1`, cleanly separating absent files from empty files without expanding into WP5.
@@ -277,7 +277,7 @@ CREATE TABLE migration_manifest (
 
 - **Registry (`src/repos/registry.ts`):** Validate full domain records with existing Zod `repoEntrySchema`; execute repo policy changes and related token revocations in one transaction. Rebuild derived runtime availability (`available`, `reason`) from filesystem, not stored flags. `activeRepoId` remains UI-only. Preserve WP1 session generation invalidation and exact endpoint routing.
 - **Goals (`src/store/goals.ts`):** Preserve IDs, revisions, status, timestamps, `MAX_GOALS_PER_REPO = 500`, and list order/offset cursors. Update revision and record in one `.immediate()` transaction.
-- **Steering (`src/store/steer.ts`):** Retain WP2 `pending`/`shown`/`acked` state machine, max 20 new unacknowledged, max 50 total with acked-only pruning, and migrated overflow intact. `markShown` and `checkAndAcknowledge` execute selection, targeted ack, and remaining shown updates in one `.immediate()` transaction. Only previously shown IDs acknowledged; never cross-repo or pending; duplicate ack harmless; no-op emits no SSE. Preserve structured tool responses, explicit `ackIds`, and `/ro` behavior. Failure to persist steering never turns a successful unrelated tool call into a failure.
+- **Steering (`src/store/steer.ts`):** Retain WP2 `pending`/`shown`/`acked` state machine, max 20 new unacknowledged, max 50 total with `acked`-only oldest-first pruning (`src/store/steer.ts:73–84`: retain all unacknowledged notes and evict only the oldest `status = 'acked'` rows when exceeding 50), and migrated overflow intact. `markShown` and `checkAndAcknowledge` execute selection, targeted ack, and remaining shown updates in one `.immediate()` transaction. Only previously shown IDs acknowledged; never cross-repo or pending; duplicate ack harmless; no-op emits no SSE. Preserve structured tool responses, explicit `ackIds`, and `/ro` behavior. Failure to persist steering never turns a successful unrelated tool call into a failure.
 - **Snapshots (`src/store/snapshots.ts`):** Insert pre-edit bytes and metadata before permitting file mutation. Preserve `withFileLock` and backup-before-mutate guarantees; do not expand into WP5. If snapshot insert fails, block mutation. Revert reads exact bytes and existing hash validation; retain snapshots on failure; prune only after commit so active pre-edit backups are never dropped mid-operation.
 
 ---
@@ -285,10 +285,10 @@ CREATE TABLE migration_manifest (
 ## 7. Events and audit
 
 - Insert bounded event rows instead of rewriting `events_history.json`. Preserve summary/detail DTOs, timestamp and ID ordering, and global/repo feeds.
-- Use keyset pagination `(ts_ms, id) < (?, ?)` descending with `LIMIT pageSize + 1` and exact `repo_id`/`kind` predicates. Preserve original `ts` strings in DTOs and derive deterministic cursors for equal timestamps. Summaries must never select `payload_json`.
+- Use keyset pagination `(ts_ms, id) < (?, ?)` descending with `LIMIT pageSize + 1` and exact `repo_id`/`kind` predicates (`src/mcp/events.ts:753–815`). Map `getPage()` ISO `beforeTs` cursors deterministically to `ts_ms` (with `beforeId` tie-breaker), preserve original `ts` strings in DTOs, and compute `getGlobalSnapshot()` `meta.totals` (`tools`, `outputs`, `diffs`) and `meta.totalBytes` via SQLite `COUNT(*)` / `SUM(byte_size)` aggregates without selecting `payload_json`.
 - Active calls remain memory-only. Emit SSE only after commit; reconnect snapshot re-queries bounded rows.
 - Preserve existing caps and retention days (`LIMIT_SPECS`); distinguish live list cap from persisted history cap. Track `byte_size` using UTF-8 serialized logical record bytes (not JS string length; physical DB size is separate). Delete oldest rows in bounded batches with deterministic tie-breakers. Do not run retention during migration until parity is verified. Verify indexed access with `EXPLAIN QUERY PLAN`.
-- Keep `audit_events` separate from `events` because retention and clear/rotation semantics differ. Raw JSONL view becomes a generated export/tail from `audit_events`, not a second live file. Clear rotates logical `generation` atomically while preserving rotated-generation retention semantics (`audit.1.jsonl` equivalent). Never deduplicate audit rows by `requestId` alone.
+- Keep `audit_events` separate from `events` because retention and clear/rotation semantics differ (`src/security/audit.ts:167–263`). Raw JSONL view becomes a generated export/tail from `audit_events`, not a second live file. `clear()` advances `generation` atomically and retains only the current and immediately previous generations (`generation >= current - 1`, pruning `generation < current - 1`, matching `audit.jsonl` + `audit.1.jsonl`); `query()`/`tail()` filter to `generation = current` while `dailyCounts()` aggregates across both `current` and `current - 1` (invalidating its 60s cache on `clear()`). Never deduplicate audit rows by `requestId` alone.
 - Update `ActivityPage.tsx`, `ThemePage.tsx`, `ClientsAuthPage.tsx`, and `routes-oauth.ts` storage wording without UI redesign.
 
 ---
@@ -330,19 +330,20 @@ CREATE TABLE migration_manifest (
 | `src/security/audit.ts` | SQL `audit_events` with logical generation rotation, daily counts, generated JSONL tail/export |
 | `src/mcp/server-factory.ts` | Preserve steering & audit failure isolation boundaries |
 | `src/mcp/tools/steer.ts` | Preserve `check_notes` contract; adapt only if store signature changes |
-| `src/http/routes-admin.ts` | Compose bootstrap/DB config DTO, update `authPinPath` response/rotation to SQLite `app_secrets` |
+| `src/http/routes-admin.ts` | Compose bootstrap/DB config DTO (no-op unchanged `bindHost`/`port`), preserve backwards-compatible string fields for `auditPath` (`:181`) and `authPinPath` (`:388,502,509`, e.g. `gmcp.sqlite` path/label), and back PIN rotation with SQLite `app_secrets` |
 | `src/http/routes-admin-v2.ts` | Replace `theme.json` `JsonStore` with SQLite `theme`; add backup/restore/recovery endpoints; preserve DTOs |
 | `src/http/routes-oauth.ts` | Update static PIN form hint (remove `data/auth_pin.txt` file reference) |
 | `src/http/routes-mcp.ts` | Recovery gate only; preserve WP1 routing |
 | `src/http/routes-git.ts`, `src/http/routes-git-actions.ts` | Replace `configStore?: JsonStore<AppConfig>` dependency with settings accessor |
 | `src/mcp/transport.ts` | No redesign; verify recovery & session invalidation integration |
 | `src/ops/supervisor.ts` | Keep `crash.log`/`crash.log.1` ordinary files; coordinate maintenance/recovery exit codes if needed |
+| `.github/workflows/ci.yml` | Add post-`build:exe` Windows compiled `gmcp.exe` runtime smoke step against an isolated temp `GMCP_DATA_DIR` (currently ends after `bun run build:exe` at lines 56–58) |
 
 ### Existing frontend files
 | Path | Change |
 | --- | --- |
 | `web/src/App.tsx` | Recovery status banner and loopback-only maintenance screen |
-| `web/src/pages/SettingsPage.tsx` | Backup/restore controls, storage status, split bootstrap vs runtime update handling |
+| `web/src/pages/SettingsPage.tsx` | Backup/restore controls, storage status, and changed-field / split bootstrap (`bindHost`/`port`) vs runtime save handling (`commitSave()` at `:264–282`) |
 | `web/src/pages/ActivityPage.tsx` | Update `audit.jsonl` rotation wording to logical generation rotation; keep existing API |
 | `web/src/pages/ThemePage.tsx` | Remove `data/theme.json` wording |
 | `web/src/pages/ClientsAuthPage.tsx` | Update `data/auth_pin.txt` wording to database-backed static PIN |
