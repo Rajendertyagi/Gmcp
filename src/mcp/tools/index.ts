@@ -37,6 +37,44 @@ export interface ToolExecContext {
   gitApprovals?: GitApprovalQueue;
 }
 
+const PANEL_ONLY_TOOLS = new Set(["show_in_panel", "web_debug"]);
+const WRITE_GATED_TOOLS = new Set([
+  "fs_write_batch",
+  "fs_edit_file",
+  "fs_manage",
+  "git_commit",
+  "add_goal",
+  "update_goal",
+  "complete_goal",
+  "delete_goal",
+]);
+const SHELL_GATED_TOOLS = new Set(["run_cmd", "proc_manage", "open_file"]);
+
+/**
+ * Execution-time permission check mirroring registerRepoTools() gating.
+ * Used by universal /mcp routing so the universal catalog stays consistent
+ * while enforcing actual target repository permissions and global disabledTools.
+ */
+export function getToolPermissionDenial(
+  toolName: string,
+  ctx: RepoContext,
+  disabledTools?: readonly string[],
+): string | null {
+  if (toolName !== "list_repos" && disabledTools?.includes(toolName)) {
+    return `Tool "${toolName}" is disabled by server configuration.`;
+  }
+  if (PANEL_ONLY_TOOLS.has(toolName) && (ctx.readOnly || ctx.pausedWrites)) {
+    return `Tool "${toolName}" is unavailable on repo "${ctx.repoId}" (read-only route or writes paused).`;
+  }
+  if (WRITE_GATED_TOOLS.has(toolName) && (ctx.readOnly || !ctx.allowWrite)) {
+    return `Tool "${toolName}" requires write permissions on repo "${ctx.repoId}" (blocked by read-only route, allowWrite=false, or pausedWrites).`;
+  }
+  if (SHELL_GATED_TOOLS.has(toolName) && (ctx.readOnly || !ctx.allowShell)) {
+    return `Tool "${toolName}" requires shell permissions on repo "${ctx.repoId}" (blocked by read-only route, allowShell=false, or pausedWrites).`;
+  }
+  return null;
+}
+
 export function registerRepoTools(
   server: McpServer,
   ctx: RepoContext,

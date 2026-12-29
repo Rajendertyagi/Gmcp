@@ -38,7 +38,7 @@ Tailscale Funnel (:443) -> http://127.0.0.1:<GMCP_PORT>
         v
 GMcp Bun server (single process + self-restart supervisor)
   |- /health
-  |- /mcp, /mcp/ro               -> Universal MCP Streamable HTTP (active repo + repo override)
+  |- /mcp, /mcp/ro               -> Universal MCP Streamable HTTP (explicit repo argument per call)
   |- /mcp/:repoId                -> Per-repo MCP Streamable HTTP (full profile)
   |- /mcp/:repoId/ro             -> Per-repo MCP Streamable HTTP (read-only profile)
   |- /.well-known/oauth-* + /oauth/* + /token (OAuth 2.1 / PKCE / DCR / RFC 9207 iss)

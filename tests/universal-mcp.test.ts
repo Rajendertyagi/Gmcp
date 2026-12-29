@@ -189,7 +189,7 @@ describe("Universal single-connector /mcp & /mcp/ro", () => {
       `${base}/oauth/authorize?client_id=${encodeURIComponent(reg.client_id)}&redirect_uri=${encodeURIComponent("https://gemini.google.com/oauth/callback")}&state=u1&scope=mcp&resource=${encodeURIComponent(`${base}/mcp`)}&code_challenge=${encodeURIComponent(pkce.challenge)}&code_challenge_method=S256`,
     );
     expect(consent.status).toBe(200);
-    expect(await consent.text()).toContain("All enabled repos (Active Repo default)");
+    expect(await consent.text()).toContain("All enabled repos (explicit repo required per call)");
 
     const approve = await fetch(`${base}/oauth/authorize`, {
       method: "POST",
@@ -251,27 +251,41 @@ describe("Universal single-connector /mcp & /mcp/ro", () => {
     expect(listRes.status).toBe(200);
     const listBody = (await listRes.json()) as { result: { content: Array<{ text: string }> } };
     const parsedList = JSON.parse(listBody.result.content[0]!.text) as {
-      activeRepoId: string;
       routeReadOnly: boolean;
-      repos: Array<{ id: string; pausedWrites: boolean; active: boolean }>;
+      repos: Array<{ id: string; pausedWrites: boolean; allowWrite: boolean; allowShell: boolean }>;
     };
-    expect(parsedList.activeRepoId).toBe("alpha");
     expect(parsedList.routeReadOnly).toBe(false);
     expect(parsedList.repos.map((r) => r.id)).toEqual(["alpha", "beta"]);
     expect(typeof parsedList.repos[0]!.pausedWrites).toBe("boolean");
 
-    // Default read targets alpha
-    const readDefault = (await (
+    // Omitting repo returns an actionable MCP tool error (isError: true, HTTP 200, preserved id)
+    const missingRepoRes = await mcpPost(base, "/mcp", tokJson.access_token, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "fs_read_batch", arguments: { paths: ["id.txt"], includeLineIds: false } },
+    });
+    expect(missingRepoRes.status).toBe(200);
+    const missingRepoJson = (await missingRepoRes.json()) as {
+      id: number;
+      result: { isError: boolean; content: Array<{ text: string }> };
+    };
+    expect(missingRepoJson.id).toBe(3);
+    expect(missingRepoJson.result.isError).toBe(true);
+    expect(missingRepoJson.result.content[0]!.text).toContain("Missing required argument 'repo'");
+
+    // Passing repo:"alpha" targets alpha explicitly
+    const readAlpha = (await (
       await mcpPost(base, "/mcp", tokJson.access_token, {
         jsonrpc: "2.0",
-        id: 3,
+        id: 30,
         method: "tools/call",
-        params: { name: "fs_read_batch", arguments: { paths: ["id.txt"], includeLineIds: false } },
+        params: { name: "fs_read_batch", arguments: { paths: ["id.txt"], includeLineIds: false, repo: "alpha" } },
       })
     ).json()) as { result: { content: Array<{ text: string }> } };
-    expect(readDefault.result.content[0]!.text).toContain("ALPHA_CONTENT");
+    expect(readAlpha.result.content[0]!.text).toContain("ALPHA_CONTENT");
 
-    // Passing repo:"beta" overrides to beta
+    // Passing repo:"beta" targets beta explicitly
     const readBeta = (await (
       await mcpPost(base, "/mcp", tokJson.access_token, {
         jsonrpc: "2.0",
@@ -282,14 +296,21 @@ describe("Universal single-connector /mcp & /mcp/ro", () => {
     ).json()) as { result: { content: Array<{ text: string }> } };
     expect(readBeta.result.content[0]!.text).toContain("BETA_CONTENT");
 
-    // Unknown repo argument returns 404
+    // Unknown repo argument returns actionable MCP tool error (HTTP 200, isError: true, preserved id)
     const readMissing = await mcpPost(base, "/mcp", tokJson.access_token, {
       jsonrpc: "2.0",
       id: 5,
       method: "tools/call",
       params: { name: "fs_read_batch", arguments: { paths: ["id.txt"], repo: "nope" } },
     });
-    expect(readMissing.status).toBe(404);
+    expect(readMissing.status).toBe(200);
+    const readMissingJson = (await readMissing.json()) as {
+      id: number;
+      result: { isError: boolean; content: Array<{ text: string }> };
+    };
+    expect(readMissingJson.id).toBe(5);
+    expect(readMissingJson.result.isError).toBe(true);
+    expect(readMissingJson.result.content[0]!.text).toContain('Unknown repository "nope"');
 
     // /api/admin/config rejects unknown activeRepoId (400)
     const badCfg = await fetch(`${base}/api/admin/config`, {
@@ -299,7 +320,7 @@ describe("Universal single-connector /mcp & /mcp/ro", () => {
     });
     expect(badCfg.status).toBe(400);
 
-    // Switch activeRepoId to beta -> default read immediately routes to beta
+    // Switch activeRepoId to beta -> MCP still ignores activeRepoId and routes strictly by explicit repo
     const okCfg = await fetch(`${base}/api/admin/config`, {
       method: "POST",
       headers: { authorization: `Bearer ${adminToken}`, "content-type": "application/json" },
@@ -312,10 +333,10 @@ describe("Universal single-connector /mcp & /mcp/ro", () => {
         jsonrpc: "2.0",
         id: 6,
         method: "tools/call",
-        params: { name: "fs_read_batch", arguments: { paths: ["id.txt"], includeLineIds: false } },
+        params: { name: "fs_read_batch", arguments: { paths: ["id.txt"], includeLineIds: false, repo: "alpha" } },
       })
     ).json()) as { result: { content: Array<{ text: string }> } };
-    expect(readAfterSwitch.result.content[0]!.text).toContain("BETA_CONTENT");
+    expect(readAfterSwitch.result.content[0]!.text).toContain("ALPHA_CONTENT");
 
     // /mcp/ro hides write tools
     const roList = (await (

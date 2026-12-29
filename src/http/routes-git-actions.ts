@@ -6,6 +6,7 @@ import type { RepoRegistryStore } from "../repos/registry.ts";
 import type { AuditLog } from "../security/audit.ts";
 import { GitService } from "../git/service.ts";
 import { isProtectedBranch, mergeGitPolicy } from "../git/policy.ts";
+import { invalidateAllSessions } from "../mcp/transport.ts";
 import { GitApprovalQueue } from "../git/approvals.ts";
 import { gitPolicyPatchSchema, gitPolicySchema } from "../git/types.ts";
 import { normalizeFsPath } from "../git/validators.ts";
@@ -579,6 +580,7 @@ export function createAdminGitActionRoutes(deps: AdminGitActionsDeps) {
     } else {
       deps.config.gitPolicy = nextPolicy;
     }
+    await invalidateAllSessions();
     return json({ ok: true, policy: deps.config.gitPolicy });
   };
 

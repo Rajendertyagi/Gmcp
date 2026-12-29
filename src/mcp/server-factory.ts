@@ -17,7 +17,8 @@ export interface UniversalRepoSummary {
   name: string;
   profile: string;
   pausedWrites: boolean;
-  active: boolean;
+  allowWrite: boolean;
+  allowShell: boolean;
 }
 
 export interface ServerBuildOptions {
@@ -26,6 +27,7 @@ export interface ServerBuildOptions {
   repo: RepoContext;
   limits: AppLimits;
   requestId: string;
+  getRequestId?: () => string;
   audit?: AuditLog;
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
@@ -36,8 +38,6 @@ export interface ServerBuildOptions {
   publicBaseUrl?: string;
   universalMode?: boolean;
   universalRepos?: UniversalRepoSummary[];
-  activeRepoId?: string | null;
-  hasResolvedRepo?: boolean;
   disabledTools?: string[];
   gitPolicy?: GitPolicyConfig;
   getGitPolicy?: () => Promise<GitPolicyConfig> | GitPolicyConfig;
@@ -47,8 +47,8 @@ export interface ServerBuildOptions {
 
 const repoArgField = z
   .string()
-  .optional()
-  .describe("Target repo ID (optional; defaults to active repo. Call list_repos to list available repos.)");
+  .min(1)
+  .describe("Target repo ID (required on universal /mcp calls. Call list_repos to list available enabled repos.)");
 
 export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
   const server = new McpServer(
@@ -58,14 +58,13 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
 
   if (options.universalMode) {
     const reposList = options.universalRepos ?? [];
-    const activeId = options.activeRepoId ?? null;
     const routeReadOnly = options.repo.readOnly;
 
     server.registerTool(
       "list_repos",
       {
         description:
-          "List enabled GMcp repositories available through the universal /mcp endpoint. Active repo controls tools/list visibility; pass repo:\"<id>\" on any tool call to target another enabled repo.",
+          "List enabled GMcp repositories available through the universal /mcp endpoint. Pass repo:\"<id>\" explicitly on every repository-scoped tool call.",
         inputSchema: z.object({}),
         annotations: {
           readOnlyHint: true,
@@ -80,7 +79,6 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
             type: "text" as const,
             text: JSON.stringify(
               {
-                activeRepoId: activeId,
                 routeReadOnly,
                 repos: reposList,
               },
@@ -91,10 +89,6 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
         ],
       }),
     );
-
-    if (options.hasResolvedRepo === false) {
-      return server;
-    }
   }
 
   const disabledSet = new Set(
@@ -150,8 +144,11 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
     };
   }
 
+  const getRequestId = options.getRequestId;
   registerRepoTools(server, options.repo, options.limits, {
-    requestId: options.requestId,
+    get requestId() {
+      return getRequestId ? getRequestId() : options.requestId;
+    },
     ...(options.serverPort !== undefined ? { serverPort: options.serverPort } : {}),
     ...(options.audit ? { audit: options.audit } : {}),
     ...(options.events ? { events: options.events } : {}),

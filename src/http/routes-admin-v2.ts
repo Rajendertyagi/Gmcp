@@ -28,7 +28,7 @@ import {
 import { revealPathInExplorer } from "../mcp/tools/panel.ts";
 import { isDirectLoopback } from "./loopback.ts";
 import { buildPanelRawResponse } from "../util/panel-render.ts";
-import { closeAllSessions, handleMcpRequest } from "../mcp/transport.ts";
+import { handleMcpRequest, invalidateAllSessions } from "../mcp/transport.ts";
 import { checkOAuthDiscovery, checkPublicHealth } from "../tunnel/health-check.ts";
 import type { TunnelWatchdog } from "../tunnel/watchdog.ts";
 import {
@@ -1756,10 +1756,10 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       }
       deps.config.disabledTools = nextDisabled;
       try {
-        await closeAllSessions();
+        await invalidateAllSessions();
       } catch (err) {
         sessionWarning = "Saved, but failed to reset active MCP sessions";
-        console.warn("[gmcp] toggleTool closeAllSessions failed", err);
+        console.warn("[gmcp] toggleTool invalidateAllSessions failed", err);
       }
     };
     const task = toggleQueue.then(run, run);

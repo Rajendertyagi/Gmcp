@@ -6,6 +6,7 @@ import type { TokenStore } from "../auth/tokens.ts";
 import type { RepoContext, RepoEntry, RepoRegistry } from "../types.ts";
 import { gitPolicyPatchSchema, type GitPolicyOverride } from "../git/types.ts";
 import { canonicalizePathSync } from "../security/paths.ts";
+import { invalidateRepoSessions } from "../mcp/transport.ts";
 
 export const REPO_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -154,6 +155,7 @@ export class RepoRegistryStore {
     if (!parsed.enabled) {
       await this.tokenStore?.revokeByRepo(parsed.id);
     }
+    await invalidateRepoSessions(parsed.id);
     return next;
   }
 
@@ -168,6 +170,7 @@ export class RepoRegistryStore {
     });
     if (removed) {
       await this.tokenStore?.revokeByRepo(id);
+      await invalidateRepoSessions(id);
     }
     return { removed, registry };
   }
@@ -186,6 +189,9 @@ export class RepoRegistryStore {
     if (found && !enabled) {
       await this.tokenStore?.revokeByRepo(id);
     }
+    if (found) {
+      await invalidateRepoSessions(id);
+    }
     return { found, registry };
   }
 
@@ -200,6 +206,9 @@ export class RepoRegistryStore {
       }
       return parseRepoRegistry(reg);
     });
+    if (found) {
+      await invalidateRepoSessions(id);
+    }
     return { found, registry };
   }
 
@@ -222,6 +231,9 @@ export class RepoRegistryStore {
       }
       return parseRepoRegistry(reg);
     });
+    if (found) {
+      await invalidateRepoSessions(id);
+    }
     return { found, registry };
   }
 }

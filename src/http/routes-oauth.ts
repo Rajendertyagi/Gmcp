@@ -164,7 +164,7 @@ function renderAuthorizePage(params: {
   <div><b>Client</b>: <code>${escapeHtml(params.clientId)}</code></div>
   <div><b>Redirect URI</b>: <code>${escapeHtml(params.redirectUri)}</code></div>
   <div><b>Scope</b>: <code>${escapeHtml(params.scope)}</code></div>
-  <div><b>Repo</b>: <code>${escapeHtml(params.repoId || (params.resourceLabel ? "All enabled repos (Active Repo default)" : "(none / not specified)"))}</code></div>
+  <div><b>Repo</b>: <code>${escapeHtml(params.repoId || (params.resourceLabel ? "All enabled repos (explicit repo required per call)" : "(none / not specified)"))}</code></div>
   <div><b>Access</b>: <code>${escapeHtml(params.repoId || params.resourceLabel ? (params.readOnly ? "read-only" : "read/write route") : "(not bound)")}</code></div>
   ${params.resourceLabel ? `<div><b>Resource</b>: <code>${escapeHtml(params.resourceLabel)}</code></div>` : ""}
 </div>

@@ -13,6 +13,7 @@ import { checkRepoAvailability, repoEntrySchema } from "../repos/registry.ts";
 import { checkOAuthDiscovery, checkPublicHealth } from "../tunnel/health-check.ts";
 import type { TailscaleFunnelController } from "../tunnel/tailscale.ts";
 import type { TunnelWatchdog } from "../tunnel/watchdog.ts";
+import { invalidateSessionsForConfigChange } from "../mcp/transport.ts";
 import { isDirectLoopback } from "./loopback.ts";
 
 export interface AdminRouteDeps {
@@ -266,6 +267,14 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
 
     const clampedResult = patch.limits ? clampLimitsPatch(patch.limits) : { limits: {}, clamped: [] };
 
+    const prevConfigSnapshot = {
+      ...deps.config,
+      disabledTools: [...deps.config.disabledTools],
+      blockedCommandPatterns: [...deps.config.blockedCommandPatterns],
+      limits: { ...deps.config.limits },
+      gitPolicy: { ...deps.config.gitPolicy },
+    };
+
     const saved = await deps.configStore.update((current) => {
       const merged = {
         ...current,
@@ -313,6 +322,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     deps.config.allowedCorsOrigins = [...saved.allowedCorsOrigins];
     deps.config.limits = { ...saved.limits };
     deps.onConfigUpdated?.(saved);
+    await invalidateSessionsForConfigChange(prevConfigSnapshot, saved);
 
     if (patch.publicBaseUrl !== undefined && deps.watchdog) {
       if (!saved.publicBaseUrl) {

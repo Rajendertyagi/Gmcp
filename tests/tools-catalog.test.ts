@@ -278,12 +278,12 @@ describe("MCP tools catalog API", () => {
     expect(listedNamesHidden).toContain("list_repos");
     expect(listedNamesHidden).not.toContain("repo_info");
 
-    // Calling hidden tool fails
+    // Calling hidden tool fails (with explicit repo argument)
     const callHidden = await mcpPost("/mcp", {
       jsonrpc: "2.0",
       id: 2,
       method: "tools/call",
-      params: { name: "repo_info", arguments: {} },
+      params: { name: "repo_info", arguments: { repo: "demo" } },
     });
     const callHiddenErr = (callHidden.json?.error as { message?: string } | undefined)?.message;
     const callHiddenIsError = (callHidden.json?.result as { isError?: boolean } | undefined)?.isError;
@@ -351,7 +351,7 @@ describe("MCP tools catalog API", () => {
       jsonrpc: "2.0",
       id: 21,
       method: "tools/call",
-      params: { name: "repo_info", arguments: {} },
+      params: { name: "repo_info", arguments: { repo: "demo" } },
     });
     expect(callRestored.json?.error).toBeUndefined();
     expect((callRestored.json?.result as { isError?: boolean } | undefined)?.isError).not.toBe(true);

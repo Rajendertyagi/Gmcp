@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
+import { isJsonContentType, readRequestBody } from "@modelcontextprotocol/server";
 import type { AppConfig, RepoContext } from "../types.ts";
-import { checkRepoAvailability, resolveActiveRepo, toRepoContext } from "../repos/registry.ts";
+import { checkRepoAvailability, toRepoContext } from "../repos/registry.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
 import type { TokenStore } from "../auth/tokens.ts";
 import type { AuditLog } from "../security/audit.ts";
@@ -7,7 +9,8 @@ import type { RepoEventBus } from "../mcp/events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
 import type { SteerStore } from "../store/steer.ts";
-import { handleMcpRequest } from "../mcp/transport.ts";
+import { DEFAULT_LOOPBACK_GRANT_KEY, handleMcpRequest } from "../mcp/transport.ts";
+import { getToolPermissionDenial } from "../mcp/tools/index.ts";
 import { isDirectLoopback } from "./loopback.ts";
 import { mergeGitPolicy } from "../git/policy.ts";
 import type { GitService } from "../git/service.ts";
@@ -148,45 +151,171 @@ export async function maybeCompressResponse(req: Request, res: Response): Promis
   return new Response(compressed, { status: res.status, statusText: res.statusText, headers });
 }
 
-async function inspectMcpRequestMeta(
-  req: Request,
-  maxBytes: number,
-): Promise<{ method: string; protocolVersion: string; subscriptionsListen: boolean }> {
+type JsonRpcId = string | number | null;
+
+type ParsedMcpBodyResult =
+  | {
+      kind: "passthrough";
+      method: string;
+      protocolVersion: string;
+      subscriptionsListen: boolean;
+    }
+  | {
+      kind: "error";
+      response: Response;
+    }
+  | {
+      kind: "parsed";
+      parsedBody: unknown;
+      isBatch: boolean;
+      method: string;
+      protocolVersion: string;
+      subscriptionsListen: boolean;
+      id: JsonRpcId | undefined;
+      toolName: string | undefined;
+      hasValidArgsShape: boolean;
+      rawRepoArg: unknown;
+    };
+
+function resolveGrantKey(
+  allowLoopbackOpen: boolean,
+  tokenResult?: { token: string; record: { refreshTokenId: string } },
+): string {
+  if (allowLoopbackOpen) {
+    return DEFAULT_LOOPBACK_GRANT_KEY;
+  }
+  const refreshId = tokenResult?.record.refreshTokenId?.trim();
+  if (refreshId) {
+    return `grant:${refreshId}`;
+  }
+  const rawToken = tokenResult?.token ?? "";
+  return `token:${createHash("sha256").update(rawToken).digest("hex")}`;
+}
+
+function mcpToolErrorResponse(id: JsonRpcId, message: string): Response {
+  return Response.json(
+    {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        content: [{ type: "text", text: message }],
+        isError: true,
+      },
+    },
+    { status: 200 },
+  );
+}
+
+function acceptsMcpJson(req: Request): boolean {
+  const accept = (req.headers.get("accept") ?? "").toLowerCase();
+  return accept.includes("application/json") || accept.includes("*/*");
+}
+
+async function readAndParseMcpBody(req: Request, maxBytes: number): Promise<ParsedMcpBodyResult> {
   const httpMethod = req.method.toUpperCase();
   const headerVersion = req.headers.get("mcp-protocol-version")?.trim() || "";
+
+  // Let non-POST requests and non-JSON Content-Type pass through to the SDK
+  // so standard 405 / 415 protocol responses are preserved.
+  if (httpMethod !== "POST" || !isJsonContentType(req.headers.get("content-type"))) {
+    return {
+      kind: "passthrough",
+      method: httpMethod,
+      protocolVersion: headerVersion || "-",
+      subscriptionsListen: false,
+    };
+  }
+
+  // Single-pass streaming body read with byte-size limit enforced before parsing
+  // (including chunked requests without Content-Length).
+  const readResult = await readRequestBody(req, maxBytes);
+  if (readResult.tooLarge) {
+    return {
+      kind: "error",
+      response: Response.json(
+        {
+          jsonrpc: "2.0",
+          error: { code: -32000, message: "Request body too large" },
+          id: null,
+        },
+        { status: 413 },
+      ),
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readResult.text);
+  } catch {
+    return {
+      kind: "error",
+      response: Response.json(
+        {
+          jsonrpc: "2.0",
+          error: { code: -32700, message: "Parse error: Invalid JSON" },
+          id: null,
+        },
+        { status: 400 },
+      ),
+    };
+  }
+
+  const isBatch = Array.isArray(parsed);
   let method = httpMethod;
   let protocolVersion = headerVersion;
   let subscriptionsListen = false;
+  let id: JsonRpcId | undefined;
+  let toolName: string | undefined;
+  let hasValidArgsShape = false;
+  let rawRepoArg: unknown;
 
-  if (httpMethod === "POST") {
-    const contentLength = req.headers.get("content-length");
-    const cl = contentLength ? Number(contentLength) : NaN;
-    if (!Number.isFinite(cl) || cl <= maxBytes) {
-      try {
-        const buf = await req.clone().arrayBuffer();
-        if (buf.byteLength <= maxBytes) {
-          const parsed = JSON.parse(new TextDecoder().decode(buf)) as unknown;
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            const obj = parsed as { method?: unknown; params?: { protocolVersion?: unknown } };
-            if (typeof obj.method === "string" && obj.method.trim()) {
-              method = obj.method.trim();
-            }
-            if (method === "initialize" && typeof obj.params?.protocolVersion === "string" && obj.params.protocolVersion.trim()) {
-              protocolVersion = obj.params.protocolVersion.trim();
-            }
-            subscriptionsListen = method === "subscriptions/listen";
-          }
-        }
-      } catch {
-        // Ignore unparseable or non-JSON bodies; log HTTP method & header version.
+  if (parsed && typeof parsed === "object" && !isBatch) {
+    const obj = parsed as {
+      id?: unknown;
+      method?: unknown;
+      params?: {
+        protocolVersion?: unknown;
+        name?: unknown;
+        arguments?: unknown;
+      };
+    };
+    if (typeof obj.id === "string" || typeof obj.id === "number" || obj.id === null) {
+      id = obj.id;
+    }
+    if (typeof obj.method === "string" && obj.method.trim()) {
+      method = obj.method.trim();
+    }
+    if (
+      method === "initialize" &&
+      typeof obj.params?.protocolVersion === "string" &&
+      obj.params.protocolVersion.trim()
+    ) {
+      protocolVersion = obj.params.protocolVersion.trim();
+    }
+    subscriptionsListen = method === "subscriptions/listen";
+    if (method === "tools/call" && typeof obj.params?.name === "string") {
+      toolName = obj.params.name;
+      const rawArgs = obj.params.arguments;
+      if (rawArgs === undefined) {
+        hasValidArgsShape = true;
+      } else if (rawArgs !== null && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+        hasValidArgsShape = true;
+        rawRepoArg = (rawArgs as Record<string, unknown>).repo;
       }
     }
   }
 
   return {
+    kind: "parsed",
+    parsedBody: parsed,
+    isBatch,
     method,
     protocolVersion: protocolVersion || "-",
     subscriptionsListen,
+    id,
+    toolName,
+    hasValidArgsShape,
+    rawRepoArg,
   };
 }
 
@@ -284,6 +413,7 @@ async function handleRepoMcpRequest(
   const bearer = getBearerToken(req);
   const allowLoopbackOpen =
     !bearer && deps.config.localAuthMode === "loopback_open" && isDirectLoopback(req);
+  let grantKey = DEFAULT_LOOPBACK_GRANT_KEY;
   if (!allowLoopbackOpen) {
     const tokenCheck = await deps.tokens.validateAccessToken(bearer, { repoId, readOnlyRoute: readOnly });
     if (!tokenCheck.ok) {
@@ -292,6 +422,7 @@ async function handleRepoMcpRequest(
       );
       return withCors(jsonError(401, "Unauthorized", requestId, { repoId }, { "www-authenticate": challenge }), origin);
     }
+    grantKey = resolveGrantKey(false, tokenCheck);
   }
 
   const repo = await deps.registry.getById(repoId);
@@ -315,16 +446,20 @@ async function handleRepoMcpRequest(
   }
 
   const repoCtx = toRepoContext(repo, readOnly);
-  const reqMeta = await inspectMcpRequestMeta(req, deps.config.limits.maxJsonBodyBytes);
+  const bodyResult = await readAndParseMcpBody(req, deps.config.limits.maxJsonBodyBytes);
+  if (bodyResult.kind === "error") {
+    return withCors(bodyResult.response, origin);
+  }
   try {
     const res = await withMcpDiagnostics(
       req,
       {
         requestId,
         repoId,
-        method: reqMeta.method,
-        protocolVersion: reqMeta.protocolVersion,
-        subscriptionsListen: reqMeta.subscriptionsListen,
+        method: bodyResult.method,
+        ...(bodyResult.kind === "parsed" && bodyResult.toolName ? { tool: bodyResult.toolName } : {}),
+        protocolVersion: bodyResult.protocolVersion,
+        subscriptionsListen: bodyResult.subscriptionsListen,
       },
       () =>
         handleMcpRequest({
@@ -334,6 +469,8 @@ async function handleRepoMcpRequest(
           serverName: deps.serverName,
           serverVersion: deps.version,
           requestId,
+          grantKey,
+          ...(bodyResult.kind === "parsed" ? { parsedBody: bodyResult.parsedBody } : {}),
           ...(deps.audit ? { audit: deps.audit } : {}),
           ...(deps.events ? { events: deps.events } : {}),
           ...(deps.snapshots ? { snapshots: deps.snapshots } : {}),
@@ -352,32 +489,6 @@ async function handleRepoMcpRequest(
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[gmcp] mcp request error requestId=${requestId} repoId=${repoId}`, err);
     return withCors(jsonError(500, "MCP request failed", requestId, { repoId, message }), origin);
-  }
-}
-
-async function readUniversalToolRepo(req: Request, maxBytes: number): Promise<string | null> {
-  if (req.method.toUpperCase() !== "POST") return null;
-  const contentLength = req.headers.get("content-length");
-  if (contentLength) {
-    const n = Number(contentLength);
-    if (Number.isFinite(n) && n > maxBytes) return null;
-  }
-  try {
-    const buf = await req.clone().arrayBuffer();
-    if (buf.byteLength > maxBytes) return null;
-    const parsed = JSON.parse(new TextDecoder().decode(buf)) as unknown;
-    // Ignore JSON-RPC batch arrays or non-object payloads.
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const obj = parsed as { method?: unknown; params?: { name?: unknown; arguments?: Record<string, unknown> } };
-    if (obj.method !== "tools/call") return null;
-    if (obj.params?.name === "list_repos") return null;
-    const repoArg = obj.params?.arguments?.repo;
-    if (typeof repoArg === "string" && repoArg.trim().length > 0) {
-      return repoArg.trim();
-    }
-    return null;
-  } catch {
-    return null;
   }
 }
 
@@ -409,6 +520,7 @@ async function handleUniversalMcpRequest(
   const bearer = getBearerToken(req);
   const allowLoopbackOpen =
     !bearer && deps.config.localAuthMode === "loopback_open" && isDirectLoopback(req);
+  let grantKey = DEFAULT_LOOPBACK_GRANT_KEY;
   if (!allowLoopbackOpen) {
     const tokenCheck = await deps.tokens.validateAccessToken(bearer, { repoId: null, readOnlyRoute: readOnly });
     if (!tokenCheck.ok) {
@@ -417,68 +529,130 @@ async function handleUniversalMcpRequest(
       );
       return withCors(jsonError(401, "Unauthorized", requestId, undefined, { "www-authenticate": challenge }), origin);
     }
+    grantKey = resolveGrantKey(false, tokenCheck);
+  }
+
+  const bodyResult = await readAndParseMcpBody(req, deps.config.limits.maxJsonBodyBytes);
+  if (bodyResult.kind === "error") {
+    return withCors(bodyResult.response, origin);
+  }
+
+  // Do not implement custom JSON-RPC batching; reject batch arrays cleanly on universal /mcp.
+  if (bodyResult.kind === "parsed" && bodyResult.isBatch) {
+    return withCors(
+      Response.json(
+        {
+          jsonrpc: "2.0",
+          error: {
+            code: -32600,
+            message: "Invalid Request: JSON-RPC batch requests are not supported on the universal /mcp endpoint.",
+          },
+          id: null,
+        },
+        { status: 400 },
+      ),
+      origin,
+    );
   }
 
   const allRepos = (await deps.registry.get()).repos;
   const enabledRepos = allRepos.filter((r) => r.enabled);
-  const activeRepo = resolveActiveRepo(allRepos, deps.config.activeRepoId);
-  const activeRepoId = activeRepo?.id ?? null;
-
-  const requestedRepoId = await readUniversalToolRepo(req, deps.config.limits.maxJsonBodyBytes);
-  let targetRepo = activeRepo;
-  if (requestedRepoId) {
-    const found = await deps.registry.getById(requestedRepoId);
-    if (!found || !found.enabled) {
-      return withCors(
-        jsonError(404, `Unknown or disabled repo: ${requestedRepoId}`, requestId, { repoId: requestedRepoId }),
-        origin,
-      );
-    }
-    targetRepo = found;
-  }
-
-  if (targetRepo) {
-    const availability = await checkRepoAvailability(targetRepo);
-    if (!availability.available) {
-      return withCors(
-        jsonError(503, "Repo is unavailable", requestId, {
-          repoId: targetRepo.id,
-          reason: availability.reason ?? "unavailable",
-        }),
-        origin,
-      );
-    }
-  }
-
   const universalRepos = enabledRepos.map((r) => ({
     id: r.id,
     name: r.name,
     profile: r.profile,
     pausedWrites: Boolean(r.pausedWrites),
-    active: r.id === activeRepoId,
+    allowWrite: Boolean(r.allowWrite) && !r.pausedWrites,
+    allowShell: Boolean(r.allowShell) && !r.pausedWrites,
   }));
 
-  const repoCtx: RepoContext = targetRepo
-    ? toRepoContext(targetRepo, readOnly)
-    : {
-        repoId: "__none__",
-        root: "",
-        profile: "readonly",
-        readOnly: true,
-        allowWrite: false,
-        allowShell: false,
-      };
+  // Consistent universal catalog context for initialize, tools/list, and list_repos
+  // — completely independent of WebUI activeRepoId or individual repo availability.
+  let repoCtx: RepoContext = {
+    repoId: "__universal__",
+    root: "",
+    profile: readOnly ? "readonly" : "power",
+    readOnly,
+    allowWrite: !readOnly,
+    allowShell: !readOnly,
+    pausedWrites: false,
+  };
 
-  const reqMeta = await inspectMcpRequestMeta(req, deps.config.limits.maxJsonBodyBytes);
+  const isRepoScopedToolCall =
+    bodyResult.kind === "parsed" &&
+    bodyResult.method === "tools/call" &&
+    typeof bodyResult.toolName === "string" &&
+    bodyResult.toolName.length > 0 &&
+    bodyResult.toolName !== "list_repos" &&
+    bodyResult.id !== undefined &&
+    bodyResult.hasValidArgsShape &&
+    acceptsMcpJson(req);
+
+  if (isRepoScopedToolCall) {
+    const rpcId = bodyResult.id!;
+    const toolName = bodyResult.toolName!;
+    const requestedRepoId =
+      typeof bodyResult.rawRepoArg === "string" ? bodyResult.rawRepoArg.trim() : "";
+
+    if (!requestedRepoId) {
+      return withCors(
+        mcpToolErrorResponse(
+          rpcId,
+          "Missing required argument 'repo'. Call list_repos to list enabled repositories and pass repo:\"<id>\" explicitly.",
+        ),
+        origin,
+      );
+    }
+
+    const found = await deps.registry.getById(requestedRepoId);
+    if (!found) {
+      return withCors(
+        mcpToolErrorResponse(
+          rpcId,
+          `Unknown repository "${requestedRepoId}". Call list_repos to list enabled repositories.`,
+        ),
+        origin,
+      );
+    }
+    if (!found.enabled) {
+      return withCors(
+        mcpToolErrorResponse(
+          rpcId,
+          `Repository "${requestedRepoId}" is disabled. Call list_repos to list enabled repositories.`,
+        ),
+        origin,
+      );
+    }
+
+    const availability = await checkRepoAvailability(found);
+    if (!availability.available) {
+      return withCors(
+        mcpToolErrorResponse(
+          rpcId,
+          `Repository "${requestedRepoId}" is unavailable: ${availability.reason ?? "unavailable"}.`,
+        ),
+        origin,
+      );
+    }
+
+    repoCtx = toRepoContext(found, readOnly);
+
+    const permissionDenial = getToolPermissionDenial(toolName, repoCtx, deps.config.disabledTools);
+    if (permissionDenial) {
+      return withCors(mcpToolErrorResponse(rpcId, permissionDenial), origin);
+    }
+  }
+
   try {
     const res = await withMcpDiagnostics(
       req,
       {
         requestId,
         repoId: repoCtx.repoId,
-        method: reqMeta.method,
-        protocolVersion: reqMeta.protocolVersion,
-        subscriptionsListen: reqMeta.subscriptionsListen,
+        method: bodyResult.method,
+        ...(bodyResult.kind === "parsed" && bodyResult.toolName ? { tool: bodyResult.toolName } : {}),
+        protocolVersion: bodyResult.protocolVersion,
+        subscriptionsListen: bodyResult.subscriptionsListen,
       },
       () =>
         handleMcpRequest({
@@ -488,10 +662,10 @@ async function handleUniversalMcpRequest(
           serverName: deps.serverName,
           serverVersion: deps.version,
           requestId,
+          grantKey,
           universalMode: true,
           universalRepos,
-          activeRepoId,
-          hasResolvedRepo: Boolean(targetRepo),
+          ...(bodyResult.kind === "parsed" ? { parsedBody: bodyResult.parsedBody } : {}),
           ...(deps.audit ? { audit: deps.audit } : {}),
           ...(deps.events ? { events: deps.events } : {}),
           ...(deps.snapshots ? { snapshots: deps.snapshots } : {}),

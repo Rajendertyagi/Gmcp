@@ -4,7 +4,7 @@ GMcp is a lean local MCP server for cloud and local AI clients (Gemini Web, Clau
 
 ## What it provides (v1 — Complete)
 
-- **Universal single-connector endpoints:** `/mcp` and `/mcp/ro` (register once, switch via GUI **Active Repo**, `list_repos`, or per-call `repo` argument)
+- **Universal single-connector endpoints:** `/mcp` and `/mcp/ro` (register once, discover repositories via `list_repos`, and pass explicit `repo: "<id>"` on every repository-scoped tool call)
 - **Per-repo pinned endpoints:** `/mcp/:repoId` and `/mcp/:repoId/ro`
 - **OAuth 2.1 (RFC 8707 / RFC 9207):** discovery, DCR, public PKCE (`token_endpoint_auth_method: "none"`), non-rotating refresh tokens, SHA-256 hashed tokens at rest, 2-minute pairing codes, rate-limited approval form
 - **Local client support:** `loopback_open` mode for Antigravity/local clients + static Bearer token minting for Cursor/VS Code/Claude Code

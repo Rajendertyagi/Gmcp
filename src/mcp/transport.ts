@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { AppConfig, RepoContext } from "../types.ts";
@@ -26,9 +27,9 @@ export interface McpHandleOptions {
   steer?: SteerStore;
   universalMode?: boolean;
   universalRepos?: UniversalRepoSummary[];
-  activeRepoId?: string | null;
-  hasResolvedRepo?: boolean;
   ignoreDisabledTools?: boolean;
+  grantKey?: string;
+  parsedBody?: unknown;
   gitService?: GitService;
   gitApprovals?: GitApprovalQueue;
   getGitPolicy?: () => Promise<GitPolicyConfig> | GitPolicyConfig;
@@ -36,15 +37,22 @@ export interface McpHandleOptions {
 
 /** Internal memory-safety ceiling for stateful MCP sessions. */
 export const MAX_STATEFUL_SESSIONS = 100;
+export const DEFAULT_LOOPBACK_GRANT_KEY = "loopback_open";
 const STATEFUL_SWEEP_INTERVAL_MS = 30_000;
+
+const requestIdStorage = new AsyncLocalStorage<string>();
 
 type SessionEntry = {
   transport: WebStandardStreamableHTTPServerTransport;
   server: McpServer;
+  repoId: string;
   repoKey: string;
+  grantKey: string;
   lastSeenAt: number;
   inFlight: number;
   idleTimeoutMs: number;
+  invalidated: boolean;
+  closed: boolean;
 };
 
 const sessions = new Map<string, SessionEntry>();
@@ -80,11 +88,9 @@ function getIdleTimeoutMs(config: AppConfig): number {
   return minutes * 60_000;
 }
 
-async function closeSession(sessionId: string): Promise<void> {
-  const entry = sessions.get(sessionId);
-  if (!entry) return;
-  sessions.delete(sessionId);
-  stopSweepTimerIfEmpty();
+async function finalizeClosedEntry(entry: SessionEntry): Promise<void> {
+  if (entry.closed) return;
+  entry.closed = true;
   try {
     await entry.transport.close();
   } catch {
@@ -95,6 +101,78 @@ async function closeSession(sessionId: string): Promise<void> {
   } catch {
     // ignore
   }
+}
+
+async function closeSession(sessionId: string): Promise<void> {
+  const entry = sessions.get(sessionId);
+  if (!entry) return;
+  sessions.delete(sessionId);
+  entry.invalidated = true;
+  stopSweepTimerIfEmpty();
+  await finalizeClosedEntry(entry);
+}
+
+async function invalidateSessionEntry(sessionId: string): Promise<boolean> {
+  const entry = sessions.get(sessionId);
+  if (!entry) return false;
+  // Remove immediately so any new request to this session receives HTTP 404.
+  sessions.delete(sessionId);
+  entry.invalidated = true;
+  stopSweepTimerIfEmpty();
+  // Allow already-running operations to finish safely before closing transport/server.
+  if (entry.inFlight === 0) {
+    await finalizeClosedEntry(entry);
+  }
+  return true;
+}
+
+/**
+ * Invalidate all stateful sessions bound to a specific repository after a
+ * successful repository configuration change. New requests immediately receive
+ * HTTP 404 while in-flight operations complete safely with their existing context.
+ */
+export async function invalidateRepoSessions(repoId: string): Promise<number> {
+  const targetIds: string[] = [];
+  for (const [id, entry] of sessions.entries()) {
+    if (entry.repoId === repoId) {
+      targetIds.push(id);
+    }
+  }
+  if (targetIds.length === 0) return 0;
+  const results = await Promise.all(targetIds.map((id) => invalidateSessionEntry(id)));
+  return results.filter(Boolean).length;
+}
+
+/**
+ * Gracefully invalidate all stateful sessions after a global MCP-affecting
+ * configuration change. In-flight operations finish safely before closing.
+ */
+export async function invalidateAllSessions(): Promise<number> {
+  const ids = [...sessions.keys()];
+  if (ids.length === 0) return 0;
+  const results = await Promise.all(ids.map((id) => invalidateSessionEntry(id)));
+  return results.filter(Boolean).length;
+}
+
+/**
+ * Shared config-mutation invalidation hook. Invalidates stateful sessions only
+ * when MCP-affecting global fields change; WebUI activeRepoId switches never
+ * invalidate or redirect MCP sessions.
+ */
+export async function invalidateSessionsForConfigChange(
+  prev: AppConfig,
+  next: AppConfig,
+): Promise<number> {
+  const affectsMcp =
+    prev.mcpTransportMode !== next.mcpTransportMode ||
+    prev.allowEditsWithoutBackup !== next.allowEditsWithoutBackup ||
+    prev.localAuthMode !== next.localAuthMode ||
+    JSON.stringify(prev.disabledTools) !== JSON.stringify(next.disabledTools) ||
+    JSON.stringify(prev.blockedCommandPatterns) !== JSON.stringify(next.blockedCommandPatterns) ||
+    JSON.stringify(prev.limits) !== JSON.stringify(next.limits) ||
+    JSON.stringify(prev.gitPolicy) !== JSON.stringify(next.gitPolicy);
+  if (!affectsMcp) return 0;
+  return await invalidateAllSessions();
 }
 
 /**
@@ -137,6 +215,7 @@ async function createConnected(
   const ref: { server?: McpServer } = {};
   const isStateless = options.universalMode === true || options.config.mcpTransportMode === "stateless";
   const idleTimeoutMs = getIdleTimeoutMs(options.config);
+  const grantKey = options.grantKey ?? DEFAULT_LOOPBACK_GRANT_KEY;
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: isStateless ? undefined : () => crypto.randomUUID(),
     enableJsonResponse: isStateless,
@@ -145,10 +224,14 @@ async function createConnected(
         sessions.set(sessionId, {
           transport,
           server: ref.server,
+          repoId: options.repo.repoId,
           repoKey: repoKey(options.repo),
+          grantKey,
           lastSeenAt: Date.now(),
           inFlight: 1,
           idleTimeoutMs,
+          invalidated: false,
+          closed: false,
         });
         onSessionRegistered?.();
         ensureSweepTimer();
@@ -180,6 +263,7 @@ async function createConnected(
     repo: options.repo,
     limits: options.config.limits,
     requestId: options.requestId,
+    getRequestId: () => requestIdStorage.getStore() ?? options.requestId,
     serverPort: options.config.port,
     ...(publicBaseUrl ? { publicBaseUrl } : {}),
     ...(options.audit ? { audit: options.audit } : {}),
@@ -190,8 +274,6 @@ async function createConnected(
     ...(options.steer ? { steer: options.steer } : {}),
     ...(options.universalMode !== undefined ? { universalMode: options.universalMode } : {}),
     ...(options.universalRepos ? { universalRepos: options.universalRepos } : {}),
-    ...(options.activeRepoId !== undefined ? { activeRepoId: options.activeRepoId } : {}),
-    ...(options.hasResolvedRepo !== undefined ? { hasResolvedRepo: options.hasResolvedRepo } : {}),
     ...(!options.ignoreDisabledTools && options.config.disabledTools?.length
       ? { disabledTools: options.config.disabledTools }
       : {}),
@@ -209,6 +291,11 @@ async function createConnected(
 }
 
 async function bufferResponse(response: Response): Promise<Response> {
+  // Never buffer an SSE stream into memory (could hang indefinitely).
+  const ct = response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (ct.includes("text/event-stream")) {
+    return response;
+  }
   // Buffer before closing stateless transport/server so the body isn't cut off.
   const body = await response.arrayBuffer();
   const headers = new Headers(response.headers);
@@ -234,6 +321,7 @@ function trackSseStreamInFlight(
   response: Response,
   entry: SessionEntry,
   onRelease: () => void,
+  signal?: AbortSignal,
 ): Response | null {
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   if (!contentType.includes("text/event-stream") || !response.body) {
@@ -241,11 +329,23 @@ function trackSseStreamInFlight(
   }
   const reader = response.body.getReader();
   let released = false;
+  const onAbort = () => {
+    releaseOnce();
+    void reader.cancel("client_aborted").catch(() => {});
+  };
   const releaseOnce = () => {
     if (released) return;
     released = true;
+    signal?.removeEventListener("abort", onAbort);
     onRelease();
   };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
   const trackedBody = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
@@ -303,6 +403,9 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
     );
   }
 
+  const grantKey = options.grantKey ?? DEFAULT_LOOPBACK_GRANT_KEY;
+  const handleOpts = options.parsedBody !== undefined ? { parsedBody: options.parsedBody } : undefined;
+
   if (mode === "stateful" && requestSessionId) {
     const entry = sessions.get(requestSessionId);
     if (!entry) {
@@ -316,6 +419,9 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
     }
     if (entry.repoKey !== repoKey(options.repo)) {
       return sessionNotFoundResponse("Session does not belong to this repo route");
+    }
+    if (entry.grantKey !== grantKey) {
+      return sessionNotFoundResponse("Session does not belong to this authorization grant");
     }
 
     // Count only active requests (non-GET, e.g. POST/DELETE) as in-flight.
@@ -334,16 +440,21 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
         entry.inFlight = Math.max(0, entry.inFlight - 1);
       }
       entry.lastSeenAt = Date.now();
+      if (entry.invalidated && entry.inFlight === 0) {
+        void finalizeClosedEntry(entry);
+      }
     };
     try {
       // Reuse existing session transport/server. Do not close here.
-      const response = await entry.transport.handleRequest(options.request);
+      const response = await requestIdStorage.run(options.requestId, () =>
+        entry.transport.handleRequest(options.request, handleOpts),
+      );
       // Defensive cleanup for DELETE when onsessionclosed is not triggered by SDK.
       if (method === "DELETE") {
         await closeSession(requestSessionId);
       }
       if (countsAsInFlight) {
-        const tracked = trackSseStreamInFlight(response, entry, releaseInFlight);
+        const tracked = trackSseStreamInFlight(response, entry, releaseInFlight, options.request.signal);
         if (tracked) {
           releaseOnStreamEnd = true;
           return tracked;
@@ -401,20 +512,31 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
     const connected = await createConnected(options, releaseInitSlot);
     transport = connected.transport;
     server = connected.server;
-    const response = await transport.handleRequest(options.request);
+    const response = await requestIdStorage.run(options.requestId, () =>
+      transport!.handleRequest(options.request, handleOpts),
+    );
     if (mode === "stateful" && transport.sessionId) {
       keepStatefulSession = true;
       const created = sessions.get(transport.sessionId);
       if (created) {
         created.lastSeenAt = Date.now();
-        const tracked = trackSseStreamInFlight(response, created, () => {
+        const finishInitInFlight = () => {
           created.inFlight = Math.max(0, created.inFlight - 1);
           created.lastSeenAt = Date.now();
-        });
+          if (created.invalidated && created.inFlight === 0) {
+            void finalizeClosedEntry(created);
+          }
+        };
+        const tracked = trackSseStreamInFlight(
+          response,
+          created,
+          finishInitInFlight,
+          options.request.signal,
+        );
         if (tracked) {
           return tracked;
         }
-        created.inFlight = Math.max(0, created.inFlight - 1);
+        finishInitInFlight();
       }
       return response;
     }
@@ -480,15 +602,28 @@ export function _testSetSessionInFlight(sessionId: string, inFlight: number): vo
 
 export function _testRegisterDummySession(
   sessionId: string,
-  opts?: { lastSeenAt?: number; inFlight?: number; idleTimeoutMs?: number; repoKey?: string },
+  opts?: {
+    lastSeenAt?: number;
+    inFlight?: number;
+    idleTimeoutMs?: number;
+    repoId?: string;
+    repoKey?: string;
+    grantKey?: string;
+  },
 ): void {
+  const rk = opts?.repoKey ?? `${opts?.repoId ?? "dummy"}:rw`;
+  const rid = opts?.repoId ?? rk.split(":")[0] ?? "dummy";
   sessions.set(sessionId, {
     transport: { close: async () => {} } as unknown as WebStandardStreamableHTTPServerTransport,
     server: { close: async () => {} } as unknown as McpServer,
-    repoKey: opts?.repoKey ?? "dummy:rw",
+    repoId: rid,
+    repoKey: rk,
+    grantKey: opts?.grantKey ?? DEFAULT_LOOPBACK_GRANT_KEY,
     lastSeenAt: opts?.lastSeenAt ?? Date.now(),
     inFlight: opts?.inFlight ?? 0,
     idleTimeoutMs: opts?.idleTimeoutMs ?? 30 * 60_000,
+    invalidated: false,
+    closed: false,
   });
   ensureSweepTimer();
 }
