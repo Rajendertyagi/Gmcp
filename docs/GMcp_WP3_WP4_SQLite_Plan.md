@@ -108,15 +108,28 @@ PRAGMA synchronous = FULL;
 PRAGMA busy_timeout = 5000;
 PRAGMA wal_autocheckpoint = 1000;
 PRAGMA cache_size = -8192;
+PRAGMA temp_store = MEMORY;
+PRAGMA journal_size_limit = 67108864;
+PRAGMA mmap_size = 0;
+PRAGMA optimize = 0x10002;
 ```
 
-- `busy_timeout = 5000` (5 seconds) is chosen for Windows 11 resilience against transient Defender/AV or checkpoint contention while remaining tightly bounded.
+- **Why `bun:sqlite` (not `Bun.SQL`):** `bun:sqlite` gives synchronous cached prepared statements (`db.query()`), synchronous `db.transaction(fn).immediate()`, `strict: true`, `using` disposal, `db.close(true)`, and `db.fileControl(...)` with zero async interleaving inside transactions.
+- **Verified Windows 11 Bun `1.5.0` / SQLite `3.54.1` durability & performance settings:**
+  - `busy_timeout = 5000` (5 seconds) absorbs transient Windows Defender/AV or checkpoint contention while staying tightly bounded.
+  - `temp_store = MEMORY` keeps sort/group/retention temp B-trees in RAM instead of spawning temp files on Windows SSD.
+  - `journal_size_limit = 67108864` (64 MB) caps idle `-wal` file size after checkpoints so WAL doesn't stay bloated after retention batches.
+  - `mmap_size = 0` keeps memory-mapped DB I/O disabled on Windows so OS section mappings never trigger `EPERM`/`EBUSY` during backup restore or file replacement.
+  - `PRAGMA optimize = 0x10002` on open and `PRAGMA optimize` on clean close/periodic maintenance keep query-planner index statistics fresh at near-zero cost.
+  - Call `db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0)` after enabling WAL so `-wal`/`-shm` sidecars are removed on clean `db.close(true)` and never linger before restore or maintenance.
+  - Hook Bun 1.4+'s `process.on("memoryPressure", () => db.exec("PRAGMA shrink_memory;"))` to shed page cache cleanly under OS memory pressure.
 - Read back effective pragma values after setting them; fail startup if `journal_mode !== 'wal'`, `synchronous !== 2`, or `foreign_keys !== 1`.
 - `synchronous = FULL` is mandatory for committed critical-state durability. Benchmark `FULL` before considering any relaxation; no downgrade without explicit owner approval.
 - Use `db.query()` for cached prepared statements, bound parameters, and `db.transaction(fn).immediate()` for all read-modify-write paths. Transaction callbacks must be strictly synchronous (no `await`, filesystem IO, network, SSE, or user callbacks inside transactions).
-- Publish in-memory/SSE state and invalidate affected MCP sessions only **after** commit succeeds.
+- Publish in-memory/SSE state and invalidate affected MCP sessions only **after** commit succeeds. Do **not** use `bun:sqlite` `onInsert`/`onUpdate`/`onDelete` hooks to emit SSE (they fire pre-commit and would leak rolled-back state).
 - Handle `SQLITE_BUSY` with bounded retry outside the transaction only for safely retryable operations; never blindly replay external side effects. `SQLITE_FULL` / `IOERR` / `CORRUPT` enter explicit degraded/recovery handling. Preserve original tool outcome when noncritical telemetry fails; critical state changes fail visibly.
-- Close DB with `db.close(true)` only after draining accepted operations. Run `PRAGMA wal_checkpoint(PASSIVE)` periodically if needed; `TRUNCATE` only at controlled idle/maintenance boundaries. Inspect checkpoint return `{ busy, log, checkpointed }` and never spin on busy.
+- Use TypeScript `using` disposal (`using checkDb = new Database(..., { readonly: true, strict: true })`) for short-lived backup/migration verification connections so Windows handles never leak on exceptions.
+- Close the primary DB with `PRAGMA optimize;` followed by `db.close(true)` only after draining accepted operations (`close(true)` throws if any statement/handle remains open). Run `PRAGMA wal_checkpoint(PASSIVE)` periodically if needed; `TRUNCATE` only at controlled idle/maintenance boundaries (and always immediately after any in-place maintenance `VACUUM;`). Inspect checkpoint return `{ busy, log, checkpointed }` and never spin on busy.
 
 ---
 
