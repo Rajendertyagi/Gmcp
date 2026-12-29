@@ -11,9 +11,15 @@ import {
   RotateCcw,
   RefreshCw,
   Lock,
+  Undo2,
+  Redo2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { PierreFileEditor } from "@/components/code/PierreCodeView";
+import {
+  PierreFileEditor,
+  type PierreEditorStatus,
+  type PierreFileEditorHandle,
+} from "@/components/code/PierreCodeView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { fmtBytes } from "@/lib/utils";
@@ -35,6 +41,8 @@ export function FileViewer({
   path,
   size,
   content,
+  loadVersion = 0,
+  editStateKey,
   isBinary,
   readOnlyReason,
   gitChange,
@@ -47,6 +55,8 @@ export function FileViewer({
   path: string;
   size?: number;
   content: string;
+  loadVersion?: number;
+  editStateKey?: string;
   isBinary?: boolean;
   readOnlyReason?: string | null;
   gitChange?: GitChangeFile | undefined;
@@ -61,6 +71,8 @@ export function FileViewer({
   const [draft, setDraft] = useState(content);
   const [saving, setSaving] = useState(false);
   const [resetGen, setResetGen] = useState(0);
+  const [editorStatus, setEditorStatus] = useState<PierreEditorStatus | null>(null);
+  const editorHandleRef = useRef<PierreFileEditorHandle | null>(null);
 
   const ext = path.slice(path.lastIndexOf(".")).toLowerCase();
   const isCsv = ext === ".csv" || ext === ".tsv";
@@ -74,14 +86,13 @@ export function FileViewer({
 
   useEffect(() => {
     setDraft(content);
-  }, [path, content]);
+  }, [path, content, loadVersion]);
 
   useEffect(() => {
     if (readOnly) {
       setDraft(content);
     }
   }, [readOnly, content]);
-
   useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
@@ -122,10 +133,7 @@ export function FileViewer({
   const handleReload = async () => {
     if (!onReload) return;
     await onReload();
-    setDraft(contentRef.current);
-    setResetGen((g) => g + 1);
   };
-
   const copy = (text: string, key: string, label: string) => {
     void navigator.clipboard.writeText(text).then(
       () => {
@@ -144,6 +152,11 @@ export function FileViewer({
           <span className="font-mono font-medium truncate">{path}</span>
           {size !== undefined ? (
             <span className="text-muted-foreground font-mono tabular-nums shrink-0">{fmtBytes(size)}</span>
+          ) : null}
+          {editorStatus && !(isCsv && csvMode === "table") ? (
+            <span className="text-muted-foreground font-mono tabular-nums shrink-0">
+              Ln {editorStatus.line}, Col {editorStatus.col}
+            </span>
           ) : null}
           {gitChange ? (
             <Badge variant={gitChange.status === "D" ? "destructive" : gitChange.status === "M" ? "warning" : "success"}>
@@ -167,6 +180,26 @@ export function FileViewer({
         <div className="flex items-center gap-1 shrink-0 flex-wrap">
           {!readOnly ? (
             <>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7"
+                disabled={!editorStatus?.canUndo}
+                onClick={() => editorHandleRef.current?.undo()}
+                title="Undo (Ctrl+Z)"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7"
+                disabled={!editorStatus?.canRedo}
+                onClick={() => editorHandleRef.current?.redo()}
+                title="Redo (Ctrl+Y)"
+              >
+                <Redo2 className="h-3.5 w-3.5" />
+              </Button>
               <Button
                 variant={dirty ? "default" : "outline"}
                 size="sm"
@@ -251,7 +284,7 @@ export function FileViewer({
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-auto">
+      <div className={isCsv && csvMode === "table" && csvRows.length > 0 ? "flex-1 min-h-0 overflow-auto" : "flex-1 min-h-0 overflow-hidden"}>
         {isBinary ? (
           <div className="flex h-full min-h-[260px] flex-col items-center justify-center p-6 text-center text-xs text-muted-foreground gap-1.5">
             <Lock className="h-5 w-5 text-muted-foreground/70" />
@@ -289,9 +322,12 @@ export function FileViewer({
               content={content}
               readOnly={readOnly}
               wrap={wrap}
-              resetKey={`${path}:${resetGen}`}
+              resetKey={`${path}:${loadVersion}:${resetGen}`}
+              editStateKey={editStateKey ? `${editStateKey}:${resetGen}` : undefined}
+              editorRef={editorHandleRef}
               onChange={setDraft}
               onSaveShortcut={() => void triggerSave()}
+              onStatusChange={setEditorStatus}
               className={isCsv && csvMode === "table" && csvRows.length > 0 ? "hidden" : undefined}
             />
           </>

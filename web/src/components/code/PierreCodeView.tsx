@@ -1,10 +1,11 @@
-import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Component, type MutableRefObject, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parsePatchFiles, UnresolvedFile, type UnresolvedFileOptions } from "@pierre/diffs";
-import { Editor, type EditorOptions } from "@pierre/diffs/edit";
+import { Editor, type EditorKeymap, type EditorOptions } from "@pierre/diffs/edit";
 import {
   EditProvider,
   File,
   PatchDiff,
+  Virtualizer,
   type EditorFactory,
   type FileDiffOptions,
   type FileEditChangeHandler,
@@ -292,12 +293,29 @@ export function PierreConflictView({
 const createPierreEditor: EditorFactory<undefined, undefined> = (editorType, options, editStateKey) =>
   new Editor(editorType, options, editStateKey);
 
-const PIERRE_FILE_EDITOR_OPTIONS: EditorOptions<"file", undefined, undefined> = {
-  matchBrackets: true,
-  autoSurround: "default",
-  roundedSelection: true,
-  searchPanel: "editor",
-};
+const PIERRE_WINDOWS_KEYMAP: EditorKeymap = [
+  {
+    platform: "windows",
+    bindings: {
+      "ctrl+h": "openSearchReplacePanel",
+    },
+  },
+];
+
+const PIERRE_THEME_BLEND_CSS = ":host { --diffs-bg: var(--background); --diffs-fg: var(--foreground); }";
+
+export interface PierreEditorStatus {
+  canUndo: boolean;
+  canRedo: boolean;
+  line: number;
+  col: number;
+}
+
+export interface PierreFileEditorHandle {
+  undo: () => void;
+  redo: () => void;
+  focus: () => void;
+}
 
 export interface PierreFileEditorProps {
   filePath: string;
@@ -305,8 +323,11 @@ export interface PierreFileEditorProps {
   readOnly?: boolean;
   wrap?: boolean;
   resetKey?: string;
+  editStateKey?: string;
+  editorRef?: MutableRefObject<PierreFileEditorHandle | null>;
   onChange?: (nextContent: string) => void;
   onSaveShortcut?: () => void;
+  onStatusChange?: (status: PierreEditorStatus | null) => void;
   className?: string;
 }
 
@@ -316,15 +337,87 @@ export function PierreFileEditor({
   readOnly = false,
   wrap = false,
   resetKey,
+  editStateKey,
+  editorRef,
   onChange,
   onSaveShortcut,
+  onStatusChange,
   className,
 }: PierreFileEditorProps) {
   const { theme } = useTheme();
+  const activeEditorRef = useRef<Editor<"file", undefined, undefined> | null>(null);
+  const lastStatusRef = useRef<PierreEditorStatus | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const onSaveShortcutRef = useRef(onSaveShortcut);
   onSaveShortcutRef.current = onSaveShortcut;
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
+
+  const emitStatus = useCallback((editor: Editor<"file", undefined, undefined> | null) => {
+    if (!editor) {
+      if (lastStatusRef.current !== null) {
+        lastStatusRef.current = null;
+        onStatusChangeRef.current?.(null);
+      }
+      return;
+    }
+    const sel = editor.getViewState().selections?.[0];
+    const next: PierreEditorStatus = {
+      canUndo: editor.canUndo,
+      canRedo: editor.canRedo,
+      line: (sel?.end.line ?? 0) + 1,
+      col: (sel?.end.character ?? 0) + 1,
+    };
+    const prev = lastStatusRef.current;
+    if (
+      prev &&
+      prev.canUndo === next.canUndo &&
+      prev.canRedo === next.canRedo &&
+      prev.line === next.line &&
+      prev.col === next.col
+    ) {
+      return;
+    }
+    lastStatusRef.current = next;
+    onStatusChangeRef.current?.(next);
+  }, []);
+
+  useEffect(() => {
+    if (!editorRef) return;
+    editorRef.current = {
+      undo: () => {
+        const ed = activeEditorRef.current;
+        if (!ed) return;
+        ed.undo();
+        emitStatus(ed);
+      },
+      redo: () => {
+        const ed = activeEditorRef.current;
+        if (!ed) return;
+        ed.redo();
+        emitStatus(ed);
+      },
+      focus: () => {
+        activeEditorRef.current?.focus();
+      },
+    };
+    return () => {
+      editorRef.current = null;
+    };
+  }, [editorRef, emitStatus]);
+
+  useEffect(() => {
+    if (readOnly) {
+      activeEditorRef.current = null;
+      emitStatus(null);
+    }
+  }, [readOnly, emitStatus]);
+
+  useEffect(() => {
+    activeEditorRef.current = null;
+    emitStatus(null);
+  }, [resetKey, filePath, emitStatus]);
 
   const file = useMemo(() => ({ name: filePath, contents: content }), [filePath, content]);
 
@@ -336,20 +429,51 @@ export function PierreFileEditor({
       overflow: wrap ? "wrap" : "scroll",
       disableFileHeader: true,
       disableLineNumbers: false,
+      unsafeCSS: PIERRE_THEME_BLEND_CSS,
     }),
     [theme, wrap],
   );
 
-  const handleEditChange = useCallback<FileEditChangeHandler<undefined, undefined>>((event) => {
-    onChangeRef.current?.(event.file.contents);
-  }, []);
+  const editorOptions = useMemo<EditorOptions<"file", undefined, undefined>>(
+    () => ({
+      matchBrackets: true,
+      autoSurround: "default",
+      roundedSelection: true,
+      searchPanel: "editor",
+      ownsVerticalViewport: true,
+      keymap: PIERRE_WINDOWS_KEYMAP,
+      onAttach: (editor) => {
+        activeEditorRef.current = editor;
+        emitStatus(editor);
+      },
+      onRender: () => {
+        if (activeEditorRef.current) emitStatus(activeEditorRef.current);
+      },
+    }),
+    [emitStatus],
+  );
+
+  const handleEditChange = useCallback<FileEditChangeHandler<undefined, undefined>>(
+    (event) => {
+      activeEditorRef.current = event.editor;
+      onChangeRef.current?.(event.file.contents);
+      emitStatus(event.editor);
+    },
+    [emitStatus],
+  );
 
   const handleEditComplete = useCallback<FileEditCompleteHandler<undefined, undefined>>(() => "reject", []);
+
+  const syncCursorStatus = useCallback(() => {
+    if (activeEditorRef.current) emitStatus(activeEditorRef.current);
+  }, [emitStatus]);
+
+  const instanceKey = resetKey ?? filePath;
 
   const fallback = readOnly ? (
     <pre
       className={cn(
-        "p-3 font-mono text-xs leading-5 text-foreground",
+        "h-full overflow-auto p-3 font-mono text-xs leading-5 text-foreground",
         wrap ? "whitespace-pre-wrap break-all" : "whitespace-pre",
       )}
     >
@@ -357,6 +481,7 @@ export function PierreFileEditor({
     </pre>
   ) : (
     <textarea
+      key={instanceKey}
       className="h-full min-h-96 w-full resize-none bg-background p-3 font-mono text-xs leading-5 text-foreground focus:outline-none"
       defaultValue={content}
       onChange={(e) => onChangeRef.current?.(e.target.value)}
@@ -366,29 +491,34 @@ export function PierreFileEditor({
 
   return (
     <div
-      className={cn("pierre-editor-host h-full min-h-96", className)}
+      className={cn("pierre-editor-host h-full min-h-96 overflow-hidden", className)}
       onKeyDown={(e) => {
         if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "s") {
           e.preventDefault();
           onSaveShortcutRef.current?.();
         }
       }}
+      onKeyUp={syncCursorStatus}
+      onMouseUp={syncCursorStatus}
     >
       <PierreErrorBoundary
         fallback={fallback}
         resetKey={`${filePath}:${resetKey ?? ""}:${readOnly ? "ro" : "rw"}:${theme}`}
       >
         <EditProvider createEditor={createPierreEditor}>
-          <File
-            key={resetKey ?? filePath}
-            file={file}
-            options={options}
-            editorOptions={PIERRE_FILE_EDITOR_OPTIONS}
-            edit={!readOnly}
-            disableWorkerPool
-            onEditChange={handleEditChange}
-            onEditComplete={handleEditComplete}
-          />
+          <Virtualizer className="h-full overflow-auto" contentClassName="min-h-full">
+            <File
+              key={instanceKey}
+              file={file}
+              options={options}
+              editorOptions={editorOptions}
+              editStateKey={editStateKey}
+              edit={!readOnly}
+              disableWorkerPool
+              onEditChange={handleEditChange}
+              onEditComplete={handleEditComplete}
+            />
+          </Virtualizer>
         </EditProvider>
       </PierreErrorBoundary>
     </div>

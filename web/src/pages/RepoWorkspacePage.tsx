@@ -157,7 +157,10 @@ export function RepoWorkspacePage({
     size: number;
     sha256: string;
     isBinary?: boolean;
+    loadVersion: number;
   } | null>(null);
+  const fileLoadVersionRef = useRef(0);
+  const fileResetGenRef = useRef<Record<string, number>>({});
   const [fileLoading, setFileLoading] = useState(false);
   const [fileDirty, setFileDirty] = useState(false);
   const [discardConfirm, setDiscardConfirm] = useState<{ kind: "open"; path: string } | { kind: "close" } | null>(
@@ -475,12 +478,17 @@ export function RepoWorkspacePage({
           sha256?: string;
           isBinary?: boolean;
         }>(`/api/admin/repos/${encodeURIComponent(repoId)}/file?path=${encodeURIComponent(relPath)}`);
+        if (opts?.force) {
+          fileResetGenRef.current[res.path] = (fileResetGenRef.current[res.path] ?? 0) + 1;
+        }
+        fileLoadVersionRef.current += 1;
         setSelectedFile({
           path: res.path,
           content: res.content,
           size: res.size,
           sha256: res.sha256 ?? "",
           isBinary: res.isBinary,
+          loadVersion: fileLoadVersionRef.current,
         });
         setFileDirty(false);
       } catch (err) {
@@ -921,6 +929,8 @@ export function RepoWorkspacePage({
                   path={selectedFile.path}
                   size={selectedFile.size}
                   content={selectedFile.content}
+                  loadVersion={selectedFile.loadVersion}
+                  editStateKey={`${repoId}:${selectedFile.path}:${selectedFile.sha256}:${fileResetGenRef.current[selectedFile.path] ?? 0}`}
                   isBinary={selectedFile.isBinary}
                   readOnlyReason={
                     repo.pausedWrites
@@ -1485,6 +1495,9 @@ export function RepoWorkspacePage({
           const action = discardConfirm;
           setDiscardConfirm(null);
           if (!action) return;
+          if (selectedFile) {
+            fileResetGenRef.current[selectedFile.path] = (fileResetGenRef.current[selectedFile.path] ?? 0) + 1;
+          }
           if (action.kind === "open") {
             void openFilePath(action.path, { force: true });
           } else {
