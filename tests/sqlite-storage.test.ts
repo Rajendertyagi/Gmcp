@@ -1,0 +1,396 @@
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  BootstrapConfigError,
+  DEFAULT_BOOTSTRAP_CONFIG,
+  hasChangedBootstrapFields,
+  loadBootstrapConfig,
+  saveBootstrapConfig,
+} from "../src/store/bootstrap-config.ts";
+import {
+  acquireDataDirLock,
+  DataDirLockError,
+  GmcpDatabase,
+  inspectDataDirArtifacts,
+} from "../src/store/database.ts";
+import {
+  DatabaseValidationError,
+  GMCP_DB_FILENAME,
+  isSqliteVersionSupported,
+  verifyDatabaseIntegrity,
+} from "../src/store/schema.ts";
+import { runSqliteSmoke } from "../src/store/sqlite-smoke.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "gmcp-sqlite-test-"): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function sha256File(filePath: string): string {
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best-effort cleanup
+    }
+  }
+});
+
+describe("Package 34-A: SQLite foundation & schema contracts", () => {
+  test("verifies embedded SQLite >= 3.51.3 and effective pragmas on fresh init", () => {
+    const dataDir = makeTempDir();
+    const dbPath = path.join(dataDir, GMCP_DB_FILENAME);
+    {
+      using db = GmcpDatabase.open({ dataDir, mode: "create_fresh" });
+      expect(db.dbPath).toBe(dbPath);
+      expect(isSqliteVersionSupported(db.pragmas.sqliteVersion)).toBe(true);
+      expect(db.pragmas.foreignKeys).toBe(1);
+      expect(db.pragmas.journalMode).toBe("wal");
+      expect(db.pragmas.synchronous).toBe(2);
+      expect(db.pragmas.busyTimeout).toBe(500);
+      expect(db.pragmas.walAutocheckpoint).toBe(1000);
+      expect(db.pragmas.cacheSize).toBe(-8192);
+      expect(db.pragmas.tempStore).toBe(2);
+      expect(db.pragmas.journalSizeLimit).toBe(67_108_864);
+      expect(db.pragmas.mmapSize).toBe(0);
+      expect(db.identity.appId).toBe("gmcp");
+      expect(db.identity.userVersion).toBe(1);
+      expect(db.identity.dbInstanceId.length).toBeGreaterThan(0);
+    }
+
+    // SQLITE_FCNTL_PERSIST_WAL = 0 + db.close(true) removes sidecar WAL/SHM cleanly
+    expect(existsSync(dbPath)).toBe(true);
+    expect(existsSync(`${dbPath}-wal`)).toBe(false);
+    expect(existsSync(`${dbPath}-shm`)).toBe(false);
+
+    const check = verifyDatabaseIntegrity(dbPath);
+    expect(check.ok).toBe(true);
+    expect(check.integrityResult).toBe("ok");
+    expect(check.foreignKeyViolations).toBe(0);
+  });
+
+  test("Section 5 precedence: rejects foreign or future-version DB BEFORE applying persistent PRAGMAs (zero mutation)", () => {
+    // Case 1: Foreign SQLite database in default DELETE journal mode (user_version = 0)
+    const dirForeign = makeTempDir();
+    const foreignPath = path.join(dirForeign, GMCP_DB_FILENAME);
+    {
+      using raw = new Database(foreignPath, { create: true });
+      raw.exec("CREATE TABLE other_app (id INTEGER PRIMARY KEY); INSERT INTO other_app VALUES (1);");
+    }
+    const foreignHashBefore = sha256File(foreignPath);
+
+    let foreignErr: unknown;
+    try {
+      GmcpDatabase.open({ dataDir: dirForeign, mode: "existing" });
+    } catch (err) {
+      foreignErr = err;
+    }
+    expect(foreignErr).toBeInstanceOf(DatabaseValidationError);
+    expect((foreignErr as DatabaseValidationError).code).toBe("IDENTITY_MISMATCH");
+    expect(sha256File(foreignPath)).toBe(foreignHashBefore);
+    expect(existsSync(`${foreignPath}-wal`)).toBe(false);
+
+    // Case 2: Future schema user_version = 99
+    const dirFuture = makeTempDir();
+    const futurePath = path.join(dirFuture, GMCP_DB_FILENAME);
+    {
+      using raw = new Database(futurePath, { create: true });
+      raw.exec("PRAGMA user_version = 99; CREATE TABLE future_tbl (id INTEGER PRIMARY KEY);");
+    }
+    const futureHashBefore = sha256File(futurePath);
+
+    let futureErr: unknown;
+    try {
+      GmcpDatabase.open({ dataDir: dirFuture, mode: "existing" });
+    } catch (err) {
+      futureErr = err;
+    }
+    expect(futureErr).toBeInstanceOf(DatabaseValidationError);
+    expect((futureErr as DatabaseValidationError).code).toBe("UNSUPPORTED_VERSION");
+    expect(sha256File(futurePath)).toBe(futureHashBefore);
+    expect(existsSync(`${futurePath}-wal`)).toBe(false);
+  });
+
+  test("enforces STRICT types, json_valid, snapshot existed/content CHECK, and ordering columns", () => {
+    const dataDir = makeTempDir();
+    using db = GmcpDatabase.open({ dataDir, mode: "create_fresh" });
+    const now = Date.now();
+
+    // STRICT rejects wrong column type
+    expect(() => {
+      db.raw
+        .query("INSERT INTO repositories (id, sort_order, record_json) VALUES (?, ?, ?)")
+        .run("r1", "not_an_int" as unknown as number, "{}");
+    }).toThrow();
+
+    // CHECK(json_valid(...)) rejects invalid JSON
+    expect(() => {
+      db.raw
+        .query("INSERT INTO repositories (id, sort_order, record_json) VALUES (?, ?, ?)")
+        .run("r1", 0, "{not-json");
+    }).toThrow();
+
+    // Valid repositories with explicit sort_order
+    db.immediate(() => {
+      db.raw
+        .query("INSERT INTO repositories (id, sort_order, record_json) VALUES (?, ?, ?)")
+        .run("repo_b", 1, JSON.stringify({ id: "repo_b" }));
+      db.raw
+        .query("INSERT INTO repositories (id, sort_order, record_json) VALUES (?, ?, ?)")
+        .run("repo_a", 0, JSON.stringify({ id: "repo_a" }));
+    });
+    const orderedRepos = db.raw
+      .query<{ id: string }, []>("SELECT id FROM repositories ORDER BY sort_order ASC, id ASC")
+      .all()
+      .map((r) => r.id);
+    expect(orderedRepos).toEqual(["repo_a", "repo_b"]);
+
+    // Steer notes preserve explicit seq ordering even with identical created_ms
+    db.immediate(() => {
+      const ins = db.raw.query(
+        "INSERT INTO steer_notes (repo_id, id, seq, text, status, created_at, created_ms, shown_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      );
+      ins.run("repo_a", "id_z", 1, "first", "pending", "2026-01-01T00:00:00.000Z", now, 0);
+      ins.run("repo_a", "id_a", 2, "second", "pending", "2026-01-01T00:00:00.000Z", now, 0);
+    });
+    const orderedSteer = db.raw
+      .query<{ id: string }, [string]>("SELECT id FROM steer_notes WHERE repo_id = ? ORDER BY seq ASC")
+      .all("repo_a")
+      .map((r) => r.id);
+    expect(orderedSteer).toEqual(["id_z", "id_a"]);
+
+    // Snapshots CHECK: existed=0 requires NULL; existed=1 requires non-null BLOB (empty Uint8Array allowed)
+    db.raw
+      .query(
+        "INSERT INTO snapshots (repo_id, id, rel_path, existed, created_ms, metadata_json, content) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run("repo_a", "s_absent", "new.txt", 0, now, "{}", null);
+    db.raw
+      .query(
+        "INSERT INTO snapshots (repo_id, id, rel_path, existed, created_ms, metadata_json, content) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run("repo_a", "s_empty", "empty.txt", 1, now, "{}", new Uint8Array(0));
+
+    expect(() => {
+      db.raw
+        .query(
+          "INSERT INTO snapshots (repo_id, id, rel_path, existed, created_ms, metadata_json, content) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run("repo_a", "s_bad_absent", "x.txt", 0, now, "{}", new Uint8Array([65]));
+    }).toThrow();
+
+    expect(() => {
+      db.raw
+        .query(
+          "INSERT INTO snapshots (repo_id, id, rel_path, existed, created_ms, metadata_json, content) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run("repo_a", "s_bad_exists", "y.txt", 1, now, "{}", null);
+    }).toThrow();
+  });
+
+  test("immediate() rejects async callbacks and rolls back partial writes", () => {
+    const dataDir = makeTempDir();
+    using db = GmcpDatabase.open({ dataDir, mode: "create_fresh" });
+
+    expect(() => {
+      db.immediate((async () => {
+        db.raw.query("INSERT INTO settings (key, value_json) VALUES (?, ?)").run("bad", "1");
+      }) as unknown as () => void);
+    }).toThrow(/strictly synchronous/i);
+
+    const row = db.raw.query<{ key: string }, [string]>("SELECT key FROM settings WHERE key = ?").get("bad");
+    expect(row).toBeNull();
+  });
+
+  test("VACUUM INTO produces an independently verified backup from live WAL", () => {
+    const root = makeTempDir();
+    const dataDir = path.join(root, "data");
+    const backupPath = path.join(root, "backups", "snap.sqlite");
+
+    using db = GmcpDatabase.open({ dataDir, mode: "create_fresh" });
+    db.immediate(() => {
+      db.raw.query("INSERT INTO settings (key, value_json) VALUES (?, ?)").run("activeRepoId", JSON.stringify("gmcp"));
+    });
+
+    db.vacuumInto(backupPath);
+    const result = verifyDatabaseIntegrity(backupPath);
+    expect(result.ok).toBe(true);
+    expect(result.identity.dbInstanceId).toBe(db.identity.dbInstanceId);
+
+    using restored = GmcpDatabase.open({ dataDir, mode: "existing", dbPath: backupPath });
+    const row = restored.raw
+      .query<{ value_json: string }, [string]>("SELECT value_json FROM settings WHERE key = ?")
+      .get("activeRepoId");
+    expect(row?.value_json).toBe(JSON.stringify("gmcp"));
+  });
+});
+
+describe("Package 34-A: Race-safe OS-released data-directory lock", () => {
+  test("rejects competing lock holder in same process and child process, and releases automatically on child crash", async () => {
+    const dataDir = makeTempDir();
+
+    // 1. Same-process contention
+    {
+      using lock = acquireDataDirLock(dataDir);
+      expect(lock.held).toBe(true);
+      let caught: unknown;
+      try {
+        acquireDataDirLock(dataDir);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(DataDirLockError);
+      expect((caught as DataDirLockError).code).toBe("LOCK_HELD");
+    }
+
+    // 2. Real child process acquires lock, parent sees LOCK_HELD, then child is killed (SIGKILL/TerminateProcess)
+    //    and OS immediately releases the lock without any stale-PID file deletion.
+    const lockModulePath = path.resolve("src/store/database.ts");
+    const childCode = `
+      import { acquireDataDirLock } from ${JSON.stringify(lockModulePath)};
+      const lock = acquireDataDirLock(${JSON.stringify(dataDir)});
+      console.log("LOCKED");
+      await Bun.sleep(30000);
+      lock.release();
+    `;
+    const child = Bun.spawn([process.execPath, "-e", childCode], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    try {
+      // Wait for child to print LOCKED
+      const reader = child.stdout.getReader();
+      let buf = "";
+      while (!buf.includes("LOCKED")) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += new TextDecoder().decode(value);
+      }
+      reader.releaseLock();
+      expect(buf).toContain("LOCKED");
+
+      // Parent must fail with LOCK_HELD while child is alive
+      let contenderErr: unknown;
+      try {
+        acquireDataDirLock(dataDir);
+      } catch (err) {
+        contenderErr = err;
+      }
+      expect(contenderErr).toBeInstanceOf(DataDirLockError);
+      expect((contenderErr as DataDirLockError).code).toBe("LOCK_HELD");
+
+      // Hard-kill child process (simulating crash)
+      child.kill(9);
+      await child.exited;
+
+      // OS must release the lock automatically (no unlink needed)
+      using reacquired = acquireDataDirLock(dataDir);
+      expect(reacquired.held).toBe(true);
+    } finally {
+      try {
+        child.kill(9);
+      } catch {
+        // already exited
+      }
+    }
+  });
+});
+
+describe("Package 34-A: Bootstrap config & fresh-install artifact detection", () => {
+  test("detects fresh install only when zero installation artifacts exist", () => {
+    const dataDir = makeTempDir();
+    expect(inspectDataDirArtifacts(dataDir).isFreshInstall).toBe(true);
+
+    // A single crash.log or migration-archive or legacy file disqualifies fresh install
+    writeFileSync(path.join(dataDir, "crash.log"), "err\n");
+    const insp = inspectDataDirArtifacts(dataDir);
+    expect(insp.isFreshInstall).toBe(false);
+    expect(insp.foundArtifacts).toContain("crash.log");
+
+    // create_fresh refuses non-empty installation
+    expect(() => GmcpDatabase.open({ dataDir, mode: "create_fresh" })).toThrow(DatabaseValidationError);
+  });
+
+  test("handles fresh defaults, env overrides, .bak recovery, and corrupt-both preservation", async () => {
+    const dataDir = makeTempDir();
+
+    // Fresh install returns default port 8788 with env overrides in memory only
+    const fresh = await loadBootstrapConfig(dataDir, { GMCP_PORT: "9001", GMCP_BIND_HOST: "0.0.0.0" });
+    expect(fresh.freshInstall).toBe(true);
+    expect(fresh.fileConfig).toEqual(DEFAULT_BOOTSTRAP_CONFIG);
+    expect(fresh.effectiveConfig.port).toBe(9001);
+    expect(fresh.effectiveConfig.bindHost).toBe("0.0.0.0");
+
+    // Save initial + updated config -> .bak holds previous valid config
+    await saveBootstrapConfig(dataDir, { schemaVersion: 1, bindHost: "127.0.0.1", port: 8788 });
+    await saveBootstrapConfig(dataDir, { schemaVersion: 1, bindHost: "127.0.0.1", port: 8799 });
+    const loaded = await loadBootstrapConfig(dataDir, {});
+    expect(loaded.fileConfig.port).toBe(8799);
+    expect(loaded.recoveredFromBackup).toBe(false);
+
+    // Corrupt primary -> recovers from validated .bak
+    writeFileSync(path.join(dataDir, "config.json"), "{corrupt");
+    const recovered = await loadBootstrapConfig(dataDir, {});
+    expect(recovered.recoveredFromBackup).toBe(true);
+    expect(recovered.fileConfig.port).toBe(8788);
+
+    // Corrupt both -> throws CORRUPT_BOTH and preserves both files untouched
+    writeFileSync(path.join(dataDir, "config.json.bak"), "[]");
+    let err: unknown;
+    try {
+      await loadBootstrapConfig(dataDir, {});
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(BootstrapConfigError);
+    expect((err as BootstrapConfigError).code).toBe("CORRUPT_BOTH");
+    expect(readFileSync(path.join(dataDir, "config.json"), "utf8")).toBe("{corrupt");
+    expect(readFileSync(path.join(dataDir, "config.json.bak"), "utf8")).toBe("[]");
+
+    // Missing config.json in existing install (e.g. migration-archive present) throws MISSING_EXISTING_INSTALL
+    const existingDir = makeTempDir();
+    mkdirSync(path.join(existingDir, "migration-archive"), { recursive: true });
+    let missingErr: unknown;
+    try {
+      await loadBootstrapConfig(existingDir, {});
+    } catch (e) {
+      missingErr = e;
+    }
+    expect(missingErr).toBeInstanceOf(BootstrapConfigError);
+    expect((missingErr as BootstrapConfigError).code).toBe("MISSING_EXISTING_INSTALL");
+  });
+
+  test("hasChangedBootstrapFields treats unchanged bindHost/port as no-op", () => {
+    const cur = { bindHost: "127.0.0.1", port: 8788 };
+    expect(hasChangedBootstrapFields(cur, { bindHost: "127.0.0.1", port: 8788 })).toBe(false);
+    expect(hasChangedBootstrapFields(cur, {})).toBe(false);
+    expect(hasChangedBootstrapFields(cur, { port: 8789 })).toBe(true);
+    expect(hasChangedBootstrapFields(cur, { bindHost: "0.0.0.0" })).toBe(true);
+  });
+
+  test("runSqliteSmoke passes end-to-end in an isolated temp directory", async () => {
+    const report = await runSqliteSmoke();
+    expect(report.ok).toBe(true);
+    expect(report.journalMode).toBe("wal");
+    expect(report.synchronous).toBe(2);
+    expect(report.foreignKeys).toBe(1);
+    expect(report.busyTimeout).toBe(500);
+    expect(report.lockContentionRejected).toBe(true);
+    expect(report.snapshotCheckEnforced).toBe(true);
+    expect(report.vacuumBackupVerified).toBe(true);
+    expect(report.reopenIdentityVerified).toBe(true);
+  });
+});

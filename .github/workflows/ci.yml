@@ -55,3 +55,17 @@ jobs:
 
       - name: Build Windows executable (bun run build:exe)
         run: bun run build:exe
+
+      - name: Smoke test compiled Windows executable (isolated SQLite smoke)
+        shell: pwsh
+        run: |
+          $smokeDir = Join-Path $env:RUNNER_TEMP "gmcp-sqlite-smoke"
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          New-Item -ItemType Directory -Path $smokeDir | Out-Null
+          $env:GMCP_SMOKE_DIR = $smokeDir
+          try {
+            .\gmcp.exe --sqlite-smoke
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          }

@@ -18,6 +18,7 @@ import { GoalsStore } from "./store/goals.ts";
 import { SteerStore } from "./store/steer.ts";
 import { RepoRegistryStore } from "./repos/registry.ts";
 import { logCrashCause, runSupervised } from "./ops/supervisor.ts";
+import { runSqliteSmoke } from "./store/sqlite-smoke.ts";
 import { TailscaleFunnelController } from "./tunnel/tailscale.ts";
 import { TunnelWatchdog } from "./tunnel/watchdog.ts";
 import { GitService } from "./git/service.ts";
@@ -336,6 +337,12 @@ async function main(): Promise<void> {
   process.on("SIGTERM", () => requestShutdown("SIGTERM", 0));
   process.on("uncaughtException", (err) => fatalShutdown("uncaughtException", err));
   process.on("unhandledRejection", (reason) => fatalShutdown("unhandledRejection", reason));
+}
+
+if (process.argv.includes("--sqlite-smoke")) {
+  const report = await runSqliteSmoke(process.env.GMCP_SMOKE_DIR?.trim() || undefined);
+  console.log(JSON.stringify(report));
+  process.exit(0);
 }
 
 if (process.env.GMCP_SUPERVISED === "1" || process.env.GMCP_NO_SUPERVISOR === "1") {
