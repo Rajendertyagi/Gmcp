@@ -1221,4 +1221,108 @@ describe("WP1: Deterministic multi-repo routing, single-pass parsing & stateful 
       await synthServer.close();
     }
   });
+
+  test("Audit re-fix #1: wrong-repo or wrong-endpoint request returns 404 without invalidating the legitimate session", async () => {
+    const { base } = await setupServer({ mcpTransportMode: "stateful" });
+
+    // Initialize a legitimate stateful session on /mcp/repo-1
+    const initRes = await fetch(`${base}/mcp/repo-1`, {
+      method: "POST",
+      headers: mcpHeaders(),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "repo1-owner", version: "1.0.0" },
+        },
+      }),
+    });
+    expect(initRes.status).toBe(200);
+    const sidRepo1 = initRes.headers.get("mcp-session-id")!;
+    expect(sidRepo1).toBeTruthy();
+    await parseMcpResponse(initRes);
+
+    // A request targeting a DIFFERENT repository (/mcp/repo-2) with repo-1's session ID
+    // has a different repo fingerprint, but MUST only be rejected with 404 — NEVER invalidate repo-1's session.
+    const wrongRepoRes = await fetch(`${base}/mcp/repo-2`, {
+      method: "POST",
+      headers: mcpHeaders({ sessionId: sidRepo1 }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    });
+    expect(wrongRepoRes.status).toBe(404);
+
+    // A request targeting a DIFFERENT endpoint (/mcp/repo-1/ro) with repo-1's RW session ID
+    // MUST also be rejected with 404 without invalidating repo-1's RW session.
+    const wrongEndpointRes = await fetch(`${base}/mcp/repo-1/ro`, {
+      method: "POST",
+      headers: mcpHeaders({ sessionId: sidRepo1 }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+    });
+    expect(wrongEndpointRes.status).toBe(404);
+
+    // Verify repo-1's legitimate session is still active and NOT invalidated
+    const meta = _testGetSessionMeta(sidRepo1);
+    expect(meta).not.toBeNull();
+    expect(meta?.invalidated).toBe(false);
+
+    const legitRes = await fetch(`${base}/mcp/repo-1`, {
+      method: "POST",
+      headers: mcpHeaders({ sessionId: sidRepo1 }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list", params: {} }),
+    });
+    expect(legitRes.status).toBe(200);
+    const legitJson = (await parseMcpResponse(legitRes)) as { result?: { tools?: unknown[] } };
+    expect(Array.isArray(legitJson.result?.tools)).toBe(true);
+  });
+
+  test("Audit re-fix #2: stale session IDs are rejected with HTTP 404 while repository endpoint is in stateless mode", async () => {
+    const { base, adminToken } = await setupServer({ mcpTransportMode: "stateful" });
+
+    // Initialize a stateful session on /mcp/repo-1
+    const initRes = await fetch(`${base}/mcp/repo-1`, {
+      method: "POST",
+      headers: mcpHeaders(),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "mode-switch-client", version: "1.0.0" },
+        },
+      }),
+    });
+    expect(initRes.status).toBe(200);
+    const staleSid = initRes.headers.get("mcp-session-id")!;
+    expect(staleSid).toBeTruthy();
+    await parseMcpResponse(initRes);
+
+    // Switch transport mode to stateless
+    const toStateless = await fetch(`${base}/api/admin/config`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ mcpTransportMode: "stateless" }),
+    });
+    expect(toStateless.status).toBe(200);
+
+    // Reusing the old stateful session ID while in stateless mode MUST return HTTP 404 (cannot bypass validation)
+    const staleWhileStateless = await fetch(`${base}/mcp/repo-1`, {
+      method: "POST",
+      headers: mcpHeaders({ sessionId: staleSid }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    });
+    expect(staleWhileStateless.status).toBe(404);
+
+    // Fresh stateless requests without mcp-session-id continue to work normally
+    const freshStateless = await fetch(`${base}/mcp/repo-1`, {
+      method: "POST",
+      headers: mcpHeaders(),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+    });
+    expect(freshStateless.status).toBe(200);
+  });
 });

@@ -480,6 +480,10 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
     );
   }
 
+  if (mode === "stateless" && options.universalMode !== true && requestSessionId) {
+    return sessionNotFoundResponse();
+  }
+
   const routePath = resolveRoutePath(options);
   const grantKey = options.grantKey ?? DEFAULT_LOOPBACK_GRANT_KEY;
   const handleOpts = options.parsedBody !== undefined ? { parsedBody: options.parsedBody } : undefined;
@@ -488,6 +492,15 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
     const entry = sessions.get(requestSessionId);
     if (!entry || entry.invalidated || entry.closed) {
       return sessionNotFoundResponse();
+    }
+    if (entry.routePath !== routePath) {
+      return sessionNotFoundResponse("Session does not belong to this endpoint");
+    }
+    if (entry.repoId !== options.repo.repoId) {
+      return sessionNotFoundResponse("Session does not belong to this repository");
+    }
+    if (entry.grantKey !== grantKey) {
+      return sessionNotFoundResponse("Session does not belong to this authorization grant");
     }
     const now = Date.now();
     entry.idleTimeoutMs = getIdleTimeoutMs(options.config);
@@ -504,16 +517,6 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
       await invalidateSessionEntry(requestSessionId);
       return sessionNotFoundResponse("Session invalidated by configuration change");
     }
-    if (entry.routePath !== routePath) {
-      return sessionNotFoundResponse("Session does not belong to this endpoint");
-    }
-    if (entry.repoId !== options.repo.repoId) {
-      return sessionNotFoundResponse("Session does not belong to this repository");
-    }
-    if (entry.grantKey !== grantKey) {
-      return sessionNotFoundResponse("Session does not belong to this authorization grant");
-    }
-
     // Count only active requests (non-GET, e.g. POST/DELETE) as in-flight.
     // A long-lived GET SSE stream with no traffic for the idle time counts as
     // idle so it does not pin the session open indefinitely.
