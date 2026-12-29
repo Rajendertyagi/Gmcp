@@ -1,8 +1,8 @@
-# GMcp — Foundation Stabilization Plan (Revision 3)
+# GMcp — Foundation Stabilization Plan (Revision 3.1 — WP1 Verified)
 
-- **Target Branch:** `feat/git-manager-live-monitor` (base commit `31e5f0c` / plan commit `fa3e7f5`, relative to `master` at `97e5521`)
-- **Status:** Revision 3 — incorporates all four final review corrections; ready for final approval
-- **Scope Policy:** Stabilization defects, durability, multi-repo concurrency, and operational reliability only. No new features or speculative protocol complexity.
+- **Target Branch:** `feat/git-manager-live-monitor` (WP0 approved at `749c9ff`, Windows CI run `#52565054238` green; relative to `master` at `97e5521`)
+- **Status:** WP0 complete & approved; WP1 verified against codebase and `@modelcontextprotocol/server@2.6.0` — awaiting WP1 approval
+- **Scope Policy:** Stabilization defects, durability, multi-repo concurrency, and operational reliability only. No new features, new dependencies, unrelated refactoring, or speculative protocol complexity.
 
 ---
 
@@ -40,38 +40,48 @@ Relative to `master` (`97e5521516f3dc75885e091f2fcdfa484792bc5f`), `feat/git-man
 
 ---
 
-### F1 (Critical) — Multi-Repository Routing, Session Independence & Protocol Compliance
+### F1 (Critical) — Multi-Repository Routing, Tool Discovery, Session Binding & Request Processing
 
-- **Code Evidence:** `src/http/routes-mcp.ts:358-451`, `src/http/routes-mcp.ts:166, 472`.
-  - Per-repo endpoints (`/mcp/:repoId`, `/mcp/:repoId/ro`) are deterministic and isolated (`repoKey = ${repoId}:${ro|rw}`).
-  - On the universal `/mcp` endpoint (`handleUniversalMcpRequest`), when a tool call omits `arguments.repo` (`:427-438`), GMcp silently falls back to `activeRepo = resolveActiveRepo(allRepos, deps.config.activeRepoId)` (`:424-428`). Switching the active repo in the WebUI mutates `deps.config.activeRepoId` and silently redirects concurrent agents' omitted-`repo` calls to the wrong repository.
-  - The request body is parsed up to three times (`readUniversalToolRepo` via `req.clone()` at `:370`, `inspectMcpRequestMeta` at `:166, 472`, and inside the MCP transport).
-- **Deterministic Routing & Session Contract:**
-  1. **Preserve both endpoint styles:** Keep one universal `/mcp` endpoint and the existing repository-specific endpoints (`/mcp/:repoId`, `/mcp/:repoId/ro`).
-  2. **Eliminate `activeRepoId` fallback for MCP execution:** WebUI `activeRepoId` is strictly a UI view preference and must **never** be read by `handleUniversalMcpRequest`. On `/mcp`, any repo-scoped tool call that omits `arguments.repo` (and `X-GMcp-Repo` header) when `enabledRepos.length > 1` is rejected with a structured JSON-RPC error (`-32602 Invalid params`, listing enabled repo IDs). Only `list_repos` (and single-repo instances where `enabledRepos.length === 1`) may omit `repo`.
-  3. **Decouple session lifecycle from per-call repo routing & chat identity:**
-     - **Do not assume an MCP session represents a cloud chat thread** (cloud clients such as Gemini may reconnect, run statelessly, rotate sessions, or reuse transport sessions across turns).
-     - On `/mcp/:repoId`, session lifecycle is naturally scoped to that endpoint's `:repoId` + read-only flag + auth principal.
-     - On universal `/mcp`, session lifecycle manages transport/protocol state (protocol version, capabilities, SSE stream, idle eviction) independently of per-call repository selection — every repo-scoped call resolves its target repository deterministically from the call's explicit `repo` argument (or `X-GMcp-Repo` header).
-  4. **JSON-RPC batching aligned to negotiated protocol version:**
-     - Per the [MCP Specification (2025-06-18 Changelog)](https://modelcontextprotocol.io/specification/2025-06-18/changelog), MCP removed JSON-RPC batching starting in `2025-06-18`.
-     - Parse the HTTP JSON body once into a shared pre-parsed object. Do **not** implement custom batching behavior; support JSON-RPC batching only where the negotiated protocol version and installed `@modelcontextprotocol/server@2.6.0` SDK explicitly support it, and reject ambiguous/mixed-repo arrays cleanly if an older negotiated client sends one on `/mcp`.
+- **Code Evidence:** `src/http/routes-mcp.ts:151-191, 358-472`, `src/mcp/server-factory.ts:48-98`, `src/mcp/tools/index.ts:59-74`, `src/mcp/transport.ts:41-48, 177-204, 306-358`, `src/auth/tokens.ts:114-118`, `src/http/routes-oauth.ts:167`.
+  - On universal `/mcp` (`handleUniversalMcpRequest`), omitted `arguments.repo` silently falls back to `activeRepo = resolveActiveRepo(allRepos, deps.config.activeRepoId)` (`routes-mcp.ts:424-428`). Switching WebUI `activeRepoId` silently redirects concurrent agents' calls.
+  - `routes-mcp.ts:440-451` checks `checkRepoAvailability(activeRepo)` before dispatching `initialize`, `tools/list`, or `list_repos`, so an unavailable active repo breaks universal discovery.
+  - `registerRepoTools()` (`src/mcp/tools/index.ts:59-74`) gates write/shell tools at registration time; individual mutating tool handlers do not re-check `ctx.readOnly` / `allowWrite` / `allowShell` / `pausedWrites` internally.
+  - The JSON-RPC request body is read and parsed up to 3 times (`readUniversalToolRepo`, `inspectMcpRequestMeta`, and inside the SDK), and `req.clone().arrayBuffer()` buffers unbounded chunked bodies when `Content-Length` is absent.
+  - Stateful sessions (`SessionEntry`) bind only to `repoKey` (no grant identity), freeze `requestId` to the `initialize` request, and are not invalidated when repo config/permissions/path change (`routes-admin.ts:358-365`, `routes-admin-v2.ts:973`, `routes-git-actions.ts:391, 483`).
+- **Verified WP1 Contract:**
+  1. **Deterministic repository routing (no `activeRepoId`, no custom headers):**
+     - Keep `/mcp`, `/mcp/ro`, and repository-specific `/mcp/:repoId`, `/mcp/:repoId/ro`.
+     - Require explicit `arguments.repo` for **all** repository-scoped universal tool calls, **even when only one repository is enabled**.
+     - Never read WebUI `activeRepoId` during MCP execution; do not introduce custom routing headers.
+     - Keep `list_repos`, `initialize`, and `tools/list` independent of repository selection and availability.
+     - Reject missing, invalid, disabled, or unavailable targets without falling back to another repository, returning standard JSON-RPC errors preserving the request `id`.
+  2. **Consistent universal tool discovery & execution-time enforcement:**
+     - Expose a consistent universal tool catalog on `/mcp` (and read-only catalog on `/mcp/ro`) independent of any active repository, respecting global `disabledTools`.
+     - Resolve target repository permissions at execution time (`readOnly`, `allowWrite`, `allowShell`, `pausedWrites`, `disabledTools`, `gitPolicy`) and reuse existing `registerRepoTools` implementations without duplicating business logic.
+  3. **Stateful session grant binding & freshness:**
+     - Preserve stateless universal endpoints (`/mcp`, `/mcp/ro`) and configurable stateful repository-specific endpoints (`/mcp/:repoId`, `/mcp/:repoId/ro`).
+     - Bind stateful sessions to exact endpoint, repository, and authenticated grant using `StoredAccessToken.refreshTokenId` (stable across `refreshAccessToken()` calls; fall back to hashed access token for legacy records with empty `refreshTokenId`, and a distinct sentinel for `loopback_open`).
+     - Never assume an MCP session represents a chat thread.
+     - Prevent stale repository permissions, paths, and request metadata from surviving inside existing stateful sessions: propagate per-request `requestId` dynamically (`AsyncLocalStorage`/getter) and invalidate stateful sessions for a repo when its path, permissions, `pausedWrites`, `enabled`, `disabledTools`, or `allowEditsWithoutBackup` change.
+  4. **Single-pass request processing (no custom batching):**
+     - Read and parse the JSON-RPC body **once** for JSON `POST` requests using `@modelcontextprotocol/server`'s `readRequestBody(req, maxJsonBodyBytes)` (streaming byte limit enforced before parsing, including requests without `Content-Length`) and `isJsonContentType()`, letting non-JSON / invalid-`Accept` requests pass through to the SDK for standard `415`/`406` responses.
+     - Forward the parsed body into `transport.handleRequest(req, { parsedBody })`.
+     - Preserve standard JSON-RPC errors and request IDs (`413`/`-32000` oversized, `400`/`-32700` invalid JSON, `-32602`/`-32000` routing errors).
+     - Do **not** implement custom JSON-RPC batching; reject batch arrays cleanly on universal `/mcp`.
 
 ---
 
-### F2 (High) — Unified MCP Transport on Official SDK
+### F2 (High) — Unified MCP Transport & SSE Lifecycle on Official SDK
 
 - **Code & SDK Verification:**
-  - Installed SDK: `@modelcontextprotocol/server@2.6.0`.
-  - Verified exports: `createMcpHandler`, `WebStandardStreamableHTTPServerTransport`, `PerRequestHTTPServerTransport`, `InMemoryServerEventBus`, `McpServer`, `Server`, `resourceUrlFromServerUrl`.
-  - Official references:
-    - [MCP TypeScript SDK v2 — `createMcpHandler`](https://ts.sdk.modelcontextprotocol.io/v2/api/@modelcontextprotocol/server/server/createMcpHandler.html)
-    - [MCP TypeScript SDK v2 — Serving HTTP](https://ts.sdk.modelcontextprotocol.io/v2/serving/http.html)
-    - [Cloudflare — Migrate to MCP SDK v2](https://developers.cloudflare.com/agents/model-context-protocol/guides/migrate-to-mcp-sdk-v2/)
+  - Installed SDK: `@modelcontextprotocol/server@2.6.0` (`@modelcontextprotocol/core@2.6.0`).
+  - Official Google Developers documentation confirms Gemini's Connected Apps Platform supports MCP up to **`2025-11-25`**.
+  - `WebStandardStreamableHTTPServerTransport` supports `SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]` (`LATEST_PROTOCOL_VERSION = "2025-11-25"`).
+  - `createMcpHandler` targets `SUPPORTED_MODERN_PROTOCOL_VERSIONS = ["2026-07-28"]` and is stateless-only (`PerRequestHTTPServerTransport`), falling back to `WebStandardStreamableHTTPServerTransport` for 2025-era traffic.
 - **Decision:**
-  - `createMcpHandler` in `@modelcontextprotocol/server@2.6.0` is stateless-only (`PerRequestHTTPServerTransport`), whereas GMcp must support both stateful (`mcp-session-id`) and stateless clients without maintaining two parallel transport stacks.
-  - **Keep one unified transport layer** built directly on the official `WebStandardStreamableHTTPServerTransport` in `src/mcp/transport.ts`.
-  - Pass the single pre-parsed JSON-RPC body into `transport.handleRequest(req, { parsedBody })` (eliminating 3x parsing), enforce auth/endpoint isolation on stateful sessions, and add graceful session drain (`closeAllSessions()`) on shutdown/restart.
+  - **Keep one unified transport layer** built on `WebStandardStreamableHTTPServerTransport` in `src/mcp/transport.ts`; do not introduce a second transport stack.
+  - Preserve existing session caps (`MAX_STATEFUL_SESSIONS = 100`), synchronous `pendingInits` reservation, oldest-idle eviction, `closeAllSessions()` shutdown cleanup, and `405` on stateless `GET`/`DELETE`.
+  - Guard `bufferResponse()` (`src/mcp/transport.ts:211-220`) against `text/event-stream` and wire `req.signal` abort into `trackSseStreamInFlight()` (`src/mcp/transport.ts:233-279`) so SSE responses cannot buffer indefinitely or leak `inFlight` counts on abrupt client disconnect.
 
 ---
 
@@ -186,8 +196,8 @@ Relative to `master` (`97e5521516f3dc75885e091f2fcdfa484792bc5f`), `feat/git-man
 
 | WP | Title | Exact Files Affected | Deliverables |
 | :--- | :--- | :--- | :--- |
-| **WP0** | **Automated Windows CI Baseline (First)** | `.github/workflows/ci.yml` (new) | `windows-latest` CI running `bun install --frozen-lockfile`, backend & web `tsc --noEmit`, `bun test`, and `bun run build:web` on push/PR. |
-| **WP1** | **Deterministic Multi-Repo Routing & Unified MCP Transport** | `src/http/routes-mcp.ts`, `src/mcp/transport.ts`, `src/mcp/server-factory.ts` | Keep universal `/mcp` + `/mcp/:repoId`; eliminate `activeRepoId` fallback on `/mcp` (reject ambiguous calls when >1 repo enabled); decouple session lifecycle from per-call repo routing (no chat=session assumption); single JSON-RPC parse compliant with negotiated protocol version (no custom batching on `>= 2025-06-18`); graceful shutdown drain. |
+| **WP0** | **Automated Windows CI Baseline (Completed & Approved at `749c9ff`)** | `.github/workflows/ci.yml`, `src/security/paths.ts`, `src/repos/registry.ts`, `src/git/validators.ts`, `src/mcp/tools/search.ts`, `src/mcp/tools/media.ts`, `src/mcp/tools/web-debug.ts` | `windows-latest` CI (Bun `1.5.0`) running frozen installs, `check`, `lint`, web `typecheck`, `build:ui`, `bun test` (`190 pass, 0 fail`), and `build:exe` — green on run `#52565054238`. |
+| **WP1** | **Deterministic Multi-Repo Routing & Unified MCP Transport** | `src/http/routes-mcp.ts`, `src/mcp/transport.ts`, `src/mcp/server-factory.ts`, `src/mcp/tools/shared.ts`, `src/http/routes-admin.ts`, `src/http/routes-admin-v2.ts`, `src/http/routes-git-actions.ts`, `src/http/routes-oauth.ts`, `tests/universal-mcp.test.ts`, `tests/tools-catalog.test.ts`, `tests/wp1-routing-sessions.test.ts` (new) | Explicit `arguments.repo` required on all universal repo-scoped calls (even single-repo); zero `activeRepoId` usage in MCP; consistent universal tool catalog with execution-time permission checks; single-pass streaming body read + `parsedBody` forwarding; grant-bound (`refreshTokenId`) & config-fresh stateful sessions with dynamic `requestId`; SSE non-buffering & abort-safe lifecycle. |
 | **WP2** | **Reliable Repository-Scoped Steering** | `src/store/steer.ts`, `src/mcp/server-factory.ts`, `src/mcp/tools/steer.ts`, `web/src/components/` (Steer UI) | Repo-scoped baseline; explicit acknowledgement via `check_notes(ackIds/ackAll)`; remove implicit next-tool-call ack & `registerTool` monkey-patch; validate `result.content` & `!isError` before piggybacking notices; verify real cloud client capabilities before any future targeting. |
 | **WP3** | **Durable JSON Store & Dual-Corruption Recovery** | `src/store/json-store.ts`, `src/store/fs-durable.ts`, `src/index.ts`, `web/src/pages/` (recovery UI) | Zero-gap atomic write + `.bak` refresh with `fsync`; quarantine corrupt primary & `.bak` without silent wipe; Safe Recovery Mode for critical stores; degraded banner for non-critical stores. |
 | **WP4** | **Event History Migration to `bun:sqlite` (WAL)** | `src/mcp/events.ts`, `src/store/events-sqlite.ts` (new), `src/index.ts` | Pre-cutover benchmark (JSON vs. JSONL vs. `bun:sqlite` WAL); WAL-mode `events_history.db`; one-time migration from `events_history.json`; clean DB close on shutdown. |
@@ -200,7 +210,7 @@ Relative to `master` (`97e5521516f3dc75885e091f2fcdfa484792bc5f`), `feat/git-man
 ## 5. Regression Tests, Validation & Final Stabilization Gate
 
 ### Mandatory Automated Regression Suites
-1. **`test/multi-repo-concurrency.test.ts`:** Simultaneous stateful `/mcp`, stateless `/mcp`, and `/mcp/:repoId` clients operating across 3 repos while WebUI `activeRepoId` mutates repeatedly → **0 cross-repo leaks**; omitted `repo` on multi-repo `/mcp` returns `-32602`; session reuse across different explicit `repo` calls routes cleanly per call; protocol `2025-06-18` rejects unsupported batching cleanly.
+1. **`tests/wp1-routing-sessions.test.ts` (+ updated `tests/universal-mcp.test.ts`, `tests/tools-catalog.test.ts`):** Concurrent operations across 3 repositories through one GMcp instance while WebUI `activeRepoId` switches repeatedly → **0 cross-repo leaks**; explicit `arguments.repo` required even with 1 enabled repo; missing/invalid/disabled/unavailable repo rejection with preserved JSON-RPC `id`; universal tool catalog consistency + execution-time enforcement of `readOnly`, `pausedWrites`, `disabledTools`, and Git policies; chunked oversized body rejected before parsing without `Content-Length`; stateful session grant binding across token refresh + cross-grant rejection; stale session invalidation on repo config/permission/path changes + fresh per-request `requestId`; SSE disconnect/non-buffering and Gemini `2025-11-25` compatibility.
 2. **`test/steer-delivery.test.ts`:** Verifies notes are not silently consumed on tool error or dropped response; explicit `check_notes(ackIds)` transitions notes to `acked`; unacknowledged shown notes remain retrievable until explicitly acknowledged or cleared.
 3. **`test/file-ops-parity.test.ts`:** Concurrent MCP `fs_edit_file` and WebUI `repoFileSave` on UTF-8, UTF-8-BOM, and UTF-16LE files verify identical raw-byte SHA-256 across MCP, WebUI, and Snapshots; byte-exact encoding/BOM preservation; zero torn writes under full-transaction locking; mandatory `409 SHA_CONFLICT` on stale WebUI save/revert unless explicit `force: true` override is passed; `pausedWrites`/`allowWrite` enforced and pre-revert backup created.
 4. **`test/json-store-recovery.test.ts`:** Simulated mid-write crash, single-file corruption (recovers from `.bak` + quarantines corrupt primary), and dual primary+backup corruption (quarantines both, enters Safe Recovery Mode, zero silent data loss).
@@ -212,8 +222,8 @@ Relative to `master` (`97e5521516f3dc75885e091f2fcdfa484792bc5f`), `feat/git-man
 - **Sustained Windows 11 Soak (≥ 4 hours):** Continuous mixed MCP traffic, Live Monitor SSE, WebUI edits, and simulated tunnel drops — verify bounded RSS memory, zero WAL lock errors, zero zombie processes, and automatic tunnel recovery.
 
 ### Final Stabilization Gate (Required Before Merge to `master`)
-- [ ] **WP0** CI workflow green on `windows-latest` before WP1 begins, and green after every WP.
+- [x] **WP0** CI workflow green on `windows-latest` before WP1 begins (`749c9ff`, run `#52565054238`), and green after every WP.
 - [ ] **WP1–WP7** completed and audited.
-- [ ] `bun test` passes 100% (existing 188 tests + all 6 new regression suites) on Windows.
+- [ ] `bun test` passes 100% (existing 190 tests + all new regression suites) on Windows.
 - [ ] Event history benchmark recorded and meets latency/RAM targets.
 - [ ] Live multi-repo/multi-chat tunnel validation and 4-hour Windows soak test passed.
