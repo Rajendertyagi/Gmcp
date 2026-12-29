@@ -343,7 +343,8 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
       return { text: res.stdout, isBinary: false, tooLarge: false };
     };
 
-    const oldSpec = scope === "unstaged" ? `:0:${oldRel}` : `HEAD:${oldRel}`;
+    const oldBaseRel = scope === "unstaged" ? relClean : oldRel;
+    const oldSpec = scope === "unstaged" ? `:0:${oldBaseRel}` : `HEAD:${oldBaseRel}`;
     const oldBlob = await readGitBlob(oldSpec);
     if (oldBlob.isBinary) {
       return json({ ok: false, isBinary: true, error: "Binary file cannot be edited inline" }, 400);
@@ -389,7 +390,7 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
       ok: true,
       path: relClean,
       scope,
-      oldFile: oldBlob.text !== null ? { name: oldRel, contents: oldBlob.text } : null,
+      oldFile: oldBlob.text !== null ? { name: oldBaseRel, contents: oldBlob.text } : null,
       newFile: { name: relClean, contents: newText },
       ...(sha256 ? { sha256 } : {}),
     });

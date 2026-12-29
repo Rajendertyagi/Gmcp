@@ -18,6 +18,7 @@ import {
   gitStageFiles,
   gitUnstageFiles,
   type GitChangeFile,
+  type GitDiffFilesResponse,
   type GitRepoStatus,
 } from "@/lib/api/git";
 import { ApiError } from "@/lib/api/client";
@@ -68,12 +69,20 @@ export function GitChangesTab({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [discardTarget, setDiscardTarget] = useState<{ path: string; isUntracked: boolean } | null>(null);
   const diffFileShaRef = useRef<Record<string, string>>({});
+  const prefetchedDiffFilesRef = useRef<Record<string, GitDiffFilesResponse>>({});
   const stagedFiles = status.files.filter((f) => f.staged);
   const unstagedFiles = status.files.filter((f) => f.unstaged || f.status === "?");
+
+  useEffect(() => {
+    setExpanded({});
+    diffFileShaRef.current = {};
+    prefetchedDiffFilesRef.current = {};
+  }, [repoId]);
 
   const loadDiff = useCallback(
     async (key: string, filePath: string, scope: "staged" | "unstaged" | "all", fullContext = false) => {
       delete diffFileShaRef.current[key];
+      delete prefetchedDiffFilesRef.current[key];
       setExpanded((prev) => ({
         ...prev,
         [key]: {
@@ -120,6 +129,17 @@ export function GitChangesTab({
       origPath: string | undefined,
       fileDiff: FileDiffMetadata,
     ): Promise<FileDiffLoadedFiles> => {
+      const cached = prefetchedDiffFilesRef.current[key];
+      if (cached && cached.scope === scope) {
+        delete prefetchedDiffFilesRef.current[key];
+        if (cached.sha256) {
+          diffFileShaRef.current[key] = cached.sha256;
+        }
+        if (fileDiff.type === "rename-pure" || cached.oldFile === null) {
+          return { oldFile: null, newFile: cached.newFile };
+        }
+        return { oldFile: cached.oldFile, newFile: cached.newFile };
+      }
       const res = await fetchRepoGitDiffFiles(repoId, {
         path: filePath,
         scope,
@@ -150,6 +170,7 @@ export function GitChangesTab({
       if (!res.ok) {
         throw new Error(res.error || "Failed to load file snapshot for editing");
       }
+      prefetchedDiffFilesRef.current[key] = res;
       if (res.sha256) {
         diffFileShaRef.current[key] = res.sha256;
       }
@@ -208,6 +229,8 @@ export function GitChangesTab({
   const toggleRow = (section: "staged" | "unstaged", filePath: string) => {
     const key = `${section}:${filePath}`;
     if (expanded[key]) {
+      delete diffFileShaRef.current[key];
+      delete prefetchedDiffFilesRef.current[key];
       setExpanded((prev) => {
         const next = { ...prev };
         delete next[key];

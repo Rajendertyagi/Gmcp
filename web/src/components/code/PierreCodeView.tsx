@@ -143,6 +143,7 @@ export function PierreDiffView({
 
   const activeEditorRef = useRef<Editor<"file-diff", undefined, undefined> | null>(null);
   const draftContentRef = useRef<string | null>(null);
+  const acceptNextCompleteRef = useRef(false);
   const lastStatusRef = useRef<PierreEditorStatus | null>(null);
   const loadDiffFilesRef = useRef(loadDiffFiles);
   loadDiffFilesRef.current = loadDiffFiles;
@@ -185,6 +186,7 @@ export function PierreDiffView({
 
   useEffect(() => {
     if (!editable && isEditing) {
+      acceptNextCompleteRef.current = false;
       setIsEditing(false);
       setIsDirty(false);
       draftContentRef.current = null;
@@ -251,7 +253,13 @@ export function PierreDiffView({
     [emitStatus],
   );
 
-  const handleEditComplete = useCallback<FileDiffEditCompleteHandler<undefined, undefined>>(() => "reject", []);
+  const handleEditComplete = useCallback<FileDiffEditCompleteHandler<undefined, undefined>>(() => {
+    if (acceptNextCompleteRef.current) {
+      acceptNextCompleteRef.current = false;
+      return "accept";
+    }
+    return "reject";
+  }, []);
 
   const syncCursorStatus = useCallback(() => {
     if (activeEditorRef.current) emitStatus(activeEditorRef.current);
@@ -273,6 +281,7 @@ export function PierreDiffView({
   }, [editable, isEditing, preparingEdit]);
 
   const cancelEditing = useCallback(() => {
+    acceptNextCompleteRef.current = false;
     draftContentRef.current = null;
     setIsDirty(false);
     setIsEditing(false);
@@ -289,6 +298,7 @@ export function PierreDiffView({
     try {
       const ok = await onSaveInlineEditRef.current(draftContentRef.current);
       if (ok) {
+        acceptNextCompleteRef.current = true;
         draftContentRef.current = null;
         setIsDirty(false);
         setIsEditing(false);
@@ -479,7 +489,10 @@ export function PierreDiffView({
 
       {normalizedPatch ? (
         editable ? (
-          <PierreErrorBoundary fallback={plainFallback} resetKey={`${normalizedPatch.length}:${theme}:${isEditing ? "edit" : "view"}`}>
+          <PierreErrorBoundary
+            fallback={plainFallback}
+            resetKey={`${normalizedPatch.length}:${mode}:${theme}:${isEditing ? "edit" : "view"}:${sessionGen}`}
+          >
             <EditProvider createEditor={createPierreEditor}>
               <Virtualizer className={cn("pierre-host overflow-auto max-h-130", className)} contentClassName="min-h-full">
                 {patchElement}

@@ -487,5 +487,32 @@ describe("Pass 3: Read-only Git admin endpoints", () => {
     // 6. Path traversal rejected with 403
     const travRes = await fetch(`${base}/api/admin/repos/gitr/git/diff-files?path=../escape.txt&scope=unstaged`, { headers });
     expect(travRes.status).toBe(403);
+
+    // 7. Renamed-then-edited (RM): unstaged reads index baseline at new path, staged reads HEAD at old path
+    await runOneShotCommand({ cmd: [gitBin, "mv", "b.txt", "b-renamed.txt"], cwd: gitRepo, timeoutMs: 5_000 });
+    await writeFile(path.join(gitRepo, "b-renamed.txt"), "renamed-and-edited-b\n");
+    const rmUnstaged = (await (
+      await fetch(`${base}/api/admin/repos/gitr/git/diff-files?path=b-renamed.txt&oldPath=b.txt&scope=unstaged`, { headers })
+    ).json()) as {
+      ok: boolean;
+      oldFile: { name: string; contents: string } | null;
+      newFile: { name: string; contents: string };
+    };
+    expect(rmUnstaged.ok).toBe(true);
+    expect(rmUnstaged.oldFile?.name).toBe("b-renamed.txt");
+    expect(rmUnstaged.oldFile?.contents).toBe("staged-b\n");
+    expect(rmUnstaged.newFile.contents).toBe("renamed-and-edited-b\n");
+
+    const rmStaged = (await (
+      await fetch(`${base}/api/admin/repos/gitr/git/diff-files?path=b-renamed.txt&oldPath=b.txt&scope=staged`, { headers })
+    ).json()) as {
+      ok: boolean;
+      oldFile: { name: string; contents: string } | null;
+      newFile: { name: string; contents: string };
+    };
+    expect(rmStaged.ok).toBe(true);
+    expect(rmStaged.oldFile?.name).toBe("b.txt");
+    expect(rmStaged.oldFile?.contents).toBe("base-b\n");
+    expect(rmStaged.newFile.contents).toBe("staged-b\n");
   });
 });
