@@ -1,7 +1,6 @@
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/server";
 import type { RepoContext } from "../../types.ts";
-import type { ToolExecContext } from "./index.ts";
+import type { ToolExecContext, ToolRegistrar } from "./index.ts";
 import { asErrorMessage, auditTool, textResult } from "./shared.ts";
 
 const listGoalsSchema = z.object({
@@ -33,11 +32,11 @@ const deleteGoalSchema = z.object({
 });
 
 export function registerGoalReadTools(
-  server: McpServer,
+  registerTool: ToolRegistrar,
   ctx: RepoContext,
   exec: ToolExecContext,
 ): void {
-  server.registerTool(
+  registerTool(
     "list_goals",
     {
       description: "List persistent workspace-scoped goals with status filter and cursor pagination. Read-only.",
@@ -74,11 +73,11 @@ export function registerGoalReadTools(
 }
 
 export function registerGoalWriteTools(
-  server: McpServer,
+  registerTool: ToolRegistrar,
   ctx: RepoContext,
   exec: ToolExecContext,
 ): void {
-  server.registerTool(
+  registerTool(
     "add_goal",
     {
       description: "Create a persistent workspace-scoped goal (revision 1). Mutating; unavailable on read-only routes.",
@@ -114,7 +113,7 @@ export function registerGoalWriteTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     "update_goal",
     {
       description: "Update an existing workspace goal with monotonic revision tracking and optional expectedRevision guard. Mutating.",
@@ -150,7 +149,7 @@ export function registerGoalWriteTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     "complete_goal",
     {
       description: "Mark a workspace goal as completed by `id` or `title` keyword. Mutating.",
@@ -186,7 +185,7 @@ export function registerGoalWriteTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     "delete_goal",
     {
       description: "Delete a workspace goal by `id`. Mutating; unavailable on read-only routes.",

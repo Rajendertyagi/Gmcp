@@ -1,7 +1,7 @@
 import { cp, lstat, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/server";
+import type { ToolRegistrar } from "./index.ts";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import { checkBlockedCommand } from "../../security/command-guard.ts";
@@ -372,8 +372,8 @@ function isSameOrInside(parent: string, child: string): boolean {
   return c.startsWith(p.endsWith(sep) ? p : p + sep);
 }
 
-export function registerFsTools(server: McpServer, ctx: RepoContext, limits: AppLimits, exec: ToolExecContext): void {
-  server.registerTool(
+export function registerFsTools(registerTool: ToolRegistrar, ctx: RepoContext, limits: AppLimits, exec: ToolExecContext): void {
+  registerTool(
     "fs_read_batch",
     {
       description:
@@ -420,8 +420,8 @@ export function registerFsTools(server: McpServer, ctx: RepoContext, limits: App
   );
 }
 
-export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits: AppLimits, exec: ToolExecContext): void {
-  server.registerTool(
+export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoContext, limits: AppLimits, exec: ToolExecContext): void {
+  registerTool(
     "fs_write_batch",
     {
       description:
@@ -621,7 +621,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
     },
   );
 
-  server.registerTool(
+  registerTool(
     "fs_edit_file",
     {
       description:
@@ -945,7 +945,7 @@ export function registerFsWriteTools(server: McpServer, ctx: RepoContext, limits
       }
     },
   );
-  registerFsManageTool(server, ctx, limits, exec);
+  registerFsManageTool(registerTool, ctx, limits, exec);
 }
 
 export const MAX_DUPLICATE_DIR_ENTRIES = 1000;
@@ -1528,12 +1528,12 @@ export async function executeFsManage(
 }
 
 export function registerFsManageTool(
-  server: McpServer,
+  registerTool: ToolRegistrar,
   ctx: RepoContext,
   limits: AppLimits,
   exec: ToolExecContext,
 ): void {
-  server.registerTool(
+  registerTool(
     "fs_manage",
     {
       description:

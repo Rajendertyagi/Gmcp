@@ -1557,7 +1557,17 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     const repoId = param(req, "repoId");
     if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
     if (!(await deps.repos.getById(repoId))) return json({ ok: false, error: "Repo not found" }, 404);
-    if (!deps.steer) return json({ ok: true, repoId, notes: [], queuedCount: 0, deliveredCount: 0 });
+    if (!deps.steer) {
+      return json({
+        ok: true,
+        repoId,
+        notes: [],
+        pendingCount: 0,
+        shownCount: 0,
+        ackedCount: 0,
+        unackedCount: 0,
+      });
+    }
     const res = await deps.steer.list(repoId);
     return json({ ok: true, repoId, ...res });
   };
@@ -1578,7 +1588,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     const schema = z.discriminatedUnion("action", [
       z.object({ action: z.literal("add"), text: z.string().trim().min(1).max(2000) }),
       z.object({ action: z.literal("delete"), id: z.string().min(1) }),
-      z.object({ action: z.literal("clear"), scope: z.enum(["all", "queued", "delivered"]).optional() }),
+      z.object({ action: z.literal("clear"), scope: z.enum(["all", "pending", "shown", "acked"]).optional() }),
     ]);
     const parsed = schema.safeParse(body);
     if (!parsed.success) return json({ ok: false, error: "Invalid steer action payload" }, 400);
@@ -1595,7 +1605,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       return json(res, res.ok ? 200 : 404);
     }
     const res = await deps.steer.clear(repoId, d.scope ?? "all");
-    deps.events.notifySteerChanged(repoId);
+    if (res.removedCount > 0) deps.events.notifySteerChanged(repoId);
     return json(res);
   };
 

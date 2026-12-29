@@ -1,6 +1,6 @@
 import { stat } from "node:fs/promises";
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/server";
+import type { ToolRegistrar } from "./index.ts";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import { checkBlockedCommand } from "../../security/command-guard.ts";
@@ -78,8 +78,8 @@ export async function killRepoPid(repoId: string, pid: number): Promise<boolean>
   return killManagedPid(repoId, pid);
 }
 
-export function registerCmdTools(server: McpServer, ctx: RepoContext, limits: AppLimits, exec: ToolExecContext): void {
-  server.registerTool(
+export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, limits: AppLimits, exec: ToolExecContext): void {
+  registerTool(
     "run_cmd",
     {
       description:

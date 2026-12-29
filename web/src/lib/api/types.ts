@@ -391,14 +391,18 @@ export interface GoalItem {
   completedAt?: string;
 }
 
+export type SteerStatus = "pending" | "shown" | "acked";
+
 export interface SteerNote {
   id: string;
   repoId: string;
   text: string;
-  status: "queued" | "delivered";
+  status: SteerStatus;
   createdAt: string;
-  deliveredAt?: string;
-  deliveredVia?: string;
+  lastShownAt?: string;
+  shownCount: number;
+  lastShownVia?: string;
+  ackedAt?: string;
 }
 
 export interface RepoToolsResponse {

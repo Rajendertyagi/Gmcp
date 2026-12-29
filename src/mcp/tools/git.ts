@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/server";
+import type { ToolRegistrar } from "./index.ts";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import type { ToolExecContext } from "./index.ts";
@@ -207,8 +207,8 @@ function parsePorcelainV2Z(raw: string): {
   return { branch, oid, upstream, ahead, behind, staged, unstaged, untracked, unmerged };
 }
 
-export function registerGitTools(server: McpServer, ctx: RepoContext, limits: AppLimits, exec: ToolExecContext): void {
-  server.registerTool(
+export function registerGitTools(registerTool: ToolRegistrar, ctx: RepoContext, limits: AppLimits, exec: ToolExecContext): void {
+  registerTool(
     "git_status",
     {
       description:
@@ -280,7 +280,7 @@ export function registerGitTools(server: McpServer, ctx: RepoContext, limits: Ap
     },
   );
 
-  server.registerTool(
+  registerTool(
     "git_diff",
     {
       description:
@@ -375,7 +375,7 @@ export function registerGitTools(server: McpServer, ctx: RepoContext, limits: Ap
     },
   );
 
-  server.registerTool(
+  registerTool(
     "git_log",
     {
       description:
@@ -481,8 +481,8 @@ export function registerGitTools(server: McpServer, ctx: RepoContext, limits: Ap
   );
 }
 
-export function registerGitWriteTools(server: McpServer, ctx: RepoContext, limits: AppLimits, exec: ToolExecContext): void {
-  server.registerTool(
+export function registerGitWriteTools(registerTool: ToolRegistrar, ctx: RepoContext, limits: AppLimits, exec: ToolExecContext): void {
+  registerTool(
     "git_commit",
     {
       description:

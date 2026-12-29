@@ -107,6 +107,7 @@ describe("MCP tools catalog API", () => {
       expect(typeof tool.annotations?.openWorldHint).toBe("boolean");
       if (
         tool.availableOnRo &&
+        tool.name !== "check_notes" &&
         tool.name !== "checkpoint_undo" &&
         tool.name !== "harvest_clipboard_image" &&
         tool.name !== "capture_screenshot" &&

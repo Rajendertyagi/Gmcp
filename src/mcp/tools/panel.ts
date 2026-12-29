@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/server";
+import type { ToolRegistrar } from "./index.ts";
 import type { RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import type { ToolExecContext } from "./index.ts";
@@ -129,11 +129,11 @@ export async function openFolderInExplorer(absDir: string): Promise<{ ok: boolea
 }
 
 export function registerPanelReadTools(
-  server: McpServer,
+  registerTool: ToolRegistrar,
   ctx: RepoContext,
   exec: ToolExecContext,
 ): void {
-  server.registerTool(
+  registerTool(
     "get_panel_state",
     {
       description: "Read the currently displayed workspace Preview panel state (file/localhost URL/title/note). Read-only, local state only.",
@@ -172,11 +172,11 @@ export function registerPanelReadTools(
 }
 
 export function registerShowInPanelTool(
-  server: McpServer,
+  registerTool: ToolRegistrar,
   ctx: RepoContext,
   exec: ToolExecContext,
 ): void {
-  server.registerTool(
+  registerTool(
     "show_in_panel",
     {
       description: "Display a workspace file or approved loopback localhost URL in GMcp's live Workspace Preview tab (via SSE). Unavailable on read-only routes.",
@@ -261,11 +261,11 @@ export function registerShowInPanelTool(
 }
 
 export function registerOpenFileTool(
-  server: McpServer,
+  registerTool: ToolRegistrar,
   ctx: RepoContext,
   exec: ToolExecContext,
 ): void {
-  server.registerTool(
+  registerTool(
     "open_file",
     {
       description:

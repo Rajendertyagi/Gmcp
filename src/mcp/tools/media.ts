@@ -2,7 +2,7 @@ import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/server";
+import type { ToolRegistrar } from "./index.ts";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import { atomicWriteFile } from "../../store/fs-durable.ts";
@@ -169,13 +169,13 @@ function buildImageResponse(
 }
 
 export function registerMediaTools(
-  server: McpServer,
+  registerTool: ToolRegistrar,
   ctx: RepoContext,
   limits: AppLimits,
   exec: ToolExecContext,
   opts?: { downloadsDirOverride?: string },
 ): void {
-  server.registerTool(
+  registerTool(
     "harvest_clipboard_image",
     {
       description:
@@ -277,7 +277,7 @@ export function registerMediaTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     "capture_screenshot",
     {
       description:
@@ -353,7 +353,7 @@ export function registerMediaTools(
     includeMinimized: z.boolean().default(true).describe("Include minimized windows (default true)"),
   });
 
-  server.registerTool(
+  registerTool(
     "list_windows",
     {
       description:
@@ -402,7 +402,7 @@ export function registerMediaTools(
     includeImage: z.boolean().default(true).describe("Include inline base64 image block in response"),
   });
 
-  server.registerTool(
+  registerTool(
     "window_screenshot",
     {
       description:
@@ -496,7 +496,7 @@ export function registerMediaTools(
     includeImage: z.boolean().default(true).describe("Include inline base64 MCP image block"),
   });
 
-  server.registerTool(
+  registerTool(
     "preview_grid",
     {
       description:
@@ -725,7 +725,7 @@ export function registerMediaTools(
     format: z.enum(["webp", "png", "jpeg"]).default("webp").describe("For images only: output format"),
   });
 
-  server.registerTool(
+  registerTool(
     "read_media_file",
     {
       description:

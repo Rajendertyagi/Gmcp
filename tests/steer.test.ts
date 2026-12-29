@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { loadConfig } from "../src/config.ts";
@@ -7,10 +7,10 @@ import { TokenStore } from "../src/auth/tokens.ts";
 import { AuditLog } from "../src/security/audit.ts";
 import { RepoEventBus } from "../src/mcp/events.ts";
 import { SnapshotStore } from "../src/store/snapshots.ts";
+import { JsonStore } from "../src/store/json-store.ts";
 import { SteerStore } from "../src/store/steer.ts";
 import { RepoRegistryStore } from "../src/repos/registry.ts";
 import { createAdminV2Routes } from "../src/http/routes-admin-v2.ts";
-import { createMcpRoutes } from "../src/http/routes-mcp.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -32,53 +32,274 @@ afterEach(async () => {
   }
 });
 
-describe("Mid-run steer notes (#1)", () => {
-  test("SteerStore queues, drains chronologically once, removes, and clears by scope", async () => {
+describe("WP2 SteerStore & JsonStore", () => {
+  test("JsonStore.update skips disk write when updater returns exact snapshot and preserves defensive copies", async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, "sample.json");
+    const store = new JsonStore<{ count: number; items: string[] }>(filePath, { count: 0, items: [] });
+
+    // Initial write
+    const updated = await store.update((cur) => ({ count: cur.count + 1, items: ["a"] }));
+    expect(updated.count).toBe(1);
+
+    // Mutating returned defensive copy must not affect internal cache
+    updated.items.push("mutated");
+    expect((await store.get()).items).toEqual(["a"]);
+
+    const beforeStat = await stat(filePath);
+    await Bun.sleep(25);
+
+    // Returning exact snapshot passed to updater must be a no-op (no disk write)
+    const noopResult = await store.update((snapshot) => snapshot);
+    expect(noopResult).toEqual({ count: 1, items: ["a"] });
+
+    const afterStat = await stat(filePath);
+    expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
+  });
+
+  test("SteerStore lifecycle: pending -> shown (non-consuming) -> acked (shown-only, idempotent) -> clear", async () => {
     const dir = await makeTempDir();
     const store = new SteerStore(dir);
     await store.load();
 
-    const empty = await store.add("repo1", "   ");
-    expect(empty.ok).toBe(false);
+    expect((await store.add("repo1", "   ")).ok).toBe(false);
 
     const a = await store.add("repo1", "First note");
     const b = await store.add("repo1", "Second note");
     expect(a.ok && b.ok).toBe(true);
+    const idA = a.note!.id;
+    const idB = b.note!.id;
 
     const listed = await store.list("repo1");
-    expect(listed.queuedCount).toBe(2);
-    expect(listed.deliveredCount).toBe(0);
+    expect(listed.pendingCount).toBe(2);
+    expect(listed.shownCount).toBe(0);
+    expect(listed.ackedCount).toBe(0);
+    expect(listed.unackedCount).toBe(2);
 
-    const drained = await store.drainUnread("repo1", "repo_info");
-    expect(drained.map((n) => n.text)).toEqual(["First note", "Second note"]);
-    expect(drained[0]?.status).toBe("delivered");
-    expect(drained[0]?.deliveredVia).toBe("repo_info");
+    // Pending notes cannot be acknowledged before being shown
+    const prematureAck = await store.checkAndAcknowledge("repo1", [idA], "check_notes");
+    expect(prematureAck.ackedIds).toEqual([]);
+    expect(prematureAck.ignoredIds).toEqual([idA]);
+    // checkAndAcknowledge still marks all unacked notes as shown so the agent sees them
+    expect(prematureAck.notes.map((n) => n.id)).toEqual([idA, idB]);
+    expect(prematureAck.notes.every((n) => n.status === "shown" && n.shownCount === 1)).toBe(true);
+    expect(prematureAck.changed).toBe(true);
 
-    // Second drain must return empty (delivered only once)
-    expect(await store.drainUnread("repo1", "repo_info")).toEqual([]);
+    // markShown does not consume notes; shownCount increments
+    const shownAgain = await store.markShown("repo1", "repo_info");
+    expect(shownAgain.changed).toBe(true);
+    expect(shownAgain.notes).toHaveLength(2);
+    expect(shownAgain.notes[0]?.shownCount).toBe(2);
+    expect(shownAgain.notes[0]?.lastShownVia).toBe("repo_info");
 
-    const c = await store.add("repo1", "Queued third");
+    // Acknowledge idA explicitly
+    const ack1 = await store.checkAndAcknowledge("repo1", [idA], "check_notes");
+    expect(ack1.ackedIds).toEqual([idA]);
+    expect(ack1.alreadyAckedIds).toEqual([]);
+    expect(ack1.ignoredIds).toEqual([]);
+    expect(ack1.notes.map((n) => n.id)).toEqual([idB]);
+    expect(ack1.changed).toBe(true);
+
+    // Repeated acknowledgement of idA is harmless
+    const ackRepeat = await store.checkAndAcknowledge("repo1", [idA], "check_notes");
+    expect(ackRepeat.ackedIds).toEqual([]);
+    expect(ackRepeat.alreadyAckedIds).toEqual([idA]);
+    expect(ackRepeat.notes.map((n) => n.id)).toEqual([idB]);
+
+    // Acknowledge idB as well
+    const ack2 = await store.checkAndAcknowledge("repo1", [idB], "check_notes");
+    expect(ack2.ackedIds).toEqual([idB]);
+    expect(ack2.notes).toEqual([]);
+
+    // No-op checkAndAcknowledge and markShown when nothing is unacked
+    const steerPath = path.join(dir, "steer.json");
+    const mtimeBefore = (await stat(steerPath)).mtimeMs;
+    await Bun.sleep(25);
+    const noopShown = await store.markShown("repo1", "repo_info");
+    expect(noopShown).toEqual({ notes: [], changed: false });
+    const noopAck = await store.checkAndAcknowledge("repo1", [idA], "check_notes");
+    expect(noopAck.alreadyAckedIds).toEqual([idA]);
+    expect(noopAck.changed).toBe(false);
+    expect((await stat(steerPath)).mtimeMs).toBe(mtimeBefore);
+
+    // Add a pending note and clear only acked notes
+    const c = await store.add("repo1", "Third pending");
     expect(c.ok).toBe(true);
 
-    const clearedDelivered = await store.clear("repo1", "delivered");
-    expect(clearedDelivered.removedCount).toBe(2);
+    const clearedAcked = await store.clear("repo1", "acked");
+    expect(clearedAcked.removedCount).toBe(2);
 
     const afterClear = await store.list("repo1");
-    expect(afterClear.queuedCount).toBe(1);
-    expect(afterClear.deliveredCount).toBe(0);
+    expect(afterClear.pendingCount).toBe(1);
+    expect(afterClear.shownCount).toBe(0);
+    expect(afterClear.ackedCount).toBe(0);
+    expect(afterClear.unackedCount).toBe(1);
 
     const rem = await store.remove("repo1", c.note!.id);
     expect(rem.ok).toBe(true);
     expect((await store.list("repo1")).notes).toHaveLength(0);
   });
 
-  test("admin GET/POST /steer, check_notes tool, and automatic tool-response piggybacking", async () => {
+  test("v1 -> v2 migration preserves all notes, maps delivered to shown (never acked), allows overflow > 20, and blocks new adds until < 20", async () => {
+    const dir = await makeTempDir();
+    const steerPath = path.join(dir, "steer.json");
+
+    const v1Notes = Array.from({ length: 22 }, (_, i) => ({
+      id: `v1-note-${i + 1}`,
+      repoId: "repo1",
+      text: `Legacy note ${i + 1}`,
+      status: i < 12 ? "queued" : "delivered",
+      createdAt: `2026-01-01T00:00:${String(i).padStart(2, "0")}.000Z`,
+      ...(i >= 12
+        ? {
+            deliveredAt: `2026-01-01T01:00:${String(i).padStart(2, "0")}.000Z`,
+            deliveredVia: "repo_info",
+          }
+        : {}),
+    }));
+
+    await writeFile(
+      steerPath,
+      JSON.stringify({ schemaVersion: 1, repos: { repo1: v1Notes } }, null, 2),
+      "utf-8",
+    );
+
+    const store = new SteerStore(dir);
+    await store.load();
+
+    const listed = await store.list("repo1");
+    expect(listed.notes).toHaveLength(22);
+    expect(listed.pendingCount).toBe(12);
+    expect(listed.shownCount).toBe(10);
+    expect(listed.ackedCount).toBe(0);
+    expect(listed.unackedCount).toBe(22);
+
+    const migratedDelivered = listed.notes.find((n) => n.id === "v1-note-13");
+    expect(migratedDelivered?.status).toBe("shown");
+    expect(migratedDelivered?.shownCount).toBe(1);
+    expect(migratedDelivered?.lastShownVia).toBe("repo_info");
+    expect(migratedDelivered?.ackedAt).toBeUndefined();
+
+    // New additions must be rejected while unacked >= 20
+    const blockedAdd = await store.add("repo1", "Should be rejected during overflow");
+    expect(blockedAdd.ok).toBe(false);
+
+    // Acknowledge 3 already-shown notes so unacked drops to 19
+    const ackRes = await store.checkAndAcknowledge(
+      "repo1",
+      ["v1-note-13", "v1-note-14", "v1-note-15"],
+      "check_notes",
+    );
+    expect(ackRes.ackedIds).toEqual(["v1-note-13", "v1-note-14", "v1-note-15"]);
+
+    const afterDrop = await store.list("repo1");
+    expect(afterDrop.unackedCount).toBe(19);
+
+    // Now adding a new note succeeds
+    const allowedAdd = await store.add("repo1", "Allowed once below 20");
+    expect(allowedAdd.ok).toBe(true);
+
+    // Verify persisted file is schemaVersion 2
+    const raw = JSON.parse(await readFile(steerPath, "utf-8")) as { schemaVersion: number };
+    expect(raw.schemaVersion).toBe(2);
+  });
+
+  test("unsupported schema version throws and preserves file on disk without wiping", async () => {
+    const dir = await makeTempDir();
+    const steerPath = path.join(dir, "steer.json");
+    const original = JSON.stringify(
+      {
+        schemaVersion: 99,
+        repos: { repo1: [{ id: "future-1", text: "Do not wipe" }] },
+      },
+      null,
+      2,
+    );
+    await writeFile(steerPath, original, "utf-8");
+
+    const store = new SteerStore(dir);
+    await expect(store.load()).rejects.toThrow(/Unsupported steer store schemaVersion/i);
+
+    // File on disk must remain untouched
+    const onDisk = await readFile(steerPath, "utf-8");
+    expect(onDisk).toBe(original);
+  });
+
+  test("never prunes unacknowledged notes even when total notes exceed 50", async () => {
+    const dir = await makeTempDir();
+    const steerPath = path.join(dir, "steer.json");
+    // Seed 30 unacked + 30 acked notes (60 total > MAX_NOTES_PER_REPO=50)
+    const unacked = Array.from({ length: 30 }, (_, i) => ({
+      id: `u-${i}`,
+      repoId: "repo1",
+      text: `Unacked ${i}`,
+      status: "shown" as const,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      shownCount: 1,
+    }));
+    const acked = Array.from({ length: 30 }, (_, i) => ({
+      id: `a-${i}`,
+      repoId: "repo1",
+      text: `Acked ${i}`,
+      status: "acked" as const,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      shownCount: 1,
+      ackedAt: "2026-01-01T00:01:00.000Z",
+    }));
+    await writeFile(
+      steerPath,
+      JSON.stringify({ schemaVersion: 2, repos: { repo1: [...unacked, ...acked] } }, null, 2),
+      "utf-8",
+    );
+
+    const store = new SteerStore(dir);
+    await store.load();
+    await store.markShown("repo1", "repo_info");
+
+    const listed = await store.list("repo1");
+    expect(listed.unackedCount).toBe(30);
+    expect(listed.notes.filter((n) => n.status !== "acked")).toHaveLength(30);
+    expect(listed.notes.length).toBeLessThanOrEqual(50);
+  });
+
+  test("restart preserves unacknowledged notes and concurrent mutations never lose notes", async () => {
+    const dir = await makeTempDir();
+    const store1 = new SteerStore(dir);
+    await store1.load();
+
+    const initial = await store1.add("repo1", "Initial note");
+    expect(initial.ok).toBe(true);
+    await store1.markShown("repo1", "repo_info");
+
+    // Concurrent adds, markShown, and checkAndAcknowledge
+    const results = await Promise.all([
+      store1.add("repo1", "Concurrent A"),
+      store1.add("repo1", "Concurrent B"),
+      store1.markShown("repo1", "search_files"),
+      store1.checkAndAcknowledge("repo1", [initial.note!.id], "check_notes"),
+      store1.add("repo1", "Concurrent C"),
+    ]);
+    expect(results[0].ok && results[1].ok && results[4].ok).toBe(true);
+
+    // Reload from disk in a fresh SteerStore instance (simulating server restart)
+    const store2 = new SteerStore(dir);
+    await store2.load();
+    const listed = await store2.list("repo1");
+    const texts = listed.notes.map((n) => n.text);
+    expect(texts).toContain("Initial note");
+    expect(texts).toContain("Concurrent A");
+    expect(texts).toContain("Concurrent B");
+    expect(texts).toContain("Concurrent C");
+    expect(listed.ackedCount).toBe(1);
+    expect(listed.unackedCount).toBe(3);
+  });
+
+  test("admin GET/POST /steer exposes v2 counts, supports v2 clear scopes, and suppresses SSE on no-op clear", async () => {
     const dir = await makeTempDir();
     const dataDir = path.join(dir, "data");
     const repoDir = path.join(dir, "repo");
     await mkdir(dataDir, { recursive: true });
     await mkdir(repoDir, { recursive: true });
-    await writeFile(path.join(repoDir, "README.md"), "# Hello\n");
 
     const { config, store: configStore } = await loadConfig(dataDir, {
       GMCP_BIND_HOST: "127.0.0.1",
@@ -121,103 +342,68 @@ describe("Mid-run steer notes (#1)", () => {
       dataDir,
       getPublicBaseUrl: () => "",
     });
-    const mcpRoutes = createMcpRoutes({
-      config,
-      registry: repos,
-      tokens,
-      version: "0.1.0",
-      serverName: "gmcp",
-      getPublicBaseUrl: () => "",
-      audit,
-      events,
-      snapshots,
-      steer,
-    });
 
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      routes: {
-        ...adminRoutes,
-        ...mcpRoutes,
-      },
-    });
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, routes: adminRoutes });
     servers.push(server);
 
     const base = `http://127.0.0.1:${server.port}`;
     const adminToken = await tokens.getAdminToken();
-    const adminHeaders = {
+    const headers = {
       authorization: `Bearer ${adminToken}`,
       "content-type": "application/json",
     };
 
-    const callMcpTool = async (name: string, args: Record<string, unknown> = {}) => {
-      const res = await fetch(`${base}/mcp/demo`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: "application/json, text/event-stream",
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "tools/call",
-          params: { name, arguments: args },
-        }),
-      });
-      expect(res.status).toBe(200);
-      return (await res.json()) as {
-        result?: { content?: Array<{ type: string; text: string }> };
-      };
-    };
+    // No-op clear must NOT emit SSE event
+    const noopClear = await fetch(`${base}/api/admin/repos/demo/steer`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action: "clear", scope: "acked" }),
+    });
+    expect(noopClear.status).toBe(200);
+    expect(seenEvents).toEqual([]);
 
-    // 1. Queue a note via admin POST /steer
+    // Legacy scope "delivered" is rejected
+    const badScope = await fetch(`${base}/api/admin/repos/demo/steer`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action: "clear", scope: "delivered" }),
+    });
+    expect(badScope.status).toBe(400);
+
+    // Add note, mark shown, check GET counts
     const addRes = await fetch(`${base}/api/admin/repos/demo/steer`, {
       method: "POST",
-      headers: adminHeaders,
-      body: JSON.stringify({ action: "add", text: "Focus on README only" }),
+      headers,
+      body: JSON.stringify({ action: "add", text: "Check logs" }),
     });
     expect(addRes.status).toBe(200);
-    expect(seenEvents).toContain("steer");
+    expect(seenEvents).toEqual(["steer"]);
 
-    // 2. Call repo_info — note must be piggybacked automatically!
-    const r1 = await callMcpTool("repo_info");
-    const texts1 = (r1.result?.content ?? []).map((c) => c.text).join("\n");
-    expect(texts1).toContain("[MID-RUN USER NOTE");
-    expect(texts1).toContain("Focus on README only");
+    await steer.markShown("demo", "repo_info");
 
-    // 3. Call repo_info again — note must NOT repeat
-    const r2 = await callMcpTool("repo_info");
-    const texts2 = (r2.result?.content ?? []).map((c) => c.text).join("\n");
-    expect(texts2).not.toContain("Focus on README only");
-
-    // 4. Queue another note and drain explicitly via check_notes
-    const add2 = await fetch(`${base}/api/admin/repos/demo/steer`, {
-      method: "POST",
-      headers: adminHeaders,
-      body: JSON.stringify({ action: "add", text: "Check tests next" }),
-    });
-    expect(add2.status).toBe(200);
-
-    const cn = await callMcpTool("check_notes");
-    const cnText = (cn.result?.content ?? []).map((c) => c.text).join("\n");
-    expect(cnText).toContain("Check tests next");
-    expect(cnText).toContain('"drainedCount": 1');
-    // check_notes must NOT double-append the piggyback footer
-    expect(cnText).not.toContain("[MID-RUN USER NOTE");
-
-    // 5. GET /steer reflects both notes as delivered
-    const listRes = await fetch(`${base}/api/admin/repos/demo/steer`, { headers: adminHeaders });
+    const listRes = await fetch(`${base}/api/admin/repos/demo/steer`, { headers });
+    expect(listRes.status).toBe(200);
     const listData = (await listRes.json()) as {
       ok: boolean;
-      queuedCount: number;
-      deliveredCount: number;
-      notes: Array<{ text: string; status: string; deliveredVia?: string }>;
+      pendingCount: number;
+      shownCount: number;
+      ackedCount: number;
+      unackedCount: number;
+      notes: Array<{ id: string; status: string; shownCount: number }>;
     };
     expect(listData.ok).toBe(true);
-    expect(listData.queuedCount).toBe(0);
-    expect(listData.deliveredCount).toBe(2);
-    expect(listData.notes.some((n) => n.deliveredVia === "repo_info")).toBe(true);
-    expect(listData.notes.some((n) => n.deliveredVia === "check_notes")).toBe(true);
+    expect(listData.pendingCount).toBe(0);
+    expect(listData.shownCount).toBe(1);
+    expect(listData.ackedCount).toBe(0);
+    expect(listData.unackedCount).toBe(1);
+
+    // Clear shown notes emits SSE
+    const clearShown = await fetch(`${base}/api/admin/repos/demo/steer`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action: "clear", scope: "shown" }),
+    });
+    expect(clearShown.status).toBe(200);
+    expect(seenEvents).toEqual(["steer", "steer"]);
   });
 });

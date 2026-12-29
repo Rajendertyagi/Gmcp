@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/server";
+import type { ToolRegistrar } from "./index.ts";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import type { ToolExecContext } from "./index.ts";
@@ -372,8 +372,8 @@ export async function searchContentFallback(
   return { engine: "fallback", matches, truncated };
 }
 
-export function registerSearchTools(server: McpServer, ctx: RepoContext, limits: AppLimits, exec: ToolExecContext): void {
-  server.registerTool(
+export function registerSearchTools(registerTool: ToolRegistrar, ctx: RepoContext, limits: AppLimits, exec: ToolExecContext): void {
+  registerTool(
     "search_files",
     {
       description:

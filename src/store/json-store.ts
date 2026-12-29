@@ -102,7 +102,11 @@ export class JsonStore<T> {
       if (!this.loaded) {
         await this.load();
       }
-      const next = await fn(structuredClone(this.cache));
+      const snapshot = structuredClone(this.cache);
+      const next = await fn(snapshot);
+      if (next === snapshot) {
+        return structuredClone(this.cache);
+      }
       await this.persist(next);
       this.cache = structuredClone(next);
       return structuredClone(this.cache);

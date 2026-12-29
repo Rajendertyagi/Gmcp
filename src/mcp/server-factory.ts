@@ -6,7 +6,7 @@ import type { RepoEventBus } from "./events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
 import { formatSteerBlock, type SteerStore } from "../store/steer.ts";
-import { registerRepoTools } from "./tools/index.ts";
+import { registerRepoTools, type RepoToolConfig, type ToolRegistrar } from "./tools/index.ts";
 import { buildServerIcons } from "../util/brand-icon.ts";
 import type { GitPolicyConfig } from "../git/types.ts";
 import type { GitService } from "../git/service.ts";
@@ -100,25 +100,30 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
     (options.disabledTools ?? []).filter((name) => name !== "list_repos"),
   );
 
-  // Wrap registerTool once to apply optional universal `repo` param stripping,
-  // automatic mid-run steer-note piggybacking, and SDK-level tool disabling.
-  if (options.universalMode || options.steer || disabledSet.size > 0) {
-    const origRegisterTool = server.registerTool.bind(server) as (
-      name: string,
-      config: Record<string, unknown>,
-      cb: (args: Record<string, unknown>, extra: unknown) => unknown,
-    ) => unknown;
+  const registerTool: ToolRegistrar = <TInput extends z.ZodObject<z.ZodRawShape>>(
+    name: string,
+    config: RepoToolConfig<TInput>,
+    cb: Parameters<ToolRegistrar>[2] extends never
+      ? never
+      : (args: z.infer<TInput>, ctx: Parameters<Parameters<typeof server.registerTool>[2]>[1]) => ReturnType<Parameters<ToolRegistrar>[2]>,
+  ) => {
+    const wrappedSchema = options.universalMode
+      ? config.inputSchema.extend({ repo: repoArgField })
+      : config.inputSchema;
 
-    (server as unknown as { registerTool: typeof origRegisterTool }).registerTool = (name, config, cb) => {
-      if (name === "list_repos") {
-        return origRegisterTool(name, config, cb);
-      }
-      const schema = config.inputSchema;
-      const wrappedSchema =
-        options.universalMode && schema instanceof z.ZodObject ? schema.extend({ repo: repoArgField }) : schema;
-      const wrappedConfig = options.universalMode ? { ...config, inputSchema: wrappedSchema } : config;
-      const shouldPiggyback = Boolean(options.steer) && name !== "check_notes";
-      const wrappedCb = async (args: Record<string, unknown>, extra: unknown) => {
+    const shouldPiggyback =
+      Boolean(options.steer) &&
+      name !== "check_notes" &&
+      options.repo.repoId !== "__universal__" &&
+      Boolean(options.repo.root);
+
+    const registered = server.registerTool(
+      name,
+      {
+        ...config,
+        inputSchema: wrappedSchema,
+      },
+      async (rawArgs, extra) => {
         if (options.universalMode) {
           if (options.universalToolError) {
             return {
@@ -135,38 +140,59 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
             };
           }
         }
-        const cleanArgs =
-          options.universalMode && args && typeof args === "object" && "repo" in args
-            ? (() => {
-                const { repo: _repo, ...rest } = args;
-                return rest;
-              })()
-            : args;
+
+        const cleanArgs = (() => {
+          if (options.universalMode && rawArgs && typeof rawArgs === "object" && "repo" in rawArgs) {
+            const { repo: _repo, ...rest } = rawArgs as Record<string, unknown>;
+            return rest as z.infer<TInput>;
+          }
+          return rawArgs as z.infer<TInput>;
+        })();
+
         const result = await cb(cleanArgs, extra);
-        if (!shouldPiggyback || !options.steer) return result;
-        const notes = await options.steer.drainUnread(options.repo.repoId, name);
-        if (notes.length === 0) return result;
-        options.events?.notifySteerChanged(options.repo.repoId);
-        const block = formatSteerBlock(notes);
-        if (result && typeof result === "object" && Array.isArray((result as { content?: unknown[] }).content)) {
-          const r = result as { content: Array<Record<string, unknown>>; [k: string]: unknown };
-          return {
-            ...r,
-            content: [...r.content, { type: "text", text: block }],
-          };
+
+        if (
+          !shouldPiggyback ||
+          !options.steer ||
+          !result ||
+          typeof result !== "object" ||
+          result.isError === true ||
+          !Array.isArray(result.content)
+        ) {
+          return result;
         }
-        return result;
-      };
-      const registered = origRegisterTool(name, wrappedConfig, wrappedCb) as { disable?: () => void };
-      if (disabledSet.has(name) && typeof registered?.disable === "function") {
-        registered.disable();
-      }
-      return registered;
-    };
-  }
+
+        try {
+          const { notes, changed } = await options.steer.markShown(options.repo.repoId, name);
+          if (changed) {
+            try {
+              options.events?.notifySteerChanged(options.repo.repoId);
+            } catch (notifyErr) {
+              console.warn("[gmcp] steer SSE notification failed:", notifyErr);
+            }
+          }
+          if (notes.length === 0) return result;
+          const block = formatSteerBlock(notes);
+          return {
+            ...result,
+            content: [...result.content, { type: "text" as const, text: block }],
+          };
+        } catch (steerErr) {
+          // A steering persistence failure must never turn a successful repo operation into an error.
+          console.warn("[gmcp] steer note delivery failed:", steerErr);
+          return result;
+        }
+      },
+    );
+
+    if (disabledSet.has(name)) {
+      registered.disable();
+    }
+    return registered;
+  };
 
   const getRequestId = options.getRequestId;
-  registerRepoTools(server, options.repo, options.limits, {
+  registerRepoTools(registerTool, options.repo, options.limits, {
     get requestId() {
       return getRequestId ? getRequestId() : options.requestId;
     },

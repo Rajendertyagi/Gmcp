@@ -1,6 +1,6 @@
 import path from "node:path";
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/server";
+import type { ToolRegistrar } from "./index.ts";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import { atomicWriteFile } from "../../store/fs-durable.ts";
@@ -39,12 +39,12 @@ const webDebugSchema = z.object({
 });
 
 export function registerWebDebugTools(
-  server: McpServer,
+  registerTool: ToolRegistrar,
   ctx: RepoContext,
   limits: AppLimits,
   exec: ToolExecContext,
 ): void {
-  server.registerTool(
+  registerTool(
     "web_debug",
     {
       description:

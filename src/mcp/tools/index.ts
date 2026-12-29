@@ -1,4 +1,5 @@
-import type { McpServer } from "@modelcontextprotocol/server";
+import type { CallToolResult, RegisteredTool, ServerContext, ToolAnnotations } from "@modelcontextprotocol/server";
+import type { z } from "zod";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import type { AuditLog } from "../../security/audit.ts";
 import type { RepoEventBus } from "../events.ts";
@@ -21,6 +22,19 @@ import { registerProcManageTools } from "./proc.ts";
 import { registerOpenFileTool, registerPanelReadTools, registerShowInPanelTool } from "./panel.ts";
 import { registerWebDebugTools } from "./web-debug.ts";
 import { registerMediaTools } from "./media.ts";
+
+export interface RepoToolConfig<TInput extends z.ZodObject<z.ZodRawShape>> {
+  title?: string;
+  description?: string;
+  inputSchema: TInput;
+  annotations?: ToolAnnotations;
+}
+
+export type ToolRegistrar = <TInput extends z.ZodObject<z.ZodRawShape>>(
+  name: string,
+  config: RepoToolConfig<TInput>,
+  cb: (args: z.infer<TInput>, ctx: ServerContext) => CallToolResult | Promise<CallToolResult>,
+) => RegisteredTool;
 
 export interface ToolExecContext {
   requestId: string;
@@ -76,38 +90,38 @@ export function getToolPermissionDenial(
 }
 
 export function registerRepoTools(
-  server: McpServer,
+  registerTool: ToolRegistrar,
   ctx: RepoContext,
   limits: AppLimits,
   exec: ToolExecContext,
 ): void {
-  // Read tools always available (plus mixed checkpoint_undo, which hard-gates restore).
-  registerWorkspaceTools(server, ctx, limits, exec);
-  registerFsTools(server, ctx, limits, exec);
-  registerOutlineTools(server, ctx, limits, exec);
-  registerSearchTools(server, ctx, limits, exec);
-  registerGitTools(server, ctx, limits, exec);
-  registerCheckpointTools(server, ctx, exec);
-  registerGoalReadTools(server, ctx, exec);
-  registerSteerTools(server, ctx, exec);
-  registerPanelReadTools(server, ctx, exec);
-  registerMediaTools(server, ctx, limits, exec);
+  // Read tools always available (plus mixed checkpoint_undo, check_notes, and media tools).
+  registerWorkspaceTools(registerTool, ctx, limits, exec);
+  registerFsTools(registerTool, ctx, limits, exec);
+  registerOutlineTools(registerTool, ctx, limits, exec);
+  registerSearchTools(registerTool, ctx, limits, exec);
+  registerGitTools(registerTool, ctx, limits, exec);
+  registerCheckpointTools(registerTool, ctx, exec);
+  registerGoalReadTools(registerTool, ctx, exec);
+  registerSteerTools(registerTool, ctx, exec);
+  registerPanelReadTools(registerTool, ctx, exec);
+  registerMediaTools(registerTool, ctx, limits, exec);
 
   // Panel display available on writable (non-/ro) routes.
   if (!ctx.readOnly && !ctx.pausedWrites) {
-    registerShowInPanelTool(server, ctx, exec);
-    registerWebDebugTools(server, ctx, limits, exec);
+    registerShowInPanelTool(registerTool, ctx, exec);
+    registerWebDebugTools(registerTool, ctx, limits, exec);
   }
 
   // Mutating tools are hard-gated.
   if (!ctx.readOnly && ctx.allowWrite) {
-    registerFsWriteTools(server, ctx, limits, exec);
-    registerGitWriteTools(server, ctx, limits, exec);
-    registerGoalWriteTools(server, ctx, exec);
+    registerFsWriteTools(registerTool, ctx, limits, exec);
+    registerGitWriteTools(registerTool, ctx, limits, exec);
+    registerGoalWriteTools(registerTool, ctx, exec);
   }
   if (!ctx.readOnly && ctx.allowShell) {
-    registerCmdTools(server, ctx, limits, exec);
-    registerProcManageTools(server, ctx, limits, exec);
-    registerOpenFileTool(server, ctx, exec);
+    registerCmdTools(registerTool, ctx, limits, exec);
+    registerProcManageTools(registerTool, ctx, limits, exec);
+    registerOpenFileTool(registerTool, ctx, exec);
   }
 }

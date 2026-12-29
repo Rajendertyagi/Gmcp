@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/server";
+import type { ToolRegistrar } from "./index.ts";
 import type { RepoContext } from "../../types.ts";
 import type { ToolExecContext } from "./index.ts";
 import { asErrorMessage, auditTool, textResult } from "./shared.ts";
@@ -13,11 +13,11 @@ const checkpointUndoSchema = z.object({
 });
 
 export function registerCheckpointTools(
-  server: McpServer,
+  registerTool: ToolRegistrar,
   ctx: RepoContext,
   exec: ToolExecContext,
 ): void {
-  server.registerTool(
+  registerTool(
     "checkpoint_undo",
     {
       description:

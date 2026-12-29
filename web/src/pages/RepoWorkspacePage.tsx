@@ -32,6 +32,7 @@ import {
 } from "lucide-react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { toast } from "sonner";
+import { createSteerLoadGuard, summarizeSteerNotes } from "../lib/steer-state";
 import {
   api,
   ApiError,
@@ -198,6 +199,9 @@ export function RepoWorkspacePage({
   const [goalNote, setGoalNote] = useState("");
   const [steerNotes, setSteerNotes] = useState<SteerNote[]>([]);
   const [steerText, setSteerText] = useState("");
+  const steerLoadGuardRef = useRef(createSteerLoadGuard(repoId));
+  steerLoadGuardRef.current.setActiveRepo(repoId);
+  const steerSummary = useMemo(() => summarizeSteerNotes(steerNotes), [steerNotes]);
   const [panelState, setPanelState] = useState<PanelState | null>(null);
   const [panelFileContent, setPanelFileContent] = useState<string>("");
   const [panelViewMode, setPanelViewMode] = useState<"page" | "source">("page");
@@ -259,10 +263,13 @@ export function RepoWorkspacePage({
   }, [repoId]);
 
   const loadSteerNotes = useCallback(async () => {
+    const token = steerLoadGuardRef.current.beginLoad(repoId);
     try {
-      const res = await api<{ notes: SteerNote[] }>(`/api/admin/repos/${encodeURIComponent(repoId)}/steer`);
+      const res = await api<{ notes: SteerNote[] }>(`/api/admin/repos/${encodeURIComponent(token.repoId)}/steer`);
+      if (!steerLoadGuardRef.current.isCurrent(token)) return;
       setSteerNotes(res.notes);
     } catch {
+      if (!steerLoadGuardRef.current.isCurrent(token)) return;
       setSteerNotes([]);
     }
   }, [repoId]);
@@ -635,39 +642,48 @@ export function RepoWorkspacePage({
     e.preventDefault();
     const text = steerText.trim();
     if (!text) return;
+    const targetRepoId = repoId;
     try {
-      await api(`/api/admin/repos/${encodeURIComponent(repoId)}/steer`, {
+      await api(`/api/admin/repos/${encodeURIComponent(targetRepoId)}/steer`, {
         method: "POST",
         body: JSON.stringify({ action: "add", text }),
       });
-      setSteerText("");
-      void loadSteerNotes();
+      if (steerLoadGuardRef.current.isActiveRepo(targetRepoId)) {
+        setSteerText("");
+        void loadSteerNotes();
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to queue note");
     }
   };
 
   const deleteSteerNote = async (id: string) => {
+    const targetRepoId = repoId;
     try {
-      await api(`/api/admin/repos/${encodeURIComponent(repoId)}/steer`, {
+      await api(`/api/admin/repos/${encodeURIComponent(targetRepoId)}/steer`, {
         method: "POST",
         body: JSON.stringify({ action: "delete", id }),
       });
-      void loadSteerNotes();
+      if (steerLoadGuardRef.current.isActiveRepo(targetRepoId)) {
+        void loadSteerNotes();
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to delete note");
     }
   };
 
-  const clearDeliveredSteer = async () => {
+  const clearAckedSteer = async () => {
+    const targetRepoId = repoId;
     try {
-      await api(`/api/admin/repos/${encodeURIComponent(repoId)}/steer`, {
+      await api(`/api/admin/repos/${encodeURIComponent(targetRepoId)}/steer`, {
         method: "POST",
-        body: JSON.stringify({ action: "clear", scope: "delivered" }),
+        body: JSON.stringify({ action: "clear", scope: "acked" }),
       });
-      void loadSteerNotes();
+      if (steerLoadGuardRef.current.isActiveRepo(targetRepoId)) {
+        void loadSteerNotes();
+      }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to clear delivered notes");
+      toast.error(err instanceof Error ? err.message : "Failed to clear acknowledged notes");
     }
   };
 
@@ -907,7 +923,7 @@ export function RepoWorkspacePage({
                 label: "Goals",
                 count:
                   goals.filter((g) => g.status === "open").length +
-                  steerNotes.filter((n) => n.status === "queued").length,
+                  steerSummary.unackedCount,
               },
               { id: "preview", label: "Preview", count: panelState ? 1 : 0 },
             ]}
@@ -1319,28 +1335,30 @@ export function RepoWorkspacePage({
               <div className="space-y-4">
                 <div className="rounded-lg border border-border bg-card p-3 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-semibold">Mid-run Notes</span>
-                      {steerNotes.filter((n) => n.status === "queued").length > 0 ? (
+                      {steerSummary.unackedCount > 0 ? (
                         <Badge variant="warning" className="text-xs">
-                          {steerNotes.filter((n) => n.status === "queued").length} queued
+                          {steerSummary.unackedCount} unacknowledged
                         </Badge>
                       ) : null}
                     </div>
-                    {steerNotes.some((n) => n.status === "delivered") ? (
+                    {steerSummary.ackedCount > 0 ? (
                       <Button
                         type="button"
                         variant="ghost"
                         size="sm"
                         className="h-6 px-2 text-xs text-muted-foreground"
-                        onClick={() => void clearDeliveredSteer()}
+                        onClick={() => void clearAckedSteer()}
                       >
-                        Clear delivered
+                        Clear acknowledged
                       </Button>
                     ) : null}
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    Queue a note for the agent mid-run. Delivered automatically on its next tool response (or via <code>check_notes</code>).
+                    Queue a note for the agent mid-run. Pending notes are shown on the next successful tool response
+                    (receipt unconfirmed) and remain unacknowledged until explicitly acknowledged via{" "}
+                    <code>check_notes</code> (acknowledgement does not independently verify task completion).
                   </p>
                   <form onSubmit={(e) => void addSteerNote(e)} className="flex gap-2">
                     <Input
@@ -1361,19 +1379,36 @@ export function RepoWorkspacePage({
                           key={n.id}
                           className={cn(
                             "flex items-start justify-between gap-2 rounded-md border px-2.5 py-2 text-xs",
-                            n.status === "queued"
+                            n.status === "pending"
                               ? "border-warning/40 bg-warning/5"
-                              : "border-border/60 bg-background/40 opacity-75",
+                              : n.status === "shown"
+                                ? "border-primary/40 bg-primary/5"
+                                : "border-border/60 bg-background/40 opacity-75",
                           )}
                         >
                           <div className="min-w-0 space-y-1">
                             <div className="whitespace-pre-wrap break-words">{n.text}</div>
-                            <div className="flex items-center gap-2 text-xs text-muted-foreground font-mono">
-                              <Badge variant={n.status === "queued" ? "warning" : "outline"} className="text-xs px-1.5 py-0">
-                                {n.status}
+                            <div className="flex items-center gap-2 flex-wrap text-xs text-muted-foreground font-mono">
+                              <Badge
+                                variant={
+                                  n.status === "pending"
+                                    ? "warning"
+                                    : n.status === "shown"
+                                      ? "secondary"
+                                      : "outline"
+                                }
+                                className="text-xs px-1.5 py-0"
+                              >
+                                {n.status === "pending"
+                                  ? "Pending"
+                                  : n.status === "shown"
+                                    ? "Shown (unconfirmed)"
+                                    : "Acknowledged"}
                               </Badge>
                               <span>{fmtTime(n.createdAt)}</span>
-                              {n.deliveredVia ? <span>via {n.deliveredVia}</span> : null}
+                              {n.shownCount > 0 ? <span>shown {n.shownCount}x</span> : null}
+                              {n.lastShownVia ? <span>via {n.lastShownVia}</span> : null}
+                              {n.ackedAt ? <span>acked {fmtTime(n.ackedAt)}</span> : null}
                             </div>
                           </div>
                           <Button

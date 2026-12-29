@@ -1,7 +1,7 @@
 import { readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/server";
+import type { ToolRegistrar } from "./index.ts";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import type { ToolExecContext } from "./index.ts";
@@ -179,12 +179,12 @@ async function scanTree(
 }
 
 export function registerWorkspaceTools(
-  server: McpServer,
+  registerTool: ToolRegistrar,
   ctx: RepoContext,
   limits: AppLimits,
   exec: ToolExecContext,
 ): void {
-  server.registerTool(
+  registerTool(
     "repo_info",
     {
       description:
@@ -311,7 +311,7 @@ export function registerWorkspaceTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     "repo_guide",
     {
       description:
