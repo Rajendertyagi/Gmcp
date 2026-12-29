@@ -1,4 +1,4 @@
-import { access, rm, stat } from "node:fs/promises";
+import { access, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { refName, simpleGit, type SimpleGit } from "simple-git";
 import { resolveGitBin } from "../ops/binaries.ts";
@@ -13,6 +13,7 @@ import {
   type GitStashEntry,
   type GitStatusFile,
   type GitStuckState,
+  type GitWorktreeInfo,
 } from "./types.ts";
 
 export { sanitizeBranchName, sanitizeGitRef, sanitizeRepoRelPath } from "./validators.ts";
@@ -794,5 +795,284 @@ export class GitService {
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  private normalizeFsPath(p: string): string {
+    const resolved = path.resolve(p).replace(/[\\/]+$/, "");
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  }
+
+  private sanitizeWorktreeSlug(label: string): string {
+    const slug = label
+      .trim()
+      .replace(/[\\/]+/g, "-")
+      .replace(/[^a-zA-Z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    return slug.slice(0, 64) || "worktree";
+  }
+
+  private resolveNewWorktreePath(repoRoot: string, customPath: string | undefined, label: string): { ok: true; targetPath: string } | { ok: false; error: string } {
+    const absRoot = path.resolve(repoRoot);
+    const parentDir = path.dirname(absRoot);
+    const repoBase = path.basename(absRoot);
+    const raw = customPath?.trim();
+
+    if (raw && raw.includes("\0")) {
+      return { ok: false, error: "Invalid worktree path" };
+    }
+
+    const targetPath = raw
+      ? path.isAbsolute(raw)
+        ? path.resolve(raw)
+        : path.resolve(parentDir, raw)
+      : path.join(parentDir, `${repoBase}-${this.sanitizeWorktreeSlug(label)}`);
+
+    const normRoot = this.normalizeFsPath(absRoot);
+    const normTarget = this.normalizeFsPath(targetPath);
+    if (normTarget === normRoot) {
+      return { ok: false, error: "Worktree path cannot be the repository root itself" };
+    }
+    const dotGitPrefix = this.normalizeFsPath(path.join(absRoot, ".git"));
+    if (normTarget === dotGitPrefix || normTarget.startsWith(`${dotGitPrefix}${path.sep}`)) {
+      return { ok: false, error: "Worktree path cannot be inside .git" };
+    }
+    return { ok: true, targetPath };
+  }
+
+  async listWorktrees(repoRoot: string): Promise<GitWorktreeInfo[]> {
+    const git = this.createClient(repoRoot, 8_000, true);
+    const raw = await git.cmd`worktree list --porcelain -z`.catch(() => "");
+    if (!raw) return [];
+
+    const normCurrent = this.normalizeFsPath(repoRoot);
+    const entries: GitWorktreeInfo[] = [];
+    const tokens = raw.split("\0");
+
+    let current: GitWorktreeInfo | null = null;
+    const flush = () => {
+      if (!current) return;
+      current.isMain = entries.length === 0;
+      current.isCurrent = this.normalizeFsPath(current.path) === normCurrent;
+      entries.push(current);
+      current = null;
+    };
+
+    for (const token of tokens) {
+      if (token === "") {
+        flush();
+        continue;
+      }
+      if (token.startsWith("worktree ")) {
+        flush();
+        const wtPath = path.resolve(token.slice("worktree ".length));
+        current = {
+          path: wtPath,
+          head: null,
+          branch: null,
+          bare: false,
+          detached: false,
+          locked: false,
+          prunable: false,
+          isMain: false,
+          isCurrent: false,
+        };
+        continue;
+      }
+      if (!current) continue;
+      if (token.startsWith("HEAD ")) {
+        const sha = token.slice("HEAD ".length).trim();
+        current.head = sha ? sha.slice(0, 7) : null;
+      } else if (token.startsWith("branch ")) {
+        const ref = token.slice("branch ".length).trim();
+        current.branch = ref.replace(/^refs\/heads\//, "");
+      } else if (token === "bare") {
+        current.bare = true;
+      } else if (token === "detached") {
+        current.detached = true;
+      } else if (token === "locked" || token.startsWith("locked ")) {
+        current.locked = true;
+        const reason = token.slice("locked".length).trim();
+        if (reason) current.lockedReason = reason;
+      } else if (token === "prunable" || token.startsWith("prunable ")) {
+        current.prunable = true;
+        const reason = token.slice("prunable".length).trim();
+        if (reason) current.prunableReason = reason;
+      }
+    }
+    flush();
+
+    return entries;
+  }
+
+  async addWorktree(
+    repoRoot: string,
+    opts: {
+      path?: string;
+      branch?: string;
+      newBranch?: string;
+      startPoint?: string;
+      detach?: boolean;
+    },
+  ): Promise<GitActionResult & { worktreePath?: string }> {
+    const newBranch = opts.newBranch?.trim() ? sanitizeBranchName(opts.newBranch) : undefined;
+    const branch = opts.branch?.trim() ? sanitizeBranchName(opts.branch) : undefined;
+    const startPoint = opts.startPoint?.trim() ? sanitizeGitRef(opts.startPoint) : undefined;
+
+    if (opts.newBranch?.trim() && !newBranch) {
+      return { ok: false, summary: "", error: `Invalid new branch name: ${opts.newBranch}` };
+    }
+    if (opts.branch?.trim() && !branch) {
+      return { ok: false, summary: "", error: `Invalid branch name: ${opts.branch}` };
+    }
+    if (opts.startPoint?.trim() && !startPoint) {
+      return { ok: false, summary: "", error: `Invalid start point: ${opts.startPoint}` };
+    }
+    if (!newBranch && !branch && !opts.detach) {
+      return { ok: false, summary: "", error: "Provide branch, newBranch, or detach: true" };
+    }
+
+    const label = newBranch ?? branch ?? startPoint ?? "detached";
+    const resolved = this.resolveNewWorktreePath(repoRoot, opts.path, label);
+    if (!resolved.ok) {
+      return { ok: false, summary: "", error: resolved.error };
+    }
+    const targetPath = resolved.targetPath;
+
+    // Reject an already-existing non-empty directory before invoking git.
+    try {
+      const st = await stat(targetPath);
+      if (!st.isDirectory()) {
+        return { ok: false, summary: "", error: `Target path exists and is not a directory: ${targetPath}` };
+      }
+      const existing = await readdir(targetPath);
+      if (existing.length > 0) {
+        return { ok: false, summary: "", error: `Target directory is not empty: ${targetPath}` };
+      }
+    } catch {
+      // Does not exist yet — expected for a new worktree.
+    }
+
+    return this.withRepoLock(repoRoot, async () => {
+      const git = this.createClient(repoRoot, 20_000);
+      try {
+        if (newBranch) {
+          if (startPoint) {
+            await git.cmd`worktree add -b ${refName(newBranch)} ${targetPath} ${startPoint}`;
+          } else {
+            await git.cmd`worktree add -b ${refName(newBranch)} ${targetPath}`;
+          }
+          return {
+            ok: true,
+            branch: newBranch,
+            worktreePath: targetPath,
+            summary: `Created worktree for new branch ${newBranch}`,
+          };
+        }
+        if (opts.detach) {
+          if (startPoint) {
+            await git.cmd`worktree add --detach ${targetPath} ${startPoint}`;
+          } else {
+            await git.cmd`worktree add --detach ${targetPath}`;
+          }
+          return {
+            ok: true,
+            worktreePath: targetPath,
+            summary: `Created detached worktree at ${targetPath}`,
+          };
+        }
+        await git.cmd`worktree add ${targetPath} ${refName(branch!)}`;
+        return {
+          ok: true,
+          branch: branch!,
+          worktreePath: targetPath,
+          summary: `Created worktree for branch ${branch!}`,
+        };
+      } catch (err) {
+        return { ok: false, summary: "", error: err instanceof Error ? err.message : String(err) };
+      }
+    });
+  }
+
+  async removeWorktree(repoRoot: string, worktreePath: string, force = false): Promise<GitActionResult> {
+    if (!worktreePath.trim() || worktreePath.includes("\0")) {
+      return { ok: false, summary: "", error: "Invalid worktree path" };
+    }
+    return this.withRepoLock(repoRoot, async () => {
+      const list = await this.listWorktrees(repoRoot);
+      const normTarget = this.normalizeFsPath(worktreePath);
+      const match = list.find((w) => this.normalizeFsPath(w.path) === normTarget);
+      if (!match) {
+        return { ok: false, summary: "", error: `Worktree not found: ${worktreePath}` };
+      }
+      if (match.isMain) {
+        return { ok: false, summary: "", error: "Cannot remove the main worktree" };
+      }
+      if (match.isCurrent) {
+        return { ok: false, summary: "", error: "Cannot remove the currently active worktree" };
+      }
+
+      const git = this.createClient(repoRoot, 20_000);
+      try {
+        if (force) {
+          await git.cmd`worktree remove --force ${match.path}`;
+        } else {
+          await git.cmd`worktree remove ${match.path}`;
+        }
+        return { ok: true, summary: `Removed worktree ${match.path}` };
+      } catch (err) {
+        return { ok: false, summary: "", error: err instanceof Error ? err.message : String(err) };
+      }
+    });
+  }
+
+  async lockWorktree(
+    repoRoot: string,
+    worktreePath: string,
+    lock: boolean,
+    reason?: string,
+  ): Promise<GitActionResult> {
+    if (!worktreePath.trim() || worktreePath.includes("\0")) {
+      return { ok: false, summary: "", error: "Invalid worktree path" };
+    }
+    return this.withRepoLock(repoRoot, async () => {
+      const list = await this.listWorktrees(repoRoot);
+      const normTarget = this.normalizeFsPath(worktreePath);
+      const match = list.find((w) => this.normalizeFsPath(w.path) === normTarget);
+      if (!match) {
+        return { ok: false, summary: "", error: `Worktree not found: ${worktreePath}` };
+      }
+      if (match.isMain) {
+        return { ok: false, summary: "", error: "Cannot lock or unlock the main worktree" };
+      }
+
+      const git = this.createClient(repoRoot, 15_000);
+      try {
+        if (lock) {
+          const cleanReason = reason?.trim();
+          if (cleanReason) {
+            await git.cmd`worktree lock --reason ${cleanReason} ${match.path}`;
+          } else {
+            await git.cmd`worktree lock ${match.path}`;
+          }
+          return { ok: true, summary: `Locked worktree ${match.path}` };
+        }
+        await git.cmd`worktree unlock ${match.path}`;
+        return { ok: true, summary: `Unlocked worktree ${match.path}` };
+      } catch (err) {
+        return { ok: false, summary: "", error: err instanceof Error ? err.message : String(err) };
+      }
+    });
+  }
+
+  async pruneWorktrees(repoRoot: string): Promise<GitActionResult> {
+    return this.withRepoLock(repoRoot, async () => {
+      const git = this.createClient(repoRoot, 15_000);
+      try {
+        await git.cmd`worktree prune`;
+        return { ok: true, summary: "Pruned stale worktree metadata" };
+      } catch (err) {
+        return { ok: false, summary: "", error: err instanceof Error ? err.message : String(err) };
+      }
+    });
   }
 }

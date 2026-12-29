@@ -4,6 +4,7 @@ import {
   FileDiff,
   GitBranch,
   GitCompare,
+  GitFork,
   History,
   Shield,
 } from "lucide-react";
@@ -23,8 +24,16 @@ import { GitHistoryTab } from "./GitHistoryTab";
 import { GitPolicyEditor } from "./GitPolicyEditor";
 import { GitStashTab } from "./GitStashTab";
 import { GitSyncBar } from "./GitSyncBar";
+import { GitWorktreesTab } from "./GitWorktreesTab";
 
-export type GitPanelTab = "changes" | "branches" | "compare" | "history" | "stashes" | "policy";
+export type GitPanelTab =
+  | "changes"
+  | "branches"
+  | "worktrees"
+  | "compare"
+  | "history"
+  | "stashes"
+  | "policy";
 
 export interface GitPanelProps {
   repoId: string;
@@ -139,6 +148,10 @@ export function GitPanel({
             <GitBranch className="h-3.5 w-3.5" />
             Branches
           </TabsTrigger>
+          <TabsTrigger value="worktrees">
+            <GitFork className="h-3.5 w-3.5" />
+            Worktrees
+          </TabsTrigger>
           <TabsTrigger value="compare">
             <GitCompare className="h-3.5 w-3.5" />
             Compare
@@ -170,6 +183,8 @@ export function GitPanel({
         />
       ) : subTab === "branches" ? (
         <GitBranchesTab repoId={repoId} currentBranch={status?.branch ?? null} onMutated={loadState} />
+      ) : subTab === "worktrees" ? (
+        <GitWorktreesTab repoId={repoId} onMutated={loadState} />
       ) : subTab === "compare" ? (
         <GitCompareTab repoId={repoId} currentBranch={status?.branch ?? null} />
       ) : subTab === "history" ? (

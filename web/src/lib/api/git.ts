@@ -172,6 +172,69 @@ export interface GitStashEntry {
   message: string;
 }
 
+export interface GitWorktreeInfo {
+  path: string;
+  head: string | null;
+  branch: string | null;
+  bare: boolean;
+  detached: boolean;
+  locked: boolean;
+  lockedReason?: string;
+  prunable: boolean;
+  prunableReason?: string;
+  isMain: boolean;
+  isCurrent: boolean;
+  registeredRepoId?: string;
+}
+
+export interface GitWorktreesResponse {
+  ok: boolean;
+  worktrees: GitWorktreeInfo[];
+  defaultParentDir: string;
+}
+
+export type GitWorktreeActionPayload =
+  | {
+      action: "add";
+      path?: string;
+      branch?: string;
+      newBranch?: string;
+      startPoint?: string;
+      detach?: boolean;
+      registerRepo?: boolean;
+      repoName?: string;
+    }
+  | {
+      action: "remove";
+      path: string;
+      force?: boolean;
+      unregisterRepo?: boolean;
+    }
+  | {
+      action: "lock";
+      path: string;
+      reason?: string;
+    }
+  | {
+      action: "unlock";
+      path: string;
+    }
+  | {
+      action: "prune";
+    }
+  | {
+      action: "register";
+      path: string;
+      name?: string;
+    };
+
+export interface GitWorktreeActionResult extends GitActionResult {
+  worktreePath?: string;
+  registeredRepoId?: string;
+  unregisteredRepoId?: string;
+  alreadyRegistered?: boolean;
+}
+
 export interface GitActionResult {
   ok: boolean;
   summary: string;
@@ -481,5 +544,24 @@ export function fetchRepoGitCompare(
   const qs = new URLSearchParams({ base, head });
   return api<GitCompareResponse>(
     `/api/admin/repos/${encodeURIComponent(repoId)}/git/compare?${qs.toString()}`,
+  );
+}
+
+export function fetchRepoGitWorktrees(repoId: string): Promise<GitWorktreesResponse> {
+  return api<GitWorktreesResponse>(
+    `/api/admin/repos/${encodeURIComponent(repoId)}/git/worktrees`,
+  );
+}
+
+export function gitWorktreeAction(
+  repoId: string,
+  payload: GitWorktreeActionPayload,
+): Promise<GitWorktreeActionResult> {
+  return api<GitWorktreeActionResult>(
+    `/api/admin/repos/${encodeURIComponent(repoId)}/git/worktree`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
   );
 }

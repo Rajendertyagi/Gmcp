@@ -91,6 +91,21 @@ export interface GitStashEntry {
   message: string;
 }
 
+export interface GitWorktreeInfo {
+  path: string;
+  head: string | null;
+  branch: string | null;
+  bare: boolean;
+  detached: boolean;
+  locked: boolean;
+  lockedReason?: string;
+  prunable: boolean;
+  prunableReason?: string;
+  isMain: boolean;
+  isCurrent: boolean;
+  registeredRepoId?: string;
+}
+
 export interface GitActionResult {
   ok: boolean;
   summary: string;
