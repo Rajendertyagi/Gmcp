@@ -143,6 +143,7 @@ export function registerWebDebugTools(
           await auditTool(exec, ctx, "web_debug", started, false, summary, msg);
           return textResult(msg, true);
         }
+        const prevalidatedSaveAbs = saveTo?.trim() ? await resolveRepoPath(ctx.root, saveTo.trim()) : undefined;
         const rawPng = await session.screenshot();
         let ocrInfo: Record<string, unknown> = {};
         if (ocr && process.platform === "win32") {
@@ -169,7 +170,7 @@ export function registerWebDebugTools(
             await auditTool(exec, ctx, "web_debug", started, false, summary, msg);
             return textResult(msg, true);
           }
-          const abs = await resolveRepoPath(ctx.root, saveTo.trim());
+          const abs = prevalidatedSaveAbs ?? (await resolveRepoPath(ctx.root, saveTo.trim()));
           await atomicWriteFile(abs, compressed.bytes);
           savedPath = toRepoRelative(ctx.root, abs).replaceAll("\\", "/");
         }

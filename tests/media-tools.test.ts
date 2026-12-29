@@ -144,20 +144,28 @@ describe("Batch 4A media tools", () => {
     expect(roJson.result.isError).toBe(true);
     expect(roJson.result.content[0]!.text).toContain("read-only");
 
-    // saveTo traversal rejected on /mcp/demo
-    const travSave = await fetch(`${base}/mcp/demo`, {
-      method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 3,
-        method: "tools/call",
-        params: { name: "capture_screenshot", arguments: { mode: "primary", saveTo: "../escape.png" } },
-      }),
-    });
-    const travJson = (await travSave.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
-    expect(travJson.result.isError).toBe(true);
-    expect(travJson.result.content[0]!.text.toLowerCase()).toMatch(/escapes|traversal|outside|not allowed|\.\./);
+    // saveTo traversal rejected upfront on /mcp/demo across media tools without invoking desktop capture
+    const traversalCases = [
+      { id: 3, name: "capture_screenshot", arguments: { mode: "primary", saveTo: "../escape.png" } },
+      { id: 4, name: "harvest_clipboard_image", arguments: { source: "clipboard", saveTo: "../escape.png" } },
+      { id: 5, name: "window_screenshot", arguments: { title: "NonExistentWindow", saveTo: "../escape.png" } },
+      { id: 6, name: "preview_grid", arguments: { dir: ".", saveTo: "../escape.png" } },
+    ];
+    for (const tc of traversalCases) {
+      const travSave = await fetch(`${base}/mcp/demo`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: tc.id,
+          method: "tools/call",
+          params: { name: tc.name, arguments: tc.arguments },
+        }),
+      });
+      const travJson = (await travSave.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+      expect(travJson.result.isError).toBe(true);
+      expect(travJson.result.content[0]!.text.toLowerCase()).toMatch(/escapes|traversal|outside|not allowed|\.\./);
+    }
   });
 
   test("preview_grid stitches 4 images, supports dir + maxTiles cap, saveTo, /ro reject, and universal repo param", async () => {

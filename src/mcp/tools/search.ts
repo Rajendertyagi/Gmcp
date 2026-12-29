@@ -82,7 +82,7 @@ function isLikelyBinary(bytes: Uint8Array): boolean {
   return false;
 }
 
-async function searchContentWithRg(
+export async function searchContentWithRg(
   rgBin: string,
   repoRoot: string,
   baseAbs: string,
@@ -167,7 +167,7 @@ async function searchContentWithRg(
     const absCandidate = path.resolve(baseAbs, pText);
     let safeAbs: string;
     try {
-      safeAbs = await resolveRepoPath(repoRoot, path.relative(repoRoot, absCandidate));
+      safeAbs = await resolveRepoPath(repoRoot, toRepoRelative(repoRoot, absCandidate));
     } catch {
       return true;
     }
@@ -234,11 +234,16 @@ async function searchContentWithRg(
   }
   // ripgrep exit codes: 0 = matches found, 1 = no matches, 2 = error.
   if (!truncated && exitCode === 2) {
+    const rawErr = stderrText.trim() || "ripgrep returned an error";
+    const normalizedErr =
+      opts.regex && /regex|parse error|unclosed|repetition|escape/i.test(rawErr) && !/^invalid regex/i.test(rawErr)
+        ? `Invalid regex pattern: ${rawErr}`
+        : rawErr;
     return {
       engine: "ripgrep",
       matches: [],
       truncated: false,
-      error: stderrText.trim() || "ripgrep returned an error",
+      error: normalizedErr,
     };
   }
 
@@ -250,7 +255,7 @@ async function searchContentWithRg(
   };
 }
 
-async function searchContentFallback(
+export async function searchContentFallback(
   repoRoot: string,
   baseAbs: string,
   opts: {
@@ -265,11 +270,22 @@ async function searchContentFallback(
     byteCap: number;
     maxFileBytes: number;
   },
-): Promise<{ engine: "fallback"; matches: ContentMatch[]; truncated: boolean; nextCursor?: string }> {
-  const matcher = opts.regex
-    // bun-ignore TS100058
-    ? new RegExp(opts.query, opts.caseSensitive ? "" : "i")
-    : null;
+): Promise<{ engine: "fallback"; matches: ContentMatch[]; truncated: boolean; nextCursor?: string; error?: string }> {
+  let matcher: RegExp | null = null;
+  if (opts.regex) {
+    try {
+      // bun-ignore TS100058
+      matcher = new RegExp(opts.query, opts.caseSensitive ? "" : "i");
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      return {
+        engine: "fallback",
+        matches: [],
+        truncated: false,
+        error: `Invalid regex pattern: ${detail}`,
+      };
+    }
+  }
   const needle = opts.caseSensitive ? opts.query : opts.query.toLowerCase();
   const scanGlob = new Bun.Glob(opts.glob ?? "**/*");
 
@@ -282,7 +298,7 @@ async function searchContentFallback(
     if (!opts.includeIgnored && isIgnoredRelPath(match)) continue;
     let safeAbs: string;
     try {
-      safeAbs = await resolveRepoPath(repoRoot, path.relative(repoRoot, path.resolve(baseAbs, match)));
+      safeAbs = await resolveRepoPath(repoRoot, toRepoRelative(repoRoot, path.resolve(baseAbs, match)));
     } catch {
       continue;
     }
@@ -459,7 +475,7 @@ export function registerSearchTools(server: McpServer, ctx: RepoContext, limits:
           const absCandidate = path.resolve(baseAbs, match);
           let safeAbs: string;
           try {
-            safeAbs = await resolveRepoPath(ctx.root, path.relative(ctx.root, absCandidate));
+            safeAbs = await resolveRepoPath(ctx.root, toRepoRelative(ctx.root, absCandidate));
           } catch {
             continue;
           }

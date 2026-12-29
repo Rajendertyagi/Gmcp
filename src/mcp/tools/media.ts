@@ -113,11 +113,24 @@ async function runOcrOnBytes(
   }
 }
 
+async function validateSaveTo(
+  ctx: RepoContext,
+  saveTo: string | undefined,
+): Promise<{ ok: true; absPath?: string } | { ok: false; error: string }> {
+  if (!saveTo) return { ok: true };
+  if (ctx.readOnly || !ctx.allowWrite || ctx.pausedWrites) {
+    return { ok: false, error: "saveTo is blocked on read-only, non-writable, or paused repos" };
+  }
+  const absPath = await resolveRepoPath(ctx.root, saveTo);
+  return { ok: true, absPath };
+}
+
 async function maybeSaveToRepo(
   ctx: RepoContext,
   saveTo: string | undefined,
   bytes: Uint8Array,
   limits: AppLimits,
+  prevalidatedAbs?: string,
 ): Promise<{ ok: true; savedPath?: string } | { ok: false; error: string }> {
   if (!saveTo) return { ok: true };
   if (ctx.readOnly || !ctx.allowWrite || ctx.pausedWrites) {
@@ -126,7 +139,7 @@ async function maybeSaveToRepo(
   if (bytes.byteLength > limits.maxFileWriteBytes) {
     return { ok: false, error: `Image too large to save (${bytes.byteLength} bytes > max ${limits.maxFileWriteBytes})` };
   }
-  const abs = await resolveRepoPath(ctx.root, saveTo);
+  const abs = prevalidatedAbs ?? (await resolveRepoPath(ctx.root, saveTo));
   await atomicWriteFile(abs, bytes);
   return { ok: true, savedPath: toRepoRelative(ctx.root, abs).replaceAll("\\", "/") };
 }
@@ -180,10 +193,10 @@ export function registerMediaTools(
       const summary = `harvest_clipboard_image (${source}${saveTo ? ` -> ${saveTo}` : ""})`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "harvest_clipboard_image", summary });
       try {
-        if (saveTo && (ctx.readOnly || !ctx.allowWrite || ctx.pausedWrites)) {
-          const msg = "saveTo is blocked on read-only, non-writable, or paused repos";
-          await auditTool(exec, ctx, "harvest_clipboard_image", started, false, summary, msg);
-          return textResult(msg, true);
+        const saveCheck = await validateSaveTo(ctx, saveTo);
+        if (!saveCheck.ok) {
+          await auditTool(exec, ctx, "harvest_clipboard_image", started, false, summary, saveCheck.error);
+          return textResult(saveCheck.error, true);
         }
 
         let rawBytes: Uint8Array | null = null;
@@ -231,7 +244,7 @@ export function registerMediaTools(
           format: format as ImageOutputFormat,
         });
 
-        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits);
+        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits, saveCheck.absPath);
         if (!saved.ok) {
           await auditTool(exec, ctx, "harvest_clipboard_image", started, false, summary, saved.error);
           return textResult(saved.error, true);
@@ -282,10 +295,10 @@ export function registerMediaTools(
       const summary = `capture_screenshot (${mode}${saveTo ? ` -> ${saveTo}` : ""})`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "capture_screenshot", summary });
       try {
-        if (saveTo && (ctx.readOnly || !ctx.allowWrite || ctx.pausedWrites)) {
-          const msg = "saveTo is blocked on read-only, non-writable, or paused repos";
-          await auditTool(exec, ctx, "capture_screenshot", started, false, summary, msg);
-          return textResult(msg, true);
+        const saveCheck = await validateSaveTo(ctx, saveTo);
+        if (!saveCheck.ok) {
+          await auditTool(exec, ctx, "capture_screenshot", started, false, summary, saveCheck.error);
+          return textResult(saveCheck.error, true);
         }
 
         const shot = await captureScreenWindows({ mode, monitorIndex });
@@ -302,7 +315,7 @@ export function registerMediaTools(
           format: format as ImageOutputFormat,
         });
 
-        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits);
+        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits, saveCheck.absPath);
         if (!saved.ok) {
           await auditTool(exec, ctx, "capture_screenshot", started, false, summary, saved.error);
           return textResult(saved.error, true);
@@ -408,10 +421,10 @@ export function registerMediaTools(
       const summary = `window_screenshot (${targetLabel}${saveTo ? ` -> ${saveTo}` : ""})`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "window_screenshot", summary });
       try {
-        if (saveTo && (ctx.readOnly || !ctx.allowWrite || ctx.pausedWrites)) {
-          const msg = "saveTo is blocked on read-only, non-writable, or paused repos";
-          await auditTool(exec, ctx, "window_screenshot", started, false, summary, msg);
-          return textResult(msg, true);
+        const saveCheck = await validateSaveTo(ctx, saveTo);
+        if (!saveCheck.ok) {
+          await auditTool(exec, ctx, "window_screenshot", started, false, summary, saveCheck.error);
+          return textResult(saveCheck.error, true);
         }
         const shot = await captureWindowWindows({ hwnd, title, pid, processName });
         if (!shot.ok || !shot.bytes || !shot.window) {
@@ -429,7 +442,7 @@ export function registerMediaTools(
           format: format as ImageOutputFormat,
         });
 
-        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits);
+        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits, saveCheck.absPath);
         if (!saved.ok) {
           await auditTool(exec, ctx, "window_screenshot", started, false, summary, saved.error);
           return textResult(saved.error, true);
@@ -503,10 +516,10 @@ export function registerMediaTools(
       const workDir = path.join(os.tmpdir(), `gmcp-grid-${Bun.randomUUIDv7()}`);
 
       try {
-        if (saveTo && (ctx.readOnly || !ctx.allowWrite || ctx.pausedWrites)) {
-          const msg = "saveTo is blocked on read-only, non-writable, or paused repos";
-          await auditTool(exec, ctx, "preview_grid", started, false, summary, msg);
-          return textResult(msg, true);
+        const saveCheck = await validateSaveTo(ctx, saveTo);
+        if (!saveCheck.ok) {
+          await auditTool(exec, ctx, "preview_grid", started, false, summary, saveCheck.error);
+          return textResult(saveCheck.error, true);
         }
 
         let inputRelPaths: string[] = [];
@@ -660,7 +673,7 @@ export function registerMediaTools(
           format: format as ImageOutputFormat,
         });
 
-        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits);
+        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits, saveCheck.absPath);
         if (!saved.ok) {
           await auditTool(exec, ctx, "preview_grid", started, false, summary, saved.error);
           return textResult(saved.error, true);

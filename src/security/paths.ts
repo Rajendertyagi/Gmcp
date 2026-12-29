@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 
@@ -52,6 +53,40 @@ function isWithinRoot(root: string, candidate: string): boolean {
   if (c === r) return true;
   const prefix = r.endsWith(path.sep) ? r : r + path.sep;
   return c.startsWith(prefix);
+}
+
+function nativeRealpathSync(target: string): string {
+  return typeof realpathSync.native === "function" ? realpathSync.native(target) : realpathSync(target);
+}
+
+/**
+ * Canonicalize an absolute or relative path using native realpath (resolving Windows 8.3 short
+ * names, case differences, symlinks, and junctions). If the target does not exist yet, walks up
+ * to the nearest existing ancestor, canonicalizes it, and re-appends the non-existent tail.
+ */
+export function canonicalizePathSync(target: string): string {
+  const resolved = path.resolve(target);
+  let current = resolved;
+  const tail: string[] = [];
+  for (let i = 0; i < 4096; i++) {
+    try {
+      const real = nativeRealpathSync(current);
+      if (tail.length === 0) return real;
+      return path.join(real, ...tail.reverse());
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return path.normalize(resolved);
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return path.normalize(resolved);
+      }
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+  return path.normalize(resolved);
 }
 
 async function realpathNearestExisting(target: string): Promise<string> {
@@ -124,6 +159,8 @@ export async function resolveRepoPath(root: string, targetPath: string): Promise
 }
 
 export function toRepoRelative(root: string, absolutePath: string): string {
-  const rel = path.relative(root, absolutePath);
+  const canonicalRoot = canonicalizePathSync(root);
+  const canonicalTarget = canonicalizePathSync(absolutePath);
+  const rel = path.relative(canonicalRoot, canonicalTarget);
   return rel === "" ? "." : rel;
 }

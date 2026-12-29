@@ -10,6 +10,8 @@ import { createMcpRoutes } from "../src/http/routes-mcp.ts";
 import { RepoEventBus } from "../src/mcp/events.ts";
 import { SnapshotStore } from "../src/store/snapshots.ts";
 import { readTextPreserveBom } from "../src/mcp/tools/shared.ts";
+import { searchContentFallback, searchContentWithRg } from "../src/mcp/tools/search.ts";
+import { resolveRgBin } from "../src/ops/binaries.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -463,5 +465,67 @@ describe("Batch 1 MCP tools", () => {
     expect(appendedBytes[1]).toBe(0xfe);
     const appendedDecoded = new TextDecoder("utf-16le", { ignoreBOM: true }).decode(appendedBytes.subarray(2));
     expect(appendedDecoded).toBe("hello utf16\r\nupdated line\r\nthird line\r\n");
+  });
+
+  test("searchContentFallback and searchContentWithRg normalize invalid regex errors independently", async () => {
+    const dir = await makeTempDir();
+    await mkdir(path.join(dir, "src"), { recursive: true });
+    await writeFile(path.join(dir, "src", "sample.ts"), "const alpha = 1;\nexport function demo() {\n  return alpha * 2;\n}\n");
+
+    const baseOpts = {
+      caseSensitive: false,
+      context: 1,
+      includeIgnored: false,
+      offset: 0,
+      limit: 50,
+      byteCap: 64 * 1024,
+    };
+
+    // Always test JS fallback directly (even when rg is installed)
+    const fbOk = await searchContentFallback(dir, dir, {
+      ...baseOpts,
+      query: "return\\s+alpha",
+      regex: true,
+      maxFileBytes: 1024 * 1024,
+    });
+    expect(fbOk.engine).toBe("fallback");
+    expect(fbOk.error).toBeUndefined();
+    expect(fbOk.matches.some((m) => m.kind === "match" && m.path === "src/sample.ts" && m.line === 3)).toBe(true);
+    expect(fbOk.matches.some((m) => m.kind === "context")).toBe(true);
+
+    const fbBad = await searchContentFallback(dir, dir, {
+      ...baseOpts,
+      query: "[unclosed",
+      regex: true,
+      maxFileBytes: 1024 * 1024,
+    });
+    expect(fbBad.engine).toBe("fallback");
+    expect(fbBad.matches).toEqual([]);
+    expect(fbBad.error?.toLowerCase()).toContain("invalid regex");
+
+    // Independently test ripgrep engine when installed
+    const rgBin = resolveRgBin();
+    if (rgBin) {
+      const rgOk = await searchContentWithRg(rgBin, dir, dir, {
+        ...baseOpts,
+        query: "return\\s+alpha",
+        regex: true,
+        timeoutMs: 10_000,
+      });
+      expect(rgOk.engine).toBe("ripgrep");
+      expect(rgOk.error).toBeUndefined();
+      expect(rgOk.matches.some((m) => m.kind === "match" && m.path === "src/sample.ts" && m.line === 3)).toBe(true);
+      expect(rgOk.matches.some((m) => m.kind === "context")).toBe(true);
+
+      const rgBad = await searchContentWithRg(rgBin, dir, dir, {
+        ...baseOpts,
+        query: "[unclosed",
+        regex: true,
+        timeoutMs: 10_000,
+      });
+      expect(rgBad.engine).toBe("ripgrep");
+      expect(rgBad.matches).toEqual([]);
+      expect(rgBad.error?.toLowerCase()).toContain("invalid regex");
+    }
   });
 });

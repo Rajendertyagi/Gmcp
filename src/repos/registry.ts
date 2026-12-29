@@ -5,6 +5,7 @@ import { JsonStore } from "../store/json-store.ts";
 import type { TokenStore } from "../auth/tokens.ts";
 import type { RepoContext, RepoEntry, RepoRegistry } from "../types.ts";
 import { gitPolicyPatchSchema, type GitPolicyOverride } from "../git/types.ts";
+import { canonicalizePathSync } from "../security/paths.ts";
 
 export const REPO_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -80,7 +81,7 @@ export function toRepoContext(repo: RepoEntry, readOnlyRoute: boolean): RepoCont
   const readOnly = readOnlyRoute || paused || repo.profile === "readonly" || !repo.allowWrite;
   return {
     repoId: repo.id,
-    root: path.resolve(repo.path),
+    root: canonicalizePathSync(repo.path),
     profile: repo.profile,
     readOnly,
     allowWrite: repo.allowWrite && !paused,
