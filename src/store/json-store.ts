@@ -97,6 +97,16 @@ export class JsonStore<T> {
     return structuredClone(this.cache);
   }
 
+  /**
+   * Serialized read-modify-write update.
+   *
+   * Updater contract (immutable semantics):
+   * - `fn` receives a defensive `structuredClone` snapshot of the current cached value.
+   * - To persist a change, `fn` MUST return a new object/value reference (never mutate
+   *   `current` in place and return the same `current` reference).
+   * - Returning the exact `current` reference signals an intentional no-op: disk persistence
+   *   is skipped and a fresh defensive clone of the cached value is returned.
+   */
   async update(fn: (current: T) => T | Promise<T>): Promise<T> {
     const run = async (): Promise<T> => {
       if (!this.loaded) {

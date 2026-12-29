@@ -230,6 +230,95 @@ describe("WP2 SteerStore & JsonStore", () => {
     expect(onDisk).toBe(original);
   });
 
+  test("v1 -> v2 migration rejects malformed legacy records with actionable errors and preserves original file", async () => {
+    const validNote = {
+      id: "v1-ok-1",
+      repoId: "repo1",
+      text: "Valid legacy note",
+      status: "queued",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+
+    const cases: Array<{ name: string; entry: unknown; errorPattern: RegExp }> = [
+      {
+        name: "non-object entry",
+        entry: "corrupt-string-entry",
+        errorPattern: /expected an object/i,
+      },
+      {
+        name: "missing id",
+        entry: { ...validNote, id: "" },
+        errorPattern: /missing or invalid "id"/i,
+      },
+      {
+        name: "missing repoId",
+        entry: { id: "v1-bad-2", text: "Missing owner", status: "queued", createdAt: validNote.createdAt },
+        errorPattern: /missing or invalid "repoId"/i,
+      },
+      {
+        name: "mismatched repoId ownership",
+        entry: { ...validNote, id: "v1-bad-3", repoId: "other-repo" },
+        errorPattern: /does not match containing repository key "repo1"/i,
+      },
+      {
+        name: "missing createdAt timestamp",
+        entry: { id: "v1-bad-4", repoId: "repo1", text: "No timestamp", status: "queued" },
+        errorPattern: /missing or invalid "createdAt"/i,
+      },
+      {
+        name: "invalid createdAt timestamp",
+        entry: { ...validNote, id: "v1-bad-5", createdAt: "not-a-timestamp" },
+        errorPattern: /missing or invalid "createdAt"/i,
+      },
+      {
+        name: "invalid deliveredAt timestamp",
+        entry: {
+          ...validNote,
+          id: "v1-bad-6",
+          status: "delivered",
+          deliveredAt: "not-a-date",
+        },
+        errorPattern: /invalid "deliveredAt"/i,
+      },
+      {
+        name: "unsupported legacy status",
+        entry: { ...validNote, id: "v1-bad-7", status: "acked" },
+        errorPattern: /unsupported legacy status/i,
+      },
+      {
+        name: "empty text",
+        entry: { ...validNote, id: "v1-bad-8", text: "   " },
+        errorPattern: /missing or invalid "text"/i,
+      },
+    ];
+
+    for (const tc of cases) {
+      const dir = await makeTempDir();
+      const steerPath = path.join(dir, "steer.json");
+      const original = JSON.stringify(
+        {
+          schemaVersion: 1,
+          repos: {
+            repo1: [validNote, tc.entry],
+          },
+        },
+        null,
+        2,
+      );
+      await writeFile(steerPath, original, "utf-8");
+
+      const store = new SteerStore(dir);
+      await expect(store.load()).rejects.toThrow(tc.errorPattern);
+
+      // Store remains locked after failed migration
+      await expect(store.list("repo1")).rejects.toThrow(/not loaded/i);
+
+      // Original v1 file on disk must remain byte-for-byte unchanged
+      const onDisk = await readFile(steerPath, "utf-8");
+      expect(onDisk).toBe(original);
+    }
+  });
+
   test("never prunes unacknowledged notes even when total notes exceed 50", async () => {
     const dir = await makeTempDir();
     const steerPath = path.join(dir, "steer.json");

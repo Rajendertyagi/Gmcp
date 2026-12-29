@@ -87,31 +87,61 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function migrateV1Note(raw: unknown, fallbackRepoId: string): SteerNote | null {
-  if (!isPlainObject(raw)) return null;
-  const id = typeof raw.id === "string" && raw.id.trim() ? raw.id : Bun.randomUUIDv7();
-  const repoId = typeof raw.repoId === "string" && raw.repoId.trim() ? raw.repoId : fallbackRepoId;
-  const text = typeof raw.text === "string" ? raw.text : "";
-  const createdAt = typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : new Date().toISOString();
-  const rawStatus = raw.status;
+function isValidTimestamp(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && Number.isFinite(Date.parse(value));
+}
 
-  if (rawStatus === "delivered" || rawStatus === "shown") {
-    const lastShownAt =
-      typeof raw.lastShownAt === "string" && raw.lastShownAt
-        ? raw.lastShownAt
-        : typeof raw.deliveredAt === "string" && raw.deliveredAt
-          ? raw.deliveredAt
-          : createdAt;
-    const shownCount =
-      typeof raw.shownCount === "number" && Number.isFinite(raw.shownCount) && raw.shownCount >= 1
-        ? Math.trunc(raw.shownCount)
-        : 1;
-    const lastShownVia =
-      typeof raw.lastShownVia === "string" && raw.lastShownVia
-        ? raw.lastShownVia
-        : typeof raw.deliveredVia === "string" && raw.deliveredVia
-          ? raw.deliveredVia
-          : undefined;
+function migrateV1Note(raw: unknown, expectedRepoId: string, index: number): SteerNote {
+  const loc = `repos["${expectedRepoId}"][${index}]`;
+  if (!isPlainObject(raw)) {
+    throw new Error(`Invalid steer store v1 record at ${loc}: expected an object`);
+  }
+
+  if (typeof raw.id !== "string" || raw.id.trim().length === 0) {
+    throw new Error(`Invalid steer store v1 record at ${loc}: missing or invalid "id"`);
+  }
+  const id = raw.id.trim();
+
+  if (typeof raw.repoId !== "string" || raw.repoId.trim().length === 0) {
+    throw new Error(`Invalid steer store v1 record "${id}" at ${loc}: missing or invalid "repoId"`);
+  }
+  if (raw.repoId !== expectedRepoId) {
+    throw new Error(
+      `Invalid steer store v1 record "${id}" at ${loc}: repoId "${raw.repoId}" does not match containing repository key "${expectedRepoId}"`,
+    );
+  }
+  const repoId = raw.repoId;
+
+  if (typeof raw.text !== "string" || raw.text.trim().length === 0) {
+    throw new Error(`Invalid steer store v1 record "${id}" at ${loc}: missing or invalid "text"`);
+  }
+  const text = raw.text;
+
+  if (!isValidTimestamp(raw.createdAt)) {
+    throw new Error(`Invalid steer store v1 record "${id}" at ${loc}: missing or invalid "createdAt" timestamp`);
+  }
+  const createdAt = raw.createdAt;
+
+  if (raw.status === "queued") {
+    return {
+      id,
+      repoId,
+      text,
+      status: "pending",
+      createdAt,
+      shownCount: 0,
+    };
+  }
+
+  if (raw.status === "delivered") {
+    if (raw.deliveredAt !== undefined && !isValidTimestamp(raw.deliveredAt)) {
+      throw new Error(`Invalid steer store v1 record "${id}" at ${loc}: invalid "deliveredAt" timestamp`);
+    }
+    if (raw.deliveredVia !== undefined && (typeof raw.deliveredVia !== "string" || raw.deliveredVia.trim().length === 0)) {
+      throw new Error(`Invalid steer store v1 record "${id}" at ${loc}: invalid "deliveredVia"`);
+    }
+    const lastShownAt = raw.deliveredAt ?? createdAt;
+    const lastShownVia = raw.deliveredVia;
     return {
       id,
       repoId,
@@ -119,19 +149,14 @@ function migrateV1Note(raw: unknown, fallbackRepoId: string): SteerNote | null {
       status: "shown",
       createdAt,
       lastShownAt,
-      shownCount,
+      shownCount: 1,
       ...(lastShownVia ? { lastShownVia } : {}),
     };
   }
 
-  return {
-    id,
-    repoId,
-    text,
-    status: "pending",
-    createdAt,
-    shownCount: 0,
-  };
+  throw new Error(
+    `Invalid steer store v1 record "${id}" at ${loc}: unsupported legacy status "${String(raw.status)}" (expected "queued" or "delivered")`,
+  );
 }
 
 export class SteerStore {
@@ -169,13 +194,15 @@ export class SteerStore {
       }
       const migratedRepos: Record<string, SteerNote[]> = {};
       for (const [repoId, entries] of Object.entries(loaded.repos)) {
+        if (repoId.trim().length === 0) {
+          throw new Error("Invalid steer store format (schemaVersion 1): repository key must be non-empty");
+        }
         if (!Array.isArray(entries)) {
           throw new Error(`Invalid steer store format (schemaVersion 1): repos["${repoId}"] must be an array`);
         }
         const migratedList: SteerNote[] = [];
-        for (const entry of entries) {
-          const migrated = migrateV1Note(entry, repoId);
-          if (migrated) migratedList.push(migrated);
+        for (let i = 0; i < entries.length; i++) {
+          migratedList.push(migrateV1Note(entries[i], repoId, i));
         }
         migratedRepos[repoId] = migratedList;
       }

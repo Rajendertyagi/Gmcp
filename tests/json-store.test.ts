@@ -110,4 +110,26 @@ describe("JsonStore", () => {
     expect(entries.some((e) => e.startsWith("state.json.corrupt."))).toBe(true);
     expect(entries.some((e) => e.endsWith(".tmp"))).toBe(false);
   });
+
+  test("update requires immutable return to persist and treats exact snapshot return as no-op", async () => {
+    const dir = await makeTempDir();
+    const file = path.join(dir, "immutable.json");
+    const store = new JsonStore<{ value: number }>(file, { value: 1 });
+    await store.load();
+    await store.update((cur) => ({ value: cur.value + 1 }));
+    expect(store.get()).toEqual({ value: 2 });
+
+    // Mutating the supplied snapshot and returning the same reference is treated as a no-op
+    // and must NOT mutate cache or disk.
+    const sameRefResult = await store.update((cur) => {
+      cur.value = 999;
+      return cur;
+    });
+    expect(sameRefResult).toEqual({ value: 2 });
+    expect(store.get()).toEqual({ value: 2 });
+
+    const reloaded = new JsonStore<{ value: number }>(file, { value: 1 });
+    await reloaded.load();
+    expect(reloaded.get()).toEqual({ value: 2 });
+  });
 });
