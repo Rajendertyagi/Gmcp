@@ -37,6 +37,7 @@ export type GitPanelTab =
 
 export interface GitPanelProps {
   repoId: string;
+  readOnly?: boolean;
   initialTab?: GitPanelTab;
   focusPath?: string | null;
   onClearFocusPath?: () => void;
@@ -47,6 +48,7 @@ export interface GitPanelProps {
 
 export function GitPanel({
   repoId,
+  readOnly = false,
   initialTab = "changes",
   focusPath,
   onClearFocusPath,
@@ -176,6 +178,7 @@ export function GitPanel({
           repoId={repoId}
           status={status}
           changeStats={changeStats}
+          readOnly={readOnly}
           initialFocusPath={focusPath}
           onClearFocusPath={onClearFocusPath}
           onOpenFile={onOpenFile}

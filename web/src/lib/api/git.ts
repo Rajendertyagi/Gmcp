@@ -33,6 +33,17 @@ export interface GitDiffResponse {
   isBinary?: boolean;
 }
 
+export interface GitDiffFilesResponse {
+  ok: boolean;
+  path: string;
+  scope: "all" | "unstaged" | "staged";
+  oldFile: { name: string; contents: string } | null;
+  newFile: { name: string; contents: string };
+  sha256?: string;
+  isBinary?: boolean;
+  error?: string;
+}
+
 export interface GitLogCommit {
   hash: string;
   shortHash: string;
@@ -278,6 +289,18 @@ export function fetchRepoGitDiff(
   if (params.fullContext) qs.set("context", "full");
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   return api<GitDiffResponse>(`/api/admin/repos/${encodeURIComponent(repoId)}/git/diff${suffix}`);
+}
+
+export function fetchRepoGitDiffFiles(
+  repoId: string,
+  params: { path: string; scope?: "all" | "unstaged" | "staged"; oldPath?: string },
+): Promise<GitDiffFilesResponse> {
+  const qs = new URLSearchParams({ path: params.path });
+  if (params.scope) qs.set("scope", params.scope);
+  if (params.oldPath && params.oldPath !== params.path) qs.set("oldPath", params.oldPath);
+  return api<GitDiffFilesResponse>(
+    `/api/admin/repos/${encodeURIComponent(repoId)}/git/diff-files?${qs.toString()}`,
+  );
 }
 
 export function fetchRepoGitLog(

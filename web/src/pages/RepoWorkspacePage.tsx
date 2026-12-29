@@ -1147,6 +1147,7 @@ export function RepoWorkspacePage({
                 {diffsMode === "git" ? (
                   <GitPanel
                     repoId={repoId}
+                    readOnly={!repo.allowWrite || repo.pausedWrites || repo.profile === "readonly"}
                     initialTab={initialDiffs.gitTab}
                     focusPath={gitFocusPath}
                     onClearFocusPath={() => setGitFocusPath(null)}

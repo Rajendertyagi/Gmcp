@@ -4,6 +4,7 @@ import { PathAccessError, resolveRepoPath, toRepoRelative } from "../security/pa
 import { resolveGitBin } from "../ops/binaries.ts";
 import { runOneShotCommand } from "../mcp/tools/proc.ts";
 import { validateGitRange, validateGitRef } from "../mcp/tools/git.ts";
+import { sha256Hex } from "../mcp/tools/shared.ts";
 
 import type { AppConfig } from "../types.ts";
 import type { JsonStore } from "../store/json-store.ts";
@@ -273,6 +274,127 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
     });
   };
 
+  const repoGitDiffFiles = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const repoId = param(req, "repoId");
+    if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
+    const repo = await deps.repos.getById(repoId);
+    if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+
+    const url = new URL(req.url);
+    const rawRel = url.searchParams.get("path")?.trim() ?? "";
+    if (!rawRel) return json({ ok: false, error: "Missing path" }, 400);
+    const rawOldRel = url.searchParams.get("oldPath")?.trim() ?? "";
+    const scopeRaw = url.searchParams.get("scope")?.trim() ?? "unstaged";
+    const scope: "all" | "unstaged" | "staged" =
+      scopeRaw === "staged" || scopeRaw === "all" ? scopeRaw : "unstaged";
+
+    let relClean = "";
+    let absPath = "";
+    try {
+      absPath = await resolveRepoPath(repo.path, rawRel);
+      relClean = toRepoRelative(repo.path, absPath).replaceAll("\\", "/");
+    } catch (err) {
+      if (err instanceof PathAccessError) {
+        return json({ ok: false, error: err.message }, 403);
+      }
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") {
+        if (scope !== "staged") {
+          return json({ ok: false, error: `File not found: ${rawRel}` }, 404);
+        }
+        const checked = sanitizeRepoRelPath(rawRel);
+        if (!checked) return json({ ok: false, error: "Invalid path" }, 403);
+        relClean = checked;
+      } else {
+        return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    }
+
+    let oldRel = relClean;
+    if (rawOldRel) {
+      const checkedOld = sanitizeRepoRelPath(rawOldRel);
+      if (!checkedOld) return json({ ok: false, error: "Invalid oldPath" }, 403);
+      oldRel = checkedOld;
+    }
+
+    const MAX_DIFF_FILE_BYTES = 512 * 1024;
+    const gitBin = resolveGitBin();
+
+    const readGitBlob = async (revSpec: string): Promise<{ text: string | null; isBinary: boolean; tooLarge: boolean }> => {
+      if (!gitBin) return { text: null, isBinary: false, tooLarge: false };
+      const res = await runOneShotCommand({
+        cmd: [gitBin, "-c", "core.pager=cat", "show", revSpec],
+        cwd: repo.path,
+        timeoutMs: 8_000,
+        maxStdoutBytes: MAX_DIFF_FILE_BYTES + 1,
+        maxStderrBytes: 8_192,
+      });
+      if (res.exitCode !== 0 || res.timedOut) {
+        return { text: null, isBinary: false, tooLarge: false };
+      }
+      if (res.stdoutTruncated || Buffer.byteLength(res.stdout, "utf-8") > MAX_DIFF_FILE_BYTES) {
+        return { text: null, isBinary: false, tooLarge: true };
+      }
+      if (res.stdout.slice(0, 8192).includes("\0")) {
+        return { text: null, isBinary: true, tooLarge: false };
+      }
+      return { text: res.stdout, isBinary: false, tooLarge: false };
+    };
+
+    const oldSpec = scope === "unstaged" ? `:0:${oldRel}` : `HEAD:${oldRel}`;
+    const oldBlob = await readGitBlob(oldSpec);
+    if (oldBlob.isBinary) {
+      return json({ ok: false, isBinary: true, error: "Binary file cannot be edited inline" }, 400);
+    }
+    if (oldBlob.tooLarge) {
+      return json({ ok: false, error: "Base file exceeds 512 KiB inline diff limit" }, 413);
+    }
+
+    let newText = "";
+    let sha256: string | undefined;
+
+    if (scope === "staged") {
+      const stagedBlob = await readGitBlob(`:0:${relClean}`);
+      if (stagedBlob.isBinary) {
+        return json({ ok: false, isBinary: true, error: "Binary file cannot be edited inline" }, 400);
+      }
+      if (stagedBlob.tooLarge) {
+        return json({ ok: false, error: "Staged file exceeds 512 KiB inline diff limit" }, 413);
+      }
+      if (stagedBlob.text === null) {
+        return json({ ok: false, error: `Staged file not found: ${relClean}` }, 404);
+      }
+      newText = stagedBlob.text;
+    } else {
+      try {
+        const st = await stat(absPath);
+        if (!st.isFile()) return json({ ok: false, error: "Not a file" }, 400);
+        if (st.size > MAX_DIFF_FILE_BYTES) {
+          return json({ ok: false, error: "File exceeds 512 KiB inline diff limit" }, 413);
+        }
+        const bytes = new Uint8Array(await Bun.file(absPath).arrayBuffer());
+        if (bytes.subarray(0, 8192).some((b) => b === 0)) {
+          return json({ ok: false, isBinary: true, error: "Binary file cannot be edited inline" }, 400);
+        }
+        newText = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+        sha256 = sha256Hex(newText);
+      } catch (err) {
+        return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    }
+
+    return json({
+      ok: true,
+      path: relClean,
+      scope,
+      oldFile: oldBlob.text !== null ? { name: oldRel, contents: oldBlob.text } : null,
+      newFile: { name: relClean, contents: newText },
+      ...(sha256 ? { sha256 } : {}),
+    });
+  };
+
   const repoGitLog = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
@@ -538,6 +660,7 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
     ...actionRoutes,
     "/api/admin/repos/:repoId/git/changes": { GET: repoGitChanges },
     "/api/admin/repos/:repoId/git/diff": { GET: repoGitDiff },
+    "/api/admin/repos/:repoId/git/diff-files": { GET: repoGitDiffFiles },
     "/api/admin/repos/:repoId/git/log": { GET: repoGitLog },
     "/api/admin/repos/:repoId/git/commit": { GET: repoGitCommit },
     "/api/admin/repos/:repoId/git/range-diff": { GET: repoGitRangeDiff },

@@ -371,4 +371,121 @@ describe("Pass 3: Read-only Git admin endpoints", () => {
     const trav = await fetch(`${base}/api/admin/repos/gitr/git/range-diff?sha=${secondSha}&path=../secret.txt`, { headers });
     expect(trav.status).toBe(403);
   });
+
+  test("git/diff-files hydrates unstaged/staged/untracked pairs with sha256 lock and rejects binary/traversal", async () => {
+    const dir = await makeTempDir();
+    const dataDir = path.join(dir, "data");
+    const gitRepo = path.join(dir, "gitrepo");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(gitRepo, { recursive: true });
+
+    const gitBin = resolveGitBin()!;
+    await writeFile(path.join(gitRepo, "a.txt"), "line1\nline2\n");
+    await writeFile(path.join(gitRepo, "b.txt"), "base-b\n");
+    await runOneShotCommand({ cmd: [gitBin, "init"], cwd: gitRepo, timeoutMs: 5_000 });
+    await runOneShotCommand({ cmd: [gitBin, "config", "user.email", "t@t.local"], cwd: gitRepo, timeoutMs: 5_000 });
+    await runOneShotCommand({ cmd: [gitBin, "config", "user.name", "T"], cwd: gitRepo, timeoutMs: 5_000 });
+    await runOneShotCommand({ cmd: [gitBin, "add", "."], cwd: gitRepo, timeoutMs: 5_000 });
+    await runOneShotCommand({ cmd: [gitBin, "commit", "-m", "init"], cwd: gitRepo, timeoutMs: 5_000 });
+
+    // Unstaged modification on a.txt, staged modification on b.txt, untracked c.txt, binary bin.dat
+    await writeFile(path.join(gitRepo, "a.txt"), "line1\nedited\n");
+    await writeFile(path.join(gitRepo, "b.txt"), "staged-b\n");
+    await runOneShotCommand({ cmd: [gitBin, "add", "b.txt"], cwd: gitRepo, timeoutMs: 5_000 });
+    await writeFile(path.join(gitRepo, "c.txt"), "untracked-c\n");
+    await writeFile(path.join(gitRepo, "bin.dat"), new Uint8Array([0, 1, 2, 3]));
+
+    const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+    const tokens = new TokenStore(dataDir);
+    await tokens.load();
+    const adminToken = await tokens.getAdminToken();
+    const repos = new RepoRegistryStore(dataDir, tokens);
+    await repos.load();
+    await repos.upsertRepo({ id: "gitr", name: "GitR", path: gitRepo, enabled: true, profile: "power", allowWrite: true, allowShell: true });
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      routes: {
+        ...createAdminV2Routes({
+          config,
+          configStore,
+          repos,
+          tokens,
+          audit: new AuditLog(dataDir, () => config.limits.maxAuditFileBytes),
+          events: new RepoEventBus(),
+          snapshots: new SnapshotStore(dataDir),
+          version: "test",
+          serverName: "gmcp",
+          instanceId: Bun.randomUUIDv7(),
+          dataDir,
+          getPublicBaseUrl: () => "",
+        }),
+      },
+      fetch() {
+        return new Response("no", { status: 404 });
+      },
+    });
+    servers.push(server);
+
+    const base = `http://127.0.0.1:${server.port}`;
+    const headers = { authorization: `Bearer ${adminToken}` };
+
+    // 1. Unstaged modified file returns index oldFile, working tree newFile, and matching sha256
+    const unstaged = (await (await fetch(`${base}/api/admin/repos/gitr/git/diff-files?path=a.txt&scope=unstaged`, { headers })).json()) as {
+      ok: boolean;
+      oldFile: { name: string; contents: string } | null;
+      newFile: { name: string; contents: string };
+      sha256?: string;
+    };
+    expect(unstaged.ok).toBe(true);
+    expect(unstaged.oldFile?.contents).toBe("line1\nline2\n");
+    expect(unstaged.newFile.contents).toBe("line1\nedited\n");
+    expect(typeof unstaged.sha256).toBe("string");
+
+    // 2. Saving inline edit with returned expectedSha256 succeeds, and reusing stale sha256 returns 409
+    const saveOk = await fetch(`${base}/api/admin/repos/gitr/file`, {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ path: "a.txt", content: "line1\ninline-saved\n", expectedSha256: unstaged.sha256 }),
+    });
+    expect(saveOk.status).toBe(200);
+
+    const saveStale = await fetch(`${base}/api/admin/repos/gitr/file`, {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ path: "a.txt", content: "line1\nstale\n", expectedSha256: unstaged.sha256 }),
+    });
+    expect(saveStale.status).toBe(409);
+
+    // 3. Staged scope returns HEAD oldFile and index newFile
+    const staged = (await (await fetch(`${base}/api/admin/repos/gitr/git/diff-files?path=b.txt&scope=staged`, { headers })).json()) as {
+      ok: boolean;
+      oldFile: { name: string; contents: string } | null;
+      newFile: { name: string; contents: string };
+    };
+    expect(staged.ok).toBe(true);
+    expect(staged.oldFile?.contents).toBe("base-b\n");
+    expect(staged.newFile.contents).toBe("staged-b\n");
+
+    // 4. Untracked file returns oldFile: null and working tree newFile + sha256
+    const untracked = (await (await fetch(`${base}/api/admin/repos/gitr/git/diff-files?path=c.txt&scope=unstaged`, { headers })).json()) as {
+      ok: boolean;
+      oldFile: { name: string; contents: string } | null;
+      newFile: { name: string; contents: string };
+      sha256?: string;
+    };
+    expect(untracked.ok).toBe(true);
+    expect(untracked.oldFile).toBeNull();
+    expect(untracked.newFile.contents).toBe("untracked-c\n");
+    expect(typeof untracked.sha256).toBe("string");
+
+    // 5. Binary file rejected with 400
+    const binRes = await fetch(`${base}/api/admin/repos/gitr/git/diff-files?path=bin.dat&scope=unstaged`, { headers });
+    expect(binRes.status).toBe(400);
+
+    // 6. Path traversal rejected with 403
+    const travRes = await fetch(`${base}/api/admin/repos/gitr/git/diff-files?path=../escape.txt&scope=unstaged`, { headers });
+    expect(travRes.status).toBe(403);
+  });
 });

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { FileDiffLoadedFiles, FileDiffMetadata } from "@pierre/diffs";
 import {
   Check,
   ChevronDown,
@@ -11,6 +12,7 @@ import {
 import { toast } from "sonner";
 import {
   fetchRepoGitDiff,
+  fetchRepoGitDiffFiles,
   gitCommitChanges,
   gitDiscardFiles,
   gitStageFiles,
@@ -18,6 +20,8 @@ import {
   type GitChangeFile,
   type GitRepoStatus,
 } from "@/lib/api/git";
+import { ApiError } from "@/lib/api/client";
+import { saveRepoFile } from "@/lib/api/files";
 import { PierreDiffView } from "@/components/code/PierreCodeView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -42,6 +46,7 @@ export interface GitChangesTabProps {
   repoId: string;
   status: GitRepoStatus;
   changeStats: Map<string, GitChangeFile>;
+  readOnly?: boolean;
   initialFocusPath?: string | null;
   onClearFocusPath?: () => void;
   onOpenFile?: (path: string) => void;
@@ -52,6 +57,7 @@ export function GitChangesTab({
   repoId,
   status,
   changeStats,
+  readOnly = false,
   initialFocusPath,
   onClearFocusPath,
   onOpenFile,
@@ -61,12 +67,13 @@ export function GitChangesTab({
   const [commitMessage, setCommitMessage] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [discardTarget, setDiscardTarget] = useState<{ path: string; isUntracked: boolean } | null>(null);
-
+  const diffFileShaRef = useRef<Record<string, string>>({});
   const stagedFiles = status.files.filter((f) => f.staged);
   const unstagedFiles = status.files.filter((f) => f.unstaged || f.status === "?");
 
   const loadDiff = useCallback(
     async (key: string, filePath: string, scope: "staged" | "unstaged" | "all", fullContext = false) => {
+      delete diffFileShaRef.current[key];
       setExpanded((prev) => ({
         ...prev,
         [key]: {
@@ -103,6 +110,89 @@ export function GitChangesTab({
       }
     },
     [repoId],
+  );
+
+  const loadDiffFilesForRow = useCallback(
+    async (
+      key: string,
+      filePath: string,
+      scope: "staged" | "unstaged",
+      origPath: string | undefined,
+      fileDiff: FileDiffMetadata,
+    ): Promise<FileDiffLoadedFiles> => {
+      const res = await fetchRepoGitDiffFiles(repoId, {
+        path: filePath,
+        scope,
+        oldPath: origPath,
+      });
+      if (!res.ok) {
+        throw new Error(res.error || "Failed to load full diff files");
+      }
+      if (res.sha256) {
+        diffFileShaRef.current[key] = res.sha256;
+      }
+      if (fileDiff.type === "rename-pure" || res.oldFile === null) {
+        return { oldFile: null, newFile: res.newFile };
+      }
+      return { oldFile: res.oldFile, newFile: res.newFile };
+    },
+    [repoId],
+  );
+
+  const ensureEditShaForRow = useCallback(
+    async (key: string, filePath: string, origPath: string | undefined) => {
+      if (diffFileShaRef.current[key]) return;
+      const res = await fetchRepoGitDiffFiles(repoId, {
+        path: filePath,
+        scope: "unstaged",
+        oldPath: origPath,
+      });
+      if (!res.ok) {
+        throw new Error(res.error || "Failed to load file snapshot for editing");
+      }
+      if (res.sha256) {
+        diffFileShaRef.current[key] = res.sha256;
+      }
+    },
+    [repoId],
+  );
+
+  const saveInlineDiffEdit = useCallback(
+    async (key: string, filePath: string, fullFile: boolean, nextContent: string): Promise<boolean> => {
+      try {
+        const res = await saveRepoFile(repoId, {
+          path: filePath,
+          content: nextContent,
+          expectedSha256: diffFileShaRef.current[key],
+        });
+        if (!res.ok) {
+          toast.error(res.error || `Failed to save ${filePath}`);
+          return false;
+        }
+        if (res.sha256) {
+          diffFileShaRef.current[key] = res.sha256;
+        }
+        toast.success(`Saved ${filePath}`);
+        await Promise.all([
+          Promise.resolve(onRefresh()),
+          loadDiff(key, filePath, "unstaged", fullFile),
+        ]);
+        return true;
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 409 || err.code === "SHA_CONFLICT")) {
+          toast.error("File changed on disk since this diff was opened.", {
+            action: {
+              label: "Reload diff",
+              onClick: () => void loadDiff(key, filePath, "unstaged", fullFile),
+            },
+          });
+          return false;
+        }
+        toast.error(err instanceof Error ? err.message : `Failed to save ${filePath}`);
+        return false;
+      }
+    },
+    [repoId, onRefresh, loadDiff],
   );
 
   useEffect(() => {
@@ -344,6 +434,29 @@ export function GitChangesTab({
                           title={f.path}
                           filePath={f.path}
                           fullFile={detail.fullFile}
+                          editable={
+                            section === "unstaged" &&
+                            !readOnly &&
+                            f.status !== "D" &&
+                            !detail.isBinary &&
+                            !detail.truncated
+                          }
+                          editStateKey={`git-diff:${repoId}:${section}:${f.path}`}
+                          loadDiffFiles={
+                            f.status !== "D" && !detail.isBinary && !detail.truncated
+                              ? (fileDiff) => loadDiffFilesForRow(key, f.path, section, f.origPath, fileDiff)
+                              : undefined
+                          }
+                          onBeforeStartEdit={
+                            section === "unstaged" && !readOnly
+                              ? () => ensureEditShaForRow(key, f.path, f.origPath)
+                              : undefined
+                          }
+                          onSaveInlineEdit={
+                            section === "unstaged" && !readOnly
+                              ? (nextContent) => saveInlineDiffEdit(key, f.path, detail.fullFile, nextContent)
+                              : undefined
+                          }
                           onToggleFullFile={
                             detail.isUntracked
                               ? undefined

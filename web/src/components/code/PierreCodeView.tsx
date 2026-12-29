@@ -1,5 +1,10 @@
 import { Component, type MutableRefObject, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { parsePatchFiles, UnresolvedFile, type UnresolvedFileOptions } from "@pierre/diffs";
+import {
+  parsePatchFiles,
+  UnresolvedFile,
+  type FileDiffContentsLoader,
+  type UnresolvedFileOptions,
+} from "@pierre/diffs";
 import { Editor, type EditorKeymap, type EditorOptions } from "@pierre/diffs/edit";
 import {
   EditProvider,
@@ -7,12 +12,14 @@ import {
   PatchDiff,
   Virtualizer,
   type EditorFactory,
+  type FileDiffEditChangeHandler,
+  type FileDiffEditCompleteHandler,
   type FileDiffOptions,
   type FileEditChangeHandler,
   type FileEditCompleteHandler,
   type FileOptions,
 } from "@pierre/diffs/react";
-import { AlignJustify, Check, Columns2, Copy, WrapText } from "lucide-react";
+import { AlignJustify, Check, Columns2, Copy, Pencil, Redo2, Save, Undo2, WrapText, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useTheme } from "@/lib/theme";
@@ -73,6 +80,27 @@ class PierreErrorBoundary extends Component<
   }
 }
 
+const createPierreEditor: EditorFactory<undefined, undefined> = (editorType, options, editStateKey) =>
+  new Editor(editorType, options, editStateKey);
+
+const PIERRE_WINDOWS_KEYMAP: EditorKeymap = [
+  {
+    platform: "windows",
+    bindings: {
+      "ctrl+h": "openSearchReplacePanel",
+    },
+  },
+];
+
+const PIERRE_THEME_BLEND_CSS = ":host { --diffs-bg: var(--background); --diffs-fg: var(--foreground); }";
+
+export interface PierreEditorStatus {
+  canUndo: boolean;
+  canRedo: boolean;
+  line: number;
+  col: number;
+}
+
 export interface PierreDiffViewProps {
   diff: string;
   title?: string;
@@ -81,6 +109,11 @@ export interface PierreDiffViewProps {
   fullFile?: boolean;
   onToggleFullFile?: () => void;
   defaultMode?: "unified" | "split";
+  editable?: boolean;
+  loadDiffFiles?: FileDiffContentsLoader;
+  editStateKey?: string;
+  onBeforeStartEdit?: () => Promise<void> | void;
+  onSaveInlineEdit?: (nextContent: string) => Promise<boolean>;
 }
 
 export function PierreDiffView({
@@ -91,14 +124,86 @@ export function PierreDiffView({
   fullFile,
   onToggleFullFile,
   defaultMode = "unified",
+  editable = false,
+  loadDiffFiles,
+  editStateKey,
+  onBeforeStartEdit,
+  onSaveInlineEdit,
 }: PierreDiffViewProps) {
   const { theme } = useTheme();
   const [mode, setMode] = useState<"unified" | "split">(defaultMode);
   const [wrap, setWrap] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [isEditing, setIsEditing] = useState(false);
+  const [preparingEdit, setPreparingEdit] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [sessionGen, setSessionGen] = useState(0);
+  const [editorStatus, setEditorStatus] = useState<PierreEditorStatus | null>(null);
+
+  const activeEditorRef = useRef<Editor<"file-diff", undefined, undefined> | null>(null);
+  const draftContentRef = useRef<string | null>(null);
+  const lastStatusRef = useRef<PierreEditorStatus | null>(null);
+  const loadDiffFilesRef = useRef(loadDiffFiles);
+  loadDiffFilesRef.current = loadDiffFiles;
+  const onBeforeStartEditRef = useRef(onBeforeStartEdit);
+  onBeforeStartEditRef.current = onBeforeStartEdit;
+  const onSaveInlineEditRef = useRef(onSaveInlineEdit);
+  onSaveInlineEditRef.current = onSaveInlineEdit;
 
   const normalizedPatch = useMemo(() => normalizePatch(diff, filePath ?? title), [diff, filePath, title]);
   const stats = useMemo(() => countDiffStats(normalizedPatch), [normalizedPatch]);
+
+  const emitStatus = useCallback((editor: Editor<"file-diff", undefined, undefined> | null) => {
+    if (!editor) {
+      if (lastStatusRef.current !== null) {
+        lastStatusRef.current = null;
+        setEditorStatus(null);
+      }
+      return;
+    }
+    const sel = editor.getViewState().selections?.[0];
+    const next: PierreEditorStatus = {
+      canUndo: editor.canUndo,
+      canRedo: editor.canRedo,
+      line: (sel?.end.line ?? 0) + 1,
+      col: (sel?.end.character ?? 0) + 1,
+    };
+    const prev = lastStatusRef.current;
+    if (
+      prev &&
+      prev.canUndo === next.canUndo &&
+      prev.canRedo === next.canRedo &&
+      prev.line === next.line &&
+      prev.col === next.col
+    ) {
+      return;
+    }
+    lastStatusRef.current = next;
+    setEditorStatus(next);
+  }, []);
+
+  useEffect(() => {
+    if (!editable && isEditing) {
+      setIsEditing(false);
+      setIsDirty(false);
+      draftContentRef.current = null;
+      activeEditorRef.current = null;
+      emitStatus(null);
+    }
+  }, [editable, isEditing, emitStatus]);
+
+  useEffect(() => {
+    if (!isEditing) {
+      activeEditorRef.current = null;
+      emitStatus(null);
+    }
+  }, [isEditing, emitStatus]);
+
+  const stableLoadDiffFiles = useMemo<FileDiffContentsLoader | undefined>(
+    () => (loadDiffFiles ? (fd) => loadDiffFilesRef.current!(fd) : undefined),
+    [Boolean(loadDiffFiles)],
+  );
 
   const options = useMemo<FileDiffOptions<undefined, undefined>>(
     () => ({
@@ -111,9 +216,90 @@ export function PierreDiffView({
       hunkSeparators: "line-info",
       lineDiffType: "word-alt",
       diffIndicators: "bars",
+      unsafeCSS: PIERRE_THEME_BLEND_CSS,
+      ...(stableLoadDiffFiles ? { loadDiffFiles: stableLoadDiffFiles } : {}),
     }),
-    [theme, mode, wrap],
+    [theme, mode, wrap, stableLoadDiffFiles],
   );
+
+  const editorOptions = useMemo<EditorOptions<"file-diff", undefined, undefined>>(
+    () => ({
+      matchBrackets: true,
+      autoSurround: "default",
+      roundedSelection: true,
+      searchPanel: "editor",
+      ownsVerticalViewport: true,
+      keymap: PIERRE_WINDOWS_KEYMAP,
+      onAttach: (editor) => {
+        activeEditorRef.current = editor;
+        emitStatus(editor);
+      },
+      onRender: () => {
+        if (activeEditorRef.current) emitStatus(activeEditorRef.current);
+      },
+    }),
+    [emitStatus],
+  );
+
+  const handleEditChange = useCallback<FileDiffEditChangeHandler<undefined, undefined>>(
+    (event) => {
+      activeEditorRef.current = event.editor;
+      draftContentRef.current = event.file.contents;
+      setIsDirty(true);
+      emitStatus(event.editor);
+    },
+    [emitStatus],
+  );
+
+  const handleEditComplete = useCallback<FileDiffEditCompleteHandler<undefined, undefined>>(() => "reject", []);
+
+  const syncCursorStatus = useCallback(() => {
+    if (activeEditorRef.current) emitStatus(activeEditorRef.current);
+  }, [emitStatus]);
+
+  const startEditing = useCallback(async () => {
+    if (!editable || isEditing || preparingEdit) return;
+    setPreparingEdit(true);
+    try {
+      await onBeforeStartEditRef.current?.();
+      draftContentRef.current = null;
+      setIsDirty(false);
+      setIsEditing(true);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Unable to start inline edit");
+    } finally {
+      setPreparingEdit(false);
+    }
+  }, [editable, isEditing, preparingEdit]);
+
+  const cancelEditing = useCallback(() => {
+    draftContentRef.current = null;
+    setIsDirty(false);
+    setIsEditing(false);
+    setSessionGen((g) => g + 1);
+    activeEditorRef.current = null;
+    emitStatus(null);
+  }, [emitStatus]);
+
+  const saveEditing = useCallback(async () => {
+    if (!isEditing || !isDirty || saving || draftContentRef.current === null || !onSaveInlineEditRef.current) {
+      return;
+    }
+    setSaving(true);
+    try {
+      const ok = await onSaveInlineEditRef.current(draftContentRef.current);
+      if (ok) {
+        draftContentRef.current = null;
+        setIsDirty(false);
+        setIsEditing(false);
+        setSessionGen((g) => g + 1);
+        activeEditorRef.current = null;
+        emitStatus(null);
+      }
+    } finally {
+      setSaving(false);
+    }
+  }, [isEditing, isDirty, saving, emitStatus]);
 
   const copyDiff = useCallback(() => {
     void navigator.clipboard.writeText(diff).then(
@@ -145,15 +331,110 @@ export function PierreDiffView({
     </pre>
   );
 
+  const patchElement = (
+    <PatchDiff
+      patch={normalizedPatch}
+      options={options}
+      editorOptions={editable ? editorOptions : undefined}
+      editStateKey={editable && editStateKey ? `${editStateKey}:${sessionGen}` : undefined}
+      edit={editable && isEditing}
+      onEditChange={editable ? handleEditChange : undefined}
+      onEditComplete={editable ? handleEditComplete : undefined}
+      disableWorkerPool
+    />
+  );
+
   return (
-    <div className="rounded-lg border border-border bg-background overflow-hidden">
+    <div
+      className="rounded-lg border border-border bg-background overflow-hidden"
+      onKeyDown={(e) => {
+        if (isEditing && (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "s") {
+          e.preventDefault();
+          void saveEditing();
+        }
+      }}
+      onKeyUp={isEditing ? syncCursorStatus : undefined}
+      onMouseUp={isEditing ? syncCursorStatus : undefined}
+    >
       <div className="flex items-center justify-between gap-2 border-b border-border bg-secondary/40 px-3 py-1.5 text-xs flex-wrap">
         <div className="flex items-center gap-2 min-w-0">
           {title ? <span className="font-mono font-medium truncate">{title}</span> : null}
           <span className="text-success font-mono tabular-nums">+{stats.additions}</span>
           <span className="text-destructive font-mono tabular-nums">-{stats.deletions}</span>
+          {isEditing && editorStatus ? (
+            <span className="font-mono text-muted-foreground tabular-nums">
+              Ln {editorStatus.line}, Col {editorStatus.col}
+            </span>
+          ) : null}
         </div>
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1 shrink-0 flex-wrap">
+          {editable ? (
+            isEditing ? (
+              <>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-1.5 text-xs"
+                  disabled={!editorStatus?.canUndo || saving}
+                  onClick={() => {
+                    const ed = activeEditorRef.current;
+                    if (!ed) return;
+                    ed.undo();
+                    emitStatus(ed);
+                  }}
+                  title="Undo (Ctrl+Z)"
+                >
+                  <Undo2 className="h-3.5 w-3.5" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-1.5 text-xs"
+                  disabled={!editorStatus?.canRedo || saving}
+                  onClick={() => {
+                    const ed = activeEditorRef.current;
+                    if (!ed) return;
+                    ed.redo();
+                    emitStatus(ed);
+                  }}
+                  title="Redo (Ctrl+Shift+Z)"
+                >
+                  <Redo2 className="h-3.5 w-3.5" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  disabled={saving}
+                  onClick={cancelEditing}
+                  title="Cancel inline edits"
+                >
+                  <X className="h-3.5 w-3.5" /> Cancel
+                </Button>
+                <Button
+                  variant="default"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  disabled={!isDirty || saving}
+                  onClick={() => void saveEditing()}
+                  title="Save changes to disk (Ctrl+S)"
+                >
+                  <Save className="h-3.5 w-3.5" /> {saving ? "Saving..." : "Save"}
+                </Button>
+              </>
+            ) : (
+              <Button
+                variant="secondary"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                disabled={preparingEdit}
+                onClick={() => void startEditing()}
+                title="Edit this file directly inside the diff"
+              >
+                <Pencil className="h-3.5 w-3.5" /> {preparingEdit ? "Loading..." : "Edit inline"}
+              </Button>
+            )
+          ) : null}
           <Button
             variant={mode === "unified" ? "secondary" : "ghost"}
             size="sm"
@@ -170,7 +451,7 @@ export function PierreDiffView({
           >
             <Columns2 className="h-3.5 w-3.5" /> Split
           </Button>
-          {onToggleFullFile ? (
+          {onToggleFullFile && !isEditing ? (
             <Button
               variant={fullFile ? "secondary" : "ghost"}
               size="sm"
@@ -196,15 +477,25 @@ export function PierreDiffView({
         </div>
       </div>
 
-      <div className={cn("pierre-host overflow-auto max-h-130", className)}>
-        {normalizedPatch ? (
-          <PierreErrorBoundary fallback={plainFallback} resetKey={`${normalizedPatch.length}:${mode}:${theme}`}>
-            <PatchDiff patch={normalizedPatch} options={options} disableWorkerPool />
+      {normalizedPatch ? (
+        editable ? (
+          <PierreErrorBoundary fallback={plainFallback} resetKey={`${normalizedPatch.length}:${theme}:${isEditing ? "edit" : "view"}`}>
+            <EditProvider createEditor={createPierreEditor}>
+              <Virtualizer className={cn("pierre-host overflow-auto max-h-130", className)} contentClassName="min-h-full">
+                {patchElement}
+              </Virtualizer>
+            </EditProvider>
           </PierreErrorBoundary>
         ) : (
-          plainFallback
-        )}
-      </div>
+          <div className={cn("pierre-host overflow-auto max-h-130", className)}>
+            <PierreErrorBoundary fallback={plainFallback} resetKey={`${normalizedPatch.length}:${mode}:${theme}`}>
+              {patchElement}
+            </PierreErrorBoundary>
+          </div>
+        )
+      ) : (
+        <div className={cn("pierre-host overflow-auto max-h-130", className)}>{plainFallback}</div>
+      )}
     </div>
   );
 }
@@ -290,26 +581,7 @@ export function PierreConflictView({
   );
 }
 
-const createPierreEditor: EditorFactory<undefined, undefined> = (editorType, options, editStateKey) =>
-  new Editor(editorType, options, editStateKey);
 
-const PIERRE_WINDOWS_KEYMAP: EditorKeymap = [
-  {
-    platform: "windows",
-    bindings: {
-      "ctrl+h": "openSearchReplacePanel",
-    },
-  },
-];
-
-const PIERRE_THEME_BLEND_CSS = ":host { --diffs-bg: var(--background); --diffs-fg: var(--foreground); }";
-
-export interface PierreEditorStatus {
-  canUndo: boolean;
-  canRedo: boolean;
-  line: number;
-  col: number;
-}
 
 export interface PierreFileEditorHandle {
   undo: () => void;
