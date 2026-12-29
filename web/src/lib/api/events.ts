@@ -1,4 +1,5 @@
 import { getAdminToken } from "./client";
+import type { GitApprovalRecord } from "./git";
 import type {
   ActiveCall,
   DiffEventSummary,
@@ -20,11 +21,12 @@ export type LiveRepoEvent =
   | { type: "panel"; panel: PanelState | null };
 
 export type LiveGlobalEvent =
-  | ({ type: "snapshot" } & GlobalEventsSnapshot)
+  | ({ type: "snapshot"; approvals?: GitApprovalRecord[] } & GlobalEventsSnapshot)
   | { type: "active"; active: ActiveCall[] }
   | { type: "tool"; item: ToolEvent }
   | { type: "output"; item: OutputEventSummary }
-  | { type: "diff"; item: DiffEventSummary };
+  | { type: "diff"; item: DiffEventSummary }
+  | { type: "approvals"; items: GitApprovalRecord[] };
 
 const SSE_STALL_TIMEOUT_MS = 45_000;
 const SSE_BACKOFF_STEPS_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const;

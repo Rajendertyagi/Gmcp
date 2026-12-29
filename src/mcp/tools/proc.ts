@@ -563,6 +563,10 @@ export function listManagedProcesses(repoId: string): ManagedProcess[] {
     .sort((a, b) => b.startedAt - a.startedAt);
 }
 
+export function listAllManagedProcesses(): ManagedProcess[] {
+  return [...managed.values()].sort((a, b) => b.startedAt - a.startedAt);
+}
+
 export async function stopManagedProcess(entry: ManagedProcess): Promise<void> {
   entry.stopRequested = true;
   entry.stopController.abort("stopRequested");

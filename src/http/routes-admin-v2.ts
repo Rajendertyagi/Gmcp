@@ -41,6 +41,7 @@ import { RESTART_EXIT_CODE } from "../ops/supervisor.ts";
 import { resolveGitBin, resolveRgBin, resolveShell } from "../ops/binaries.ts";
 import { ALLOWED_THEME_VARS } from "../../web/src/lib/theme-override.ts";
 import { createAdminGitRoutes } from "./routes-git.ts";
+import { createAdminMonitorRoutes } from "./routes-monitor.ts";
 import { guardAdminRequest } from "./routes-admin.ts";
 import type { GitService } from "../git/service.ts";
 import type { GitApprovalQueue } from "../git/approvals.ts";
@@ -868,8 +869,21 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     return createSseResponse(
       req,
       server,
-      () => ({ type: "snapshot", ...deps.events.getGlobalSnapshot() }),
-      (send) => deps.events.subscribeAll((msg: GlobalLiveMessage) => send(msg)),
+      () => ({
+        type: "snapshot",
+        ...deps.events.getGlobalSnapshot(),
+        ...(deps.gitApprovals ? { approvals: deps.gitApprovals.listPending() } : {}),
+      }),
+      (send) => {
+        const unsubEvents = deps.events.subscribeAll((msg: GlobalLiveMessage) => send(msg));
+        const unsubApprovals = deps.gitApprovals?.onChange((pending) => {
+          send({ type: "approvals", items: pending });
+        });
+        return () => {
+          unsubEvents();
+          unsubApprovals?.();
+        };
+      },
     );
   };
 
@@ -1855,6 +1869,14 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       repos: deps.repos,
       config: deps.config,
       ...(deps.configStore ? { configStore: deps.configStore } : {}),
+      audit: deps.audit,
+      ...(deps.gitService ? { gitService: deps.gitService } : {}),
+      ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),
+      guard,
+    }),
+    ...createAdminMonitorRoutes({
+      repos: deps.repos,
+      events: deps.events,
       audit: deps.audit,
       ...(deps.gitService ? { gitService: deps.gitService } : {}),
       ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),

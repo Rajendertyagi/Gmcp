@@ -3,17 +3,22 @@ import { Link } from "wouter";
 import { ArrowRight, CheckCircle2, XCircle, Globe, FolderGit2, Activity, Zap, AlertTriangle } from "lucide-react";
 import {
   api,
+  fetchGitApprovals,
   subscribeGlobalEvents,
   type AdminState,
   type AuditCoverage,
   type AuditItem,
   type DailyAuditCount,
+  type GitApprovalRecord,
   type TunnelHealth,
 } from "@/lib/api";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { RepoBadgeLink } from "@/components/event-feeds";
+import { ApprovalQueueBar } from "@/components/monitor/ApprovalQueueBar";
+import { FleetTable } from "@/components/monitor/FleetTable";
+import { SystemHealthStrip } from "@/components/monitor/SystemHealthStrip";
 import { fmtDuration, fmtTime } from "@/lib/utils";
 
 function formatLocalWeekday(dateKey: string): string {
@@ -83,6 +88,9 @@ export function OverviewPage({
   const [activity, setActivity] = useState<AuditItem[]>([]);
   const [dailyCounts, setDailyCounts] = useState<DailyAuditCount[]>([]);
   const [auditCoverage, setAuditCoverage] = useState<AuditCoverage | null>(null);
+  const [approvals, setApprovals] = useState<GitApprovalRecord[]>([]);
+  const [activeCallsCount, setActiveCallsCount] = useState<number | undefined>(undefined);
+  const [fleetRefreshSignal, setFleetRefreshSignal] = useState(0);
 
   const loadOverviewActivity = useCallback(() => {
     const tzOffsetMinutes = new Date().getTimezoneOffset();
@@ -99,37 +107,88 @@ export function OverviewPage({
       .catch(() => {});
   }, []);
 
-  useEffect(() => {
-    loadOverviewActivity();
-  }, [state?.instanceId, loadOverviewActivity]);
+  const loadApprovals = useCallback(() => {
+    void fetchGitApprovals()
+      .then((res) => {
+        if (res.ok && Array.isArray(res.items)) {
+          setApprovals(res.items);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | null = null;
+    loadOverviewActivity();
+    loadApprovals();
+  }, [state?.instanceId, loadOverviewActivity, loadApprovals]);
+
+  useEffect(() => {
+    let activityTimer: ReturnType<typeof setTimeout> | null = null;
+    let fleetTimer: ReturnType<typeof setTimeout> | null = null;
     let dirtyWhileHidden = false;
+
+    const scheduleFleetRefresh = () => {
+      if (fleetTimer) clearTimeout(fleetTimer);
+      fleetTimer = setTimeout(() => {
+        setFleetRefreshSignal((n) => n + 1);
+      }, 450);
+    };
+
     const stop = subscribeGlobalEvents((evt) => {
+      if (evt.type === "snapshot") {
+        setActiveCallsCount(evt.active.length);
+        if (Array.isArray(evt.approvals)) {
+          setApprovals(evt.approvals);
+        }
+        return;
+      }
+      if (evt.type === "approvals") {
+        setApprovals(evt.items);
+        if (document.visibilityState === "visible") {
+          scheduleFleetRefresh();
+        } else {
+          dirtyWhileHidden = true;
+        }
+        return;
+      }
+      if (evt.type === "active") {
+        setActiveCallsCount(evt.active.length);
+        if (document.visibilityState === "visible") {
+          scheduleFleetRefresh();
+        } else {
+          dirtyWhileHidden = true;
+        }
+        return;
+      }
       if (evt.type !== "tool") return;
       if (document.visibilityState !== "visible") {
         dirtyWhileHidden = true;
         return;
       }
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
+      if (activityTimer) clearTimeout(activityTimer);
+      activityTimer = setTimeout(() => {
         loadOverviewActivity();
       }, 600);
+      scheduleFleetRefresh();
     });
+
     const onVisibility = () => {
       if (document.visibilityState === "visible" && dirtyWhileHidden) {
         dirtyWhileHidden = false;
         loadOverviewActivity();
+        loadApprovals();
+        setFleetRefreshSignal((n) => n + 1);
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
+
     return () => {
-      if (timer) clearTimeout(timer);
+      if (activityTimer) clearTimeout(activityTimer);
+      if (fleetTimer) clearTimeout(fleetTimer);
       document.removeEventListener("visibilitychange", onVisibility);
       stop();
     };
-  }, [loadOverviewActivity]);
+  }, [loadOverviewActivity, loadApprovals]);
 
   const repos = state?.repos ?? [];
   const enabled = repos.filter((r) => r.enabled);
@@ -147,7 +206,7 @@ export function OverviewPage({
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Overview</h1>
           <p className="text-sm text-muted-foreground mt-0.5">
-            Live status of your GMcp server, repos, public tunnel, and recent MCP tool calls.
+            Live host telemetry, repository fleet status, Git approvals, public tunnel, and recent MCP tool calls.
           </p>
         </div>
         <div className="flex gap-2">
@@ -159,6 +218,15 @@ export function OverviewPage({
           </Link>
         </div>
       </div>
+
+      {/* Pending Git Approvals Bar (visible only when approvals are queued) */}
+      <ApprovalQueueBar
+        approvals={approvals}
+        onResolved={() => {
+          loadApprovals();
+          setFleetRefreshSignal((n) => n + 1);
+        }}
+      />
 
       {/* Tunnel banner when not configured or offline */}
       {!tunnel?.configured ? (
@@ -202,6 +270,14 @@ export function OverviewPage({
           </Link>
         </div>
       ) : null}
+
+      {/* Live Host & Server Health Strip */}
+      <SystemHealthStrip
+        tunnel={tunnel}
+        publicBaseUrl={state?.config.publicBaseUrl}
+        liveActiveCalls={activeCallsCount}
+        livePendingApprovals={approvals.length}
+      />
 
       {/* KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -264,6 +340,9 @@ export function OverviewPage({
         </Card>
       </div>
 
+      {/* Live Repository Fleet Table */}
+      <FleetTable refreshSignal={fleetRefreshSignal} />
+
       <div className="grid lg:grid-cols-5 gap-4">
         {/* 7-day trend */}
         <Card className="lg:col-span-2">
@@ -276,100 +355,49 @@ export function OverviewPage({
           </CardContent>
         </Card>
 
-        {/* Repos quick grid */}
+        {/* Recent tool calls */}
         <Card className="lg:col-span-3">
           <CardHeader className="flex-row items-center justify-between">
             <div>
-              <CardTitle>Repositories</CardTitle>
-              <CardDescription>Click any repo to open its live split-pane workspace</CardDescription>
+              <CardTitle>Recent tool calls</CardTitle>
+              <CardDescription>Latest 8 calls across all repos</CardDescription>
             </div>
-            <Link href="/admin/repos">
+            <Link href="/admin/activity">
               <Button variant="ghost" size="sm">
-                View all <ArrowRight className="h-3.5 w-3.5" />
+                Full activity <ArrowRight className="h-3.5 w-3.5" />
               </Button>
             </Link>
           </CardHeader>
           <CardContent>
-            {repos.length === 0 ? (
-              <div className="rounded-md border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
-                No repositories yet.{" "}
-                <Link href="/admin/repos" className="text-foreground underline">
-                  Add your first repo
-                </Link>
-                .
+            {activity.length === 0 ? (
+              <div className="py-6 text-center text-xs text-muted-foreground">
+                Nothing yet — tool calls from Gemini, Claude, ChatGPT, Cursor, or VS Code will appear here.
               </div>
             ) : (
               <div className="divide-y divide-border/60">
-                {repos.slice(0, 6).map((r) => (
-                  <Link
-                    key={r.id}
-                    href={`/admin/repos/${encodeURIComponent(r.id)}`}
-                    className="flex items-center justify-between gap-3 py-2.5 px-1.5 rounded-md hover:bg-accent/50 transition-colors"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-medium truncate">{r.name}</span>
-                        <Badge variant="outline">{r.profile}</Badge>
-                        {r.pausedWrites ? <Badge variant="warning">Paused</Badge> : null}
-                      </div>
-                      <div className="text-xs font-mono text-muted-foreground truncate">{r.path}</div>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <Badge variant={!r.enabled ? "outline" : r.available ? "success" : "destructive"}>
-                        {!r.enabled ? "disabled" : r.available ? "online" : "degraded"}
-                      </Badge>
-                      <ArrowRight className="h-3.5 w-3.5 text-muted-foreground" />
-                    </div>
-                  </Link>
+                {activity.slice(0, 8).map((item, i) => (
+                  <div key={`${item.requestId}-${i}`} className="flex items-center gap-3 py-2 text-xs">
+                    {item.ok ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 text-success shrink-0" />
+                    ) : (
+                      <XCircle className="h-3.5 w-3.5 text-destructive shrink-0" />
+                    )}
+                    <span className="font-mono text-muted-foreground w-16 shrink-0">{fmtTime(item.ts)}</span>
+                    {item.repoId ? (
+                      <RepoBadgeLink repoId={item.repoId} />
+                    ) : (
+                      <Badge variant="outline" className="shrink-0">-</Badge>
+                    )}
+                    <code className="font-mono font-medium shrink-0">{item.tool ?? item.event}</code>
+                    <span className="text-muted-foreground truncate flex-1">{item.summary || item.error || ""}</span>
+                    <span className="font-mono text-muted-foreground shrink-0">{fmtDuration(item.durationMs)}</span>
+                  </div>
                 ))}
               </div>
             )}
           </CardContent>
         </Card>
       </div>
-
-      {/* Recent tool calls */}
-      <Card>
-        <CardHeader className="flex-row items-center justify-between">
-          <div>
-            <CardTitle>Recent tool calls</CardTitle>
-            <CardDescription>Latest 8 calls across all repos</CardDescription>
-          </div>
-          <Link href="/admin/activity">
-            <Button variant="ghost" size="sm">
-              Full activity <ArrowRight className="h-3.5 w-3.5" />
-            </Button>
-          </Link>
-        </CardHeader>
-        <CardContent>
-          {activity.length === 0 ? (
-            <div className="py-6 text-center text-xs text-muted-foreground">
-              Nothing yet — tool calls from Gemini, Claude, ChatGPT, Cursor, or VS Code will appear here.
-            </div>
-          ) : (
-            <div className="divide-y divide-border/60">
-              {activity.slice(0, 8).map((item, i) => (
-                <div key={`${item.requestId}-${i}`} className="flex items-center gap-3 py-2 text-xs">
-                  {item.ok ? (
-                    <CheckCircle2 className="h-3.5 w-3.5 text-success shrink-0" />
-                  ) : (
-                    <XCircle className="h-3.5 w-3.5 text-destructive shrink-0" />
-                  )}
-                  <span className="font-mono text-muted-foreground w-16 shrink-0">{fmtTime(item.ts)}</span>
-                  {item.repoId ? (
-                    <RepoBadgeLink repoId={item.repoId} />
-                  ) : (
-                    <Badge variant="outline" className="shrink-0">-</Badge>
-                  )}
-                  <code className="font-mono font-medium shrink-0">{item.tool ?? item.event}</code>
-                  <span className="text-muted-foreground truncate flex-1">{item.summary || item.error || ""}</span>
-                  <span className="font-mono text-muted-foreground shrink-0">{fmtDuration(item.durationMs)}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </CardContent>
-      </Card>
     </div>
   );
 }

@@ -116,7 +116,7 @@ export class GitService {
     };
   }
 
-  async getStatus(repoRoot: string): Promise<GitRepoStatus> {
+  async getStatus(repoRoot: string, timeoutMs = 8_000): Promise<GitRepoStatus> {
     const empty: GitRepoStatus = {
       isGit: false,
       branch: null,
@@ -131,7 +131,7 @@ export class GitService {
       conflicted: [],
     };
 
-    const git = this.createClient(repoRoot, 8_000, true);
+    const git = this.createClient(repoRoot, timeoutMs, true);
     const isRepo = await git.checkIsRepo().catch(() => false);
     if (!isRepo) return empty;
 
@@ -203,6 +203,35 @@ export class GitService {
       files,
       conflicted,
     };
+  }
+
+  /**
+   * Local-only working tree + staged diff shortstat using official simple-git diffSummary.
+   * Falls back cleanly for unborn HEAD (repos with no commits yet).
+   */
+  async getWorkingTreeDiffSummary(
+    repoRoot: string,
+    timeoutMs = 4_000,
+  ): Promise<{ insertions: number; deletions: number; changed: number }> {
+    const git = this.createClient(repoRoot, timeoutMs, true);
+    try {
+      const summary = await git.diffSummary(["HEAD"]);
+      return {
+        insertions: summary.insertions,
+        deletions: summary.deletions,
+        changed: summary.changed,
+      };
+    } catch (err) {
+      if (!isUnbornHeadError(err)) {
+        throw err;
+      }
+      const summary = await git.diffSummary(["--cached"]).catch(() => null);
+      return {
+        insertions: summary?.insertions ?? 0,
+        deletions: summary?.deletions ?? 0,
+        changed: summary?.changed ?? 0,
+      };
+    }
   }
 
   async listBranches(
