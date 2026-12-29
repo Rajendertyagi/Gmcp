@@ -67,7 +67,7 @@ data/
 
 ### Data-directory exclusive lock (fixes current single-instance gap)
 - Currently `src/index.ts:31–73` only probes `http://<host>:<port>/health`. That does **not** prevent a second writer pointing at the same `GMCP_DATA_DIR` on a different `GMCP_PORT`, nor does it guard offline migration, backup restore, or recovery mode before HTTP binds.
-- Acquire an exclusive data-directory lock (`data/.gmcp.lock` with exclusive create/handle lock + stale-PID verification) **before** migration, DB open, backup/restore, or HTTP startup. Keep the `/health` probe only for the convenience UX of opening `/admin` in the browser when the same port is already serving.
+- Acquire a **race-safe, OS-released exclusive lock** on `data/.gmcp.lock` (open handle held for the full process lifetime with OS-level exclusive locking on Windows—no stale-PID file unlink races that can allow concurrent ownership) **before** migration, DB open, backup/restore, or HTTP startup. On process crash, the OS releases the lock automatically. Keep the `/health` probe only for the convenience UX of opening `/admin` in the browser when the same port is already serving.
 - Require local disk (not SMB/NFS or live cloud-synced folders). Never delete `-wal`/`-shm` manually to repair a database.
 
 ### Bootstrap `config.json` vs. SQLite `settings` mapping (`src/config.ts:324–415`)
@@ -105,7 +105,7 @@ Open existing installations with `new Database(path, { create: false, strict: tr
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = FULL;
-PRAGMA busy_timeout = 5000;
+PRAGMA busy_timeout = 500;
 PRAGMA wal_autocheckpoint = 1000;
 PRAGMA cache_size = -8192;
 PRAGMA temp_store = MEMORY;
@@ -116,9 +116,9 @@ PRAGMA optimize = 0x10002;
 
 - **Why `bun:sqlite` (not `Bun.SQL`):** `bun:sqlite` gives synchronous cached prepared statements (`db.query()`), synchronous `db.transaction(fn).immediate()`, `strict: true`, `using` disposal, `db.close(true)`, and `db.fileControl(...)` with zero async interleaving inside transactions.
 - **Verified Windows 11 Bun `1.5.0` / SQLite `3.54.1` durability & performance settings:**
-  - `busy_timeout = 5000` (5 seconds) absorbs transient Windows Defender/AV or checkpoint contention while staying tightly bounded.
+  - `busy_timeout = 500` (500 ms, benchmarked up to 1000 ms if needed) keeps synchronous SQLite waits short on Bun's single-threaded event loop so transient Windows Defender/AV or checkpoint contention never freezes all active chats for 5 seconds; longer contention uses bounded async-friendly retry outside the transaction.
   - `temp_store = MEMORY` keeps sort/group/retention temp B-trees in RAM instead of spawning temp files on Windows SSD.
-  - `journal_size_limit = 67108864` (64 MB) caps idle `-wal` file size after checkpoints so WAL doesn't stay bloated after retention batches.
+  - `journal_size_limit = 67108864` (64 MB) caps the `-wal`/journal file size **after a full checkpoint/reset** (it is **not** a hard limit on active WAL growth during sustained writes or open read transactions).
   - `mmap_size = 0` keeps memory-mapped DB I/O disabled on Windows so OS section mappings never trigger `EPERM`/`EBUSY` during backup restore or file replacement.
   - `PRAGMA optimize = 0x10002` on open and `PRAGMA optimize` on clean close/periodic maintenance keep query-planner index statistics fresh at near-zero cost.
   - Call `db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0)` after enabling WAL so `-wal`/`-shm` sidecars are removed on clean `db.close(true)` and never linger before restore or maintenance.
@@ -129,15 +129,20 @@ PRAGMA optimize = 0x10002;
 - Publish in-memory/SSE state and invalidate affected MCP sessions only **after** commit succeeds. Do **not** use `bun:sqlite` `onInsert`/`onUpdate`/`onDelete` hooks to emit SSE (they fire pre-commit and would leak rolled-back state).
 - Handle `SQLITE_BUSY` with bounded retry outside the transaction only for safely retryable operations; never blindly replay external side effects. `SQLITE_FULL` / `IOERR` / `CORRUPT` enter explicit degraded/recovery handling. Preserve original tool outcome when noncritical telemetry fails; critical state changes fail visibly.
 - Use TypeScript `using` disposal (`using checkDb = new Database(..., { readonly: true, strict: true })`) for short-lived backup/migration verification connections so Windows handles never leak on exceptions.
-- Close the primary DB with `PRAGMA optimize;` followed by `db.close(true)` only after draining accepted operations (`close(true)` throws if any statement/handle remains open). Run `PRAGMA wal_checkpoint(PASSIVE)` periodically if needed; `TRUNCATE` only at controlled idle/maintenance boundaries (and always immediately after any in-place maintenance `VACUUM;`). Inspect checkpoint return `{ busy, log, checkpointed }` and never spin on busy.
+- Close the primary DB with `PRAGMA optimize;` followed by `db.close(true)` only after draining accepted operations (`db.close(true)` **finalizes every outstanding statement**, releases the connection immediately, and throws only if SQLite reports an error while closing). Run `PRAGMA wal_checkpoint(PASSIVE)` periodically if needed; `TRUNCATE` only at controlled idle/maintenance boundaries (and always immediately after any in-place maintenance `VACUUM;`). Inspect checkpoint return `{ busy, log, checkpointed }` and never spin on busy.
 
 ---
 
 ## 5. Schema v1 (`STRICT`, verified against domain types)
 
-Use `PRAGMA user_version = 1` set inside the same transaction as DDL. Reject `user_version > 1` without mutation. All tables use `STRICT`. Operational/historical tables index `repo_id` **without** `ON DELETE CASCADE` against `repositories(id)` so removed-repo history (e.g., `gmcptest` snapshots) migrates cleanly and is never silently wiped on repo removal.
+Use `PRAGMA user_version = 1` set inside the same transaction as DDL, **plus** a persistent database identity/initialization marker in `app_meta` (e.g., `app_id = 'gmcp'`, `schema_version = 1`, `initialized_ms`, `db_instance_id`). Validate database identity, `user_version`, required tables, and initialization marker **before** modifying any database. Reject `user_version > 1` or mismatched identity without mutation. All tables use `STRICT`. Operational/historical tables index `repo_id` **without** `ON DELETE CASCADE` against `repositories(id)` so removed-repo history (e.g., `gmcptest` snapshots) migrates cleanly and is never silently wiped on repo removal.
 
 ```sql
+CREATE TABLE app_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) STRICT;
+
 CREATE TABLE settings (
   key TEXT PRIMARY KEY,
   value_json TEXT NOT NULL CHECK(json_valid(value_json))
@@ -226,6 +231,11 @@ CREATE INDEX events_repo_kind_time ON events(repo_id, kind, ts_ms DESC, id DESC)
 CREATE INDEX events_kind_time ON events(kind, ts_ms DESC, id DESC);
 CREATE INDEX events_retention ON events(ts_ms, id, kind);
 
+CREATE TABLE audit_meta (
+  singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+  current_generation INTEGER NOT NULL CHECK(current_generation >= 0)
+) STRICT;
+
 CREATE TABLE audit_events (
   seq INTEGER PRIMARY KEY,
   generation INTEGER NOT NULL CHECK(generation >= 0),
@@ -266,10 +276,10 @@ CREATE TABLE migration_manifest (
 ```
 
 ### Verified schema decisions
-- **Auth:** `oauth_codes` is intentionally omitted because `src/auth/oauth.ts:159–160` holds PKCE auth codes and 2-minute pairing codes in memory only. `oauth_access_tokens` and `oauth_refresh_tokens` preserve SHA-256 token hashes (`token_hash`), nullable universal `repo_id`, `read_only`, `expires_ms`, and `refresh_token_id` linkage. Legacy unhashed keys in `tokens.json` (if any) are hashed via the existing SHA-256 rule during migration. Explicit revocation transactions handle repo disable/remove, while `TokenStore.refreshAccessToken()` (`src/auth/tokens.ts:235–260`) preserves **non-rotating** refresh token renewal (keeping the same `refresh_token` and extending its sliding 90-day expiry while issuing a new `access_token` linked via `refresh_token_id` for Google Gemini Persistent Linking) and WP1 grant identity.
+- **Auth:** `oauth_codes` is intentionally omitted because `src/auth/oauth.ts:159–160` holds PKCE auth codes and 2-minute pairing codes in memory only. `oauth_access_tokens` and `oauth_refresh_tokens` preserve SHA-256 token hashes (`token_hash`), nullable universal `repo_id`, `read_only`, `expires_ms`, and `refresh_token_id` linkage. Legacy unhashed keys in `tokens.json` (if any) are hashed via the existing SHA-256 rule during migration. **Client deletion** (`OAuthStore.removeClient()`, `src/auth/oauth.ts:260–274`) must execute client row deletion and revocation of all associated `oauth_access_tokens` / `oauth_refresh_tokens` inside **one `.immediate()` transaction** (clearing matching in-memory auth codes only after commit). Explicit revocation transactions also handle repo disable/remove, while `TokenStore.refreshAccessToken()` (`src/auth/tokens.ts:235–260`) preserves **non-rotating** refresh token renewal (keeping the same `refresh_token` and extending its sliding 90-day expiry while issuing a new `access_token` linked via `refresh_token_id` for Google Gemini Persistent Linking) and WP1 grant identity.
 - **Secrets (`app_secrets`):** Stores `admin_token` (from `tokens.json`) and `auth_pin` (from `data/auth_pin.txt`). Never log secret values in audit, errors, or backup manifests.
 - **Goals (`seq`):** `src/store/goals.ts:44–63` returns goals in stored array order with numeric offset cursors (`"0"`, `"50"`). Storing monotonic `seq` per repo preserves exact insertion/list ordering and offset cursor compatibility.
-- **Snapshots:** `src/store/snapshots.ts:8–29` is strictly single-file-per-snapshot (`id`, `repoId`, `relPath`, `existed`, `originalContent`, `createdAt`, cap 50/repo, 1 MB/snapshot). No multi-file child table is needed. `content` is `NULL` when `existed = 0` and UTF-8 bytes (`Uint8Array`) when `existed = 1`, cleanly separating absent files from empty files without expanding into WP5.
+- **Snapshots:** `src/store/snapshots.ts:8–29` is strictly single-file-per-snapshot (`id`, `repoId`, `relPath`, `existed`, `originalContent`, `createdAt`, cap 50/repo, 1 MB/snapshot). Existing legacy snapshots store **decoded UTF-8 text** (`TextDecoder("utf-8", { ignoreBOM: true })`), not original raw bytes. Migration encodes legacy text losslessly as UTF-8 `BLOB` (`NULL` when `existed = 0`, `Uint8Array` when `existed = 1`), cleanly separating absent files from empty files without misrepresenting legacy snapshots as byte-exact backups for invalid UTF-8 sequences (raw binary preservation stays in WP5).
 
 ---
 
@@ -288,7 +298,8 @@ CREATE TABLE migration_manifest (
 - Use keyset pagination `(ts_ms, id) < (?, ?)` descending with `LIMIT pageSize + 1` and exact `repo_id`/`kind` predicates (`src/mcp/events.ts:753–815`). Map `getPage()` ISO `beforeTs` cursors deterministically to `ts_ms` (with `beforeId` tie-breaker), preserve original `ts` strings in DTOs, and compute `getGlobalSnapshot()` `meta.totals` (`tools`, `outputs`, `diffs`) and `meta.totalBytes` via SQLite `COUNT(*)` / `SUM(byte_size)` aggregates without selecting `payload_json`.
 - Active calls remain memory-only. Emit SSE only after commit; reconnect snapshot re-queries bounded rows.
 - Preserve existing caps and retention days (`LIMIT_SPECS`); distinguish live list cap from persisted history cap. Track `byte_size` using UTF-8 serialized logical record bytes (not JS string length; physical DB size is separate). Delete oldest rows in bounded batches with deterministic tie-breakers. Do not run retention during migration until parity is verified. Verify indexed access with `EXPLAIN QUERY PLAN`.
-- Keep `audit_events` separate from `events` because retention and clear/rotation semantics differ (`src/security/audit.ts:167–263`). Raw JSONL view becomes a generated export/tail from `audit_events`, not a second live file. `clear()` advances `generation` atomically and retains only the current and immediately previous generations (`generation >= current - 1`, pruning `generation < current - 1`, matching `audit.jsonl` + `audit.1.jsonl`); `query()`/`tail()` filter to `generation = current` while `dailyCounts()` aggregates across both `current` and `current - 1` (invalidating its 60s cache on `clear()`). Never deduplicate audit rows by `requestId` alone.
+- Keep `audit_events` separate from `events` because retention and clear/rotation semantics differ (`src/security/audit.ts:167–263`). Track `current_generation` persistently in `audit_meta` so generation advances and empty post-clear states survive restarts deterministically. Raw JSONL view becomes a generated export/tail from `audit_events`, not a second live file. `clear()` advances `audit_meta.current_generation` atomically and retains only the current and immediately previous generations (`generation >= current - 1`, pruning `generation < current - 1`, matching `audit.jsonl` + `audit.1.jsonl`); `query()`/`tail()` filter to `generation = current` while `dailyCounts()` aggregates across both `current` and `current - 1` (invalidating its 60s cache on `clear()`). Never deduplicate audit rows by `requestId` alone.
+- **Audit-derived tool events (`src/mcp/events.ts:912–949` `hydrateFromAudit`):** Today startup reconstructs `ToolEvent` rows from `audit.jsonl` with fresh random UUIDv7 IDs. During one-time migration, import eligible historical audit-derived tool events into `events` (`kind = 'tool'`) **once** using deterministic stable IDs (e.g., `audit:<generation>:<seq>`), so migration retries are idempotent and produce zero duplicates. After cutover, live tool calls write directly to `events` — startup never re-hydrates from `audit_events`.
 - Update `ActivityPage.tsx`, `ThemePage.tsx`, `ClientsAuthPage.tsx`, and `routes-oauth.ts` storage wording without UI redesign.
 
 ---
@@ -305,9 +316,9 @@ CREATE TABLE migration_manifest (
 
 ## 9. Backup, restore and recovery
 
-- **Backup (`VACUUM INTO`):** Execute `VACUUM INTO ?` outside any transaction with a unique nonexistent target path on the same volume. Flush the file, verify `PRAGMA integrity_check` and `PRAGMA foreign_key_check` on an independent readonly connection, and record SHA-256 + `user_version`. Each verified backup generation directory includes `gmcp.sqlite`, `config.json`, and `manifest.json` (never user repos, never logged secrets). Serialize bootstrap config updates during backup. Publish generation atomically only after validation. Retention: last 3 verified daily backups plus pre-migration/pre-restore backups; never delete the last known good generation.
-- **Restore:** Owner-only local maintenance action with explicit confirmation. Acquire `data/.gmcp.lock`, stop MCP intake and tunnel, drain calls, close DB (`close(true)`), and take a safety backup where possible (preserve corrupt originals separately). Validate candidate schema, hashes, integrity, and config. Use a durable restore journal for crash-safe publication; move old DB + `-wal` + `-shm` together only after handles are closed (never attach an old WAL to a restored DB). Reopen, validate, invalidate all live MCP sessions, and restart normal service only on success. Because older backups may revive revoked grants, require an explicit owner choice to **revoke restored OAuth/refresh tokens (recommended)** or retain them.
-- **Safe Recovery Mode:** Loopback-only owner WebUI + `/health` only; block all public MCP, OAuth, tunnel, and mutation endpoints. Trigger on corrupt/missing DB (when install evidence exists), failed integrity check, unsupported `user_version`, corrupt dual `config.json`+`.bak`, or incomplete migration/restore journal. Never overwrite corrupt files or silently initialize an empty DB. Explicit factory reset requires owner confirmation and archives existing files first.
+- **Backup (`VACUUM INTO`):** Execute `VACUUM INTO ?` outside any transaction with a unique nonexistent target path on the same volume, scheduled during idle/off-peak windows (or explicit owner trigger) so maintenance never competes with active chat bursts. Flush the file, verify `PRAGMA integrity_check` and `PRAGMA foreign_key_check` on an independent readonly connection, and record SHA-256 + `user_version`. Each verified backup generation directory includes `gmcp.sqlite`, `config.json`, and `manifest.json` (never user repos, never logged secrets). Serialize bootstrap config updates during backup. Publish generation atomically only after validation. Retention: last 3 verified daily backups plus pre-migration/pre-restore backups; never delete the last known good generation.
+- **Restore:** Owner-only local maintenance action with explicit confirmation. Acquire `data/.gmcp.lock`, stop MCP intake and tunnel, drain active calls, and **take a verified safety backup via `VACUUM INTO` BEFORE closing a healthy database** (when the DB is unhealthy/corrupt, preserve the corrupt DB + `-wal` + `-shm` files separately). Then close the DB (`close(true)`), validate candidate schema/identity/hashes/integrity/config, and use a durable restore journal for crash-safe publication. Move old DB + `-wal` + `-shm` together only after handles are closed (never attach an old WAL to a restored DB). Reopen, validate, invalidate all live MCP sessions, and restart normal service only on success. Because older backups may revive revoked grants, require an explicit owner choice to **revoke restored OAuth/refresh tokens (recommended)** or retain them.
+- **Safe Recovery Mode:** Loopback-only owner WebUI + `/health` only, **authenticated independently of the normal SQLite auth tables** (e.g., ephemeral loopback-only recovery session/token printed to local owner console or env override — never dependent on `app_secrets` or `oauth_access_tokens` inside a corrupt DB). Block all public MCP, OAuth, tunnel, and mutation endpoints. Trigger on corrupt/missing DB (when install evidence exists), failed identity/integrity check, unsupported `user_version`, corrupt dual `config.json`+`.bak`, or incomplete migration/restore journal. Never overwrite corrupt files or silently initialize an empty DB. Explicit factory reset requires owner confirmation and archives existing files first.
 
 ---
 
@@ -396,16 +407,16 @@ Benchmark sanitized 15.9 MB-class real history + synthetic 10k/100k rows on the 
 ## 13. Acceptance gates
 
 - **G1 Inventory:** Every persistent file/caller mapped; zero orphan writers; pinned Bun `1.5.0` / SQLite `3.54.1` and baseline SHA recorded.
-- **G2 Schema:** Fresh init & versioned checks; `user_version > 1` rejected without mutation; `STRICT`, `CHECK`, `integrity_check`, and `foreign_key_check` pass.
-- **G3 Migration:** Exact record counts and canonical hashes per domain/repo, snapshot byte hashes, audit order, `admin_token`/`auth_pin` + OAuth lookup/expiry/revocation parity; zero silent drops (including steering overflow and removed-repo history).
-- **G4 Atomicity:** Concurrent goal edits, steering add/show/ack, token refresh/revoke, registry updates; zero lost updates, cross-repo leakage, premature SSE, or async tx callbacks.
-- **G5 Crash & lock matrix:** Process kill before/during/after commit, import, checkpoint, config publication, backup, and restore; second-process lock rejection on same `GMCP_DATA_DIR` across different ports; fault injection (disk full, access denied, sharing violation, `SQLITE_BUSY`, malformed source, corrupt/missing DB, unsupported schema). Note: process-kill tests do not prove physical power-loss durability.
+- **G2 Schema:** Fresh init & versioned checks; validate `app_meta` identity/init marker before any mutation; `user_version > 1` or mismatched identity rejected without mutation; `STRICT`, `CHECK`, `integrity_check`, and `foreign_key_check` pass; `audit_meta.current_generation` persists across clear + restart.
+- **G3 Migration:** Exact record counts and canonical hashes per domain/repo, snapshot UTF-8 text losslessness, audit order, one-time idempotent import of audit-derived tool events with stable IDs (zero duplicates on retry), `admin_token`/`auth_pin` + OAuth lookup/expiry/revocation parity; zero silent drops (including steering overflow and removed-repo history).
+- **G4 Atomicity:** Concurrent goal edits, steering add/show/ack, token refresh/revoke, atomic OAuth client deletion + token revocation, registry updates; zero lost updates, cross-repo leakage, premature SSE, or async tx callbacks.
+- **G5 Crash & lock matrix:** Process kill before/during/after commit, import, checkpoint, config publication, backup, and restore; race-safe OS-released lock contention tests across competing processes and maintenance ops on the same `GMCP_DATA_DIR` (different ports, crash release without stale-PID unlink); fault injection (disk full, access denied, sharing violation, `SQLITE_BUSY`, malformed source, corrupt/missing DB, unsupported schema). Note: process-kill tests do not prove physical power-loss durability.
 - **G6 WP1/WP2 combined live acceptance:** Single rebuild/restart after 34-E audit — two simultaneous Gemini chats targeting different repos through one GMcp instance while repeatedly switching WebUI active repo; verify routing, steering repeat-until-`ackIds`, and persistence across restart; test recovery only in an isolated temp `GMCP_DATA_DIR`.
 - **G7 Events & audit:** Equal timestamps, cursor boundaries, global/repo pages, deleted rows, summary/detail isolation, retention, logical audit rotation, reconnect SSE, and failed telemetry isolation.
 - **G8 Snapshots:** Empty vs absent file (`BLOB` vs `NULL`), BOM/CRLF text parity, exact revert, failed snapshot blocks edit, repo removal never deletes user files.
 - **G9 Backup & recovery:** `VACUUM INTO` from live WAL restores cleanly; failed backup keeps last good; corrupt originals preserved; recovery mode blocks public MCP; restore prompts for token revocation; factory reset explicit.
 - **G10 Performance:** Meet Section 12 thresholds + 4h soak with raw hardware/benchmark report.
-- **G11 CI:** Frozen root/web install, backend/web typecheck, lint, full test suite, Windows `gmcp.exe` build & smoke; report exact SHA and all CI jobs.
+- **G11 CI:** Frozen root/web install, backend/web typecheck, lint, full test suite, Windows `gmcp.exe` build & post-build smoke (startup, DB open, lock contention, clean shutdown against an isolated temp `GMCP_DATA_DIR`); report exact SHA and all CI jobs.
 - **G12 Cutover:** Zero app-owned legacy JSON/JSONL/text writes after restart (except `config.json` & `crash.log`); `migration-archive/` hashes unchanged; owner approval before live data migration.
 
 ---
