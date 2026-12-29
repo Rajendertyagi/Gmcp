@@ -1,8 +1,8 @@
 # GMcp — Foundation Stabilization Plan (Revision 3.5 — Unified SQLite Storage Architecture for WP3A / WP3B / WP4)
 
 - **Target Branch:** `feat/git-manager-live-monitor` (WP0 approved at `749c9ff`, CI `#52565054238`; WP1 approved at `888aef4`, CI `#52582475799`; WP2 code approved & frozen at `2b9c5fc`, CI `#52596710661`, `218/218` tests; relative to `master` at `97e5521`)
-- **Status:** WP0 & WP1 complete and approved (live Gemini verified); WP2 code approved & frozen at `2b9c5fc` (live acceptance deferred to combined WP1–WP4 gate); WP3 & WP4 unified into a single `bun:sqlite` (`data/gmcp.db`) + `config.json` storage architecture, pending independent plan approval before WP3A implementation
-- **Scope Policy:** Stabilization defects, durability, multi-repo concurrency, and operational reliability only. One local SQLite database (`bun:sqlite`) plus one JSON config file (`config.json`); no ORM, external database, new dependencies, permanent dual-write system, or unrelated refactoring.
+- **Status:** WP0 & WP1 complete and approved (live Gemini verified); WP2 code approved & frozen at `2b9c5fc` (live acceptance deferred to combined WP1–WP4 gate); **for WP3 + WP4, `docs/GMcp_WP3_WP4_SQLite_Plan.md` is now the single authoritative, locally verified specification** (Packages 34-A through 34-E), pending owner sign-off before Package 34-A implementation.
+- **Scope Policy:** Stabilization defects, durability, multi-repo concurrency, and operational reliability only. One local SQLite database (`bun:sqlite`) plus one minimal bootstrap JSON config file (`config.json`); no ORM, external database, new dependencies, permanent dual-write system, or unrelated refactoring.
 
 ---
 
