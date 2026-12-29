@@ -1,4 +1,4 @@
-import path from "node:path";
+import { canonicalizePathSync } from "../security/paths.ts";
 
 const SAFE_REF_RE = /^[A-Za-z0-9._/~^@:+-]+$/;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9._/-]+$/;
@@ -66,6 +66,6 @@ export function parseNumstatMap(raw: string): { addMap: Map<string, number>; del
 }
 
 export function normalizeFsPath(p: string): string {
-  const resolved = path.resolve(p).replace(/[\\/]+$/, "");
+  const resolved = canonicalizePathSync(p).replace(/[\\/]+$/, "");
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }

@@ -148,11 +148,19 @@ describe("resolveRepoPath", () => {
       await expect(resolveRepoPath(realRoot, "escape-link/secret.txt")).rejects.toBeInstanceOf(PathAccessError);
 
       // 4. Windows 8.3 short-path alias (when 8.3 short names exist on the temp volume)
-      const shortProc = Bun.spawnSync(["cmd.exe", "/c", `for %I in ("${realRoot}") do @echo %~sI`], {
-        stdout: "pipe",
-        stderr: "pipe",
-        windowsHide: true,
-      });
+      const shortProc = Bun.spawnSync(
+        [
+          "powershell.exe",
+          "-NoProfile",
+          "-Command",
+          `(New-Object -ComObject Scripting.FileSystemObject).GetFolder('${realRoot.replaceAll("'", "''")}').ShortPath`,
+        ],
+        {
+          stdout: "pipe",
+          stderr: "pipe",
+          windowsHide: true,
+        },
+      );
       const shortRoot = new TextDecoder().decode(shortProc.stdout).trim();
       if (shortRoot && shortRoot.includes("~")) {
         expect(canonicalizePathSync(shortRoot)).toBe(canonicalRoot);
