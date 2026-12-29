@@ -47,8 +47,11 @@ jobs:
         working-directory: web
         run: bun run typecheck
 
+      - name: Build production Web UI (bun run build:ui)
+        run: bun run build:ui
+
       - name: Run full test suite (bun test)
         run: bun test
 
-      - name: Production build (UI + Windows executable)
-        run: bun run build
+      - name: Build Windows executable (bun run build:exe)
+        run: bun run build:exe
