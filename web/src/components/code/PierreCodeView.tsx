@@ -1,6 +1,16 @@
 import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parsePatchFiles, UnresolvedFile, type UnresolvedFileOptions } from "@pierre/diffs";
-import { PatchDiff, type FileDiffOptions } from "@pierre/diffs/react";
+import { Editor, type EditorOptions } from "@pierre/diffs/edit";
+import {
+  EditProvider,
+  File,
+  PatchDiff,
+  type EditorFactory,
+  type FileDiffOptions,
+  type FileEditChangeHandler,
+  type FileEditCompleteHandler,
+  type FileOptions,
+} from "@pierre/diffs/react";
 import { AlignJustify, Check, Columns2, Copy, WrapText } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -275,6 +285,112 @@ export function PierreConflictView({
       ) : (
         <div ref={containerRef} />
       )}
+    </div>
+  );
+}
+
+const createPierreEditor: EditorFactory<undefined, undefined> = (editorType, options, editStateKey) =>
+  new Editor(editorType, options, editStateKey);
+
+const PIERRE_FILE_EDITOR_OPTIONS: EditorOptions<"file", undefined, undefined> = {
+  matchBrackets: true,
+  autoSurround: "default",
+  roundedSelection: true,
+  searchPanel: "editor",
+};
+
+export interface PierreFileEditorProps {
+  filePath: string;
+  content: string;
+  readOnly?: boolean;
+  wrap?: boolean;
+  resetKey?: string;
+  onChange?: (nextContent: string) => void;
+  onSaveShortcut?: () => void;
+  className?: string;
+}
+
+export function PierreFileEditor({
+  filePath,
+  content,
+  readOnly = false,
+  wrap = false,
+  resetKey,
+  onChange,
+  onSaveShortcut,
+  className,
+}: PierreFileEditorProps) {
+  const { theme } = useTheme();
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const onSaveShortcutRef = useRef(onSaveShortcut);
+  onSaveShortcutRef.current = onSaveShortcut;
+
+  const file = useMemo(() => ({ name: filePath, contents: content }), [filePath, content]);
+
+  const options = useMemo<FileOptions<undefined, undefined>>(
+    () => ({
+      preferredHighlighter: "highlights",
+      theme: { dark: "pierre-dark", light: "pierre-light" },
+      themeType: theme,
+      overflow: wrap ? "wrap" : "scroll",
+      disableFileHeader: true,
+      disableLineNumbers: false,
+    }),
+    [theme, wrap],
+  );
+
+  const handleEditChange = useCallback<FileEditChangeHandler<undefined, undefined>>((event) => {
+    onChangeRef.current?.(event.file.contents);
+  }, []);
+
+  const handleEditComplete = useCallback<FileEditCompleteHandler<undefined, undefined>>(() => "reject", []);
+
+  const fallback = readOnly ? (
+    <pre
+      className={cn(
+        "p-3 font-mono text-xs leading-5 text-foreground",
+        wrap ? "whitespace-pre-wrap break-all" : "whitespace-pre",
+      )}
+    >
+      {content}
+    </pre>
+  ) : (
+    <textarea
+      className="h-full min-h-96 w-full resize-none bg-background p-3 font-mono text-xs leading-5 text-foreground focus:outline-none"
+      defaultValue={content}
+      onChange={(e) => onChangeRef.current?.(e.target.value)}
+      spellCheck={false}
+    />
+  );
+
+  return (
+    <div
+      className={cn("pierre-editor-host h-full min-h-96", className)}
+      onKeyDown={(e) => {
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "s") {
+          e.preventDefault();
+          onSaveShortcutRef.current?.();
+        }
+      }}
+    >
+      <PierreErrorBoundary
+        fallback={fallback}
+        resetKey={`${filePath}:${resetKey ?? ""}:${readOnly ? "ro" : "rw"}:${theme}`}
+      >
+        <EditProvider createEditor={createPierreEditor}>
+          <File
+            key={resetKey ?? filePath}
+            file={file}
+            options={options}
+            editorOptions={PIERRE_FILE_EDITOR_OPTIONS}
+            edit={!readOnly}
+            disableWorkerPool
+            onEditChange={handleEditChange}
+            onEditComplete={handleEditComplete}
+          />
+        </EditProvider>
+      </PierreErrorBoundary>
     </div>
   );
 }

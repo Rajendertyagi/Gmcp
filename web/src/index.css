@@ -181,3 +181,9 @@
   --diffs-font-size: 12px;
   --diffs-line-height: 1.5;
 }
+
+.pierre-editor-host {
+  --diffs-font-family: var(--font-mono);
+  --diffs-font-size: 13px;
+  --diffs-line-height: 1.55;
+}

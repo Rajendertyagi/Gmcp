@@ -13,40 +13,9 @@ import {
   Lock,
 } from "lucide-react";
 import { toast } from "sonner";
-import { Compartment, EditorState, type Extension } from "@codemirror/state";
-import {
-  EditorView,
-  keymap,
-  lineNumbers,
-  highlightActiveLine,
-  highlightActiveLineGutter,
-  drawSelection,
-  dropCursor,
-  highlightSpecialChars,
-} from "@codemirror/view";
-import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import {
-  bracketMatching,
-  defaultHighlightStyle,
-  foldGutter,
-  foldKeymap,
-  indentOnInput,
-  syntaxHighlighting,
-} from "@codemirror/language";
-import { highlightSelectionMatches, searchKeymap } from "@codemirror/search";
-import { oneDark } from "@codemirror/theme-one-dark";
-import { javascript } from "@codemirror/lang-javascript";
-import { json } from "@codemirror/lang-json";
-import { html } from "@codemirror/lang-html";
-import { css } from "@codemirror/lang-css";
-import { markdown } from "@codemirror/lang-markdown";
-import { python } from "@codemirror/lang-python";
-import { rust } from "@codemirror/lang-rust";
-import { sql } from "@codemirror/lang-sql";
-import { yaml } from "@codemirror/lang-yaml";
+import { PierreFileEditor } from "@/components/code/PierreCodeView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { useTheme } from "@/lib/theme";
 import { fmtBytes } from "@/lib/utils";
 import type { GitChangeFile } from "./file-tree";
 
@@ -61,111 +30,6 @@ function parseSimpleCsv(raw: string, delimiter: string): string[][] {
   return rows;
 }
 
-function languageExtensionForPath(filePath: string): Extension {
-  const lower = filePath.toLowerCase();
-  const dot = lower.lastIndexOf(".");
-  const ext = dot >= 0 ? lower.slice(dot) : "";
-  switch (ext) {
-    case ".ts":
-    case ".mts":
-    case ".cts":
-      return javascript({ typescript: true });
-    case ".tsx":
-      return javascript({ typescript: true, jsx: true });
-    case ".js":
-    case ".mjs":
-    case ".cjs":
-      return javascript();
-    case ".jsx":
-      return javascript({ jsx: true });
-    case ".json":
-    case ".jsonc":
-      return json();
-    case ".html":
-    case ".htm":
-    case ".svg":
-    case ".xml":
-      return html();
-    case ".css":
-    case ".scss":
-      return css();
-    case ".md":
-    case ".mdx":
-      return markdown();
-    case ".py":
-    case ".pyw":
-      return python();
-    case ".rs":
-      return rust();
-    case ".sql":
-      return sql();
-    case ".yml":
-    case ".yaml":
-      return yaml();
-    default:
-      return [];
-  }
-}
-
-const baseEditorTheme = EditorView.theme({
-  "&": {
-    height: "100%",
-    fontSize: "13px",
-    fontFamily: "var(--font-mono)",
-    backgroundColor: "transparent",
-  },
-  ".cm-scroller": {
-    overflow: "auto",
-    fontFamily: "var(--font-mono)",
-    lineHeight: "1.55",
-  },
-  ".cm-gutters": {
-    borderRight: "1px solid var(--border)",
-    backgroundColor: "color-mix(in oklch, var(--secondary) 45%, transparent)",
-    color: "var(--muted-foreground)",
-    fontVariantNumeric: "tabular-nums",
-  },
-  ".cm-activeLineGutter": {
-    backgroundColor: "color-mix(in oklch, var(--accent) 70%, transparent)",
-  },
-  ".cm-content": {
-    padding: "8px 0",
-  },
-  "&.cm-focused": {
-    outline: "none",
-  },
-});
-
-const darkThemeExtension: Extension = [
-  oneDark,
-  EditorView.theme(
-    {
-      "&": { color: "var(--foreground)", backgroundColor: "var(--background)" },
-      ".cm-gutters": {
-        borderRight: "1px solid var(--border)",
-        backgroundColor: "color-mix(in oklch, var(--secondary) 45%, transparent)",
-        color: "var(--muted-foreground)",
-      },
-      ".cm-activeLine": { backgroundColor: "color-mix(in oklch, var(--accent) 45%, transparent)" },
-      ".cm-activeLineGutter": { backgroundColor: "color-mix(in oklch, var(--accent) 70%, transparent)" },
-      ".cm-selectionBackground, &.cm-focused .cm-selectionBackground": {
-        backgroundColor: "color-mix(in oklch, var(--primary) 25%, transparent)",
-      },
-    },
-    { dark: true },
-  ),
-];
-
-const lightThemeExtension: Extension = [
-  syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
-  EditorView.theme(
-    {
-      "&": { color: "var(--foreground)", backgroundColor: "var(--background)" },
-      ".cm-activeLine": { backgroundColor: "color-mix(in oklch, var(--accent) 45%, transparent)" },
-    },
-    { dark: false },
-  ),
-];
 
 export function FileViewer({
   path,
@@ -192,11 +56,11 @@ export function FileViewer({
   onDirtyChange?: (dirty: boolean) => void;
   onClose?: () => void;
 }) {
-  const { theme } = useTheme();
   const [wrap, setWrap] = useState(false);
   const [copiedKey, setCopiedKey] = useState("");
   const [draft, setDraft] = useState(content);
   const [saving, setSaving] = useState(false);
+  const [resetGen, setResetGen] = useState(0);
 
   const ext = path.slice(path.lastIndexOf(".")).toLowerCase();
   const isCsv = ext === ".csv" || ext === ".tsv";
@@ -213,6 +77,12 @@ export function FileViewer({
   }, [path, content]);
 
   useEffect(() => {
+    if (readOnly) {
+      setDraft(content);
+    }
+  }, [readOnly, content]);
+
+  useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
 
@@ -221,7 +91,7 @@ export function FileViewer({
     [isCsv, draft, ext],
   );
 
-  // Refs for stable callbacks inside CodeMirror keymap/listener
+  // Refs for stable callbacks inside Ctrl+S save handler
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const contentRef = useRef(content);
@@ -244,99 +114,17 @@ export function FileViewer({
     }
   };
 
-  const triggerSaveRef = useRef(triggerSave);
-  triggerSaveRef.current = triggerSave;
+  const handleRevert = () => {
+    setDraft(content);
+    setResetGen((g) => g + 1);
+  };
 
-  // CodeMirror 6 instance & compartments
-  const hostRef = useRef<HTMLDivElement | null>(null);
-  const viewRef = useRef<EditorView | null>(null);
-  const langComp = useRef(new Compartment());
-  const themeComp = useRef(new Compartment());
-  const wrapComp = useRef(new Compartment());
-  const readOnlyComp = useRef(new Compartment());
-
-  const showEditor = !isBinary && !(isCsv && csvMode === "table");
-
-  useEffect(() => {
-    if (!showEditor || !hostRef.current) return;
-
-    const state = EditorState.create({
-      doc: draftRef.current,
-      extensions: [
-        lineNumbers(),
-        highlightActiveLineGutter(),
-        highlightSpecialChars(),
-        history(),
-        foldGutter(),
-        drawSelection(),
-        dropCursor(),
-        indentOnInput(),
-        bracketMatching(),
-        highlightActiveLine(),
-        highlightSelectionMatches(),
-        keymap.of([
-          {
-            key: "Mod-s",
-            run: () => {
-              void triggerSaveRef.current();
-              return true;
-            },
-          },
-          indentWithTab,
-          ...defaultKeymap,
-          ...historyKeymap,
-          ...searchKeymap,
-          ...foldKeymap,
-        ]),
-        baseEditorTheme,
-        langComp.current.of(languageExtensionForPath(path)),
-        themeComp.current.of(theme === "dark" ? darkThemeExtension : lightThemeExtension),
-        wrapComp.current.of(wrap ? EditorView.lineWrapping : []),
-        readOnlyComp.current.of([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
-        EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
-            setDraft(update.state.doc.toString());
-          }
-        }),
-      ],
-    });
-
-    const view = new EditorView({ state, parent: hostRef.current });
-    viewRef.current = view;
-
-    return () => {
-      view.destroy();
-      viewRef.current = null;
-    };
-    // Recreate cleanly only when switching files or toggling table/raw view
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [path, showEditor]);
-
-  // Keep external reloads / reverts synced into the editor
-  useEffect(() => {
-    const view = viewRef.current;
-    if (!view) return;
-    const cur = view.state.doc.toString();
-    if (cur !== draft) {
-      view.dispatch({
-        changes: { from: 0, to: cur.length, insert: draft },
-      });
-    }
-  }, [draft]);
-
-  // Reconfigure theme, wrap, language, readOnly live without losing cursor/scroll
-  useEffect(() => {
-    const view = viewRef.current;
-    if (!view) return;
-    view.dispatch({
-      effects: [
-        themeComp.current.reconfigure(theme === "dark" ? darkThemeExtension : lightThemeExtension),
-        wrapComp.current.reconfigure(wrap ? EditorView.lineWrapping : []),
-        langComp.current.reconfigure(languageExtensionForPath(path)),
-        readOnlyComp.current.reconfigure([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
-      ],
-    });
-  }, [theme, wrap, path, readOnly]);
+  const handleReload = async () => {
+    if (!onReload) return;
+    await onReload();
+    setDraft(contentRef.current);
+    setResetGen((g) => g + 1);
+  };
 
   const copy = (text: string, key: string, label: string) => {
     void navigator.clipboard.writeText(text).then(
@@ -395,7 +183,7 @@ export function FileViewer({
                   variant="ghost"
                   size="sm"
                   className="h-7 px-2 text-xs"
-                  onClick={() => setDraft(content)}
+                  onClick={handleRevert}
                   title="Discard unsaved edits"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
@@ -409,7 +197,7 @@ export function FileViewer({
               variant="ghost"
               size="icon"
               className="h-7 w-7"
-              onClick={() => void onReload()}
+              onClick={() => void handleReload()}
               title="Reload from disk"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -470,31 +258,43 @@ export function FileViewer({
             <div className="font-medium text-foreground">Binary file</div>
             <p>Binary files cannot be edited or rendered as text here.</p>
           </div>
-        ) : isCsv && csvMode === "table" && csvRows.length > 0 ? (
-          <table className="w-full text-xs font-mono border-collapse">
-            <thead className="sticky top-0 bg-secondary/90 backdrop-blur-xs">
-              <tr>
-                {csvRows[0]!.map((cell, i) => (
-                  <th key={i} className="border-b border-r border-border px-2.5 py-1.5 text-left font-semibold">
-                    {cell}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {csvRows.slice(1).map((row, ri) => (
-                <tr key={ri} className="border-b border-border/50 hover:bg-secondary/20">
-                  {row.map((cell, ci) => (
-                    <td key={ci} className="border-r border-border/40 px-2.5 py-1 whitespace-nowrap">
-                      {cell}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
         ) : (
-          <div ref={hostRef} className="h-full min-h-[380px]" />
+          <>
+            {isCsv && csvMode === "table" && csvRows.length > 0 ? (
+              <table className="w-full text-xs font-mono border-collapse">
+                <thead className="sticky top-0 bg-secondary/90 backdrop-blur-xs">
+                  <tr>
+                    {csvRows[0]!.map((cell, i) => (
+                      <th key={i} className="border-b border-r border-border px-2.5 py-1.5 text-left font-semibold">
+                        {cell}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {csvRows.slice(1).map((row, ri) => (
+                    <tr key={ri} className="border-b border-border/50 hover:bg-secondary/20">
+                      {row.map((cell, ci) => (
+                        <td key={ci} className="border-r border-border/40 px-2.5 py-1 whitespace-nowrap">
+                          {cell}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : null}
+            <PierreFileEditor
+              filePath={path}
+              content={content}
+              readOnly={readOnly}
+              wrap={wrap}
+              resetKey={`${path}:${resetGen}`}
+              onChange={setDraft}
+              onSaveShortcut={() => void triggerSave()}
+              className={isCsv && csvMode === "table" && csvRows.length > 0 ? "hidden" : undefined}
+            />
+          </>
         )}
       </div>
     </div>
