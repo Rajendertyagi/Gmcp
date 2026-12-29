@@ -8,6 +8,7 @@ export interface SteerLoadToken {
 export interface SteerLoadGuard {
   setActiveRepo: (repoId: string) => void;
   beginLoad: (repoId: string) => SteerLoadToken;
+  invalidate: () => void;
   isCurrent: (token: SteerLoadToken) => boolean;
   isActiveRepo: (repoId: string) => boolean;
 }
@@ -30,6 +31,9 @@ export function createSteerLoadGuard(initialRepoId: string): SteerLoadGuard {
     beginLoad(repoId: string): SteerLoadToken {
       seq += 1;
       return { repoId, seq };
+    },
+    invalidate() {
+      seq += 1;
     },
     isCurrent(token: SteerLoadToken): boolean {
       return token.repoId === activeRepoId && token.seq === seq;

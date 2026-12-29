@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { McpServer } from "@modelcontextprotocol/server";
+import { McpServer, type CallToolResult, type ServerContext } from "@modelcontextprotocol/server";
 import type { AppLimits, RepoContext } from "../types.ts";
 import type { AuditLog } from "../security/audit.ts";
 import type { RepoEventBus } from "./events.ts";
@@ -55,6 +55,60 @@ const repoArgField = z
   .min(1, MISSING_REPO_MESSAGE)
   .describe("Target repo ID (required on universal /mcp calls. Call list_repos to list available enabled repos.)");
 
+export async function appendSteerNotesToResult(
+  result: CallToolResult,
+  opts: {
+    shouldPiggyback: boolean;
+    steer?: SteerStore | undefined;
+    events?: RepoEventBus | undefined;
+    repoId: string;
+    toolName: string;
+  },
+): Promise<CallToolResult> {
+  const hasContentArray = Boolean(result && typeof result === "object" && Array.isArray(result.content));
+  const hasStructuredOnly = Boolean(
+    result &&
+      typeof result === "object" &&
+      result.content === undefined &&
+      result.structuredContent !== undefined,
+  );
+
+  if (
+    !opts.shouldPiggyback ||
+    !opts.steer ||
+    !result ||
+    typeof result !== "object" ||
+    result.isError === true ||
+    (!hasContentArray && !hasStructuredOnly)
+  ) {
+    return result;
+  }
+
+  try {
+    const { notes, changed } = await opts.steer.markShown(opts.repoId, opts.toolName);
+    if (changed) {
+      try {
+        opts.events?.notifySteerChanged(opts.repoId);
+      } catch (notifyErr) {
+        console.warn("[gmcp] steer SSE notification failed:", notifyErr);
+      }
+    }
+    if (notes.length === 0) return result;
+    const block = formatSteerBlock(notes);
+    const baseContent: CallToolResult["content"] = hasContentArray
+      ? result.content
+      : [{ type: "text" as const, text: JSON.stringify(result.structuredContent) }];
+    return {
+      ...result,
+      content: [...baseContent, { type: "text" as const, text: block }],
+    };
+  } catch (steerErr) {
+    // A steering persistence failure must never turn a successful repo operation into an error.
+    console.warn("[gmcp] steer note delivery failed:", steerErr);
+    return result;
+  }
+}
+
 export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
   const server = new McpServer(
     { name: options.name, version: options.version, icons: buildServerIcons(options.publicBaseUrl) },
@@ -103,9 +157,7 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
   const registerTool: ToolRegistrar = <TInput extends z.ZodObject<z.ZodRawShape>>(
     name: string,
     config: RepoToolConfig<TInput>,
-    cb: Parameters<ToolRegistrar>[2] extends never
-      ? never
-      : (args: z.infer<TInput>, ctx: Parameters<Parameters<typeof server.registerTool>[2]>[1]) => ReturnType<Parameters<ToolRegistrar>[2]>,
+    cb: (args: z.infer<TInput>, ctx: ServerContext) => CallToolResult | Promise<CallToolResult>,
   ) => {
     const wrappedSchema = options.universalMode
       ? config.inputSchema.extend({ repo: repoArgField })
@@ -151,37 +203,13 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
 
         const result = await cb(cleanArgs, extra);
 
-        if (
-          !shouldPiggyback ||
-          !options.steer ||
-          !result ||
-          typeof result !== "object" ||
-          result.isError === true ||
-          !Array.isArray(result.content)
-        ) {
-          return result;
-        }
-
-        try {
-          const { notes, changed } = await options.steer.markShown(options.repo.repoId, name);
-          if (changed) {
-            try {
-              options.events?.notifySteerChanged(options.repo.repoId);
-            } catch (notifyErr) {
-              console.warn("[gmcp] steer SSE notification failed:", notifyErr);
-            }
-          }
-          if (notes.length === 0) return result;
-          const block = formatSteerBlock(notes);
-          return {
-            ...result,
-            content: [...result.content, { type: "text" as const, text: block }],
-          };
-        } catch (steerErr) {
-          // A steering persistence failure must never turn a successful repo operation into an error.
-          console.warn("[gmcp] steer note delivery failed:", steerErr);
-          return result;
-        }
+        return appendSteerNotesToResult(result, {
+          shouldPiggyback,
+          steer: options.steer,
+          events: options.events,
+          repoId: options.repo.repoId,
+          toolName: name,
+        });
       },
     );
 

@@ -220,6 +220,11 @@ describe("WP2 SteerStore & JsonStore", () => {
     const store = new SteerStore(dir);
     await expect(store.load()).rejects.toThrow(/Unsupported steer store schemaVersion/i);
 
+    // Store must remain locked after failed load so callers cannot overwrite unsupported data
+    await expect(store.list("repo1")).rejects.toThrow(/not loaded/i);
+    await expect(store.add("repo1", "Should be blocked")).rejects.toThrow(/not loaded/i);
+    await expect(store.markShown("repo1", "repo_info")).rejects.toThrow(/not loaded/i);
+
     // File on disk must remain untouched
     const onDisk = await readFile(steerPath, "utf-8");
     expect(onDisk).toBe(original);
@@ -292,6 +297,24 @@ describe("WP2 SteerStore & JsonStore", () => {
     expect(texts).toContain("Concurrent C");
     expect(listed.ackedCount).toBe(1);
     expect(listed.unackedCount).toBe(3);
+  });
+
+  test("markShown serializes behind in-flight add when repo starts with zero unacked notes", async () => {
+    const dir = await makeTempDir();
+    const store = new SteerStore(dir);
+    await store.load();
+
+    // Start with 0 notes; fire add() and markShown() concurrently without awaiting add() first.
+    const [added, shown] = await Promise.all([
+      store.add("repo1", "Queued concurrently"),
+      store.markShown("repo1", "repo_info"),
+    ]);
+
+    expect(added.ok).toBe(true);
+    expect(shown.changed).toBe(true);
+    expect(shown.notes.map((n) => n.id)).toEqual([added.note!.id]);
+    expect(shown.notes[0]?.status).toBe("shown");
+    expect(shown.notes[0]?.shownCount).toBe(1);
   });
 
   test("admin GET/POST /steer exposes v2 counts, supports v2 clear scopes, and suppresses SSE on no-op clear", async () => {

@@ -10,6 +10,7 @@ import { SnapshotStore } from "../src/store/snapshots.ts";
 import { SteerStore } from "../src/store/steer.ts";
 import { RepoRegistryStore } from "../src/repos/registry.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
+import { appendSteerNotesToResult } from "../src/mcp/server-factory.ts";
 import { createSteerLoadGuard, summarizeSteerNotes } from "../web/src/lib/steer-state.ts";
 
 const tempDirs: string[] = [];
@@ -319,6 +320,10 @@ describe("WP2 Steering Delivery, check_notes Contract, Isolation & WebUI Guard",
     expect(guard.isCurrent(tokenB)).toBe(false);
     expect(guard.isCurrent(tokenB2)).toBe(true);
 
+    // Explicit invalidate() (effect cleanup / unmount) rejects in-flight token
+    guard.invalidate();
+    expect(guard.isCurrent(tokenB2)).toBe(false);
+
     // Summary counts both pending and shown as unacknowledged
     const summary = summarizeSteerNotes([
       { id: "1", repoId: "repo-b", text: "a", status: "pending", createdAt: "2026-01-01T00:00:00Z", shownCount: 0 },
@@ -331,5 +336,42 @@ describe("WP2 Steering Delivery, check_notes Contract, Isolation & WebUI Guard",
       ackedCount: 1,
       unackedCount: 2,
     });
+  });
+
+  test("preserves original content and structuredContent (including structuredContent-only results) when appending steering notes", async () => {
+    const dir = await makeTempDir();
+    const steer = new SteerStore(dir);
+    await steer.load();
+    const added = await steer.add("repo-a", "Keep structured output intact");
+    expect(added.ok).toBe(true);
+    const noteId = added.note!.id;
+
+    // 1. Both content and structuredContent present
+    const withBoth = await appendSteerNotesToResult(
+      {
+        content: [{ type: "text", text: "Primary output" }],
+        structuredContent: { ok: true, count: 42 },
+      },
+      { shouldPiggyback: true, steer, repoId: "repo-a", toolName: "custom_tool" },
+    );
+    expect(withBoth.structuredContent).toEqual({ ok: true, count: 42 });
+    expect(withBoth.content).toHaveLength(2);
+    expect(withBoth.content[0]).toEqual({ type: "text", text: "Primary output" });
+    expect((withBoth.content[1] as { text?: string }).text).toContain(noteId);
+
+    // 2. SDK 2.6.0 structuredContent-only result (content omitted)
+    const structuredOnly = await appendSteerNotesToResult(
+      {
+        structuredContent: { status: "ready", items: ["x"] },
+      } as unknown as Parameters<typeof appendSteerNotesToResult>[0],
+      { shouldPiggyback: true, steer, repoId: "repo-a", toolName: "structured_tool" },
+    );
+    expect(structuredOnly.structuredContent).toEqual({ status: "ready", items: ["x"] });
+    expect(structuredOnly.content).toHaveLength(2);
+    expect(structuredOnly.content[0]).toEqual({
+      type: "text",
+      text: JSON.stringify({ status: "ready", items: ["x"] }),
+    });
+    expect((structuredOnly.content[1] as { text?: string }).text).toContain(noteId);
   });
 });

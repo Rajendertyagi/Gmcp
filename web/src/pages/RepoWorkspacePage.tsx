@@ -200,7 +200,6 @@ export function RepoWorkspacePage({
   const [steerNotes, setSteerNotes] = useState<SteerNote[]>([]);
   const [steerText, setSteerText] = useState("");
   const steerLoadGuardRef = useRef(createSteerLoadGuard(repoId));
-  steerLoadGuardRef.current.setActiveRepo(repoId);
   const steerSummary = useMemo(() => summarizeSteerNotes(steerNotes), [steerNotes]);
   const [panelState, setPanelState] = useState<PanelState | null>(null);
   const [panelFileContent, setPanelFileContent] = useState<string>("");
@@ -360,6 +359,7 @@ export function RepoWorkspacePage({
     setGoals([]);
     setGoalTitle("");
     setGoalNote("");
+    steerLoadGuardRef.current.setActiveRepo(repoId);
     setSteerNotes([]);
     setSteerText("");
     setPanelState(null);
@@ -437,6 +437,7 @@ export function RepoWorkspacePage({
     );
 
     return () => {
+      steerLoadGuardRef.current.invalidate();
       if (refreshTimer) clearTimeout(refreshTimer);
       unsub();
     };

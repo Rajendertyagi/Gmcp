@@ -136,12 +136,20 @@ function migrateV1Note(raw: unknown, fallbackRepoId: string): SteerNote | null {
 
 export class SteerStore {
   private readonly store: JsonStore<SteerFile>;
+  private ready = false;
 
   constructor(dataDir: string) {
     this.store = new JsonStore<SteerFile>(path.join(dataDir, "steer.json"), DEFAULT_STEER_FILE);
   }
 
+  private assertReady(): void {
+    if (!this.ready) {
+      throw new Error("SteerStore is not loaded");
+    }
+  }
+
   async load(): Promise<void> {
+    this.ready = false;
     const loaded = (await this.store.load()) as unknown;
     if (!isPlainObject(loaded)) {
       throw new Error("Invalid steer store format: expected JSON object");
@@ -151,6 +159,7 @@ export class SteerStore {
       if (!isPlainObject(loaded.repos)) {
         throw new Error("Invalid steer store format (schemaVersion 2): repos must be an object");
       }
+      this.ready = true;
       return;
     }
 
@@ -174,6 +183,7 @@ export class SteerStore {
         schemaVersion: 2,
         repos: migratedRepos,
       });
+      this.ready = true;
       return;
     }
 
@@ -182,6 +192,7 @@ export class SteerStore {
   }
 
   async list(repoId: string): Promise<SteerListResult> {
+    this.assertReady();
     const data = this.store.get();
     const notes = [...(data.repos[repoId] ?? [])];
     let pendingCount = 0;
@@ -202,6 +213,7 @@ export class SteerStore {
   }
 
   async add(repoId: string, text: string): Promise<{ ok: boolean; note?: SteerNote; error?: string }> {
+    this.assertReady();
     const clean = text.trim();
     if (!clean) return { ok: false, error: "Note text cannot be empty" };
     if (clean.length > MAX_NOTE_CHARS) {
@@ -238,10 +250,9 @@ export class SteerStore {
   }
 
   async markShown(repoId: string, via = "tool"): Promise<SteerMarkShownResult> {
-    const current = this.store.get().repos[repoId];
-    if (!current || current.every((n) => n.status === "acked")) {
-      return { notes: [], changed: false };
-    }
+    this.assertReady();
+    // Always serialize through JsonStore.update() so concurrent add/markShown/ack
+    // calls are strictly linearizable; returning `cur` unchanged skips disk I/O.
     const shown: SteerNote[] = [];
     let changed = false;
     const now = new Date().toISOString();
@@ -275,6 +286,7 @@ export class SteerStore {
     rawAckIds: readonly string[] = [],
     via = "check_notes",
   ): Promise<SteerCheckAckResult> {
+    this.assertReady();
     const requestedIds = Array.from(new Set(rawAckIds.map((id) => id.trim()).filter(Boolean)));
     const ackSet = new Set(requestedIds);
 
@@ -350,6 +362,7 @@ export class SteerStore {
   }
 
   async remove(repoId: string, id: string): Promise<{ ok: boolean; error?: string }> {
+    this.assertReady();
     let removed = false;
     await this.store.update((cur) => {
       const list = cur.repos[repoId] ?? [];
@@ -365,6 +378,7 @@ export class SteerStore {
   }
 
   async clear(repoId: string, scope: SteerClearScope = "all"): Promise<{ ok: boolean; removedCount: number }> {
+    this.assertReady();
     const matchesScope = (n: SteerNote): boolean => scope === "all" || n.status === scope;
     let removedCount = 0;
     await this.store.update((cur) => {
