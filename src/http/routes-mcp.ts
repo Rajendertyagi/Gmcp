@@ -9,7 +9,11 @@ import type { RepoEventBus } from "../mcp/events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
 import type { SteerStore } from "../store/steer.ts";
-import { DEFAULT_LOOPBACK_GRANT_KEY, handleMcpRequest } from "../mcp/transport.ts";
+import {
+  computeSessionFingerprint,
+  DEFAULT_LOOPBACK_GRANT_KEY,
+  handleMcpRequest,
+} from "../mcp/transport.ts";
 import { getToolPermissionDenial } from "../mcp/tools/index.ts";
 import { isDirectLoopback } from "./loopback.ts";
 import { mergeGitPolicy } from "../git/policy.ts";
@@ -190,25 +194,6 @@ function resolveGrantKey(
   }
   const rawToken = tokenResult?.token ?? "";
   return `token:${createHash("sha256").update(rawToken).digest("hex")}`;
-}
-
-function mcpToolErrorResponse(id: JsonRpcId, message: string): Response {
-  return Response.json(
-    {
-      jsonrpc: "2.0",
-      id,
-      result: {
-        content: [{ type: "text", text: message }],
-        isError: true,
-      },
-    },
-    { status: 200 },
-  );
-}
-
-function acceptsMcpJson(req: Request): boolean {
-  const accept = (req.headers.get("accept") ?? "").toLowerCase();
-  return accept.includes("application/json") || accept.includes("*/*");
 }
 
 async function readAndParseMcpBody(req: Request, maxBytes: number): Promise<ParsedMcpBodyResult> {
@@ -425,6 +410,14 @@ async function handleRepoMcpRequest(
     grantKey = resolveGrantKey(false, tokenCheck);
   }
 
+  // Read and parse the request body BEFORE capturing the repository snapshot so a
+  // repository/config mutation during async body streaming cannot bind a new session
+  // to a stale repository path or stale permissions.
+  const bodyResult = await readAndParseMcpBody(req, deps.config.limits.maxJsonBodyBytes);
+  if (bodyResult.kind === "error") {
+    return withCors(bodyResult.response, origin);
+  }
+
   const repo = await deps.registry.getById(repoId);
   if (!repo || !repo.enabled) {
     console.warn(`[gmcp] mcp request rejected requestId=${requestId} repoId=${repoId} reason=not_found`);
@@ -446,10 +439,7 @@ async function handleRepoMcpRequest(
   }
 
   const repoCtx = toRepoContext(repo, readOnly);
-  const bodyResult = await readAndParseMcpBody(req, deps.config.limits.maxJsonBodyBytes);
-  if (bodyResult.kind === "error") {
-    return withCors(bodyResult.response, origin);
-  }
+  const routePath = `/mcp/${repoId}${readOnly ? "/ro" : ""}`;
   try {
     const res = await withMcpDiagnostics(
       req,
@@ -469,7 +459,19 @@ async function handleRepoMcpRequest(
           serverName: deps.serverName,
           serverVersion: deps.version,
           requestId,
+          routePath,
           grantKey,
+          validateFreshInit: async () => {
+            const latest = await deps.registry.getById(repoId);
+            if (!latest || !latest.enabled) return { valid: false };
+            const latestAvail = await checkRepoAvailability(latest);
+            if (!latestAvail.available) return { valid: false };
+            const latestCtx = toRepoContext(latest, readOnly);
+            return {
+              valid: true,
+              configFingerprint: computeSessionFingerprint(deps.config, latestCtx),
+            };
+          },
           ...(bodyResult.kind === "parsed" ? { parsedBody: bodyResult.parsedBody } : {}),
           ...(deps.audit ? { audit: deps.audit } : {}),
           ...(deps.events ? { events: deps.events } : {}),
@@ -568,6 +570,7 @@ async function handleUniversalMcpRequest(
 
   // Consistent universal catalog context for initialize, tools/list, and list_repos
   // — completely independent of WebUI activeRepoId or individual repo availability.
+  // Repository tools are hard-blocked from ever executing against this synthetic context.
   let repoCtx: RepoContext = {
     repoId: "__universal__",
     root: "",
@@ -578,71 +581,51 @@ async function handleUniversalMcpRequest(
     pausedWrites: false,
   };
 
+  // Resolve target repository and execution-time permissions for repo-scoped tools/call,
+  // but ALWAYS delegate through the MCP SDK transport + server so HTTP Accept/Content-Type,
+  // MCP-Protocol-Version, JSON-RPC 2.0 envelope, tool existence, and Zod schema validation
+  // run first and preserve standard SDK protocol errors.
+  let universalToolError: string | undefined;
   const isRepoScopedToolCall =
     bodyResult.kind === "parsed" &&
     bodyResult.method === "tools/call" &&
     typeof bodyResult.toolName === "string" &&
     bodyResult.toolName.length > 0 &&
     bodyResult.toolName !== "list_repos" &&
-    bodyResult.id !== undefined &&
-    bodyResult.hasValidArgsShape &&
-    acceptsMcpJson(req);
+    bodyResult.hasValidArgsShape;
 
   if (isRepoScopedToolCall) {
-    const rpcId = bodyResult.id!;
     const toolName = bodyResult.toolName!;
     const requestedRepoId =
       typeof bodyResult.rawRepoArg === "string" ? bodyResult.rawRepoArg.trim() : "";
 
     if (!requestedRepoId) {
-      return withCors(
-        mcpToolErrorResponse(
-          rpcId,
-          "Missing required argument 'repo'. Call list_repos to list enabled repositories and pass repo:\"<id>\" explicitly.",
-        ),
-        origin,
-      );
-    }
-
-    const found = await deps.registry.getById(requestedRepoId);
-    if (!found) {
-      return withCors(
-        mcpToolErrorResponse(
-          rpcId,
-          `Unknown repository "${requestedRepoId}". Call list_repos to list enabled repositories.`,
-        ),
-        origin,
-      );
-    }
-    if (!found.enabled) {
-      return withCors(
-        mcpToolErrorResponse(
-          rpcId,
-          `Repository "${requestedRepoId}" is disabled. Call list_repos to list enabled repositories.`,
-        ),
-        origin,
-      );
-    }
-
-    const availability = await checkRepoAvailability(found);
-    if (!availability.available) {
-      return withCors(
-        mcpToolErrorResponse(
-          rpcId,
-          `Repository "${requestedRepoId}" is unavailable: ${availability.reason ?? "unavailable"}.`,
-        ),
-        origin,
-      );
-    }
-
-    repoCtx = toRepoContext(found, readOnly);
-
-    const permissionDenial = getToolPermissionDenial(toolName, repoCtx, deps.config.disabledTools);
-    if (permissionDenial) {
-      return withCors(mcpToolErrorResponse(rpcId, permissionDenial), origin);
+      universalToolError =
+        "Missing required argument 'repo'. Call list_repos to list enabled repositories and pass repo:\"<id>\" explicitly.";
+    } else {
+      const found = await deps.registry.getById(requestedRepoId);
+      if (!found) {
+        universalToolError = `Unknown repository "${requestedRepoId}". Call list_repos to list enabled repositories.`;
+      } else if (!found.enabled) {
+        universalToolError = `Repository "${requestedRepoId}" is disabled. Call list_repos to list enabled repositories.`;
+      } else {
+        const availability = await checkRepoAvailability(found);
+        if (!availability.available) {
+          universalToolError = `Repository "${requestedRepoId}" is unavailable: ${availability.reason ?? "unavailable"}.`;
+        } else {
+          const candidateCtx = toRepoContext(found, readOnly);
+          const permissionDenial = getToolPermissionDenial(toolName, candidateCtx, deps.config.disabledTools);
+          if (permissionDenial) {
+            universalToolError = permissionDenial;
+          } else {
+            repoCtx = candidateCtx;
+          }
+        }
+      }
     }
   }
 
+  const routePath = readOnly ? "/mcp/ro" : "/mcp";
   try {
     const res = await withMcpDiagnostics(
       req,
@@ -662,9 +645,11 @@ async function handleUniversalMcpRequest(
           serverName: deps.serverName,
           serverVersion: deps.version,
           requestId,
+          routePath,
           grantKey,
           universalMode: true,
           universalRepos,
+          ...(universalToolError !== undefined ? { universalToolError } : {}),
           ...(bodyResult.kind === "parsed" ? { parsedBody: bodyResult.parsedBody } : {}),
           ...(deps.audit ? { audit: deps.audit } : {}),
           ...(deps.events ? { events: deps.events } : {}),

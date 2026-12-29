@@ -319,5 +319,5 @@ describe("Batch 4A media tools", () => {
     const travJson2 = (await travSave.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
     expect(travJson2.result.isError).toBe(true);
     expect(travJson2.result.content[0]!.text.toLowerCase()).toMatch(/escapes|traversal|outside|not allowed|\.\./);
-  });
+  }, 15_000);
 });

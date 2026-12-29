@@ -13,10 +13,16 @@ import { createAdminRoutes } from "../src/http/routes-admin.ts";
 import { createAdminGitActionRoutes } from "../src/http/routes-git-actions.ts";
 import { GitService } from "../src/git/service.ts";
 import { GitApprovalQueue } from "../src/git/approvals.ts";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
+import { createRepoMcpServer } from "../src/mcp/server-factory.ts";
 import {
   _testGetSessionMeta,
+  _testRegisterDummySession,
   closeAllSessions,
   getStatefulSessionCount,
+  handleMcpRequest,
+  invalidateRepoSessions,
+  MAX_STATEFUL_SESSIONS,
 } from "../src/mcp/transport.ts";
 
 let cleanupDirs: string[] = [];
@@ -460,22 +466,25 @@ describe("WP1: Deterministic multi-repo routing, single-pass parsing & stateful 
     expect(pausedWrite.result.content[0]!.text).toContain("write permissions");
     await registry.setPausedWrites("repo-1", false);
 
-    // /mcp/ro blocks write even against writable repo-1
-    const routeRoWrite = await callTool(
+    // /mcp/ro omits write tools from its catalog so SDK returns standard -32602 preserving id
+    const routeRoWrite = (await callTool(
       "e7",
       "fs_write_batch",
       { repo: "repo-1", files: [{ path: "x.txt", content: "hi", mode: "create" }] },
       "/mcp/ro",
-    );
+    )) as unknown as { id: string; error?: { code: number; message: string } };
     expect(routeRoWrite.id).toBe("e7");
-    expect(routeRoWrite.result.isError).toBe(true);
+    expect(routeRoWrite.error?.code).toBe(-32602);
 
-    // Global disabledTools blocks tool at execution time
+    // Global disabledTools disables the tool in SDK so SDK returns standard -32602 preserving id
     config.disabledTools = ["search_files"];
-    const disTool = await callTool("e8", "search_files", { repo: "repo-1", pattern: "*.txt" });
+    const disTool = (await callTool("e8", "search_files", { repo: "repo-1", pattern: "*.txt" })) as unknown as {
+      id: string;
+      error?: { code: number; message: string };
+    };
     expect(disTool.id).toBe("e8");
-    expect(disTool.result.isError).toBe(true);
-    expect(disTool.result.content[0]!.text).toContain("disabled by server configuration");
+    expect(disTool.error?.code).toBe(-32602);
+    expect(disTool.error?.message).toContain("disabled");
     config.disabledTools = [];
   });
 
@@ -794,5 +803,422 @@ describe("WP1: Deterministic multi-repo routing, single-pass parsing & stateful 
     // Wait briefly for server-side request abort & stream release
     await Bun.sleep(450);
     expect(_testGetSessionMeta(sid)?.inFlight).toBe(0);
+  });
+
+  test("Audit #1: fresh repo snapshot after async body read, invalidation during init, and fingerprint check on reuse", async () => {
+    const { base, config, registry } = await setupServer({ mcpTransportMode: "stateful" });
+    const newDir = await makeTempDir("gmcp-wp1-rebound-");
+    await writeFile(path.join(newDir, "marker.txt"), "NEW_REBOUND_REPO_MARKER");
+
+    // 1a. Mutate repo-1 path while the initialize request body is streaming asynchronously.
+    // Because routes-mcp reads the body BEFORE snapshotting repo config, the session MUST
+    // bind to newDir (not the old repo-1 path).
+    const initPayload = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "stream-init", version: "1.0.0" },
+      },
+    });
+    const half = Math.floor(initPayload.length / 2);
+    let releaseSecondHalf!: () => void;
+    const secondHalfGate = new Promise<void>((resolve) => {
+      releaseSecondHalf = resolve;
+    });
+    let firstChunkSent!: () => void;
+    const firstChunkReady = new Promise<void>((resolve) => {
+      firstChunkSent = resolve;
+    });
+    const bodyStream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(new TextEncoder().encode(initPayload.slice(0, half)));
+        firstChunkSent();
+        await secondHalfGate;
+        controller.enqueue(new TextEncoder().encode(initPayload.slice(half)));
+        controller.close();
+      },
+    });
+
+    const initPromise = fetch(`${base}/mcp/repo-1`, {
+      method: "POST",
+      headers: mcpHeaders(),
+      body: bodyStream,
+    });
+    await firstChunkReady;
+    const origRepo1 = (await registry.getById("repo-1"))!;
+    await registry.upsertRepo({ ...origRepo1, path: newDir });
+    releaseSecondHalf();
+
+    const initRes = await initPromise;
+    expect(initRes.status).toBe(200);
+    const sid = initRes.headers.get("mcp-session-id")!;
+    expect(sid).toBeTruthy();
+    await parseMcpResponse(initRes);
+
+    // Read marker.txt via the new stateful session -> must see NEW_REBOUND_REPO_MARKER
+    const readRes = await fetch(`${base}/mcp/repo-1`, {
+      method: "POST",
+      headers: mcpHeaders({ sessionId: sid }),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "fs_read_batch", arguments: { paths: ["marker.txt"] } },
+      }),
+    });
+    expect(readRes.status).toBe(200);
+    const readJson = await parseMcpResponse(readRes);
+    expect(JSON.stringify(readJson)).toContain("NEW_REBOUND_REPO_MARKER");
+    expect(JSON.stringify(readJson)).not.toContain("REPO_1_MARKER");
+
+    // 1b. Direct config fingerprint drift on reuse (without explicit invalidation call) -> 404
+    config.allowEditsWithoutBackup = !config.allowEditsWithoutBackup;
+    const reuseAfterDrift = await fetch(`${base}/mcp/repo-1`, {
+      method: "POST",
+      headers: mcpHeaders({ sessionId: sid }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+    });
+    expect(reuseAfterDrift.status).toBe(404);
+    expect(getStatefulSessionCount()).toBe(0);
+
+    // 1c. Invalidation occurring DURING handleMcpRequest initialization (before onsessioninitialized)
+    // marks the session invalidated, rejects follow-ups with 404, and cleans up after init drains.
+    const initReq = new Request(`${base}/mcp/repo-1`, {
+      method: "POST",
+      headers: mcpHeaders(),
+      body: initPayload,
+    });
+    const staleInitRes = await handleMcpRequest({
+      config,
+      repo: {
+        repoId: "repo-1",
+        root: newDir,
+        profile: "power",
+        readOnly: false,
+        allowWrite: true,
+        allowShell: true,
+        pausedWrites: false,
+      },
+      request: initReq,
+      serverName: "gmcp-test",
+      serverVersion: "0.1.0-test",
+      requestId: "req-stale-init",
+      routePath: "/mcp/repo-1",
+      validateFreshInit: async () => {
+        await invalidateRepoSessions("repo-1");
+        return { valid: false };
+      },
+    });
+    expect(staleInitRes.status).toBe(200);
+    const staleSid = staleInitRes.headers.get("mcp-session-id")!;
+    expect(staleSid).toBeTruthy();
+    // Follow-up request using staleSid MUST immediately receive 404 even while init stream is open
+    const staleReuse = await fetch(`${base}/mcp/repo-1`, {
+      method: "POST",
+      headers: mcpHeaders({ sessionId: staleSid }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list", params: {} }),
+    });
+    expect(staleReuse.status).toBe(404);
+    // Drain init response stream -> session is finalized and removed from tracking
+    await parseMcpResponse(staleInitRes);
+    await Bun.sleep(20);
+    expect(getStatefulSessionCount()).toBe(0);
+  });
+
+  test("Audit #2: draining invalidated sessions remain tracked for MAX_STATEFUL_SESSIONS and closeAllSessions cleanup", async () => {
+    const { base } = await setupServer({ mcpTransportMode: "stateful" });
+    const initRes = await fetch(`${base}/mcp/repo-1`, {
+      method: "POST",
+      headers: mcpHeaders(),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "drain-track", version: "1.0.0" },
+        },
+      }),
+    });
+    expect(initRes.status).toBe(200);
+    const sid = initRes.headers.get("mcp-session-id")!;
+    await parseMcpResponse(initRes);
+
+    // Start an in-flight tool call on sid
+    const inFlightPromise = fetch(`${base}/mcp/repo-1`, {
+      method: "POST",
+      headers: mcpHeaders({ sessionId: sid }),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "run_cmd",
+          arguments: {
+            cmd: [process.execPath, "-e", "await Bun.sleep(250); console.log('DRAIN_TRACK_OK');"],
+            waitMs: 5000,
+          },
+        },
+      }),
+    });
+    await Bun.sleep(50);
+
+    // Invalidate while in-flight
+    await invalidateRepoSessions("repo-1");
+
+    // Draining session MUST remain tracked in sessions map (not prematurely deleted)
+    expect(getStatefulSessionCount()).toBe(1);
+    const meta = _testGetSessionMeta(sid);
+    expect(meta).not.toBeNull();
+    expect(meta?.invalidated).toBe(true);
+    expect(meta?.inFlight).toBe(1);
+
+    // New requests to draining session immediately receive HTTP 404
+    const rejected = await fetch(`${base}/mcp/repo-1`, {
+      method: "POST",
+      headers: mcpHeaders({ sessionId: sid }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+    });
+    expect(rejected.status).toBe(404);
+
+    // MAX_STATEFUL_SESSIONS MUST count the draining session: filling the remaining
+    // MAX_STATEFUL_SESSIONS - 1 slots with busy sessions causes a new init to return 503.
+    for (let i = 0; i < MAX_STATEFUL_SESSIONS - 1; i++) {
+      _testRegisterDummySession(`busy-fill-${i}`, { inFlight: 1, repoId: "repo-2" });
+    }
+    expect(getStatefulSessionCount()).toBe(MAX_STATEFUL_SESSIONS);
+    const capRes = await fetch(`${base}/mcp/repo-2`, {
+      method: "POST",
+      headers: mcpHeaders(),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "cap-check", version: "1.0.0" },
+        },
+      }),
+    });
+    expect(capRes.status).toBe(503);
+
+    // In-flight op finishes safely with its original context
+    const finishedRes = await inFlightPromise;
+    expect(finishedRes.status).toBe(200);
+    const finishedJson = await parseMcpResponse(finishedRes);
+    expect(JSON.stringify(finishedJson)).toContain("DRAIN_TRACK_OK");
+    await Bun.sleep(20);
+    expect(_testGetSessionMeta(sid)).toBeNull();
+
+    // closeAllSessions() cleans up all tracked sessions (including draining ones)
+    await closeAllSessions();
+    expect(getStatefulSessionCount()).toBe(0);
+  });
+
+  test("Audit #3: exact endpoint isolation on readonly repo (/mcp/:id vs /mcp/:id/ro) and transport-mode toggle", async () => {
+    const { base, adminToken } = await setupServer({ mcpTransportMode: "stateful" });
+
+    // repo-ro has profile: "readonly" & allowWrite: false, so both /mcp/repo-ro and /mcp/repo-ro/ro
+    // have effective repoCtx.readOnly === true. Sessions MUST still be isolated by exact routePath.
+    const initRoRoute = await fetch(`${base}/mcp/repo-ro/ro`, {
+      method: "POST",
+      headers: mcpHeaders(),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "ro-route", version: "1.0.0" },
+        },
+      }),
+    });
+    expect(initRoRoute.status).toBe(200);
+    const sidRoRoute = initRoRoute.headers.get("mcp-session-id")!;
+    expect(sidRoRoute).toBeTruthy();
+    await parseMcpResponse(initRoRoute);
+
+    // Reusing /mcp/repo-ro/ro session on /mcp/repo-ro MUST be rejected with 404
+    const crossToRwRoute = await fetch(`${base}/mcp/repo-ro`, {
+      method: "POST",
+      headers: mcpHeaders({ sessionId: sidRoRoute }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    });
+    expect(crossToRwRoute.status).toBe(404);
+
+    // And vice versa: /mcp/repo-ro session MUST NOT be reusable on /mcp/repo-ro/ro
+    const initRwRoute = await fetch(`${base}/mcp/repo-ro`, {
+      method: "POST",
+      headers: mcpHeaders(),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "rw-route", version: "1.0.0" },
+        },
+      }),
+    });
+    expect(initRwRoute.status).toBe(200);
+    const sidRwRoute = initRwRoute.headers.get("mcp-session-id")!;
+    await parseMcpResponse(initRwRoute);
+
+    const crossToRoRoute = await fetch(`${base}/mcp/repo-ro/ro`, {
+      method: "POST",
+      headers: mcpHeaders({ sessionId: sidRwRoute }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list", params: {} }),
+    });
+    expect(crossToRoRoute.status).toBe(404);
+
+    // Transport-mode toggle stateful -> stateless -> stateful MUST NOT allow reusing old sessions
+    const toStateless = await fetch(`${base}/api/admin/config`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ mcpTransportMode: "stateless" }),
+    });
+    expect(toStateless.status).toBe(200);
+
+    const backToStateful = await fetch(`${base}/api/admin/config`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${adminToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ mcpTransportMode: "stateful" }),
+    });
+    expect(backToStateful.status).toBe(200);
+
+    const reuseAfterModeToggle = await fetch(`${base}/mcp/repo-ro`, {
+      method: "POST",
+      headers: mcpHeaders({ sessionId: sidRwRoute }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/list", params: {} }),
+    });
+    expect(reuseAfterModeToggle.status).toBe(404);
+  });
+
+  test("Audit #4: SDK protocol validation runs before universal tool errors and synthetic __universal__ context can never execute tools", async () => {
+    const { base, config } = await setupServer();
+
+    // 4a. Unsupported MCP-Protocol-Version on universal tools/call with missing repo -> SDK 400 (NOT 200 isError)
+    const badProtoRes = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": "1999-01-01",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "p1",
+        method: "tools/call",
+        params: { name: "repo_info", arguments: {} },
+      }),
+    });
+    expect(badProtoRes.status).toBe(400);
+    const badProtoJson = (await badProtoRes.json()) as { error?: { code: number; message: string } };
+    expect(badProtoJson.error?.code).toBe(-32000);
+    expect(badProtoJson.error?.message).toContain("Unsupported protocol version");
+
+    // 4b. Invalid Accept header on universal tools/call with missing repo -> SDK 406 (NOT 200 isError)
+    const badAcceptRes = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "text/plain" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "p2",
+        method: "tools/call",
+        params: { name: "repo_info", arguments: {} },
+      }),
+    });
+    expect(badAcceptRes.status).toBe(406);
+
+    // 4c. Malformed JSON-RPC envelope (missing jsonrpc: "2.0") on tools/call -> SDK 400 -32600
+    const malformedRpcRes = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: mcpHeaders(),
+      body: JSON.stringify({
+        id: "p3",
+        method: "tools/call",
+        params: { name: "repo_info", arguments: {} },
+      }),
+    });
+    expect(malformedRpcRes.status).toBe(400);
+    const malformedRpcJson = (await malformedRpcRes.json()) as { error?: { code: number } };
+    expect([-32600, -32700]).toContain(malformedRpcJson.error?.code ?? 0);
+
+    // 4d. Unknown tool name with missing repo -> SDK -32602 "not found" (NOT "Missing required argument 'repo'")
+    const unknownToolRes = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: mcpHeaders(),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "p4",
+        method: "tools/call",
+        params: { name: "nonexistent_tool_xyz", arguments: {} },
+      }),
+    });
+    expect(unknownToolRes.status).toBe(200);
+    const unknownToolJson = (await unknownToolRes.json()) as {
+      id: string;
+      error?: { code: number; message: string };
+    };
+    expect(unknownToolJson.id).toBe("p4");
+    expect(unknownToolJson.error?.code).toBe(-32602);
+    expect(unknownToolJson.error?.message).toContain("not found");
+
+    // 4e. Defense-in-depth: synthetic __universal__ context can NEVER execute repository tools even if
+    // universalToolError is omitted.
+    const synthServer = createRepoMcpServer({
+      name: "gmcp-synth-test",
+      version: "0.1.0",
+      repo: {
+        repoId: "__universal__",
+        root: "",
+        profile: "power",
+        readOnly: false,
+        allowWrite: true,
+        allowShell: true,
+        pausedWrites: false,
+      },
+      limits: config.limits,
+      requestId: "req-synth",
+      universalMode: true,
+      universalRepos: [],
+    });
+    const synthTransport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    });
+    await synthServer.connect(synthTransport);
+    try {
+      const synthRes = await synthTransport.handleRequest(
+        new Request("http://127.0.0.1/mcp", {
+          method: "POST",
+          headers: mcpHeaders(),
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: "synth-1",
+            method: "tools/call",
+            params: { name: "fs_read_batch", arguments: { repo: "repo-1", paths: ["package.json"] } },
+          }),
+        }),
+      );
+      expect(synthRes.status).toBe(200);
+      const synthJson = (await synthRes.json()) as {
+        id: string;
+        result?: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      expect(synthJson.id).toBe("synth-1");
+      expect(synthJson.result?.isError).toBe(true);
+      expect(synthJson.result?.content[0]!.text).toContain("Missing required argument 'repo'");
+    } finally {
+      await synthTransport.close();
+      await synthServer.close();
+    }
   });
 });

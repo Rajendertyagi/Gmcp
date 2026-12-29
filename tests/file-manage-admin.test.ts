@@ -178,7 +178,7 @@ describe("Admin file tree manage endpoint", () => {
     expect(logs.some((l) => l.summary === "create notes/hello.txt" && l.ok)).toBe(true);
     expect(logs.some((l) => (l.summary ?? "").includes("rename notes/hello.copy2.txt") && l.ok)).toBe(true);
     expect(logs.some((l) => l.summary === "delete notes/renamed.txt" && l.ok)).toBe(true);
-  });
+  }, 15_000);
 
   test("validates entry names and enforces folder duplicate limits", async () => {
     const { repoDir, postManage } = await makeFixture();

@@ -38,6 +38,7 @@ export interface ServerBuildOptions {
   publicBaseUrl?: string;
   universalMode?: boolean;
   universalRepos?: UniversalRepoSummary[];
+  universalToolError?: string;
   disabledTools?: string[];
   gitPolicy?: GitPolicyConfig;
   getGitPolicy?: () => Promise<GitPolicyConfig> | GitPolicyConfig;
@@ -45,9 +46,13 @@ export interface ServerBuildOptions {
   gitApprovals?: GitApprovalQueue;
 }
 
+const MISSING_REPO_MESSAGE =
+  "Missing required argument 'repo'. Call list_repos to list enabled repositories and pass repo:\"<id>\" explicitly.";
+
 const repoArgField = z
-  .string()
-  .min(1)
+  .string({ error: MISSING_REPO_MESSAGE })
+  .trim()
+  .min(1, MISSING_REPO_MESSAGE)
   .describe("Target repo ID (required on universal /mcp calls. Call list_repos to list available enabled repos.)");
 
 export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
@@ -114,6 +119,22 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
       const wrappedConfig = options.universalMode ? { ...config, inputSchema: wrappedSchema } : config;
       const shouldPiggyback = Boolean(options.steer) && name !== "check_notes";
       const wrappedCb = async (args: Record<string, unknown>, extra: unknown) => {
+        if (options.universalMode) {
+          if (options.universalToolError) {
+            return {
+              isError: true,
+              content: [{ type: "text" as const, text: options.universalToolError }],
+            };
+          }
+          // Defense-in-depth: never execute a repository tool against the synthetic
+          // universal discovery context (repoId="__universal__" or empty root).
+          if (options.repo.repoId === "__universal__" || !options.repo.root) {
+            return {
+              isError: true,
+              content: [{ type: "text" as const, text: MISSING_REPO_MESSAGE }],
+            };
+          }
+        }
         const cleanArgs =
           options.universalMode && args && typeof args === "object" && "repo" in args
             ? (() => {
