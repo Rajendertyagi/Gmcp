@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-windows:
+    name: Windows CI (Bun 1.5.0)
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      - name: Configure Git identity for tests
+        shell: pwsh
+        run: |
+          git config --global user.name "GMcp CI"
+          git config --global user.email "ci@gmcp.local"
+
+      - name: Install root dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install web dependencies
+        working-directory: web
+        run: bun install --frozen-lockfile
+
+      - name: Backend typecheck (bun check)
+        run: bun run check
+
+      - name: Lint (bun lint)
+        run: bun run lint
+
+      - name: Web typecheck (tsc --noEmit)
+        working-directory: web
+        run: bun run typecheck
+
+      - name: Run full test suite (bun test)
+        run: bun test
+
+      - name: Production build (UI + Windows executable)
+        run: bun run build
