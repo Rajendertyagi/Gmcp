@@ -100,6 +100,36 @@ describe("GitService worktrees", () => {
     const afterPrune = await service.listWorktrees(repoDir);
     expect(afterPrune.length).toBe(1);
   });
+
+  test("rejects worktree paths inside repoRoot and handles flag-like lock reasons safely", async () => {
+    const insideRes = await service.addWorktree(repoDir, {
+      path: path.join(repoDir, "nested-wt"),
+      newBranch: "feat/nested",
+    });
+    expect(insideRes.ok).toBe(false);
+    expect(insideRes.error).toBeTruthy();
+
+    const sameRootRes = await service.addWorktree(repoDir, {
+      path: repoDir,
+      newBranch: "feat/same-root",
+    });
+    expect(sameRootRes.ok).toBe(false);
+
+    const added = await service.addWorktree(repoDir, { newBranch: "feat/flag-reason" });
+    expect(added.ok).toBe(true);
+
+    const locked = await service.lockWorktree(repoDir, added.worktreePath!, true, "--flag-reason");
+    expect(locked.ok).toBe(true);
+    const listAfterLock = await service.listWorktrees(repoDir);
+    const linked = listAfterLock.find((w) => !w.isMain);
+    expect(linked?.locked).toBe(true);
+    expect(linked?.lockedReason).toBe("--flag-reason");
+
+    const unlocked = await service.lockWorktree(repoDir, added.worktreePath!, false);
+    expect(unlocked.ok).toBe(true);
+    const removed = await service.removeWorktree(repoDir, added.worktreePath!);
+    expect(removed.ok).toBe(true);
+  });
 });
 
 describe("Admin worktree HTTP routes", () => {
@@ -200,5 +230,66 @@ describe("Admin worktree HTTP routes", () => {
 
     const regAfter = await repos.get();
     expect(regAfter.repos.some((r) => r.id === "demo-feat-parallel")).toBe(false);
+  });
+
+  test("rejects registering a prunable worktree with 400", async () => {
+    const repos = new RepoRegistryStore(dataDir);
+    await repos.upsertRepo({
+      id: "demo",
+      name: "Demo App",
+      path: repoDir,
+      enabled: true,
+      profile: "power",
+      allowWrite: true,
+      allowShell: true,
+    });
+
+    const routes = createAdminGitActionRoutes({
+      repos,
+      config: { gitPolicy: DEFAULT_GIT_POLICY } as AppConfig,
+      gitService: new GitService(),
+      gitApprovals: new GitApprovalQueue(),
+      guard: async () => null,
+    });
+
+    const withParams = (req: Request) =>
+      Object.assign(req, { params: { repoId: "demo" } });
+
+    const addRes = await routes["/api/admin/repos/:repoId/git/worktree"].POST(
+      withParams(
+        new Request("http://127.0.0.1/api/admin/repos/demo/git/worktree", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            action: "add",
+            newBranch: "feat/prunable-reg",
+            registerRepo: false,
+          }),
+        }),
+      ),
+    );
+    expect(addRes.status).toBe(200);
+    const addBody = (await addRes.json()) as { ok: boolean; worktreePath: string };
+    expect(addBody.ok).toBe(true);
+
+    // Delete the linked worktree directory externally so Git marks it prunable
+    await rm(addBody.worktreePath, { recursive: true, force: true });
+
+    const regRes = await routes["/api/admin/repos/:repoId/git/worktree"].POST(
+      withParams(
+        new Request("http://127.0.0.1/api/admin/repos/demo/git/worktree", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            action: "register",
+            path: addBody.worktreePath,
+          }),
+        }),
+      ),
+    );
+    expect(regRes.status).toBe(400);
+    const regBody = (await regRes.json()) as { ok: boolean; error?: string };
+    expect(regBody.ok).toBe(false);
+    expect(regBody.error).toBeTruthy();
   });
 });

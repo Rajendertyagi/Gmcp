@@ -107,11 +107,15 @@ export function GitWorktreesTab({ repoId, onMutated }: GitWorktreesTabProps) {
         registerRepo,
       });
       if (!res.ok) throw new Error(res.error || "Failed to create worktree");
-      toast.success(
-        res.registeredRepoId
-          ? `${res.summary} (registered as ${res.registeredRepoId})`
-          : res.summary || "Worktree created",
-      );
+      if (res.registerError) {
+        toast.warning(`${res.summary}, but repo registration failed: ${res.registerError}`);
+      } else {
+        toast.success(
+          res.registeredRepoId
+            ? `${res.summary} (registered as ${res.registeredRepoId})`
+            : res.summary || "Worktree created",
+        );
+      }
       setNewBranch("");
       setExistingBranch("");
       setStartPoint("");
@@ -309,7 +313,7 @@ export function GitWorktreesTab({ repoId, onMutated }: GitWorktreesTabProps) {
             <Button
               size="sm"
               className="h-8 px-3 text-xs"
-              disabled={Boolean(busy)}
+              disabled={Boolean(busy) || (mode === "new" ? !newBranch.trim() : !existingBranch.trim())}
               onClick={() => void handleCreate()}
             >
               <Plus className="h-3.5 w-3.5" />

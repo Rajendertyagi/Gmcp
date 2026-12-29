@@ -1,3 +1,5 @@
+import path from "node:path";
+
 const SAFE_REF_RE = /^[A-Za-z0-9._/~^@:+-]+$/;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9._/-]+$/;
 
@@ -61,4 +63,9 @@ export function parseNumstatMap(raw: string): { addMap: Map<string, number>; del
     delMap.set(p, (delMap.get(p) ?? 0) + d);
   }
   return { addMap, delMap };
+}
+
+export function normalizeFsPath(p: string): string {
+  const resolved = path.resolve(p).replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }

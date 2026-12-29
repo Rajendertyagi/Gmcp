@@ -8,6 +8,7 @@ import { GitService } from "../git/service.ts";
 import { isProtectedBranch, mergeGitPolicy } from "../git/policy.ts";
 import { GitApprovalQueue } from "../git/approvals.ts";
 import { gitPolicyPatchSchema, gitPolicySchema } from "../git/types.ts";
+import { normalizeFsPath } from "../git/validators.ts";
 
 export interface AdminGitActionsDeps {
   repos: RepoRegistryStore;
@@ -147,11 +148,6 @@ const worktreeActionSchema = z.discriminatedUnion("action", [
     name: z.string().min(1).max(120).optional(),
   }),
 ]);
-
-function normalizePathKey(p: string): string {
-  const resolved = path.resolve(p).replace(/[\\/]+$/, "");
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
 
 function buildWorktreeRepoId(parentId: string, label: string, existingIds: ReadonlySet<string>): string {
   const slug = label
@@ -383,8 +379,8 @@ export function createAdminGitActionRoutes(deps: AdminGitActionsDeps) {
     customName?: string,
   ): Promise<{ id: string; alreadyRegistered: boolean }> => {
     const reg = await deps.repos.get();
-    const normWt = normalizePathKey(worktreePath);
-    const existing = reg.repos.find((entry) => normalizePathKey(entry.path) === normWt);
+    const normWt = normalizeFsPath(worktreePath);
+    const existing = reg.repos.find((entry) => normalizeFsPath(entry.path) === normWt);
     if (existing) {
       return { id: existing.id, alreadyRegistered: true };
     }
@@ -414,10 +410,10 @@ export function createAdminGitActionRoutes(deps: AdminGitActionsDeps) {
     ]);
     const repoIdByPath = new Map<string, string>();
     for (const entry of reg.repos) {
-      repoIdByPath.set(normalizePathKey(entry.path), entry.id);
+      repoIdByPath.set(normalizeFsPath(entry.path), entry.id);
     }
     const enriched = worktrees.map((wt) => {
-      const registeredRepoId = repoIdByPath.get(normalizePathKey(wt.path));
+      const registeredRepoId = repoIdByPath.get(normalizeFsPath(wt.path));
       return registeredRepoId ? { ...wt, registeredRepoId } : wt;
     });
     return json({
@@ -443,24 +439,33 @@ export function createAdminGitActionRoutes(deps: AdminGitActionsDeps) {
         ...(data.detach !== undefined ? { detach: data.detach } : {}),
       });
       let registeredRepoId: string | undefined;
+      let registerError: string | undefined;
       if (res.ok && data.registerRepo && res.worktreePath) {
-        const regRes = await registerWorktreeAsRepo(
-          r.repo,
-          res.worktreePath,
-          res.branch ?? data.newBranch ?? data.branch ?? null,
-          data.repoName,
-        );
-        registeredRepoId = regRes.id;
+        try {
+          const regRes = await registerWorktreeAsRepo(
+            r.repo,
+            res.worktreePath,
+            res.branch ?? data.newBranch ?? data.branch ?? null,
+            data.repoName,
+          );
+          registeredRepoId = regRes.id;
+        } catch (err) {
+          registerError = err instanceof Error ? err.message : String(err);
+        }
       }
       await logAction(
         r.repo.id,
         "admin_git_worktree_add",
         res.summary || "worktree add",
         res.ok,
-        res.error,
+        res.error ?? registerError,
       );
       return json(
-        registeredRepoId ? { ...res, registeredRepoId } : res,
+        {
+          ...res,
+          ...(registeredRepoId ? { registeredRepoId } : {}),
+          ...(registerError ? { registerError } : {}),
+        },
         res.ok ? 200 : 400,
       );
     }
@@ -470,9 +475,9 @@ export function createAdminGitActionRoutes(deps: AdminGitActionsDeps) {
       let unregisteredRepoId: string | undefined;
       if (res.ok && data.unregisterRepo) {
         const reg = await deps.repos.get();
-        const normTarget = normalizePathKey(data.path);
+        const normTarget = normalizeFsPath(data.path);
         const match = reg.repos.find(
-          (entry) => entry.id !== r.repo.id && normalizePathKey(entry.path) === normTarget,
+          (entry) => entry.id !== r.repo.id && normalizeFsPath(entry.path) === normTarget,
         );
         if (match) {
           await deps.repos.removeRepo(match.id);
@@ -523,10 +528,19 @@ export function createAdminGitActionRoutes(deps: AdminGitActionsDeps) {
 
     // action === "register": register an existing linked worktree as a GMcp repo
     const list = await gitService.listWorktrees(r.repo.path);
-    const normTarget = normalizePathKey(data.path);
-    const match = list.find((w) => normalizePathKey(w.path) === normTarget);
+    const normTarget = normalizeFsPath(data.path);
+    const match = list.find((w) => normalizeFsPath(w.path) === normTarget);
     if (!match) {
       return json({ ok: false, summary: "", error: `Worktree not found: ${data.path}` }, 404);
+    }
+    if (match.prunable) {
+      return json(
+        { ok: false, summary: "", error: "Cannot register a prunable (missing) worktree" },
+        400,
+      );
+    }
+    if (match.bare) {
+      return json({ ok: false, summary: "", error: "Cannot register a bare worktree" }, 400);
     }
     const regRes = await registerWorktreeAsRepo(r.repo, match.path, match.branch, data.name);
     await logAction(

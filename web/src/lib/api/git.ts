@@ -231,6 +231,7 @@ export type GitWorktreeActionPayload =
 export interface GitWorktreeActionResult extends GitActionResult {
   worktreePath?: string;
   registeredRepoId?: string;
+  registerError?: string;
   unregisteredRepoId?: string;
   alreadyRegistered?: boolean;
 }

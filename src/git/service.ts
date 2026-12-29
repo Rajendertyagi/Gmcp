@@ -4,7 +4,7 @@ import { refName, simpleGit, type SimpleGit } from "simple-git";
 import { resolveGitBin } from "../ops/binaries.ts";
 import { resolveRepoPath, toRepoRelative } from "../security/paths.ts";
 import { isProtectedBranch } from "./policy.ts";
-import { sanitizeBranchName, sanitizeGitRef, sanitizeRepoRelPath } from "./validators.ts";
+import { normalizeFsPath, sanitizeBranchName, sanitizeGitRef, sanitizeRepoRelPath } from "./validators.ts";
 import {
   DEFAULT_PROTECTED_BRANCHES,
   type GitActionResult,
@@ -797,11 +797,6 @@ export class GitService {
     }
   }
 
-  private normalizeFsPath(p: string): string {
-    const resolved = path.resolve(p).replace(/[\\/]+$/, "");
-    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-  }
-
   private sanitizeWorktreeSlug(label: string): string {
     const slug = label
       .trim()
@@ -827,14 +822,10 @@ export class GitService {
         : path.resolve(parentDir, raw)
       : path.join(parentDir, `${repoBase}-${this.sanitizeWorktreeSlug(label)}`);
 
-    const normRoot = this.normalizeFsPath(absRoot);
-    const normTarget = this.normalizeFsPath(targetPath);
-    if (normTarget === normRoot) {
-      return { ok: false, error: "Worktree path cannot be the repository root itself" };
-    }
-    const dotGitPrefix = this.normalizeFsPath(path.join(absRoot, ".git"));
-    if (normTarget === dotGitPrefix || normTarget.startsWith(`${dotGitPrefix}${path.sep}`)) {
-      return { ok: false, error: "Worktree path cannot be inside .git" };
+    const normRoot = normalizeFsPath(absRoot);
+    const normTarget = normalizeFsPath(targetPath);
+    if (normTarget === normRoot || normTarget.startsWith(`${normRoot}${path.sep}`)) {
+      return { ok: false, error: "Worktree path cannot be inside the repository root" };
     }
     return { ok: true, targetPath };
   }
@@ -844,7 +835,7 @@ export class GitService {
     const raw = await git.cmd`worktree list --porcelain -z`.catch(() => "");
     if (!raw) return [];
 
-    const normCurrent = this.normalizeFsPath(repoRoot);
+    const normCurrent = normalizeFsPath(repoRoot);
     const entries: GitWorktreeInfo[] = [];
     const tokens = raw.split("\0");
 
@@ -852,7 +843,7 @@ export class GitService {
     const flush = () => {
       if (!current) return;
       current.isMain = entries.length === 0;
-      current.isCurrent = this.normalizeFsPath(current.path) === normCurrent;
+      current.isCurrent = normalizeFsPath(current.path) === normCurrent;
       entries.push(current);
       current = null;
     };
@@ -881,7 +872,7 @@ export class GitService {
       if (!current) continue;
       if (token.startsWith("HEAD ")) {
         const sha = token.slice("HEAD ".length).trim();
-        current.head = sha ? sha.slice(0, 7) : null;
+        current.head = sha && !/^0+$/.test(sha) ? sha.slice(0, 7) : null;
       } else if (token.startsWith("branch ")) {
         const ref = token.slice("branch ".length).trim();
         current.branch = ref.replace(/^refs\/heads\//, "");
@@ -999,8 +990,8 @@ export class GitService {
     }
     return this.withRepoLock(repoRoot, async () => {
       const list = await this.listWorktrees(repoRoot);
-      const normTarget = this.normalizeFsPath(worktreePath);
-      const match = list.find((w) => this.normalizeFsPath(w.path) === normTarget);
+      const normTarget = normalizeFsPath(worktreePath);
+      const match = list.find((w) => normalizeFsPath(w.path) === normTarget);
       if (!match) {
         return { ok: false, summary: "", error: `Worktree not found: ${worktreePath}` };
       }
@@ -1014,9 +1005,9 @@ export class GitService {
       const git = this.createClient(repoRoot, 20_000);
       try {
         if (force) {
-          await git.cmd`worktree remove --force ${match.path}`;
+          await git.cmd`worktree remove --force -- ${match.path}`;
         } else {
-          await git.cmd`worktree remove ${match.path}`;
+          await git.cmd`worktree remove -- ${match.path}`;
         }
         return { ok: true, summary: `Removed worktree ${match.path}` };
       } catch (err) {
@@ -1036,8 +1027,8 @@ export class GitService {
     }
     return this.withRepoLock(repoRoot, async () => {
       const list = await this.listWorktrees(repoRoot);
-      const normTarget = this.normalizeFsPath(worktreePath);
-      const match = list.find((w) => this.normalizeFsPath(w.path) === normTarget);
+      const normTarget = normalizeFsPath(worktreePath);
+      const match = list.find((w) => normalizeFsPath(w.path) === normTarget);
       if (!match) {
         return { ok: false, summary: "", error: `Worktree not found: ${worktreePath}` };
       }
@@ -1050,13 +1041,13 @@ export class GitService {
         if (lock) {
           const cleanReason = reason?.trim();
           if (cleanReason) {
-            await git.cmd`worktree lock --reason ${cleanReason} ${match.path}`;
+            await git.cmd`worktree lock --reason=${cleanReason} -- ${match.path}`;
           } else {
-            await git.cmd`worktree lock ${match.path}`;
+            await git.cmd`worktree lock -- ${match.path}`;
           }
           return { ok: true, summary: `Locked worktree ${match.path}` };
         }
-        await git.cmd`worktree unlock ${match.path}`;
+        await git.cmd`worktree unlock -- ${match.path}`;
         return { ok: true, summary: `Unlocked worktree ${match.path}` };
       } catch (err) {
         return { ok: false, summary: "", error: err instanceof Error ? err.message : String(err) };
