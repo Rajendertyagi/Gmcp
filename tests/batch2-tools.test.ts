@@ -314,11 +314,16 @@ describe("Batch 2 MCP tools", () => {
       expect(r2.text.toLowerCase()).toContain("ads");
     }
 
-    // 4. deleting a binary file skips snapshot creation
-    await Bun.write(path.join(repoDir, "bin.dat"), new Uint8Array([1, 2, 0, 3, 4]));
+    // 4. deleting a binary file creates a raw-byte snapshot (WP5) and can be restored byte-exact
+    const origBin = new Uint8Array([1, 2, 0, 3, 4]);
+    await Bun.write(path.join(repoDir, "bin.dat"), origBin);
     const delBin = await mcpCall(base, "/mcp/demo", "fs_manage", { action: "delete", path: "bin.dat", permanent: true });
     expect(delBin.isError).toBe(false);
-    expect((delBin.json as { snapshotId?: string }).snapshotId).toBeUndefined();
+    const binSnapId = (delBin.json as { snapshotId?: string }).snapshotId;
+    expect(binSnapId).toBeTruthy();
+    const restoreBin = await mcpCall(base, "/mcp/demo", "checkpoint_undo", { action: "restore", id: binSnapId });
+    expect(restoreBin.isError).toBe(false);
+    expect(new Uint8Array(await Bun.file(path.join(repoDir, "bin.dat")).arrayBuffer())).toEqual(origBin);
 
     // 5. git_log on empty repo with 0 commits returns clean empty list
     if (Bun.which("git")) {

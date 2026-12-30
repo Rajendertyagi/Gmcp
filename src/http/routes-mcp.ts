@@ -482,6 +482,7 @@ async function handleRepoMcpRequest(
           ...(deps.steer ? { steer: deps.steer } : {}),
           ...(deps.gitService ? { gitService: deps.gitService } : {}),
           ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),
+          ...(deps.maintenance ? { maintenance: deps.maintenance } : {}),
           getGitPolicy: async () => {
             const latest = await deps.registry.getById(repoId);
             return mergeGitPolicy(deps.config.gitPolicy, latest?.gitPolicyOverride);
@@ -660,6 +661,7 @@ async function handleUniversalMcpRequest(
           ...(deps.steer ? { steer: deps.steer } : {}),
           ...(deps.gitService ? { gitService: deps.gitService } : {}),
           ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),
+          ...(deps.maintenance ? { maintenance: deps.maintenance } : {}),
           getGitPolicy: async () => {
             const latest = await deps.registry.getById(repoCtx.repoId);
             return mergeGitPolicy(deps.config.gitPolicy, latest?.gitPolicyOverride);

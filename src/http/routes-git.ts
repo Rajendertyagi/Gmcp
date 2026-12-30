@@ -4,7 +4,7 @@ import { PathAccessError, resolveRepoPath, toRepoRelative } from "../security/pa
 import { resolveGitBin } from "../ops/binaries.ts";
 import { runOneShotCommand } from "../mcp/tools/proc.ts";
 import { validateGitRange, validateGitRef } from "../mcp/tools/git.ts";
-import { sha256Hex } from "../mcp/tools/shared.ts";
+import { FileOpError, readRepoTextFile } from "../store/file-ops.ts";
 
 import type { AppConfig } from "../types.ts";
 import type { AppConfigStore } from "../config.ts";
@@ -370,18 +370,17 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
       newText = stagedBlob.text;
     } else {
       try {
-        const st = await stat(absPath);
-        if (!st.isFile()) return json({ ok: false, error: "Not a file" }, 400);
-        if (st.size > MAX_DIFF_FILE_BYTES) {
-          return json({ ok: false, error: "File exceeds 512 KiB inline diff limit" }, 413);
+        const fileState = await readRepoTextFile({ root: repo.path, relPath: relClean, maxBytes: MAX_DIFF_FILE_BYTES });
+        if (fileState.isBinary || !fileState.decoded) {
+          return json({ ok: false, isBinary: true, error: fileState.decodeError ?? "Binary file cannot be edited inline" }, 400);
         }
-        const bytes = new Uint8Array(await Bun.file(absPath).arrayBuffer());
-        if (bytes.subarray(0, 8192).some((b) => b === 0)) {
-          return json({ ok: false, isBinary: true, error: "Binary file cannot be edited inline" }, 400);
-        }
-        newText = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-        sha256 = sha256Hex(newText);
+        newText = fileState.decoded.content;
+        sha256 = fileState.sha256;
       } catch (err) {
+        if (err instanceof FileOpError) {
+          const status = err.code === "FILE_TOO_LARGE" ? 413 : err.code === "NOT_FOUND" ? 404 : 400;
+          return json({ ok: false, code: err.code, error: err.message }, status);
+        }
         return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
       }
     }

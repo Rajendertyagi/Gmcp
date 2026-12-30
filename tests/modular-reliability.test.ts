@@ -408,10 +408,12 @@ describe("end-to-end reliability regressions", () => {
     mkdirSync(repoDir, { recursive: true });
     writeFileSync(path.join(repoDir, "big.txt"), "a".repeat(1_100_000) + "\nTARGET\n", "utf8");
     writeFileSync(path.join(repoDir, "src.txt"), "new content", "utf8");
-    writeFileSync(path.join(repoDir, "bin.dat"), Buffer.from([0, 1, 2, 3, 255]));
-    writeFileSync(path.join(repoDir, "bin2.dat"), Buffer.from([0, 9, 8, 7, 255]));
-    writeFileSync(path.join(repoDir, "bin3.dat"), Buffer.from([0, 5, 4, 3, 255]));
-    writeFileSync(path.join(repoDir, "bin4.dat"), Buffer.from([0, 6, 6, 6, 255]));
+    const bigBin = Buffer.alloc(1_100_000, 0xab);
+    bigBin[0] = 0;
+    writeFileSync(path.join(repoDir, "bin.dat"), bigBin);
+    writeFileSync(path.join(repoDir, "bin2.dat"), bigBin);
+    writeFileSync(path.join(repoDir, "bin3.dat"), bigBin);
+    writeFileSync(path.join(repoDir, "bin4.dat"), bigBin);
     const zipPath = path.join(repoDir, "archive.zip");
     await Bun.Archive.write(zipPath, { "bin4.dat": new Uint8Array([0, 1, 2, 3]) }, { format: "zip" });
 
@@ -470,18 +472,18 @@ describe("end-to-end reliability regressions", () => {
 
     const copyRes = await callTool("fs_manage", { action: "copy", path: "src.txt", newPath: "bin.dat" });
     expect(copyRes.isError).toBe(false);
-    expect(copyRes.json.warning).toContain("binary file");
+    expect(copyRes.json.warning).toContain("allowEditsWithoutBackup");
 
     const renameRes = await callTool("fs_manage", { action: "rename", path: "src.txt", newPath: "bin2.dat" });
     expect(renameRes.isError).toBe(false);
-    expect(renameRes.json.warning).toContain("binary file");
+    expect(renameRes.json.warning).toContain("allowEditsWithoutBackup");
 
     const zipRes = await callTool("fs_manage", { action: "zip_extract", archivePath: "archive.zip", destination: "." });
     expect(zipRes.isError).toBe(false);
-    expect(zipRes.json.warning).toContain("binary file");
+    expect(zipRes.json.warning).toContain("allowEditsWithoutBackup");
 
     const deleteRes = await callTool("fs_manage", { action: "delete", path: "bin3.dat", permanent: true });
     expect(deleteRes.isError).toBe(false);
-    expect(deleteRes.json.warning).toContain("binary file");
+    expect(deleteRes.json.warning).toContain("allowEditsWithoutBackup");
   });
 });

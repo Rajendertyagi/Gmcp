@@ -11,6 +11,7 @@ import { buildServerIcons } from "../util/brand-icon.ts";
 import type { GitPolicyConfig } from "../git/types.ts";
 import type { GitService } from "../git/service.ts";
 import type { GitApprovalQueue } from "../git/approvals.ts";
+import { BackupRestoreError, type MaintenanceController } from "../store/backup.ts";
 
 export interface UniversalRepoSummary {
   id: string;
@@ -44,6 +45,7 @@ export interface ServerBuildOptions {
   getGitPolicy?: () => Promise<GitPolicyConfig> | GitPolicyConfig;
   gitService?: GitService;
   gitApprovals?: GitApprovalQueue;
+  maintenance?: MaintenanceController;
 }
 
 const MISSING_REPO_MESSAGE =
@@ -201,7 +203,20 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
           return rawArgs as z.infer<TInput>;
         })();
 
-        const result = await cb(cleanArgs, extra);
+        let result: CallToolResult;
+        try {
+          result = options.maintenance
+            ? await options.maintenance.runWithDbOpLease(() => cb(cleanArgs, extra))
+            : await cb(cleanArgs, extra);
+        } catch (err) {
+          if (err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE") {
+            return {
+              isError: true,
+              content: [{ type: "text" as const, text: "Server is undergoing storage maintenance. Retry shortly." }],
+            };
+          }
+          throw err;
+        }
 
         return appendSteerNotesToResult(result, {
           shouldPiggyback,
@@ -235,6 +250,7 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
     ...(options.getGitPolicy ? { getGitPolicy: options.getGitPolicy } : {}),
     ...(options.gitService ? { gitService: options.gitService } : {}),
     ...(options.gitApprovals ? { gitApprovals: options.gitApprovals } : {}),
+    ...(options.maintenance ? { maintenance: options.maintenance } : {}),
   });
   return server;
 }

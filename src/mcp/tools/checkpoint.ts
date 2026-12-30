@@ -1,7 +1,7 @@
 import { z } from "zod";
-import type { ToolRegistrar } from "./index.ts";
+import { diffRepoSnapshot, FileOpError, revertRepoSnapshot } from "../../store/file-ops.ts";
 import type { RepoContext } from "../../types.ts";
-import type { ToolExecContext } from "./index.ts";
+import type { ToolExecContext, ToolRegistrar } from "./index.ts";
 import { asErrorMessage, auditTool, textResult } from "./shared.ts";
 
 const checkpointUndoSchema = z.object({
@@ -9,7 +9,9 @@ const checkpointUndoSchema = z.object({
   id: z.string().min(1).optional().describe("Snapshot ID (required for diff and restore)"),
   path: z.string().optional().describe("Optional repo-relative path filter for list"),
   limit: z.number().int().min(1).max(50).default(20).describe("Maximum snapshots to list"),
-  expectedCurrentSha256: z.string().optional().describe("Optional SHA-256 guard of the current file before restore"),
+  expectedCurrentSha256: z.string().optional().describe("Optional raw-byte SHA-256 guard of the current file before restore"),
+  expectedCurrentExists: z.boolean().optional().describe("Optional existence guard of the current file before restore (e.g. false when deleted)"),
+  force: z.boolean().optional().describe("Explicitly override conflict checks (never bypasses read-only or pausedWrites policy)"),
 });
 
 export function registerCheckpointTools(
@@ -30,7 +32,7 @@ export function registerCheckpointTools(
         openWorldHint: false,
       },
     },
-    async ({ action, id, path: filterPath, limit, expectedCurrentSha256 }) => {
+    async ({ action, id, path: filterPath, limit, expectedCurrentSha256, expectedCurrentExists, force }) => {
       const started = Date.now();
       const summary = `checkpoint_undo ${action}${id ? ` ${id}` : filterPath ? ` ${filterPath}` : ""}`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "checkpoint_undo", summary });
@@ -54,21 +56,49 @@ export function registerCheckpointTools(
         }
 
         if (action === "diff") {
-          const res = await exec.snapshots.diff(ctx.root, ctx.repoId, id);
+          const res = await diffRepoSnapshot({
+            snapshots: exec.snapshots,
+            root: ctx.root,
+            repoId: ctx.repoId,
+            snapshotId: id,
+          });
           await auditTool(exec, ctx, "checkpoint_undo", started, res.ok, summary, res.error);
           return textResult(JSON.stringify(res, null, 2), !res.ok);
         }
 
-        // restore — strictly gated on write permissions
-        if (ctx.readOnly || !ctx.allowWrite || ctx.pausedWrites) {
-          const msg = "restore requires write permissions (blocked on read-only, allowWrite=false, or pausedWrites)";
-          await auditTool(exec, ctx, "checkpoint_undo", started, false, summary, msg);
-          return textResult(msg, true);
+        // restore — routed through shared file-ops.ts (policy, conflict check, pre-revert backup, raw-byte restore)
+        try {
+          const res = await revertRepoSnapshot({
+            policy: {
+              repoId: ctx.repoId,
+              root: ctx.root,
+              allowWrite: ctx.allowWrite,
+              pausedWrites: ctx.pausedWrites,
+              readOnly: ctx.readOnly,
+            },
+            snapshotId: id,
+            ...(expectedCurrentSha256 !== undefined ? { expectedCurrentSha256 } : {}),
+            ...(expectedCurrentExists !== undefined ? { expectedCurrentExists } : {}),
+            ...(force !== undefined ? { force } : {}),
+            snapshots: exec.snapshots,
+            maintenance: exec.maintenance,
+            allowEditsWithoutBackup: exec.allowEditsWithoutBackup,
+          });
+          await auditTool(exec, ctx, "checkpoint_undo", started, true, summary);
+          return textResult(JSON.stringify(res, null, 2));
+        } catch (err) {
+          if (err instanceof FileOpError) {
+            const payload = {
+              ok: false,
+              code: err.code,
+              error: err.message,
+              ...(err.conflict ? err.conflict : {}),
+            };
+            await auditTool(exec, ctx, "checkpoint_undo", started, false, summary, err.message);
+            return textResult(JSON.stringify(payload, null, 2), true);
+          }
+          throw err;
         }
-
-        const res = await exec.snapshots.revert(ctx.root, ctx.repoId, id, expectedCurrentSha256);
-        await auditTool(exec, ctx, "checkpoint_undo", started, res.ok, summary, res.error);
-        return textResult(JSON.stringify(res, null, 2), !res.ok);
       } catch (err) {
         const msg = asErrorMessage(err);
         await auditTool(exec, ctx, "checkpoint_undo", started, false, summary, msg);

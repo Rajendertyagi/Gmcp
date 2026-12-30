@@ -3,6 +3,7 @@ import type { z } from "zod";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import type { AuditLog } from "../../security/audit.ts";
 import type { RepoEventBus } from "../events.ts";
+import type { MaintenanceController } from "../../store/backup.ts";
 import type { SnapshotStore } from "../../store/snapshots.ts";
 import type { GoalsStore } from "../../store/goals.ts";
 import type { SteerStore } from "../../store/steer.ts";
@@ -42,6 +43,7 @@ export interface ToolExecContext {
   audit?: AuditLog;
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
+  maintenance?: MaintenanceController;
   allowEditsWithoutBackup?: boolean;
   goals?: GoalsStore;
   steer?: SteerStore;

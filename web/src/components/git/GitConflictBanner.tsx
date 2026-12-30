@@ -7,12 +7,12 @@ import {
 } from "@pierre/diffs";
 import { AlertTriangle, Check, Save, X } from "lucide-react";
 import { toast } from "sonner";
-import { fetchRepoFile, saveRepoFile } from "@/lib/api/files";
+import { fetchRepoFile, isConflictError, saveRepoFile } from "@/lib/api/files";
 import { gitAbortOperation, gitStageFiles, type GitRepoStatus } from "@/lib/api/git";
 import { PierreConflictView } from "@/components/code/PierreCodeView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { ConfirmDialog } from "@/components/ui/dialog";
+import { ConfirmDialog, FileConflictDialog } from "@/components/ui/dialog";
 
 export interface GitConflictBannerProps {
   repoId: string;
@@ -31,6 +31,11 @@ export function GitConflictBanner({ repoId, status, onRefresh }: GitConflictBann
   } | null>(null);
   const [loadingFile, setLoadingFile] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [saveConflict, setSaveConflict] = useState<{
+    path: string;
+    contents: string;
+    andStage: boolean;
+  } | null>(null);
 
   const { stuck, conflicted } = status;
   const hasBanner =
@@ -63,14 +68,14 @@ export function GitConflictBanner({ repoId, status, onRefresh }: GitConflictBann
     }
   };
 
-  const saveResolved = async (andStage: boolean) => {
+  const saveResolved = async (andStage: boolean, force = false) => {
     if (!activeConflict) return;
     setSaving(true);
     try {
       const saveRes = await saveRepoFile(repoId, {
         path: activeConflict.path,
         content: activeConflict.contents,
-        expectedSha256: activeConflict.sha256,
+        ...(force ? { force: true } : { expectedSha256: activeConflict.sha256 }),
       });
       if (!saveRes.ok) throw new Error(saveRes.error || "Failed to save file");
 
@@ -87,6 +92,14 @@ export function GitConflictBanner({ repoId, status, onRefresh }: GitConflictBann
       }
       await onRefresh();
     } catch (err) {
+      if (isConflictError(err)) {
+        setSaveConflict({
+          path: activeConflict.path,
+          contents: activeConflict.contents,
+          andStage,
+        });
+        return;
+      }
       toast.error(err instanceof Error ? err.message : "Failed to save resolved file");
     } finally {
       setSaving(false);
@@ -231,6 +244,25 @@ export function GitConflictBanner({ repoId, status, onRefresh }: GitConflictBann
         confirmLabel={aborting ? "Aborting..." : `Abort ${abortDialogKind ?? ""}`}
         destructive
         onConfirm={confirmAbort}
+      />
+
+      <FileConflictDialog
+        open={Boolean(saveConflict)}
+        title="Conflicted file changed on disk"
+        description={
+          saveConflict
+            ? `${saveConflict.path} changed on disk since it was opened in the conflict resolver. Reload from disk or force overwrite with your resolved version.`
+            : ""
+        }
+        reloadLabel="Reload"
+        forceLabel="Force Overwrite"
+        onReload={() => {
+          if (saveConflict) void openConflictFile(saveConflict.path);
+        }}
+        onForce={async () => {
+          if (saveConflict) await saveResolved(saveConflict.andStage, true);
+        }}
+        onClose={() => setSaveConflict(null)}
       />
     </>
   );

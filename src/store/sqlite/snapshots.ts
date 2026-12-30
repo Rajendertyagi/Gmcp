@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { resolveRepoPath } from "../../security/paths.ts";
 import type { GmcpDatabase } from "../database.ts";
@@ -7,20 +6,33 @@ import { atomicWriteFile } from "../fs-durable.ts";
 import type { SnapshotRecord, SnapshotSummary } from "../snapshots.ts";
 
 const MAX_SNAPSHOTS_PER_REPO = 50;
-const MAX_SNAPSHOT_BYTES = 1_048_576; // 1 MB cap per snapshot to prevent disk bloat
+const MAX_SNAPSHOT_BYTES = 1_048_576; // 1 MB cap per snapshot measured in raw bytes
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
-const utf8PreserveBom = new TextDecoder("utf-8", { ignoreBOM: true });
-
-function sha256Hex(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
-}
+const EMPTY_BYTES_SHA256 =
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const utf8DisplayDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 function sha256HexBytes(buf: Uint8Array): string {
-  return createHash("sha256").update(buf).digest("hex");
+  return new Bun.CryptoHasher("sha256").update(buf).digest("hex");
 }
 
 function pinKey(repoId: string, id: string): string {
   return `${repoId}\0${id}`;
+}
+
+function resolveSnapshotBytes(params: {
+  existed: boolean;
+  originalBytes?: Uint8Array | null | undefined;
+  originalContent?: string | undefined;
+}): Uint8Array | null {
+  if (!params.existed) return null;
+  if (params.originalBytes !== undefined && params.originalBytes !== null) {
+    return params.originalBytes;
+  }
+  const text = params.originalContent ?? "";
+  if (text.length === 0) return new Uint8Array(0);
+  const buf = Buffer.from(text, "utf8");
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 }
 
 function assertSnapshotMetadataConsistency(
@@ -69,6 +81,16 @@ function assertSnapshotMetadataConsistency(
       }
     }
   }
+}
+
+export interface SaveSnapshotParams {
+  repoId: string;
+  relPath: string;
+  existed: boolean;
+  /** Authoritative raw bytes (`null` when `existed === false`). */
+  originalBytes?: Uint8Array | null | undefined;
+  /** Legacy UTF-8 text input for backward-compatible callers/tests. */
+  originalContent?: string | undefined;
 }
 
 export class SqliteSnapshotStore {
@@ -123,17 +145,14 @@ export class SqliteSnapshotStore {
   }
 
   /**
-   * Saves a pre-edit snapshot and keeps it pinned until `release()` is called after
+   * Saves a pre-edit raw-byte snapshot and keeps it pinned until `release()` is called after
    * the owning file operation completes. `release()` unpins and triggers deferred pruning.
    */
-  async savePinned(params: {
-    repoId: string;
-    relPath: string;
-    existed: boolean;
-    originalContent: string;
-  }): Promise<{ snapshot: SnapshotRecord; release: () => Promise<void> } | null> {
-    const effectiveContent = params.existed ? params.originalContent : "";
-    const byteLength = Buffer.byteLength(effectiveContent, "utf8");
+  async savePinned(
+    params: SaveSnapshotParams,
+  ): Promise<{ snapshot: SnapshotRecord; release: () => Promise<void> } | null> {
+    const contentBlob = resolveSnapshotBytes(params);
+    const byteLength = contentBlob ? contentBlob.byteLength : 0;
     if (byteLength > MAX_SNAPSHOT_BYTES) {
       return null;
     }
@@ -141,7 +160,7 @@ export class SqliteSnapshotStore {
     const id = Bun.randomUUIDv7();
     const releasePin = this.pin(params.repoId, id);
     try {
-      const snapshot = await this.saveWithId(id, params, effectiveContent, byteLength);
+      const snapshot = await this.saveWithId(id, params, contentBlob, byteLength);
       let released = false;
       return {
         snapshot,
@@ -159,40 +178,30 @@ export class SqliteSnapshotStore {
   }
 
   /**
-   * Inserts pre-edit UTF-8 text as a lossless BLOB (or SQL NULL when `existed === false`)
+   * Inserts pre-edit raw bytes as a lossless BLOB (or SQL NULL when `existed === false`)
    * inside an IMMEDIATE transaction. Prunes oldest unpinned snapshots beyond 50/repo ONLY AFTER
    * the insert transaction commits so active pre-edit backups are never dropped mid-operation.
    */
-  async save(params: {
-    repoId: string;
-    relPath: string;
-    existed: boolean;
-    originalContent: string;
-  }): Promise<SnapshotRecord | null> {
-    const effectiveContent = params.existed ? params.originalContent : "";
-    const byteLength = Buffer.byteLength(effectiveContent, "utf8");
+  async save(params: SaveSnapshotParams): Promise<SnapshotRecord | null> {
+    const contentBlob = resolveSnapshotBytes(params);
+    const byteLength = contentBlob ? contentBlob.byteLength : 0;
     if (byteLength > MAX_SNAPSHOT_BYTES) {
       return null;
     }
     const id = Bun.randomUUIDv7();
-    return this.saveWithId(id, params, effectiveContent, byteLength);
+    return this.saveWithId(id, params, contentBlob, byteLength);
   }
 
   private async saveWithId(
     id: string,
-    params: {
-      repoId: string;
-      relPath: string;
-      existed: boolean;
-      originalContent: string;
-    },
-    effectiveContent: string,
+    params: SaveSnapshotParams,
+    contentBlob: Uint8Array | null,
     byteLength: number,
   ): Promise<SnapshotRecord> {
     const relPath = params.relPath.replaceAll("\\", "/");
     const createdMs = Date.now();
     const createdAt = new Date(createdMs).toISOString();
-    const originalSha256 = sha256Hex(effectiveContent);
+    const originalSha256 = contentBlob ? sha256HexBytes(contentBlob) : EMPTY_BYTES_SHA256;
 
     const summary: SnapshotSummary = {
       id,
@@ -203,10 +212,6 @@ export class SqliteSnapshotStore {
       originalSha256,
       createdAt,
     };
-
-    const contentBlob: Uint8Array | null = params.existed
-      ? Buffer.from(effectiveContent, "utf8")
-      : null;
 
     await this.db.withBusyRetry(() =>
       this.db.immediate(() => {
@@ -229,12 +234,17 @@ export class SqliteSnapshotStore {
     // Prune strictly AFTER commit, protecting the just-saved snapshot and any active pinned snapshots.
     await this.pruneAfterCommit(params.repoId, id);
 
+    const displayContent = contentBlob ? utf8DisplayDecoder.decode(contentBlob) : "";
+
     return {
       id,
       repoId: params.repoId,
       relPath,
       existed: params.existed,
-      originalContent: effectiveContent,
+      originalBytes: contentBlob,
+      originalSha256,
+      bytes: byteLength,
+      originalContent: displayContent,
       createdAt,
     };
   }
@@ -260,15 +270,16 @@ export class SqliteSnapshotStore {
     if (!row) return null;
     const meta = JSON.parse(row.metadata_json) as SnapshotSummary;
     assertSnapshotMetadataConsistency(row, meta);
-    const originalContent =
-      row.existed === 1 && row.content !== null
-        ? utf8PreserveBom.decode(row.content)
-        : "";
+    const originalBytes = row.existed === 1 ? (row.content ?? new Uint8Array(0)) : null;
+    const originalContent = originalBytes ? utf8DisplayDecoder.decode(originalBytes) : "";
     return {
       id: meta.id,
       repoId: meta.repoId,
       relPath: meta.relPath,
       existed: row.existed === 1,
+      originalBytes,
+      originalSha256: meta.originalSha256,
+      bytes: meta.bytes,
       originalContent,
       createdAt: meta.createdAt,
     };
@@ -320,6 +331,7 @@ export class SqliteSnapshotStore {
       return meta;
     });
   }
+
   async diff(
     repoRoot: string,
     repoId: string,
@@ -338,7 +350,8 @@ export class SqliteSnapshotStore {
     const abs = await resolveRepoPath(repoRoot, rec.relPath);
     const file = Bun.file(abs);
     const currentExists = await file.exists();
-    const currentContent = currentExists ? utf8PreserveBom.decode(await file.arrayBuffer()) : "";
+    const currentBytes = currentExists ? await file.bytes() : null;
+    const currentContent = currentBytes ? utf8DisplayDecoder.decode(currentBytes) : "";
     let patch: string;
     try {
       patch = Bun.diff.createPatch(currentContent, rec.existed ? rec.originalContent : "");
@@ -349,12 +362,17 @@ export class SqliteSnapshotStore {
       ok: true,
       path: rec.relPath,
       currentExists,
-      currentSha256: currentExists ? sha256Hex(currentContent) : "",
-      originalSha256: sha256Hex(rec.originalContent),
+      currentSha256: currentBytes ? sha256HexBytes(currentBytes) : "",
+      originalSha256: rec.originalSha256,
       diff: patch,
     };
   }
 
+  /**
+   * Direct store-level byte-exact revert (retained for direct unit test callers;
+   * production MCP and WebUI callers MUST use `revertRepoSnapshot` in `file-ops.ts`
+   * for write policy enforcement, conflict guards, and pre-revert backup).
+   */
   async revert(
     repoRoot: string,
     repoId: string,
@@ -370,8 +388,8 @@ export class SqliteSnapshotStore {
         if (!(await f.exists())) {
           return { ok: false, error: "Current file does not exist; SHA-256 check failed" };
         }
-        const cur = utf8PreserveBom.decode(await f.arrayBuffer());
-        const actual = sha256Hex(cur);
+        const curBytes = await f.bytes();
+        const actual = sha256HexBytes(curBytes);
         if (actual.toLowerCase() !== expectedCurrentSha256.trim().toLowerCase()) {
           return {
             ok: false,
@@ -380,8 +398,9 @@ export class SqliteSnapshotStore {
         }
       }
       if (record.existed) {
-        await atomicWriteFile(abs, record.originalContent);
-        return { ok: true, path: record.relPath, restoredSha256: sha256Hex(record.originalContent) };
+        const restoreBytes = record.originalBytes ?? new Uint8Array(0);
+        await atomicWriteFile(abs, restoreBytes);
+        return { ok: true, path: record.relPath, restoredSha256: sha256HexBytes(restoreBytes) };
       } else {
         await rm(abs, { force: true, maxRetries: 4, retryDelay: 50 });
         return { ok: true, path: record.relPath };

@@ -314,7 +314,22 @@ describe("Phase 8 backend foundations", () => {
     const snapshotId = snap.diffs[0]!.snapshotId!;
     expect(snapshotId).toBeTruthy();
 
-    const rev = await fetch(`${base}/api/admin/repos/myrepo/snapshots/${snapshotId}/revert`, { method: "POST", headers: ah });
+    // Unguarded revert returns 400 (missing conflict guard) and stale hash returns 409 SHA_CONFLICT under WP5.
+    const unguarded = await fetch(`${base}/api/admin/repos/myrepo/snapshots/${snapshotId}/revert`, { method: "POST", headers: ah });
+    expect(unguarded.status).toBe(400);
+    const stale = await fetch(`${base}/api/admin/repos/myrepo/snapshots/${snapshotId}/revert`, {
+      method: "POST",
+      headers: ah,
+      body: JSON.stringify({ expectedCurrentSha256: "0".repeat(64) }),
+    });
+    expect(stale.status).toBe(409);
+
+    const cur = (await (await fetch(`${base}/api/admin/repos/myrepo/file?path=note.txt`, { headers: ah })).json()) as { sha256: string };
+    const rev = await fetch(`${base}/api/admin/repos/myrepo/snapshots/${snapshotId}/revert`, {
+      method: "POST",
+      headers: ah,
+      body: JSON.stringify({ expectedCurrentSha256: cur.sha256 }),
+    });
     expect(rev.status).toBe(200);
     expect(await Bun.file(path.join(repoDir, "note.txt")).text()).toBe("hello v1\n");
 

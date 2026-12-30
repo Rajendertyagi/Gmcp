@@ -2,7 +2,8 @@ import path from "node:path";
 import { z } from "zod";
 import type { ToolRegistrar } from "./index.ts";
 import type { AppLimits, RepoContext } from "../../types.ts";
-import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
+import { resolveRepoPath } from "../../security/paths.ts";
+import { writeRepoRawBytes } from "../../store/file-ops.ts";
 import { atomicWriteFile } from "../../store/fs-durable.ts";
 import {
   closeWebDebugSession,
@@ -143,7 +144,9 @@ export function registerWebDebugTools(
           await auditTool(exec, ctx, "web_debug", started, false, summary, msg);
           return textResult(msg, true);
         }
-        const prevalidatedSaveAbs = saveTo?.trim() ? await resolveRepoPath(ctx.root, saveTo.trim()) : undefined;
+        if (saveTo?.trim()) {
+          await resolveRepoPath(ctx.root, saveTo.trim());
+        }
         const rawPng = await session.screenshot();
         let ocrInfo: Record<string, unknown> = {};
         if (ocr && process.platform === "win32") {
@@ -165,14 +168,22 @@ export function registerWebDebugTools(
 
         let savedPath: string | undefined;
         if (saveTo?.trim()) {
-          if (compressed.bytes.byteLength > limits.maxFileWriteBytes) {
-            const msg = `Image exceeds maxFileWriteBytes (${limits.maxFileWriteBytes})`;
-            await auditTool(exec, ctx, "web_debug", started, false, summary, msg);
-            return textResult(msg, true);
-          }
-          const abs = prevalidatedSaveAbs ?? (await resolveRepoPath(ctx.root, saveTo.trim()));
-          await atomicWriteFile(abs, compressed.bytes);
-          savedPath = toRepoRelative(ctx.root, abs).replaceAll("\\", "/");
+          const saved = await writeRepoRawBytes({
+            policy: {
+              repoId: ctx.repoId,
+              root: ctx.root,
+              allowWrite: ctx.allowWrite,
+              pausedWrites: ctx.pausedWrites,
+              readOnly: ctx.readOnly,
+            },
+            relPath: saveTo.trim(),
+            bytes: compressed.bytes,
+            maxFileWriteBytes: limits.maxFileWriteBytes,
+            snapshots: exec.snapshots,
+            maintenance: exec.maintenance,
+            allowEditsWithoutBackup: exec.allowEditsWithoutBackup,
+          });
+          savedPath = saved.path;
         }
 
         const meta = {

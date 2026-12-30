@@ -2910,9 +2910,18 @@ async function verifyTier3RuntimeParityOnScratchDb(
       for (const exp of expectedSnaps) {
         const fetched: SnapshotRecord | null = await snapshotStore.get(repoId, exp.id);
         assertParity(fetched !== null, `Tier 3 snapshot get() returned null for ${repoId}/${exp.id}.`);
+        const bytesMatch =
+          exp.existed === 0
+            ? fetched!.originalBytes === null && fetched!.bytes === 0
+            : fetched!.originalBytes !== null &&
+              exp.content !== null &&
+              Buffer.compare(fetched!.originalBytes, exp.content) === 0 &&
+              fetched!.bytes === exp.content.byteLength;
         assertParity(
-          fetched!.existed === (exp.existed === 1) && fetched!.originalContent === exp.originalContent,
-          `Tier 3 snapshot content parity mismatch for ${repoId}/${exp.id}.`,
+          fetched!.existed === (exp.existed === 1) &&
+            bytesMatch &&
+            fetched!.originalSha256 === exp.summary.originalSha256,
+          `Tier 3 snapshot raw-byte parity mismatch for ${repoId}/${exp.id}.`,
         );
       }
     }

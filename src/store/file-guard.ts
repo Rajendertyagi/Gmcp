@@ -6,13 +6,18 @@ export interface BackupGuardOptions {
   relPath: string;
   existed: boolean;
   originalLoaded: boolean;
-  originalContent: string;
+  /** Authoritative raw bytes (`null` when `existed === false`). */
+  originalBytes?: Uint8Array | null | undefined;
+  /** Legacy text fallback when caller has not passed `originalBytes`. */
+  originalContent?: string | undefined;
   allowEditsWithoutBackup?: boolean | undefined;
 }
 
 export interface BackupGuardResult {
   ok: boolean;
   snapshot: SnapshotRecord | null;
+  /** Unpins the pre-edit snapshot and triggers deferred pruning. Always call in `finally`. */
+  release?: () => Promise<void>;
   warning?: string;
   error?: string;
 }
@@ -21,22 +26,25 @@ const CONFIG_HINT =
   "Only the server owner can enable allowEditsWithoutBackup in Admin Settings or config.json.";
 
 /**
- * Single shared backup policy gate for all file-mutating paths (MCP edit/write/manage,
- * Admin UI save, etc.). Refuses overwriting or deleting an existing file without a
- * saved snapshot unless `allowEditsWithoutBackup` is explicitly enabled in server config.
+ * Single shared backup policy gate for all file-mutating paths (MCP edit/write/manage/media/web-debug,
+ * Admin UI save/manage/revert). Commits and pins a raw-byte safety snapshot before mutation unless
+ * `allowEditsWithoutBackup` is explicitly enabled in server config.
  */
 export async function ensureBackupBeforeMutate(opts: BackupGuardOptions): Promise<BackupGuardResult> {
   const allowWithoutBackup = opts.allowEditsWithoutBackup === true;
 
   if (!opts.existed) {
     if (opts.snapshots && opts.originalLoaded) {
-      const snap = await opts.snapshots.save({
+      const pinned = await opts.snapshots.savePinned({
         repoId: opts.repoId,
         relPath: opts.relPath,
         existed: false,
-        originalContent: "",
+        originalBytes: null,
       });
-      return { ok: true, snapshot: snap };
+      if (pinned) {
+        return { ok: true, snapshot: pinned.snapshot, release: pinned.release };
+      }
+      return { ok: true, snapshot: null };
     }
     return { ok: true, snapshot: null };
   }
@@ -46,13 +54,14 @@ export async function ensureBackupBeforeMutate(opts: BackupGuardOptions): Promis
       return {
         ok: true,
         snapshot: null,
-        warning: "Backup snapshot skipped (existing file unreadable as text or exceeded maxFileReadBytes; allowEditsWithoutBackup enabled).",
+        warning:
+          "Backup snapshot skipped (existing file unreadable or exceeded size limit; allowEditsWithoutBackup enabled).",
       };
     }
     return {
       ok: false,
       snapshot: null,
-      error: `Backup snapshot could not be created (existing file could not be read as text or exceeds maxFileReadBytes). ${CONFIG_HINT}`,
+      error: `Backup snapshot could not be created (existing file could not be read or exceeds size limit). ${CONFIG_HINT}`,
     };
   }
 
@@ -71,14 +80,19 @@ export async function ensureBackupBeforeMutate(opts: BackupGuardOptions): Promis
     };
   }
 
-  const snap = await opts.snapshots.save({
+  const rawBytes =
+    opts.originalBytes !== undefined && opts.originalBytes !== null
+      ? opts.originalBytes
+      : Buffer.from(opts.originalContent ?? "", "utf8");
+
+  const pinned = await opts.snapshots.savePinned({
     repoId: opts.repoId,
     relPath: opts.relPath,
     existed: true,
-    originalContent: opts.originalContent,
+    originalBytes: rawBytes,
   });
 
-  if (!snap) {
+  if (!pinned) {
     if (allowWithoutBackup) {
       return {
         ok: true,
@@ -93,5 +107,5 @@ export async function ensureBackupBeforeMutate(opts: BackupGuardOptions): Promis
     };
   }
 
-  return { ok: true, snapshot: snap };
+  return { ok: true, snapshot: pinned.snapshot, release: pinned.release };
 }

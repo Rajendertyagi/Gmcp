@@ -6,6 +6,7 @@ import type { ToolRegistrar } from "./index.ts";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import { atomicWriteFile } from "../../store/fs-durable.ts";
+import { FileOpError, writeRepoRawBytes } from "../../store/file-ops.ts";
 import {
   CSV_EXTS,
   DOC_EXTS,
@@ -130,18 +131,30 @@ async function maybeSaveToRepo(
   saveTo: string | undefined,
   bytes: Uint8Array,
   limits: AppLimits,
-  prevalidatedAbs?: string,
-): Promise<{ ok: true; savedPath?: string } | { ok: false; error: string }> {
+  exec: ToolExecContext,
+): Promise<{ ok: true; savedPath?: string; snapshotId?: string } | { ok: false; error: string }> {
   if (!saveTo) return { ok: true };
-  if (ctx.readOnly || !ctx.allowWrite || ctx.pausedWrites) {
-    return { ok: false, error: "saveTo is blocked on read-only, non-writable, or paused repos" };
+  try {
+    const res = await writeRepoRawBytes({
+      policy: {
+        repoId: ctx.repoId,
+        root: ctx.root,
+        allowWrite: ctx.allowWrite,
+        pausedWrites: ctx.pausedWrites,
+        readOnly: ctx.readOnly,
+      },
+      relPath: saveTo,
+      bytes,
+      maxFileWriteBytes: limits.maxFileWriteBytes,
+      snapshots: exec.snapshots,
+      maintenance: exec.maintenance,
+      allowEditsWithoutBackup: exec.allowEditsWithoutBackup,
+    });
+    return { ok: true, savedPath: res.path, ...(res.snapshotId ? { snapshotId: res.snapshotId } : {}) };
+  } catch (err) {
+    if (err instanceof FileOpError) return { ok: false, error: err.message };
+    return { ok: false, error: asErrorMessage(err, saveTo) };
   }
-  if (bytes.byteLength > limits.maxFileWriteBytes) {
-    return { ok: false, error: `Image too large to save (${bytes.byteLength} bytes > max ${limits.maxFileWriteBytes})` };
-  }
-  const abs = prevalidatedAbs ?? (await resolveRepoPath(ctx.root, saveTo));
-  await atomicWriteFile(abs, bytes);
-  return { ok: true, savedPath: toRepoRelative(ctx.root, abs).replaceAll("\\", "/") };
 }
 
 function buildImageResponse(
@@ -244,7 +257,7 @@ export function registerMediaTools(
           format: format as ImageOutputFormat,
         });
 
-        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits, saveCheck.absPath);
+        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits, exec);
         if (!saved.ok) {
           await auditTool(exec, ctx, "harvest_clipboard_image", started, false, summary, saved.error);
           return textResult(saved.error, true);
@@ -315,7 +328,7 @@ export function registerMediaTools(
           format: format as ImageOutputFormat,
         });
 
-        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits, saveCheck.absPath);
+        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits, exec);
         if (!saved.ok) {
           await auditTool(exec, ctx, "capture_screenshot", started, false, summary, saved.error);
           return textResult(saved.error, true);
@@ -442,7 +455,7 @@ export function registerMediaTools(
           format: format as ImageOutputFormat,
         });
 
-        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits, saveCheck.absPath);
+        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits, exec);
         if (!saved.ok) {
           await auditTool(exec, ctx, "window_screenshot", started, false, summary, saved.error);
           return textResult(saved.error, true);
@@ -673,7 +686,7 @@ export function registerMediaTools(
           format: format as ImageOutputFormat,
         });
 
-        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits, saveCheck.absPath);
+        const saved = await maybeSaveToRepo(ctx, saveTo, compressed.bytes, limits, exec);
         if (!saved.ok) {
           await auditTool(exec, ctx, "preview_grid", started, false, summary, saved.error);
           return textResult(saved.error, true);

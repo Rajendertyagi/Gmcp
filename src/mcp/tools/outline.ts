@@ -5,7 +5,7 @@ import type { ToolRegistrar } from "./index.ts";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import type { ToolExecContext } from "./index.ts";
-import { asErrorMessage, auditTool, detectBomAndEol, readTextPreserveBom, textResult } from "./shared.ts";
+import { asErrorMessage, auditTool, readTextPreserveBom, textResult } from "./shared.ts";
 
 const outlineInputSchema = z.object({
   path: z.string().min(1).describe("Repo-relative file path to outline"),
@@ -170,7 +170,7 @@ export function extractOutline(
   text: string,
 ): { language: string; mode: "symbols" | "headings"; totalLines: number; symbols: OutlineSymbol[] } {
   const language = detectLanguage(filePath);
-  const { content } = detectBomAndEol(text);
+  const content = text.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n");
   const lines = content.split("\n");
   const totalLines = lines.length;
 

@@ -12,6 +12,7 @@ import { mergeGitPolicy } from "../git/policy.ts";
 import type { GitPolicyConfig } from "../git/types.ts";
 import type { GitService } from "../git/service.ts";
 import type { GitApprovalQueue } from "../git/approvals.ts";
+import type { MaintenanceController } from "../store/backup.ts";
 
 export interface McpHandleOptions {
   config: AppConfig;
@@ -36,6 +37,7 @@ export interface McpHandleOptions {
   gitService?: GitService;
   gitApprovals?: GitApprovalQueue;
   getGitPolicy?: () => Promise<GitPolicyConfig> | GitPolicyConfig;
+  maintenance?: MaintenanceController;
 }
 
 /** Internal memory-safety ceiling for stateful MCP sessions. */
@@ -360,6 +362,7 @@ async function createConnected(
       : { getGitPolicy: () => mergeGitPolicy(options.config.gitPolicy, options.repo.gitPolicyOverride) }),
     ...(options.gitService ? { gitService: options.gitService } : {}),
     ...(options.gitApprovals ? { gitApprovals: options.gitApprovals } : {}),
+    ...(options.maintenance ? { maintenance: options.maintenance } : {}),
   });
   ref.server = server;
 

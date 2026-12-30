@@ -1,4 +1,4 @@
-import { mkdir, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { readdir, rename, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { AppConfig } from "../types.ts";
@@ -23,10 +23,17 @@ import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
 import type { SteerStore } from "../store/steer.ts";
 import { PathAccessError, resolveRepoPath, toRepoRelative } from "../security/paths.ts";
-import { atomicWriteFile, withWindowsRetry } from "../store/fs-durable.ts";
-import { withFileLock } from "../store/file-lock.ts";
-import { ensureBackupBeforeMutate } from "../store/file-guard.ts";
-import { sha256Hex } from "../mcp/tools/shared.ts";
+import { withWindowsRetry } from "../store/fs-durable.ts";
+import { withPathLocks } from "../store/file-lock.ts";
+import {
+  DEFAULT_STAT_CONCURRENCY,
+  FileOpError,
+  mapWithConcurrency,
+  readRepoTextFile,
+  revertRepoSnapshot,
+  runUnderMaintenanceLease,
+  writeRepoTextFile,
+} from "../store/file-ops.ts";
 import { killRepoPid } from "../mcp/tools/cmd.ts";
 import {
   checkDirectoryCopyLimit,
@@ -358,8 +365,10 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       const st = await stat(abs);
       if (!st.isDirectory()) return json({ ok: false, error: "Not a directory" }, 400);
       const dirents = await readdir(abs, { withFileTypes: true });
-      const entries = await Promise.all(
-        dirents.slice(0, 500).map(async (d) => {
+      const entries = await mapWithConcurrency(
+        dirents.slice(0, 500),
+        DEFAULT_STAT_CONCURRENCY,
+        async (d) => {
           const childAbs = path.join(abs, d.name);
           const relPath = toRepoRelative(root, childAbs).replaceAll("\\", "/");
           let size = 0;
@@ -378,7 +387,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
             size,
             mtimeMs,
           };
-        }),
+        },
       );
       entries.sort((a, b) => {
         if (a.type !== b.type) return a.type === "directory" ? -1 : 1;
@@ -409,27 +418,27 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     if (!rel) return json({ ok: false, error: "Missing path query param" }, 400);
     try {
       const root = path.resolve(repo.path);
-      const abs = await resolveRepoPath(root, rel);
-      const st = await stat(abs);
-      if (!st.isFile()) return json({ ok: false, error: "Not a file" }, 400);
       const maxPreview = Math.min(deps.config.limits.maxFileReadBytes, 524_288);
-      if (st.size > maxPreview) {
-        return json({ ok: false, error: `File too large for preview (${st.size} bytes > ${maxPreview})` }, 413);
-      }
-      const bytes = new Uint8Array(await Bun.file(abs).arrayBuffer());
-      const isBinary = bytes.subarray(0, 8192).some((b) => b === 0);
-      const content = isBinary ? "" : new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+      const fileState = await readRepoTextFile({ root, relPath: rel, maxBytes: maxPreview });
       return json({
         ok: true,
         repoId,
-        path: toRepoRelative(root, abs).replaceAll("\\", "/"),
-        size: st.size,
-        isBinary,
-        sha256: isBinary ? "" : sha256Hex(content),
-        content,
+        path: fileState.relClean,
+        size: fileState.size,
+        isBinary: fileState.isBinary,
+        sha256: fileState.sha256,
+        content: fileState.decoded?.content ?? "",
+        ...(fileState.decoded ? { encoding: fileState.decoded.encoding, hasBom: fileState.decoded.hasBom, eol: fileState.decoded.eol } : {}),
+        ...(fileState.decodeError ? { decodeError: fileState.decodeError } : {}),
       });
     } catch (err) {
       if (err instanceof PathAccessError) return json({ ok: false, error: err.message }, 403);
+      if (err instanceof FileOpError) {
+        const status = err.code === "FILE_TOO_LARGE" ? 413 : err.code === "NOT_FOUND" ? 404 : 400;
+        return json({ ok: false, code: err.code, error: err.message, ...(err.conflict ? { ...err.conflict } : {}) }, status);
+      }
+      const code = (err as { code?: string }).code;
+      if (code === "ENOENT") return json({ ok: false, exists: false, error: `Not found: ${rel}` }, 404);
       return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
     }
   };
@@ -511,6 +520,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       snapshots: deps.snapshots,
       requestId,
       allowEditsWithoutBackup: deps.config.allowEditsWithoutBackup,
+      ...(deps.maintenance ? { maintenance: deps.maintenance } : {}),
     };
 
     const validateRelSegments = (rel: string): string | null => {
@@ -532,31 +542,47 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
         if (relClean === ".") return json({ ok: false, error: "Cannot create file at repo root" }, 400);
         const nameErr = validateRelSegments(relClean);
         if (nameErr) return json({ ok: false, error: nameErr }, 400);
-        return await withFileLock(abs, async () => {
-          await mkdir(path.dirname(abs), { recursive: true });
-          try {
-            await writeFile(abs, "", { encoding: "utf-8", flag: "wx" });
-          } catch (err) {
-            if ((err as { code?: string }).code === "EEXIST") {
-              return json({ ok: false, error: `Already exists: ${relClean}` }, 409);
-            }
-            throw err;
-          }
-          await deps.audit.append({
-            ts: new Date().toISOString(),
-            requestId,
-            event: "admin_file_manage",
+        const created = await writeRepoTextFile({
+          policy: {
             repoId: repo.id,
-            tool: "admin_file_manage",
-            readOnly: false,
-            ok: true,
-            durationMs: Date.now() - started,
-            summary: `create ${relClean}`,
-          });
-          return json({ ok: true, action: "create", path: relClean });
+            root,
+            allowWrite: repo.allowWrite,
+            pausedWrites: repo.pausedWrites,
+            readOnly: ctx.readOnly,
+          },
+          relPath: relClean,
+          content: "",
+          mode: "create",
+          expectedExists: false,
+          maxFileReadBytes: deps.config.limits.maxFileReadBytes,
+          maxFileWriteBytes: deps.config.limits.maxFileWriteBytes,
+          snapshots: deps.snapshots,
+          maintenance: deps.maintenance,
+          allowEditsWithoutBackup: deps.config.allowEditsWithoutBackup,
         });
+        await deps.audit.append({
+          ts: new Date().toISOString(),
+          requestId,
+          event: "admin_file_manage",
+          repoId: repo.id,
+          tool: "admin_file_manage",
+          readOnly: false,
+          ok: true,
+          durationMs: Date.now() - started,
+          summary: `create ${created.path}`,
+        });
+        return json({ ok: true, action: "create", path: created.path, sha256: created.sha256 });
       } catch (err) {
         if (err instanceof PathAccessError) return json({ ok: false, error: err.message }, 403);
+        if (err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE") {
+          return Response.json(
+            { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
+            { status: 503, headers: { "Retry-After": "5" } },
+          );
+        }
+        if (err instanceof FileOpError && err.code === "SHA_CONFLICT") {
+          return json({ ok: false, code: err.code, error: `Already exists: ${targetPath}`, ...(err.conflict ? { ...err.conflict } : {}) }, 409);
+        }
         const msg = err instanceof Error ? err.message : String(err);
         await deps.audit.append({
           ts: new Date().toISOString(),
@@ -570,7 +596,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
           summary: `create ${targetPath}`,
           error: msg,
         });
-        return json({ ok: false, error: msg }, 400);
+        return json({ ok: false, error: msg }, err instanceof FileOpError && err.code === "WRITE_FORBIDDEN" ? 403 : 400);
       }
     }
 
@@ -629,21 +655,23 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
         if (sameIgnoreCase && sameParent) {
           const started = Date.now();
           const destExactAbs = path.join(path.dirname(fromAbs), path.posix.basename(reqNewRel));
-          return await withFileLock(fromAbs, async () => {
-            await withWindowsRetry(() => rename(fromAbs, destExactAbs));
-            await deps.audit.append({
-              ts: new Date().toISOString(),
-              requestId,
-              event: "admin_file_manage",
-              repoId: repo.id,
-              tool: "admin_file_manage",
-              readOnly: false,
-              ok: true,
-              durationMs: Date.now() - started,
-              summary: `rename ${fromRel} -> ${reqNewRel}`,
-            });
-            return json({ ok: true, action: "rename", from: fromRel, to: reqNewRel });
-          });
+          return await runUnderMaintenanceLease(deps.maintenance, () =>
+            withPathLocks([{ path: fromAbs, mode: "subtree" }], async () => {
+              await withWindowsRetry(() => rename(fromAbs, destExactAbs));
+              await deps.audit.append({
+                ts: new Date().toISOString(),
+                requestId,
+                event: "admin_file_manage",
+                repoId: repo.id,
+                tool: "admin_file_manage",
+                readOnly: false,
+                ok: true,
+                durationMs: Date.now() - started,
+                summary: `rename ${fromRel} -> ${reqNewRel}`,
+              });
+              return json({ ok: true, action: "rename", from: fromRel, to: reqNewRel });
+            }),
+          );
         }
         let destExists = false;
         try {
@@ -696,6 +724,8 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     path: z.string().min(1),
     content: z.string(),
     expectedSha256: z.string().min(1).optional(),
+    expectedExists: z.boolean().optional(),
+    force: z.boolean().optional(),
   });
 
   const repoFileSave = async (req: Request): Promise<Response> => {
@@ -705,11 +735,12 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     if (!repoId) return json({ ok: false, error: "Missing repoId" }, 400);
     const repo = await deps.repos.getById(repoId);
     if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+    const ctx = toRepoContext(repo, false);
     if (repo.pausedWrites) {
       return json({ ok: false, error: "Writes are currently paused for this repository" }, 403);
     }
-    if (!repo.allowWrite) {
-      return json({ ok: false, error: "Repository is read-only (allowWrite is disabled)" }, 403);
+    if (!repo.allowWrite || ctx.readOnly) {
+      return json({ ok: false, error: "Repository is read-only" }, 403);
     }
 
     let rawBody: unknown;
@@ -723,67 +754,72 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       return json({ ok: false, error: parsed.error.issues[0]?.message ?? "Invalid save payload" }, 400);
     }
 
-    const byteLen = Buffer.byteLength(parsed.data.content, "utf-8");
-    if (byteLen > deps.config.limits.maxFileWriteBytes) {
-      return json(
-        { ok: false, error: `File too large to save (${byteLen} bytes > ${deps.config.limits.maxFileWriteBytes})` },
-        413,
-      );
-    }
-
     try {
-      const root = path.resolve(repo.path);
-      const abs = await resolveRepoPath(root, parsed.data.path);
-      const relClean = toRepoRelative(root, abs).replaceAll("\\", "/");
-      return await withFileLock(abs, async () => {
-        const st = await stat(abs);
-        if (!st.isFile()) return json({ ok: false, error: "Not a file" }, 400);
-
-        const currentBytes = new Uint8Array(await Bun.file(abs).arrayBuffer());
-        if (currentBytes.subarray(0, 8192).some((b) => b === 0)) {
-          return json({ ok: false, error: "Cannot edit binary file as text" }, 400);
-        }
-        const currentText = new TextDecoder("utf-8", { fatal: false }).decode(currentBytes);
-        const currentSha256 = sha256Hex(currentText);
-        if (parsed.data.expectedSha256 && parsed.data.expectedSha256 !== currentSha256) {
-          return json(
-            {
-              ok: false,
-              code: "SHA_CONFLICT",
-              error: "File changed on disk since it was opened",
-              currentSha256,
-            },
-            409,
-          );
-        }
-
-        const guardRes = await ensureBackupBeforeMutate({
-          snapshots: deps.snapshots,
+      const res = await writeRepoTextFile({
+        policy: {
           repoId,
-          relPath: relClean,
-          existed: true,
-          originalLoaded: currentBytes.byteLength <= deps.config.limits.maxFileReadBytes,
-          originalContent: currentText,
-          allowEditsWithoutBackup: deps.config.allowEditsWithoutBackup,
-        });
-        if (!guardRes.ok) {
-          return json({ ok: false, error: guardRes.error ?? "Backup snapshot required" }, 409);
-        }
-
-        await atomicWriteFile(abs, parsed.data.content);
-        const nextSha256 = sha256Hex(parsed.data.content);
-        return json({
-          ok: true,
+          root: path.resolve(repo.path),
+          allowWrite: repo.allowWrite,
+          pausedWrites: repo.pausedWrites,
+          readOnly: ctx.readOnly,
+        },
+        relPath: parsed.data.path,
+        content: parsed.data.content,
+        mode: "overwrite",
+        ...(parsed.data.expectedSha256 !== undefined ? { expectedSha256: parsed.data.expectedSha256 } : {}),
+        ...(parsed.data.expectedExists !== undefined ? { expectedExists: parsed.data.expectedExists } : {}),
+        ...(parsed.data.force !== undefined ? { force: parsed.data.force } : {}),
+        requireConflictGuard: true,
+        maxFileReadBytes: deps.config.limits.maxFileReadBytes,
+        maxFileWriteBytes: deps.config.limits.maxFileWriteBytes,
+        snapshots: deps.snapshots,
+        maintenance: deps.maintenance,
+        allowEditsWithoutBackup: deps.config.allowEditsWithoutBackup,
+      });
+      if (res.diff) {
+        deps.events.recordDiff({
+          requestId: Bun.randomUUIDv7(),
           repoId,
-          path: relClean,
-          size: byteLen,
-          sha256: nextSha256,
-          ...(guardRes.snapshot ? { snapshotId: guardRes.snapshot.id } : {}),
-          ...(guardRes.warning ? { warning: guardRes.warning } : {}),
+          path: res.path,
+          action: "edit",
+          diff: res.diff,
+          ...(res.snapshotId ? { snapshotId: res.snapshotId } : {}),
+          bytes: res.bytes,
         });
+      }
+      return json({
+        ok: true,
+        repoId,
+        path: res.path,
+        size: res.bytes,
+        sha256: res.sha256,
+        encoding: res.encoding,
+        hasBom: res.hasBom,
+        eol: res.eol,
+        ...(res.snapshotId ? { snapshotId: res.snapshotId } : {}),
+        ...(res.warning ? { warning: res.warning } : {}),
       });
     } catch (err) {
       if (err instanceof PathAccessError) return json({ ok: false, error: err.message }, 403);
+      if (err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE") {
+        return Response.json(
+          { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
+          { status: 503, headers: { "Retry-After": "5" } },
+        );
+      }
+      if (err instanceof FileOpError) {
+        const status =
+          err.code === "SHA_CONFLICT" || err.code === "BACKUP_FAILED"
+            ? 409
+            : err.code === "FILE_TOO_LARGE"
+              ? 413
+              : err.code === "WRITE_FORBIDDEN"
+                ? 403
+                : err.code === "NOT_FOUND"
+                  ? 404
+                  : 400;
+        return json({ ok: false, code: err.code, error: err.message, ...(err.conflict ? { ...err.conflict } : {}) }, status);
+      }
       return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
     }
   };
@@ -1009,6 +1045,12 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     return json({ ok: true, repoId, pausedWrites: parsed.data.paused });
   };
 
+  const repoSnapshotRevertSchema = z.object({
+    expectedCurrentSha256: z.string().min(1).optional(),
+    expectedCurrentExists: z.boolean().optional(),
+    force: z.boolean().optional(),
+  });
+
   const repoSnapshotRevert = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
@@ -1017,11 +1059,75 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     if (!repoId || !snapId) return json({ ok: false, error: "Missing repoId or snapshot id" }, 400);
     const repo = await deps.repos.getById(repoId);
     if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
+    const ctx = toRepoContext(repo, false);
+    if (repo.pausedWrites) {
+      return json({ ok: false, error: "Writes are currently paused for this repository" }, 403);
+    }
+    if (!repo.allowWrite || ctx.readOnly) {
+      return json({ ok: false, error: "Repository is read-only" }, 403);
+    }
+
+    let bodyObj: Record<string, unknown> = {};
+    const rawText = await req.text().catch(() => "");
+    if (rawText.trim().length > 0) {
+      try {
+        bodyObj = JSON.parse(rawText) as Record<string, unknown>;
+      } catch {
+        return json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+    }
+    const parsed = repoSnapshotRevertSchema.safeParse(bodyObj);
+    if (!parsed.success) {
+      return json({ ok: false, error: parsed.error.issues[0]?.message ?? "Invalid revert payload" }, 400);
+    }
+
     try {
-      const res = await deps.snapshots.revert(path.resolve(repo.path), repoId, snapId);
-      if (!res.ok) return json({ ok: false, error: res.error ?? "Revert failed" }, 404);
-      return json({ ok: true, repoId, path: res.path, snapshotId: snapId });
+      const res = await revertRepoSnapshot({
+        policy: {
+          repoId,
+          root: path.resolve(repo.path),
+          allowWrite: repo.allowWrite,
+          pausedWrites: repo.pausedWrites,
+          readOnly: ctx.readOnly,
+        },
+        snapshotId: snapId,
+        ...(parsed.data.expectedCurrentSha256 !== undefined ? { expectedCurrentSha256: parsed.data.expectedCurrentSha256 } : {}),
+        ...(parsed.data.expectedCurrentExists !== undefined ? { expectedCurrentExists: parsed.data.expectedCurrentExists } : {}),
+        ...(parsed.data.force !== undefined ? { force: parsed.data.force } : {}),
+        requireConflictGuard: true,
+        snapshots: deps.snapshots,
+        maintenance: deps.maintenance,
+        allowEditsWithoutBackup: deps.config.allowEditsWithoutBackup,
+      });
+      return json({
+        ok: true,
+        repoId,
+        path: res.path,
+        snapshotId: snapId,
+        restoredExisted: res.restoredExisted,
+        sha256: res.restoredSha256,
+        ...(res.preRevertSnapshotId ? { preRevertSnapshotId: res.preRevertSnapshotId } : {}),
+        ...(res.warning ? { warning: res.warning } : {}),
+      });
     } catch (err) {
+      if (err instanceof PathAccessError) return json({ ok: false, error: err.message }, 403);
+      if (err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE") {
+        return Response.json(
+          { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
+          { status: 503, headers: { "Retry-After": "5" } },
+        );
+      }
+      if (err instanceof FileOpError) {
+        const status =
+          err.code === "SHA_CONFLICT" || err.code === "BACKUP_FAILED"
+            ? 409
+            : err.code === "WRITE_FORBIDDEN"
+              ? 403
+              : err.code === "NOT_FOUND"
+                ? 404
+                : 400;
+        return json({ ok: false, code: err.code, error: err.message, ...(err.conflict ? { ...err.conflict } : {}) }, status);
+      }
       return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
     }
   };

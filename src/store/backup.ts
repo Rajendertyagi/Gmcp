@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { type Stats, lstatSync, mkdirSync, rmSync } from "node:fs";
 import { copyFile, mkdir, readdir, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
@@ -2412,17 +2413,26 @@ export class MaintenanceController {
     }
   }
 
+  private readonly dbOpLeaseContext = new AsyncLocalStorage<symbol>();
+
   /**
-   * Gates all genuine database-dependent operations (reads & writes) during maintenance.
-   * Pass `{ isMaintenanceRequest: true }` for the initiating maintenance request so it
-   * is excluded from its own drain counter and cannot self-deadlock.
+   * Acquires an independent reference-counted database operation lease decoupled from
+   * HTTP/SSE connection lifetime. Nested calls inside an already-leased async context
+   * remain allowed during `maintenance_draining` while holding their own refcount until
+   * `release()` is called.
    */
-  async runDbOperation<T>(
-    fn: (db: GmcpDatabase) => Promise<T> | T,
-    opts?: { isMaintenanceRequest?: boolean },
-  ): Promise<T> {
+  acquireDbOpLease(opts?: { isMaintenanceRequest?: boolean }): {
+    db: GmcpDatabase;
+    token: symbol;
+    release: () => void;
+  } {
     const isMaintenance = opts?.isMaintenanceRequest === true;
-    if (!isMaintenance && (this.state === "maintenance_draining" || this.state === "restoring" || this.state === "recovery")) {
+    const alreadyLeased = this.dbOpLeaseContext.getStore() !== undefined;
+    if (
+      !isMaintenance &&
+      !alreadyLeased &&
+      (this.state === "maintenance_draining" || this.state === "restoring" || this.state === "recovery")
+    ) {
       throw new BackupRestoreError(
         "MAINTENANCE_ACTIVE",
         `Database operations are unavailable while maintenance state is "${this.state}".`,
@@ -2432,21 +2442,65 @@ export class MaintenanceController {
     if (!db || db.isClosed) {
       throw new BackupRestoreError("MAINTENANCE_ACTIVE", "Database handle is closed.");
     }
+    const token = Symbol("db-op-lease");
     if (!isMaintenance) {
       this.activeDbOps += 1;
     }
-    try {
-      return await fn(db);
-    } finally {
-      if (!isMaintenance) {
-        this.activeDbOps = Math.max(0, this.activeDbOps - 1);
-        if (this.activeDbOps === 0 && this.drainWaiters.length > 0) {
-          const waiters = this.drainWaiters;
-          this.drainWaiters = [];
-          for (const resolve of waiters) resolve();
+    let released = false;
+    return {
+      db,
+      token,
+      release: () => {
+        if (released) return;
+        released = true;
+        if (!isMaintenance) {
+          this.activeDbOps = Math.max(0, this.activeDbOps - 1);
+          if (this.activeDbOps === 0 && this.drainWaiters.length > 0) {
+            const waiters = this.drainWaiters;
+            this.drainWaiters = [];
+            for (const resolve of waiters) resolve();
+          }
         }
-      }
+      },
+    };
+  }
+
+  /**
+   * Runs a callback with its own independent DB operation lease and AsyncLocalStorage
+   * context so maintenance cannot close SQLite until `fn` completes, even if an outer
+   * HTTP/SSE request disconnects.
+   */
+  async runWithDbOpLease<T>(
+    fn: (db: GmcpDatabase) => Promise<T> | T,
+    opts?: { isMaintenanceRequest?: boolean },
+  ): Promise<T> {
+    const lease = this.acquireDbOpLease(opts);
+    try {
+      return await this.dbOpLeaseContext.run(lease.token, () => fn(lease.db));
+    } finally {
+      lease.release();
     }
+  }
+
+  /**
+   * Gates all genuine database-dependent operations (reads & writes) during maintenance.
+   * Pass `{ isMaintenanceRequest: true }` for the initiating maintenance request so it
+   * is excluded from its own drain counter and cannot self-deadlock.
+   * Re-entrant inside an active `runWithDbOpLease` / `runDbOperation` context.
+   */
+  async runDbOperation<T>(
+    fn: (db: GmcpDatabase) => Promise<T> | T,
+    opts?: { isMaintenanceRequest?: boolean },
+  ): Promise<T> {
+    const isMaintenance = opts?.isMaintenanceRequest === true;
+    if (!isMaintenance && this.dbOpLeaseContext.getStore() !== undefined) {
+      const db = this.db;
+      if (!db || db.isClosed) {
+        throw new BackupRestoreError("MAINTENANCE_ACTIVE", "Database handle is closed.");
+      }
+      return await fn(db);
+    }
+    return this.runWithDbOpLease(fn, opts);
   }
 
   private async withMaintenanceMutex<T>(fn: () => Promise<T>): Promise<T> {

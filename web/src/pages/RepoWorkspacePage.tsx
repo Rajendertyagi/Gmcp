@@ -60,8 +60,9 @@ import { FileTree, type FileTreeMutationEvent, type GitChangeFile } from "@/comp
 import { FileViewer } from "@/components/file-viewer";
 import { ConnectClientModal } from "@/components/connect-client-modal";
 import { ToolParamsList, extractSchemaParams } from "@/components/tool-schema";
-import { ConfirmDialog } from "@/components/ui/dialog";
+import { ConfirmDialog, FileConflictDialog } from "@/components/ui/dialog";
 import { GitPanel, type GitPanelTab } from "@/components/git/GitPanel";
+import { isConflictError, probeRepoFileState, revertRepoSnapshotApi } from "@/lib/api/files";
 import { fetchRepoGitChanges } from "@/lib/api/git";
 import {
   ActiveCallsList,
@@ -508,8 +509,11 @@ export function RepoWorkspacePage({
     [repoId, fileDirty, selectedFile?.path],
   );
 
+  const [saveConflict, setSaveConflict] = useState<{ path: string; content: string } | null>(null);
+  const [revertConflict, setRevertConflict] = useState<DiffEventSummary | null>(null);
+
   const saveSelectedFile = useCallback(
-    async (nextContent: string) => {
+    async (nextContent: string, force = false) => {
       if (!selectedFile) return;
       try {
         const res = await api<{ ok: boolean; path: string; size: number; sha256: string }>(
@@ -519,7 +523,7 @@ export function RepoWorkspacePage({
             body: JSON.stringify({
               path: selectedFile.path,
               content: nextContent,
-              expectedSha256: selectedFile.sha256 || undefined,
+              ...(force ? { force: true } : { expectedSha256: selectedFile.sha256 || undefined }),
             }),
           },
         );
@@ -533,19 +537,14 @@ export function RepoWorkspacePage({
         setTreeRefreshKey((k) => k + 1);
         void loadGitChanges();
       } catch (err) {
-        if (err instanceof ApiError && err.status === 409) {
-          toast.error("File changed on disk since it was opened.", {
-            action: {
-              label: "Reload",
-              onClick: () => void openFilePath(selectedFile.path, { force: true }),
-            },
-          });
+        if (isConflictError(err)) {
+          setSaveConflict({ path: selectedFile.path, content: nextContent });
           return;
         }
         toast.error(err instanceof Error ? err.message : "Failed to save file");
       }
     },
-    [selectedFile, repoId, loadGitChanges, openFilePath],
+    [selectedFile, repoId, loadGitChanges],
   );
 
   const selectedGitChange = useMemo(
@@ -778,16 +777,26 @@ export function RepoWorkspacePage({
     }
   };
 
-  const revert = async (d: DiffEventSummary) => {
+  const revert = async (d: DiffEventSummary, force = false) => {
     if (!d.snapshotId) return;
     try {
-      await api(`/api/admin/repos/${encodeURIComponent(repoId)}/snapshots/${encodeURIComponent(d.snapshotId)}/revert`, {
-        method: "POST",
-      });
+      const payload = force
+        ? { force: true }
+        : await (async () => {
+            const state = await probeRepoFileState(repoId, d.path);
+            return state.exists
+              ? { expectedCurrentExists: true, expectedCurrentSha256: state.sha256 }
+              : { expectedCurrentExists: false };
+          })();
+      await revertRepoSnapshotApi(repoId, d.snapshotId, payload);
       toast.success(`Reverted ${d.path}`);
       setTreeRefreshKey((k) => k + 1);
       void loadGitChanges();
     } catch (err) {
+      if (isConflictError(err)) {
+        setRevertConflict(d);
+        return;
+      }
       toast.error(err instanceof Error ? err.message : "Revert failed");
     }
   };
@@ -1542,6 +1551,38 @@ export function RepoWorkspacePage({
             setFileDirty(false);
           }
         }}
+      />
+      <FileConflictDialog
+        open={!!saveConflict}
+        title="File changed on disk"
+        description={
+          saveConflict
+            ? `${saveConflict.path} was modified on disk after you opened it. Reload the latest version from disk or force overwrite it with your edits.`
+            : ""
+        }
+        reloadLabel="Reload from disk"
+        forceLabel="Force Overwrite"
+        onReload={() => {
+          if (saveConflict) void openFilePath(saveConflict.path, { force: true });
+        }}
+        onForce={async () => {
+          if (saveConflict) await saveSelectedFile(saveConflict.content, true);
+        }}
+        onClose={() => setSaveConflict(null)}
+      />
+      <FileConflictDialog
+        open={!!revertConflict}
+        title="File changed before revert"
+        description={
+          revertConflict
+            ? `${revertConflict.path} changed on disk while preparing to revert. Cancel to inspect it, or force revert to restore the snapshot anyway.`
+            : ""
+        }
+        forceLabel="Force Revert"
+        onForce={async () => {
+          if (revertConflict) await revert(revertConflict, true);
+        }}
+        onClose={() => setRevertConflict(null)}
       />
     </div>
   );

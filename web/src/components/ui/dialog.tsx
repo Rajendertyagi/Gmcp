@@ -98,3 +98,57 @@ export function ConfirmDialog({
     </Dialog>
   );
 }
+
+export function FileConflictDialog({
+  open,
+  title = "File changed on disk",
+  description,
+  reloadLabel = "Reload",
+  forceLabel = "Force Overwrite",
+  onReload,
+  onForce,
+  onClose,
+}: {
+  open: boolean;
+  title?: string;
+  description: string;
+  reloadLabel?: string;
+  forceLabel?: string;
+  onReload?: () => void | Promise<void>;
+  onForce: () => void | Promise<void>;
+  onClose: () => void;
+}) {
+  return (
+    <Dialog open={open} onClose={onClose} title={title} description={description} className="max-w-md">
+      <div className="flex justify-end gap-2 pt-2 flex-wrap">
+        <Button type="button" variant="outline" size="sm" onClick={onClose}>
+          Cancel
+        </Button>
+        {onReload ? (
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            onClick={async () => {
+              await onReload();
+              onClose();
+            }}
+          >
+            {reloadLabel}
+          </Button>
+        ) : null}
+        <Button
+          type="button"
+          variant="destructive"
+          size="sm"
+          onClick={async () => {
+            await onForce();
+            onClose();
+          }}
+        >
+          {forceLabel}
+        </Button>
+      </div>
+    </Dialog>
+  );
+}

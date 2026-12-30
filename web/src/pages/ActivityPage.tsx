@@ -39,7 +39,8 @@ import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { ConfirmDialog } from "@/components/ui/dialog";
+import { ConfirmDialog, FileConflictDialog } from "@/components/ui/dialog";
+import { isConflictError, probeRepoFileState, revertRepoSnapshotApi } from "@/lib/api/files";
 import {
   ActiveCallsList,
   appendUniqueEvents,
@@ -98,6 +99,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
   const [rawLog, setRawLog] = useState("");
   const [clearOpen, setClearOpen] = useState(false);
   const [revertTarget, setRevertTarget] = useState<DiffEventSummary | null>(null);
+  const [revertConflict, setRevertConflict] = useState<DiffEventSummary | null>(null);
 
   // Shared filters
   const [repoFilter, setRepoFilter] = useState("");
@@ -303,18 +305,32 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
     }
   };
 
+  const executeRevertDiff = async (target: DiffEventSummary, force = false) => {
+    if (!target.snapshotId) return;
+    try {
+      const payload = force
+        ? { force: true }
+        : await (async () => {
+            const state = await probeRepoFileState(target.repoId, target.path);
+            return state.exists
+              ? { expectedCurrentExists: true, expectedCurrentSha256: state.sha256 }
+              : { expectedCurrentExists: false };
+          })();
+      await revertRepoSnapshotApi(target.repoId, target.snapshotId, payload);
+      toast.success(`Reverted ${target.path} in ${target.repoId}`);
+    } catch (err) {
+      if (isConflictError(err)) {
+        setRevertConflict(target);
+        return;
+      }
+      toast.error(err instanceof Error ? err.message : "Revert failed");
+    }
+  };
+
   const confirmRevertDiff = async () => {
     const target = revertTarget;
     if (!target?.snapshotId) return;
-    try {
-      await api(
-        `/api/admin/repos/${encodeURIComponent(target.repoId)}/snapshots/${encodeURIComponent(target.snapshotId)}/revert`,
-        { method: "POST" },
-      );
-      toast.success(`Reverted ${target.path} in ${target.repoId}`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Revert failed");
-    }
+    await executeRevertDiff(target, false);
   };
 
   const qLower = query.trim().toLowerCase();
@@ -834,6 +850,21 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
         destructive
         onClose={() => setRevertTarget(null)}
         onConfirm={confirmRevertDiff}
+      />
+
+      <FileConflictDialog
+        open={!!revertConflict}
+        title="File changed before revert"
+        description={
+          revertConflict
+            ? `${revertConflict.path} in "${revertConflict.repoId}" changed on disk while preparing to revert. Cancel to inspect it, or force revert to restore the snapshot anyway.`
+            : ""
+        }
+        forceLabel="Force Revert"
+        onForce={async () => {
+          if (revertConflict) await executeRevertDiff(revertConflict, true);
+        }}
+        onClose={() => setRevertConflict(null)}
       />
     </div>
   );

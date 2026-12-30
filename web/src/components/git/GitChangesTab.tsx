@@ -22,11 +22,11 @@ import {
   type GitRepoStatus,
 } from "@/lib/api/git";
 import { ApiError } from "@/lib/api/client";
-import { saveRepoFile } from "@/lib/api/files";
+import { isConflictError, saveRepoFile } from "@/lib/api/files";
 import { PierreDiffView } from "@/components/code/PierreCodeView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { ConfirmDialog } from "@/components/ui/dialog";
+import { ConfirmDialog, FileConflictDialog } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
@@ -178,13 +178,26 @@ export function GitChangesTab({
     [repoId],
   );
 
+  const [saveConflict, setSaveConflict] = useState<{
+    key: string;
+    filePath: string;
+    fullFile: boolean;
+    nextContent: string;
+  } | null>(null);
+
   const saveInlineDiffEdit = useCallback(
-    async (key: string, filePath: string, fullFile: boolean, nextContent: string): Promise<boolean> => {
+    async (
+      key: string,
+      filePath: string,
+      fullFile: boolean,
+      nextContent: string,
+      force = false,
+    ): Promise<boolean> => {
       try {
         const res = await saveRepoFile(repoId, {
           path: filePath,
           content: nextContent,
-          expectedSha256: diffFileShaRef.current[key],
+          ...(force ? { force: true } : { expectedSha256: diffFileShaRef.current[key] }),
         });
         if (!res.ok) {
           toast.error(res.error || `Failed to save ${filePath}`);
@@ -200,13 +213,8 @@ export function GitChangesTab({
         ]);
         return true;
       } catch (err) {
-        if (err instanceof ApiError && (err.status === 409 || err.code === "SHA_CONFLICT")) {
-          toast.error("File changed on disk since this diff was opened.", {
-            action: {
-              label: "Reload diff",
-              onClick: () => void loadDiff(key, filePath, "unstaged", fullFile),
-            },
-          });
+        if (isConflictError(err)) {
+          setSaveConflict({ key, filePath, fullFile, nextContent });
           return false;
         }
         toast.error(err instanceof Error ? err.message : `Failed to save ${filePath}`);
@@ -571,6 +579,35 @@ export function GitChangesTab({
         confirmLabel={discardTarget?.isUntracked ? "Delete file" : "Discard changes"}
         destructive
         onConfirm={confirmDiscard}
+      />
+
+      <FileConflictDialog
+        open={Boolean(saveConflict)}
+        title="File changed on disk"
+        description={
+          saveConflict
+            ? `${saveConflict.filePath} changed on disk since this diff was opened. Reload the diff or force overwrite with your inline edits.`
+            : ""
+        }
+        reloadLabel="Reload diff"
+        forceLabel="Force Overwrite"
+        onReload={() => {
+          if (saveConflict) {
+            void loadDiff(saveConflict.key, saveConflict.filePath, "unstaged", saveConflict.fullFile);
+          }
+        }}
+        onForce={async () => {
+          if (saveConflict) {
+            await saveInlineDiffEdit(
+              saveConflict.key,
+              saveConflict.filePath,
+              saveConflict.fullFile,
+              saveConflict.nextContent,
+              true,
+            );
+          }
+        }}
+        onClose={() => setSaveConflict(null)}
       />
     </>
   );

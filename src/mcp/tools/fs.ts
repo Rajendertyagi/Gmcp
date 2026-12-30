@@ -6,8 +6,20 @@ import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import { checkBlockedCommand } from "../../security/command-guard.ts";
 import { atomicWriteFile, withWindowsRetry } from "../../store/fs-durable.ts";
-import { withFileLock, withFileLocks } from "../../store/file-lock.ts";
+import { withFileLock, withPathLocks } from "../../store/file-lock.ts";
 import { ensureBackupBeforeMutate } from "../../store/file-guard.ts";
+import {
+  FileOpError,
+  applyEol,
+  decodeTextBytes,
+  detectDominantEol,
+  encodeTextBytes,
+  readRawFileState,
+  runUnderMaintenanceLease,
+  sha256HexBytes,
+  sha256HexText,
+  writeRepoTextFile,
+} from "../../store/file-ops.ts";
 
 export { withFileLock };
 import type { ToolExecContext } from "./index.ts";
@@ -16,39 +28,86 @@ import { buildShellArgv, detectShell, runOneShotCommand } from "./proc.ts";
 import {
   asErrorMessage,
   auditTool,
-  decodeTextFile,
-  encodeTextFile,
   formatLineId,
-  isLikelyBinaryBytes,
   lineHash2,
-  sha256Hex,
   textResult,
-  toHashableText,
-  type DecodedTextFile,
 } from "./shared.ts";
 
-// Bounded idempotency cache + in-flight singleflight map for fs_write_batch operationId (per repo).
+// Bounded per-item idempotency cache + in-flight singleflight map for fs_write_batch operationId (per repo).
 const OP_CACHE_MAX = 128;
 const OP_CACHE_TTL_MS = 10 * 60 * 1000;
-const opCache = new Map<string, { ts: number; result: Record<string, unknown>[] }>();
-const inFlightOps = new Map<string, Promise<{ ok: boolean; results: Record<string, unknown>[] }>>();
 
-function getCachedOp(key: string): Record<string, unknown>[] | null {
+interface CachedWriteItem {
+  fingerprint: string;
+  result: Record<string, unknown>;
+}
+
+interface CachedWriteOp {
+  ts: number;
+  items: Map<string, CachedWriteItem>;
+}
+
+const opCache = new Map<string, CachedWriteOp>();
+const inFlightOps = new Map<string, Promise<{ ok: boolean; replayedAll: boolean; results: Record<string, unknown>[] }>>();
+
+function getCachedOp(key: string): CachedWriteOp | null {
   const entry = opCache.get(key);
   if (!entry) return null;
   if (Date.now() - entry.ts > OP_CACHE_TTL_MS) {
     opCache.delete(key);
     return null;
   }
-  return entry.result;
+  return entry;
 }
 
-function setCachedOp(key: string, result: Record<string, unknown>[]): void {
+function getOrCreateCachedOp(key: string): CachedWriteOp {
+  const existing = getCachedOp(key);
+  if (existing) return existing;
   if (opCache.size >= OP_CACHE_MAX) {
     const oldest = opCache.keys().next().value;
     if (oldest !== undefined) opCache.delete(oldest);
   }
-  opCache.set(key, { ts: Date.now(), result });
+  const created: CachedWriteOp = { ts: Date.now(), items: new Map() };
+  opCache.set(key, created);
+  return created;
+}
+
+function writeItemFingerprint(file: {
+  mode: string;
+  content: string;
+  expectedExists?: boolean | undefined;
+  expectedSha256?: string | undefined;
+}): string {
+  return sha256HexText(
+    JSON.stringify({
+      mode: file.mode,
+      content: file.content,
+      expectedExists: file.expectedExists ?? null,
+      expectedSha256: file.expectedSha256?.trim().toLowerCase() ?? null,
+    }),
+  );
+}
+
+function splitLinesWithEol(rawText: string): Array<{ text: string; eol: string }> {
+  const out: Array<{ text: string; eol: string }> = [];
+  let start = 0;
+  for (let i = 0; i < rawText.length; i++) {
+    const ch = rawText[i];
+    if (ch === "\r" && rawText[i + 1] === "\n") {
+      out.push({ text: rawText.slice(start, i), eol: "\r\n" });
+      i++;
+      start = i + 1;
+    } else if (ch === "\n") {
+      out.push({ text: rawText.slice(start, i), eol: "\n" });
+      start = i + 1;
+    }
+  }
+  out.push({ text: rawText.slice(start), eol: "" });
+  return out;
+}
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 const readBatchInputSchema = z.object({
@@ -267,15 +326,15 @@ async function readOneFile(
       };
     }
 
-    const rawBytes = new Uint8Array(await Bun.file(abs).arrayBuffer());
-    const decoded = decodeTextFile(rawBytes);
+    const rawBytes = await Bun.file(abs).bytes();
+    const decoded = decodeTextBytes(rawBytes);
     if (!decoded.ok) {
       return { path: relativePath, ok: false, error: decoded.error, size: st.size };
     }
-    const { encoding, hasBom, eol, content: normalized } = decoded.data;
+    const { encoding, hasBom, eol: eolStyle, rawText, content: normalized, sha256 } = decoded.data;
+    const eol = eolStyle === "crlf" ? "\r\n" : eolStyle === "mixed" ? detectDominantEol(rawText) : "\n";
     const allLines = normalized.split("\n");
     const totalLines = allLines.length;
-    const sha256 = sha256Hex(toHashableText(decoded.data));
 
     let sLine = 1;
     let eLine = totalLines;
@@ -441,11 +500,6 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
       try {
         const opKey = operationId ? `${ctx.repoId}:${operationId}` : null;
         if (opKey) {
-          const cached = getCachedOp(opKey);
-          if (cached) {
-            await auditTool(exec, ctx, "fs_write_batch", started, true, `${summary} (idempotent hit)`);
-            return textResult(JSON.stringify({ replayed: true, operationId, results: cached }, null, 2));
-          }
           const inflight = inFlightOps.get(opKey);
           if (inflight) {
             const shared = await inflight;
@@ -454,153 +508,109 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
           }
         }
 
-        const executeBatch = async (): Promise<{ ok: boolean; results: Array<Record<string, unknown>> }> => {
-        const results: Array<Record<string, unknown>> = [];
-        for (const file of files) {
-          try {
-            const abs = await resolveRepoPath(ctx.root, file.path);
-            const relClean = toRepoRelative(ctx.root, abs).replaceAll("\\", "/");
-            await withFileLock(abs, async () => {
-            const existingFile = Bun.file(abs);
-            const existed = await existingFile.exists();
+        const executeBatch = async (): Promise<{ ok: boolean; replayedAll: boolean; results: Array<Record<string, unknown>> }> => {
+          const results: Array<Record<string, unknown>> = [];
+          const existingOp = opKey ? getCachedOp(opKey) : null;
+          const pathCounts = new Map<string, number>();
+          let replayedCount = 0;
 
-            if (file.expectedExists !== undefined && file.expectedExists !== existed) {
-              results.push({
-                path: relClean,
-                ok: false,
-                error: `Existence check failed (expectedExists=${file.expectedExists}, actual=${existed})`,
-              });
-              return;
-            }
-            if (file.mode === "create" && existed) {
-              results.push({ path: relClean, ok: false, error: "File already exists (mode=create)" });
-              return;
-            }
+          for (const file of files) {
+            try {
+              const abs = await resolveRepoPath(ctx.root, file.path);
+              const relClean = toRepoRelative(ctx.root, abs).replaceAll("\\", "/");
+              const occ = pathCounts.get(relClean) ?? 0;
+              pathCounts.set(relClean, occ + 1);
+              const itemKey = `${relClean}#${occ}`;
+              const fp = opKey ? writeItemFingerprint(file) : "";
 
-            let originalContent = "";
-            let originalMeta: DecodedTextFile | undefined;
-            let originalLoaded = !existed;
-            if (existed) {
-              try {
-                if (existingFile.size <= limits.maxFileReadBytes) {
-                  const existingBytes = new Uint8Array(await existingFile.arrayBuffer());
-                  const dec = decodeTextFile(existingBytes);
-                  if (dec.ok) {
-                    originalMeta = dec.data;
-                    originalContent = toHashableText(dec.data);
-                    originalLoaded = true;
-                  } else if (file.expectedSha256 || file.mode === "append") {
-                    results.push({ path: relClean, ok: false, error: dec.error });
-                    return;
+              if (existingOp) {
+                const prev = existingOp.items.get(itemKey);
+                if (prev) {
+                  if (prev.fingerprint !== fp) {
+                    results.push({
+                      path: relClean,
+                      ok: false,
+                      code: "IDEMPOTENCY_MISMATCH",
+                      error: `operationId "${operationId}" already committed a different payload for ${relClean}`,
+                    });
+                    continue;
                   }
-                } else if (file.expectedSha256 || file.mode === "append") {
-                  results.push({ path: relClean, ok: false, error: `Existing file too large (${existingFile.size} bytes)` });
-                  return;
-                }
-              } catch {
-                if (file.expectedSha256 || file.mode === "append") {
-                  results.push({ path: relClean, ok: false, error: "Failed to read existing file" });
-                  return;
+                  replayedCount += 1;
+                  results.push({ ...prev.result, replayed: true });
+                  continue;
                 }
               }
-            }
 
-            if (file.expectedSha256) {
-              if (!existed) {
-                results.push({ path: relClean, ok: false, error: "expectedSha256 provided but file does not exist" });
-                return;
-              }
-              const actualHash = sha256Hex(originalContent);
-              if (actualHash.toLowerCase() !== file.expectedSha256.trim().toLowerCase()) {
-                results.push({
-                  path: relClean,
-                  ok: false,
-                  error: `SHA-256 mismatch (expected ${file.expectedSha256.slice(0, 12)}, got ${actualHash.slice(0, 12)})`,
-                });
-                return;
-              }
-            }
-
-            const isAppendUtf16 = file.mode === "append" && originalMeta?.encoding === "utf-16le";
-            const nextContent = file.mode === "append" ? originalContent + file.content : file.content;
-            const nextPayload: string | Uint8Array = isAppendUtf16 && originalMeta
-              ? encodeTextFile(
-                  (originalMeta.content + file.content).replaceAll("\r\n", "\n"),
-                  { encoding: originalMeta.encoding, hasBom: originalMeta.hasBom, eol: originalMeta.eol },
-                )
-              : nextContent;
-            const size = typeof nextPayload === "string" ? Buffer.byteLength(nextPayload, "utf8") : nextPayload.byteLength;
-            if (size > limits.maxFileWriteBytes) {
-              results.push({ path: relClean, ok: false, error: `Content too large (${size} bytes > max ${limits.maxFileWriteBytes})` });
-              return;
-            }
-
-            // Never overwrite/append an existing file without a backup unless enabled by the user in server config.
-            const guardRes = await ensureBackupBeforeMutate({
-              snapshots: exec.snapshots,
-              repoId: ctx.repoId,
-              relPath: relClean,
-              existed,
-              originalLoaded,
-              originalContent,
-              allowEditsWithoutBackup: exec.allowEditsWithoutBackup,
-            });
-            if (!guardRes.ok) {
-              results.push({
-                path: relClean,
-                ok: false,
-                error: guardRes.error ?? "Backup snapshot required.",
+              const res = await writeRepoTextFile({
+                policy: {
+                  repoId: ctx.repoId,
+                  root: ctx.root,
+                  allowWrite: ctx.allowWrite,
+                  pausedWrites: ctx.pausedWrites,
+                  readOnly: ctx.readOnly,
+                },
+                relPath: relClean,
+                content: file.content,
+                mode: file.mode,
+                ...(file.expectedExists !== undefined ? { expectedExists: file.expectedExists } : {}),
+                ...(file.expectedSha256 !== undefined ? { expectedSha256: file.expectedSha256 } : {}),
+                maxFileReadBytes: limits.maxFileReadBytes,
+                maxFileWriteBytes: limits.maxFileWriteBytes,
+                snapshots: exec.snapshots,
+                maintenance: exec.maintenance,
+                allowEditsWithoutBackup: exec.allowEditsWithoutBackup,
               });
-              return;
-            }
-            const snap = guardRes.snapshot;
-            await atomicWriteFile(abs, nextPayload);
-            if (exec.events && originalLoaded) {
-              let diff = "";
-              try {
-                diff = Bun.diff.createPatch(originalContent, nextContent);
-              } catch {
-                diff = "";
-              }
-              if (diff) {
+              if (exec.events && res.diff) {
                 exec.events.recordDiff({
                   requestId: exec.requestId,
                   repoId: ctx.repoId,
-                  path: relClean,
+                  path: res.path,
                   action: "write",
-                  diff,
-                  ...(snap ? { snapshotId: snap.id } : {}),
-                  bytes: size,
+                  diff: res.diff,
+                  ...(res.snapshotId ? { snapshotId: res.snapshotId } : {}),
+                  bytes: res.bytes,
                 });
               }
+              const itemResult: Record<string, unknown> = {
+                path: res.path,
+                ok: true,
+                mode: file.mode,
+                bytes: res.bytes,
+                sha256: res.sha256,
+                ...(res.snapshotId ? { snapshotId: res.snapshotId } : {}),
+                ...(res.warning ? { warning: res.warning } : {}),
+              };
+              if (opKey) {
+                const opEntry = getOrCreateCachedOp(opKey);
+                opEntry.ts = Date.now();
+                opEntry.items.set(itemKey, { fingerprint: fp, result: itemResult });
+              }
+              results.push(itemResult);
+            } catch (err) {
+              if (err instanceof FileOpError) {
+                results.push({
+                  path: file.path,
+                  ok: false,
+                  code: err.code,
+                  ...(err.conflict ? { ...err.conflict } : {}),
+                  error: err.message,
+                });
+              } else {
+                results.push({ path: file.path, ok: false, error: asErrorMessage(err, file.path) });
+              }
             }
-            results.push({
-              path: relClean,
-              ok: true,
-              mode: file.mode,
-              bytes: size,
-              sha256: sha256Hex(nextContent),
-              ...(snap ? { snapshotId: snap.id } : {}),
-              ...(guardRes.warning ? { warning: guardRes.warning } : {}),
-            });
-            });
-          } catch (err) {
-            results.push({ path: file.path, ok: false, error: asErrorMessage(err, file.path) });
           }
-        }
 
-        const ok = results.every((r) => r.ok === true);
-        if (opKey && ok) {
-          setCachedOp(opKey, results);
-        }
-        return { ok, results };
+          const ok = results.every((r) => r.ok === true);
+          const replayedAll = ok && files.length > 0 && replayedCount === files.length;
+          return { ok, replayedAll, results };
         };
 
         const batchPromise = executeBatch();
         if (opKey) {
           inFlightOps.set(opKey, batchPromise);
         }
-        let batchOutcome: { ok: boolean; results: Array<Record<string, unknown>> };
+        let batchOutcome: { ok: boolean; replayedAll: boolean; results: Array<Record<string, unknown>> };
         try {
           batchOutcome = await batchPromise;
         } finally {
@@ -608,9 +618,20 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
             inFlightOps.delete(opKey);
           }
         }
-        const { ok, results } = batchOutcome;
-        await auditTool(exec, ctx, "fs_write_batch", started, ok, summary, ok ? undefined : "one or more writes failed");
-        return textResult(JSON.stringify({ ...(operationId ? { operationId } : {}), results }, null, 2), !ok);
+        const { ok, replayedAll, results } = batchOutcome;
+        await auditTool(
+          exec,
+          ctx,
+          "fs_write_batch",
+          started,
+          ok,
+          replayedAll ? `${summary} (idempotent hit)` : summary,
+          ok ? undefined : "one or more writes failed",
+        );
+        return textResult(
+          JSON.stringify({ ...(replayedAll ? { replayed: true } : {}), ...(operationId ? { operationId } : {}), results }, null, 2),
+          !ok,
+        );
       } catch (err) {
         const msg = asErrorMessage(err);
         await auditTool(exec, ctx, "fs_write_batch", started, false, summary, msg);
@@ -639,16 +660,37 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
       const summary = `edit ${relPath}${dryRun ? " (dryRun)" : ""}`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "fs_edit_file", summary });
       try {
-        if (verify && (!ctx.allowShell || ctx.readOnly || ctx.pausedWrites)) {
-          const msg = "verify command requires allowShell and active write permissions";
-          await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
-          return textResult(msg, true);
-        }
-
-        if (verify && !verify.cmd && !verify.command) {
-          const msg = "verify requires either `cmd` (arg array) or `command` (shell string)";
-          await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
-          return textResult(msg, true);
+        // Pre-validate verify command BEFORE acquiring lock or mutating the file.
+        let prevalidatedVerifyArgv: string[] | undefined;
+        if (verify) {
+          if (!ctx.allowShell || ctx.readOnly || ctx.pausedWrites) {
+            const msg = "verify command requires allowShell and active write permissions";
+            await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
+            return textResult(msg, true);
+          }
+          if (!verify.cmd && !verify.command) {
+            const msg = "verify requires either `cmd` (arg array) or `command` (shell string)";
+            await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
+            return textResult(msg, true);
+          }
+          const verifyText = verify.cmd ? verify.cmd.join(" ") : (verify.command ?? "");
+          const blocked = checkBlockedCommand(verifyText);
+          if (blocked.blocked) {
+            const msg = `Verify command blocked by safety rule: ${blocked.matched}`;
+            await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
+            return textResult(msg, true);
+          }
+          if (verify.cmd) {
+            prevalidatedVerifyArgv = verify.cmd;
+          } else {
+            const shell = detectShell();
+            if (!shell) {
+              const msg = "No supported shell (pwsh/powershell/cmd/sh) found in PATH";
+              await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
+              return textResult(msg, true);
+            }
+            prevalidatedVerifyArgv = buildShellArgv(shell, verify.command!);
+          }
         }
 
         const ops = edits ?? (target !== undefined && replacement !== undefined
@@ -661,7 +703,7 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
         }
 
         const abs = await resolveRepoPath(ctx.root, relPath);
-        return await withFileLock(abs, async () => {
+        return await runUnderMaintenanceLease(exec.maintenance, () => withFileLock(abs, async () => {
         const st = await stat(abs);
         if (!st.isFile()) {
           await auditTool(exec, ctx, "fs_edit_file", started, false, summary, "Not a file");
@@ -673,18 +715,16 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
           return textResult(msg, true);
         }
 
-        const originalRawBytes = new Uint8Array(await Bun.file(abs).arrayBuffer());
-        const decodedOriginal = decodeTextFile(originalRawBytes);
+        const originalRawBytes = await Bun.file(abs).bytes();
+        const decodedOriginal = decodeTextBytes(originalRawBytes);
         if (!decodedOriginal.ok) {
           await auditTool(exec, ctx, "fs_edit_file", started, false, summary, decodedOriginal.error);
           return textResult(decodedOriginal.error, true);
         }
-        const { encoding, hasBom, eol, content: originalLf } = decodedOriginal.data;
-        const originalRaw = toHashableText(decodedOriginal.data);
+        const { encoding, hasBom, eol, content: originalLf, rawText: originalRawText, sha256: originalSha256 } = decodedOriginal.data;
         if (expectedSha256) {
-          const actualHash = sha256Hex(originalRaw);
-          if (actualHash.toLowerCase() !== expectedSha256.trim().toLowerCase()) {
-            const msg = `SHA-256 mismatch (expected ${expectedSha256.slice(0, 12)}, got ${actualHash.slice(0, 12)})`;
+          if (originalSha256.toLowerCase() !== expectedSha256.trim().toLowerCase()) {
+            const msg = `SHA-256 mismatch (expected ${expectedSha256.slice(0, 12)}, got ${originalSha256.slice(0, 12)})`;
             await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
             return textResult(msg, true);
           }
@@ -699,12 +739,15 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
         }
 
         let nextLf = originalLf;
+        let nextRawTextForMixed = originalRawText;
         let totalReplacements = 0;
         let lastMatchCount = 0;
         const warnings: string[] = [];
+        const dominantEol = eol === "mixed" ? detectDominantEol(originalRawText) : (eol === "crlf" ? "\r\n" : "\n");
 
         if (lineOps.length > 0) {
           const lines = originalLf.split("\n");
+          const rawLineParts = eol === "mixed" ? splitLinesWithEol(originalRawText) : null;
           const resolved: Array<{ start: number; end: number; replacement: string }> = [];
           for (const op of lineOps) {
             const start = parseLineId(op.startLineId!);
@@ -747,9 +790,20 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
             const r = resolved[i]!;
             const repLines = r.replacement.split("\n");
             lines.splice(r.start - 1, r.end - r.start + 1, ...repLines);
+            if (rawLineParts) {
+              const trailingEol = rawLineParts[r.end - 1]?.eol ?? "";
+              const repParts = repLines.map((t, idx) => ({
+                text: t,
+                eol: idx === repLines.length - 1 ? trailingEol : dominantEol,
+              }));
+              rawLineParts.splice(r.start - 1, r.end - r.start + 1, ...repParts);
+            }
             totalReplacements++;
           }
           nextLf = lines.join("\n");
+          if (rawLineParts) {
+            nextRawTextForMixed = rawLineParts.map((p) => p.text + p.eol).join("");
+          }
           lastMatchCount = totalReplacements;
         } else {
           for (const op of textOps) {
@@ -770,9 +824,19 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
             lastMatchCount = matchCount;
             if (op.replaceAll) {
               nextLf = nextLf.replaceAll(normTarget, () => normRep);
+              if (eol === "mixed") {
+                const rx = new RegExp(normTarget.split("\n").map(escapeRegex).join("\\r?\\n"), "g");
+                const repWithDom = normRep.replaceAll("\n", dominantEol);
+                nextRawTextForMixed = nextRawTextForMixed.replace(rx, () => repWithDom);
+              }
               totalReplacements += matchCount;
             } else {
               nextLf = nextLf.replace(normTarget, () => normRep);
+              if (eol === "mixed") {
+                const rx = new RegExp(normTarget.split("\n").map(escapeRegex).join("\\r?\\n"));
+                const repWithDom = normRep.replaceAll("\n", dominantEol);
+                nextRawTextForMixed = nextRawTextForMixed.replace(rx, () => repWithDom);
+              }
               totalReplacements += 1;
               if (matchCount > 1) {
                 warnings.push(`Target matched ${matchCount} times; only first replaced.`);
@@ -781,9 +845,13 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
           }
         }
 
-        const nextRawBytes = encodeTextFile(nextLf, { encoding, hasBom, eol });
+        const nextRawBytes = nextLf === originalLf
+          ? originalRawBytes
+          : eol === "mixed"
+            ? encodeTextBytes(nextRawTextForMixed, { encoding, hasBom })
+            : encodeTextBytes(applyEol(nextLf, eol), { encoding, hasBom });
         const nextBytes = nextRawBytes.byteLength;
-        const nextRawForHash = toHashableText({ encoding, hasBom, eol, content: nextLf });
+        const nextSha256 = sha256HexBytes(nextRawBytes);
         if (nextBytes > limits.maxFileWriteBytes) {
           const msg = `Edited content too large (${nextBytes} bytes > max ${limits.maxFileWriteBytes})`;
           await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
@@ -812,7 +880,7 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
                 eol,
                 matchCount: lastMatchCount,
                 replacements: totalReplacements,
-                sha256: sha256Hex(nextRawForHash),
+                sha256: nextSha256,
                 ...(warnings.length > 0 ? { warning: warnings.join(" ") } : {}),
                 ...(diff ? { diff } : {}),
               },
@@ -828,7 +896,7 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
           relPath: relClean,
           existed: true,
           originalLoaded: true,
-          originalContent: originalRaw,
+          originalBytes: originalRawBytes,
           allowEditsWithoutBackup: exec.allowEditsWithoutBackup,
         });
         if (!guardRes.ok) {
@@ -840,62 +908,62 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
         if (guardRes.warning) {
           warnings.push(guardRes.warning);
         }
-        await atomicWriteFile(abs, nextRawBytes);
 
         let verifyResult: { ok: boolean; exitCode: number | null; timedOut: boolean; output: string } | undefined;
         let rolledBack = false;
-        if (verify) {
-          const verifyText = verify.cmd ? verify.cmd.join(" ") : (verify.command ?? "");
-          const blocked = checkBlockedCommand(verifyText);
-          if (blocked.blocked) {
-            const msg = `Verify command blocked by safety rule: ${blocked.matched}`;
-            await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
-            return textResult(msg, true);
-          }
-          const tMs = Math.min(verify.timeoutMs ?? limits.cmdTimeoutMs, limits.cmdTimeoutMs);
-          try {
-            let verifyArgv: string[];
-            if (verify.cmd) {
-              verifyArgv = verify.cmd;
-            } else {
-              const shell = detectShell();
-              if (!shell) throw new Error("No supported shell (pwsh/powershell/cmd/sh) found in PATH");
-              verifyArgv = buildShellArgv(shell, verify.command!);
+        let rollbackConflict = false;
+        let currentStateAfterConflict: { exists: boolean; sha256: string | null } | undefined;
+
+        try {
+          await atomicWriteFile(abs, nextRawBytes);
+
+          if (verify && prevalidatedVerifyArgv) {
+            const tMs = Math.min(verify.timeoutMs ?? limits.cmdTimeoutMs, limits.cmdTimeoutMs);
+            try {
+              const vr = await runOneShotCommand({
+                cmd: prevalidatedVerifyArgv,
+                cwd: path.resolve(ctx.root),
+                timeoutMs: tMs,
+                maxStdoutBytes: limits.maxCmdOutputBytes,
+                maxStderrBytes: limits.maxCmdOutputBytes,
+                redact: true,
+                onSpawn: (pid) => trackActivePid(pid, ctx.repoId),
+                onExit: (pid) => untrackActivePid(pid),
+              });
+              verifyResult = {
+                ok: !vr.timedOut && vr.exitCode === 0,
+                exitCode: vr.exitCode,
+                timedOut: vr.timedOut,
+                output: vr.combined,
+              };
+            } catch (err) {
+              const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+              const baseMsg = asErrorMessage(err, verify.cmd?.[0] ?? "verify");
+              const hint =
+                code === "ENOENT" && verify.cmd
+                  ? " (binary not found in PATH — pass `verify.command` instead if using shell syntax)"
+                  : "";
+              verifyResult = {
+                ok: false,
+                exitCode: null,
+                timedOut: false,
+                output: `${baseMsg}${hint}`,
+              };
             }
-            const vr = await runOneShotCommand({
-              cmd: verifyArgv,
-              cwd: path.resolve(ctx.root),
-              timeoutMs: tMs,
-              maxStdoutBytes: limits.maxCmdOutputBytes,
-              maxStderrBytes: limits.maxCmdOutputBytes,
-              redact: true,
-              onSpawn: (pid) => trackActivePid(pid, ctx.repoId),
-              onExit: (pid) => untrackActivePid(pid),
-            });
-            verifyResult = {
-              ok: !vr.timedOut && vr.exitCode === 0,
-              exitCode: vr.exitCode,
-              timedOut: vr.timedOut,
-              output: vr.combined,
-            };
-          } catch (err) {
-            const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
-            const baseMsg = asErrorMessage(err, verify.cmd?.[0] ?? "verify");
-            const hint =
-              code === "ENOENT" && verify.cmd
-                ? " (binary not found in PATH — pass `verify.command` instead if using shell syntax)"
-                : "";
-            verifyResult = {
-              ok: false,
-              exitCode: null,
-              timedOut: false,
-              output: `${baseMsg}${hint}`,
-            };
+            if (!verifyResult.ok && rollbackOnFail) {
+              const current = await readRawFileState(abs);
+              if (!current.exists || current.sha256 !== nextSha256) {
+                rollbackConflict = true;
+                currentStateAfterConflict = { exists: current.exists, sha256: current.sha256 };
+                warnings.push("Rollback aborted (ROLLBACK_CONFLICT): file was modified externally during verify.");
+              } else {
+                await atomicWriteFile(abs, originalRawBytes);
+                rolledBack = true;
+              }
+            }
           }
-          if (!verifyResult.ok && rollbackOnFail) {
-            await atomicWriteFile(abs, originalRawBytes);
-            rolledBack = true;
-          }
+        } finally {
+          guardRes.release?.();
         }
 
         if (diff && !rolledBack) {
@@ -911,19 +979,28 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
         }
 
         const ok = verifyResult ? verifyResult.ok : true;
-        await auditTool(exec, ctx, "fs_edit_file", started, ok, summary, ok ? undefined : (rolledBack ? "verify failed (rolled back)" : "verify failed"));
+        await auditTool(
+          exec,
+          ctx,
+          "fs_edit_file",
+          started,
+          ok,
+          summary,
+          ok ? undefined : (rollbackConflict ? "verify failed (rollback conflict)" : rolledBack ? "verify failed (rolled back)" : "verify failed"),
+        );
         return textResult(
           JSON.stringify(
             {
               ok,
+              ...(rollbackConflict ? { code: "ROLLBACK_CONFLICT", rollbackConflict: true, currentExists: currentStateAfterConflict?.exists, currentSha256: currentStateAfterConflict?.sha256 } : {}),
               path: relClean,
               bytes: rolledBack ? originalRawBytes.byteLength : nextBytes,
               encoding,
               hasBom,
-              eol,
+              eol: dominantEol,
               matchCount: lastMatchCount,
               replacements: totalReplacements,
-              sha256: sha256Hex(rolledBack ? originalRaw : nextRawForHash),
+              sha256: rollbackConflict ? (currentStateAfterConflict?.sha256 ?? nextSha256) : (rolledBack ? originalSha256 : nextSha256),
               ...(snap ? { snapshotId: snap.id } : {}),
               ...(rolledBack ? { rolledBack: true } : {}),
               ...(verifyResult ? { verify: verifyResult } : {}),
@@ -935,7 +1012,7 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
           ),
           !ok,
         );
-        });
+        }));
       } catch (err) {
         const msg = asErrorMessage(err, relPath);
         await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
@@ -1098,10 +1175,17 @@ export async function executeFsManage(
           return textResult(JSON.stringify({ ok: true, action, path: relClean }, null, 2));
         }
 
-        const backupExistingIfFile = async (
+        const backupExistingFileRaw = async (
           targetAbs: string,
           targetRel: string,
-        ): Promise<{ ok: boolean; error?: string; snapshotId?: string; warning?: string }> => {
+        ): Promise<{
+          ok: boolean;
+          error?: string;
+          snapshotId?: string;
+          warning?: string;
+          release?: () => void;
+          rawBytes?: Uint8Array;
+        }> => {
           const targetFile = Bun.file(targetAbs);
           if (!(await targetFile.exists())) return { ok: true };
           let targetStat;
@@ -1112,14 +1196,10 @@ export async function executeFsManage(
           }
           if (!targetStat.isFile()) return { ok: true };
           let originalLoaded = false;
-          let originalContent = "";
+          let rawBytes: Uint8Array | undefined;
           if (targetStat.size <= limits.maxFileReadBytes) {
             try {
-              const rawBytes = new Uint8Array(await targetFile.arrayBuffer());
-              if (isLikelyBinaryBytes(rawBytes)) {
-                return { ok: true, warning: "Backup snapshot skipped (binary file)." };
-              }
-              originalContent = new TextDecoder("utf-8", { ignoreBOM: true }).decode(rawBytes);
+              rawBytes = await targetFile.bytes();
               originalLoaded = true;
             } catch {
               originalLoaded = false;
@@ -1131,7 +1211,7 @@ export async function executeFsManage(
             relPath: targetRel,
             existed: true,
             originalLoaded,
-            originalContent,
+            originalBytes: rawBytes ?? null,
             allowEditsWithoutBackup: exec.allowEditsWithoutBackup,
           });
           if (!guardRes.ok) {
@@ -1141,6 +1221,8 @@ export async function executeFsManage(
             ok: true,
             ...(guardRes.snapshot ? { snapshotId: guardRes.snapshot.id } : {}),
             ...(guardRes.warning ? { warning: guardRes.warning } : {}),
+            ...(guardRes.release ? { release: guardRes.release } : {}),
+            ...(rawBytes ? { rawBytes } : {}),
           };
         };
 
@@ -1157,42 +1239,54 @@ export async function executeFsManage(
             await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
-          return await withFileLocks([abs, destAbs], async () => {
-            const srcSt = await stat(abs);
-            if (srcSt.isDirectory() && !recursive) {
-              const msg = "Set recursive:true to copy a directory";
-              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-              return textResult(msg, true);
-            }
-            if (srcSt.isDirectory() && isSameOrInside(abs, destAbs)) {
-              const msg = "Cannot copy a directory into itself or a subdirectory of itself";
-              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-              return textResult(msg, true);
-            }
-            const bk = await backupExistingIfFile(destAbs, destRel);
-            if (!bk.ok) {
-              const msg = bk.error ?? "Backup snapshot required before overwriting destination";
-              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-              return textResult(msg, true);
-            }
-            await mkdir(path.dirname(destAbs), { recursive: true });
-            await cp(abs, destAbs, { recursive: srcSt.isDirectory() });
-            await auditTool(exec, ctx, "fs_manage", started, true, summary);
-            return textResult(
-              JSON.stringify(
-                {
-                  ok: true,
-                  action,
-                  from: relClean,
-                  to: destRel,
-                  ...(bk.snapshotId ? { snapshotId: bk.snapshotId } : {}),
-                  ...(bk.warning ? { warning: bk.warning } : {}),
-                },
-                null,
-                2,
-              ),
-            );
-          });
+          return await runUnderMaintenanceLease(exec.maintenance, () =>
+            withPathLocks(
+              [
+                { path: abs, mode: "subtree" },
+                { path: destAbs, mode: "subtree" },
+              ],
+              async () => {
+                const srcSt = await stat(abs);
+                if (srcSt.isDirectory() && !recursive) {
+                  const msg = "Set recursive:true to copy a directory";
+                  await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                  return textResult(msg, true);
+                }
+                if (srcSt.isDirectory() && isSameOrInside(abs, destAbs)) {
+                  const msg = "Cannot copy a directory into itself or a subdirectory of itself";
+                  await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                  return textResult(msg, true);
+                }
+                const bk = await backupExistingFileRaw(destAbs, destRel);
+                if (!bk.ok) {
+                  const msg = bk.error ?? "Backup snapshot required before overwriting destination";
+                  await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                  return textResult(msg, true);
+                }
+                try {
+                  await mkdir(path.dirname(destAbs), { recursive: true });
+                  await cp(abs, destAbs, { recursive: srcSt.isDirectory() });
+                } finally {
+                  bk.release?.();
+                }
+                await auditTool(exec, ctx, "fs_manage", started, true, summary);
+                return textResult(
+                  JSON.stringify(
+                    {
+                      ok: true,
+                      action,
+                      from: relClean,
+                      to: destRel,
+                      ...(bk.snapshotId ? { snapshotId: bk.snapshotId } : {}),
+                      ...(bk.warning ? { warning: bk.warning } : {}),
+                    },
+                    null,
+                    2,
+                  ),
+                );
+              },
+            ),
+          );
         }
 
         if (action === "rename") {
@@ -1208,31 +1302,43 @@ export async function executeFsManage(
             await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
-          return await withFileLocks([abs, destAbs], async () => {
-            const bk = await backupExistingIfFile(destAbs, destRel);
-            if (!bk.ok) {
-              const msg = bk.error ?? "Backup snapshot required before overwriting destination";
-              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-              return textResult(msg, true);
-            }
-            await mkdir(path.dirname(destAbs), { recursive: true });
-            await withWindowsRetry(() => rename(abs, destAbs));
-            await auditTool(exec, ctx, "fs_manage", started, true, summary);
-            return textResult(
-              JSON.stringify(
-                {
-                  ok: true,
-                  action,
-                  from: relClean,
-                  to: destRel,
-                  ...(bk.snapshotId ? { snapshotId: bk.snapshotId } : {}),
-                  ...(bk.warning ? { warning: bk.warning } : {}),
-                },
-                null,
-                2,
-              ),
-            );
-          });
+          return await runUnderMaintenanceLease(exec.maintenance, () =>
+            withPathLocks(
+              [
+                { path: abs, mode: "subtree" },
+                { path: destAbs, mode: "subtree" },
+              ],
+              async () => {
+                const bk = await backupExistingFileRaw(destAbs, destRel);
+                if (!bk.ok) {
+                  const msg = bk.error ?? "Backup snapshot required before overwriting destination";
+                  await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                  return textResult(msg, true);
+                }
+                try {
+                  await mkdir(path.dirname(destAbs), { recursive: true });
+                  await withWindowsRetry(() => rename(abs, destAbs));
+                } finally {
+                  bk.release?.();
+                }
+                await auditTool(exec, ctx, "fs_manage", started, true, summary);
+                return textResult(
+                  JSON.stringify(
+                    {
+                      ok: true,
+                      action,
+                      from: relClean,
+                      to: destRel,
+                      ...(bk.snapshotId ? { snapshotId: bk.snapshotId } : {}),
+                      ...(bk.warning ? { warning: bk.warning } : {}),
+                    },
+                    null,
+                    2,
+                  ),
+                );
+              },
+            ),
+          );
         }
 
         if (action === "zip_create") {
@@ -1256,6 +1362,7 @@ export async function executeFsManage(
           }
           const inputs = multiPaths ?? [primarySource];
           const safeInputs: string[] = [];
+          const lockSpecs: Array<{ path: string; mode: "file" | "subtree" }> = [{ path: outAbs, mode: "file" }];
           for (const p of inputs) {
             const inAbs = await resolveRepoPath(ctx.root, p);
             if (isSameOrInside(inAbs, outAbs)) {
@@ -1263,23 +1370,52 @@ export async function executeFsManage(
               await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
               return textResult(msg, true);
             }
+            lockSpecs.push({ path: inAbs, mode: "subtree" });
             safeInputs.push(toRepoRelative(ctx.root, inAbs).replaceAll("\\", "/"));
           }
-          await mkdir(path.dirname(outAbs), { recursive: true });
-          const zRes = await runOneShotCommand({
-            cmd: [tarBin, "-a", "-cf", outAbs, "-C", path.resolve(ctx.root), ...safeInputs],
-            timeoutMs: limits.cmdTimeoutMs,
-            maxStdoutBytes: 16_384,
-            maxStderrBytes: 16_384,
-          });
-          if (zRes.timedOut || zRes.exitCode !== 0) {
-            const msg = zRes.timedOut ? "tar timed out" : (zRes.stderr.trim() || `tar exited ${zRes.exitCode}`);
-            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-            return textResult(msg, true);
-          }
-          const zSt = await stat(outAbs);
-          await auditTool(exec, ctx, "fs_manage", started, true, summary);
-          return textResult(JSON.stringify({ ok: true, action, archive: outRel, bytes: zSt.size, sources: safeInputs }, null, 2));
+          return await runUnderMaintenanceLease(exec.maintenance, () =>
+            withPathLocks(lockSpecs, async () => {
+              const bk = await backupExistingFileRaw(outAbs, outRel);
+              if (!bk.ok) {
+                const msg = bk.error ?? "Backup snapshot required before overwriting existing archive";
+                await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                return textResult(msg, true);
+              }
+              try {
+                await mkdir(path.dirname(outAbs), { recursive: true });
+                const zRes = await runOneShotCommand({
+                  cmd: [tarBin, "-a", "-cf", outAbs, "-C", path.resolve(ctx.root), ...safeInputs],
+                  timeoutMs: limits.cmdTimeoutMs,
+                  maxStdoutBytes: 16_384,
+                  maxStderrBytes: 16_384,
+                });
+                if (zRes.timedOut || zRes.exitCode !== 0) {
+                  const msg = zRes.timedOut ? "tar timed out" : (zRes.stderr.trim() || `tar exited ${zRes.exitCode}`);
+                  await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                  return textResult(msg, true);
+                }
+              } finally {
+                bk.release?.();
+              }
+              const zSt = await stat(outAbs);
+              await auditTool(exec, ctx, "fs_manage", started, true, summary);
+              return textResult(
+                JSON.stringify(
+                  {
+                    ok: true,
+                    action,
+                    archive: outRel,
+                    bytes: zSt.size,
+                    sources: safeInputs,
+                    ...(bk.snapshotId ? { snapshotId: bk.snapshotId } : {}),
+                    ...(bk.warning ? { warning: bk.warning } : {}),
+                  },
+                  null,
+                  2,
+                ),
+              );
+            }),
+          );
         }
 
         if (action === "zip_extract") {
@@ -1294,230 +1430,224 @@ export async function executeFsManage(
             await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
-          const zFileSt = await stat(abs);
           const destAbs = await resolveRepoPath(ctx.root, newPath);
           const destRel = toRepoRelative(ctx.root, destAbs).replaceAll("\\", "/");
-          // Inspect archive entries first to block zip-slip, ADS, drive letters, symlinks/hardlinks, and zip bombs.
-          const listRes = await runOneShotCommand({
-            cmd: [tarBin, "-tvf", abs],
-            timeoutMs: limits.cmdTimeoutMs,
-            maxStdoutBytes: ZIP_MAX_LIST_BYTES,
-            maxStderrBytes: 16_384,
-          });
-          if (listRes.timedOut || listRes.stdoutTruncated || listRes.exitCode !== 0) {
-            const msg = listRes.timedOut
-              ? "tar -tvf timed out"
-              : listRes.stdoutTruncated
-                ? "Archive listing exceeded safety cap"
-                : (listRes.stderr.trim() || `tar -tvf exited ${listRes.exitCode}`);
-            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-            return textResult(msg, true);
-          }
-          const lines = listRes.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
-          if (lines.length > ZIP_MAX_ENTRIES) {
-            const msg = `Archive has too many entries (${lines.length} > ${ZIP_MAX_ENTRIES})`;
-            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-            return textResult(msg, true);
-          }
-          const entryNames: string[] = [];
-          let totalUncompressed = 0;
-          for (const line of lines) {
-            const modeChar = line[0];
-            if (modeChar === "l" || modeChar === "h") {
-              const msg = `Archive contains disallowed link entry: ${line.slice(0, 120)}`;
-              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-              return textResult(msg, true);
-            }
-            const parts = line.trim().split(/\s+/);
-            const sizeField = Number.parseInt(parts[4] ?? "0", 10);
-            if (Number.isFinite(sizeField) && sizeField > 0) {
-              totalUncompressed += sizeField;
-              if (totalUncompressed > ZIP_MAX_UNCOMPRESSED_BYTES) {
-                const msg = `Archive uncompressed size exceeds cap (${totalUncompressed} > ${ZIP_MAX_UNCOMPRESSED_BYTES})`;
-                await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-                return textResult(msg, true);
-              }
-            }
-            const name = parts.length >= 9 ? parts.slice(8).join(" ") : parts[parts.length - 1] ?? "";
-            const norm = name.replaceAll("\\", "/");
-            if (
-              !norm ||
-              norm.startsWith("/") ||
-              norm.includes(":") ||
-              norm.split("/").includes("..")
-            ) {
-              const msg = `Unsafe archive entry rejected (zip-slip/ADS guard): ${name}`;
-              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-              return textResult(msg, true);
-            }
-            entryNames.push(norm);
-          }
-          if (zFileSt.size > 0 && totalUncompressed > 10 * 1024 * 1024 && totalUncompressed / zFileSt.size > 100) {
-            const msg = "Archive compression ratio exceeds 100:1 safety cap (possible zip bomb)";
-            await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-            return textResult(msg, true);
-          }
-          await mkdir(destAbs, { recursive: true });
-          const resolvedTargets: Array<{ targetAbs: string; targetRel: string }> = [];
-          for (const entryName of entryNames) {
-            const targetAbs = await resolveRepoPath(ctx.root, path.posix.join(destRel === "." ? "" : destRel, entryName));
-            const targetRel = toRepoRelative(ctx.root, targetAbs).replaceAll("\\", "/");
-            resolvedTargets.push({ targetAbs, targetRel });
-          }
-          return await withFileLocks(
-            resolvedTargets.map((t) => t.targetAbs),
-            async () => {
-              const zipWarnings: string[] = [];
-              for (const { targetAbs, targetRel } of resolvedTargets) {
-                const bk = await backupExistingIfFile(targetAbs, targetRel);
-                if (!bk.ok) {
-                  const msg = bk.error ?? `Backup snapshot required before extracting over ${targetRel}`;
+          return await runUnderMaintenanceLease(exec.maintenance, () =>
+            withPathLocks(
+              [
+                { path: abs, mode: "file" },
+                { path: destAbs, mode: "subtree" },
+              ],
+              async () => {
+                const zFileSt = await stat(abs);
+                // Inspect archive entries first to block zip-slip, ADS, drive letters, symlinks/hardlinks, and zip bombs.
+                const listRes = await runOneShotCommand({
+                  cmd: [tarBin, "-tvf", abs],
+                  timeoutMs: limits.cmdTimeoutMs,
+                  maxStdoutBytes: ZIP_MAX_LIST_BYTES,
+                  maxStderrBytes: 16_384,
+                });
+                if (listRes.timedOut || listRes.stdoutTruncated || listRes.exitCode !== 0) {
+                  const msg = listRes.timedOut
+                    ? "tar -tvf timed out"
+                    : listRes.stdoutTruncated
+                      ? "Archive listing exceeded safety cap"
+                      : (listRes.stderr.trim() || `tar -tvf exited ${listRes.exitCode}`);
                   await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
                   return textResult(msg, true);
                 }
-                if (bk.warning && !zipWarnings.includes(bk.warning)) {
-                  zipWarnings.push(bk.warning);
+                const lines = listRes.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
+                if (lines.length > ZIP_MAX_ENTRIES) {
+                  const msg = `Archive has too many entries (${lines.length} > ${ZIP_MAX_ENTRIES})`;
+                  await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                  return textResult(msg, true);
                 }
-              }
-              const exRes = await runOneShotCommand({
-                cmd: [tarBin, "-xf", abs, "-C", destAbs],
-                timeoutMs: limits.cmdTimeoutMs,
-                maxStdoutBytes: 16_384,
-                maxStderrBytes: 16_384,
-              });
-              if (exRes.timedOut || exRes.exitCode !== 0) {
-                const msg = exRes.timedOut ? "tar -xf timed out" : (exRes.stderr.trim() || `tar -xf exited ${exRes.exitCode}`);
-                await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-                return textResult(msg, true);
-              }
-              await auditTool(exec, ctx, "fs_manage", started, true, summary);
-              return textResult(
-                JSON.stringify(
-                  {
-                    ok: true,
-                    action,
-                    archive: relClean,
-                    destination: destRel,
-                    entries: entryNames.length,
-                    ...(zipWarnings.length > 0 ? { warning: zipWarnings.join("; ") } : {}),
-                  },
-                  null,
-                  2,
-                ),
-              );
-            },
+                const entryNames: string[] = [];
+                let totalUncompressed = 0;
+                for (const line of lines) {
+                  const modeChar = line[0];
+                  if (modeChar === "l" || modeChar === "h") {
+                    const msg = `Archive contains disallowed link entry: ${line.slice(0, 120)}`;
+                    await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                    return textResult(msg, true);
+                  }
+                  const parts = line.trim().split(/\s+/);
+                  const sizeField = Number.parseInt(parts[4] ?? "0", 10);
+                  if (Number.isFinite(sizeField) && sizeField > 0) {
+                    totalUncompressed += sizeField;
+                    if (totalUncompressed > ZIP_MAX_UNCOMPRESSED_BYTES) {
+                      const msg = `Archive uncompressed size exceeds cap (${totalUncompressed} > ${ZIP_MAX_UNCOMPRESSED_BYTES})`;
+                      await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                      return textResult(msg, true);
+                    }
+                  }
+                  const name = parts.length >= 9 ? parts.slice(8).join(" ") : parts[parts.length - 1] ?? "";
+                  const norm = name.replaceAll("\\", "/");
+                  if (
+                    !norm ||
+                    norm.startsWith("/") ||
+                    norm.includes(":") ||
+                    norm.split("/").includes("..")
+                  ) {
+                    const msg = `Unsafe archive entry rejected (zip-slip/ADS guard): ${name}`;
+                    await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                    return textResult(msg, true);
+                  }
+                  entryNames.push(norm);
+                }
+                if (zFileSt.size > 0 && totalUncompressed > 10 * 1024 * 1024 && totalUncompressed / zFileSt.size > 100) {
+                  const msg = "Archive compression ratio exceeds 100:1 safety cap (possible zip bomb)";
+                  await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                  return textResult(msg, true);
+                }
+                await mkdir(destAbs, { recursive: true });
+                const resolvedTargets: Array<{ targetAbs: string; targetRel: string }> = [];
+                for (const entryName of entryNames) {
+                  const targetAbs = await resolveRepoPath(ctx.root, path.posix.join(destRel === "." ? "" : destRel, entryName));
+                  const targetRel = toRepoRelative(ctx.root, targetAbs).replaceAll("\\", "/");
+                  resolvedTargets.push({ targetAbs, targetRel });
+                }
+                const releases: Array<() => void> = [];
+                const zipWarnings: string[] = [];
+                try {
+                  for (const { targetAbs, targetRel } of resolvedTargets) {
+                    const bk = await backupExistingFileRaw(targetAbs, targetRel);
+                    if (!bk.ok) {
+                      const msg = bk.error ?? `Backup snapshot required before extracting over ${targetRel}`;
+                      await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                      return textResult(msg, true);
+                    }
+                    if (bk.release) releases.push(bk.release);
+                    if (bk.warning && !zipWarnings.includes(bk.warning)) {
+                      zipWarnings.push(bk.warning);
+                    }
+                  }
+                  const exRes = await runOneShotCommand({
+                    cmd: [tarBin, "-xf", abs, "-C", destAbs],
+                    timeoutMs: limits.cmdTimeoutMs,
+                    maxStdoutBytes: 16_384,
+                    maxStderrBytes: 16_384,
+                  });
+                  if (exRes.timedOut || exRes.exitCode !== 0) {
+                    const msg = exRes.timedOut ? "tar -xf timed out" : (exRes.stderr.trim() || `tar -xf exited ${exRes.exitCode}`);
+                    await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                    return textResult(msg, true);
+                  }
+                } finally {
+                  for (const rel of releases) rel();
+                }
+                await auditTool(exec, ctx, "fs_manage", started, true, summary);
+                return textResult(
+                  JSON.stringify(
+                    {
+                      ok: true,
+                      action,
+                      archive: relClean,
+                      destination: destRel,
+                      entries: entryNames.length,
+                      ...(zipWarnings.length > 0 ? { warning: zipWarnings.join("; ") } : {}),
+                    },
+                    null,
+                    2,
+                  ),
+                );
+              },
+            ),
           );
         }
 
         // delete (Windows Recycle Bin by default unless permanent:true)
-        return await withFileLock(abs, async () => {
-        const st = await stat(abs);
-        let snapId: string | undefined;
-        let deleteWarning: string | undefined;
-        if (st.isFile()) {
-          let isBinary = false;
-          let originalLoaded = false;
-          let originalContent = "";
-          if (st.size <= limits.maxFileReadBytes) {
-            try {
-              const rawBytes = new Uint8Array(await Bun.file(abs).arrayBuffer());
-              if (isLikelyBinaryBytes(rawBytes)) {
-                isBinary = true;
-              } else {
-                originalContent = new TextDecoder("utf-8", { ignoreBOM: true }).decode(rawBytes);
-                originalLoaded = true;
+        return await runUnderMaintenanceLease(exec.maintenance, () =>
+          withPathLocks([{ path: abs, mode: "subtree" }], async () => {
+            const st = await stat(abs);
+            let snapId: string | undefined;
+            let deleteWarning: string | undefined;
+            let releasePin: (() => void) | undefined;
+            if (st.isFile()) {
+              const bk = await backupExistingFileRaw(abs, relClean);
+              if (!bk.ok) {
+                const msg = bk.error ?? "Backup snapshot required before deleting file";
+                await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                return textResult(msg, true);
               }
-            } catch {
-              originalLoaded = false;
+              snapId = bk.snapshotId;
+              deleteWarning = bk.warning;
+              releasePin = bk.release;
+              if (bk.rawBytes) {
+                const dec = decodeTextBytes(bk.rawBytes);
+                if (dec.ok && dec.data.content) {
+                  let diff = "";
+                  try {
+                    diff = Bun.diff.createPatch(dec.data.content, "");
+                  } catch {
+                    diff = "";
+                  }
+                  if (diff) {
+                    exec.events?.recordDiff({
+                      requestId: exec.requestId,
+                      repoId: ctx.repoId,
+                      path: relClean,
+                      action: "edit",
+                      diff,
+                      ...(snapId ? { snapshotId: snapId } : {}),
+                      bytes: 0,
+                    });
+                  }
+                }
+              }
             }
-          }
-          if (isBinary) {
-            deleteWarning = "Backup snapshot skipped (binary file).";
-          } else {
-            const guardRes = await ensureBackupBeforeMutate({
-              snapshots: exec.snapshots,
-              repoId: ctx.repoId,
-              relPath: relClean,
-              existed: true,
-              originalLoaded,
-              originalContent,
-              allowEditsWithoutBackup: exec.allowEditsWithoutBackup,
-            });
-            if (!guardRes.ok) {
-              const msg = guardRes.error ?? "Backup snapshot required before deleting file";
-              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-              return textResult(msg, true);
-            }
-            snapId = guardRes.snapshot?.id;
-            deleteWarning = guardRes.warning;
-          }
-          if (originalLoaded && originalContent) {
-            let diff = "";
+
+            let recycled = false;
             try {
-              diff = Bun.diff.createPatch(originalContent, "");
-            } catch {
-              diff = "";
+              if (!permanent && process.platform === "win32") {
+                const ps = Bun.which("powershell") ?? Bun.which("pwsh");
+                if (ps) {
+                  const method = st.isDirectory() ? "DeleteDirectory" : "DeleteFile";
+                  const script = [
+                    "Add-Type -AssemblyName Microsoft.VisualBasic",
+                    `[Microsoft.VisualBasic.FileIO.FileSystem]::${method}($env:GMCP_RECYCLE_PATH, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin, [Microsoft.VisualBasic.FileIO.UICancelOption]::ThrowException)`,
+                  ].join("; ");
+                  const psRes = await runOneShotCommand({
+                    cmd: [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+                    env: { ...process.env, GMCP_RECYCLE_PATH: abs },
+                    timeoutMs: limits.cmdTimeoutMs,
+                    maxStdoutBytes: 8192,
+                    maxStderrBytes: 16_384,
+                  });
+                  if (psRes.timedOut || psRes.exitCode !== 0) {
+                    const msg = psRes.timedOut
+                      ? "Recycle Bin delete timed out (pass permanent:true to permanently delete)"
+                      : `Recycle Bin delete failed (pass permanent:true to permanently delete): ${psRes.stderr.trim() || `exit ${psRes.exitCode}`}`;
+                    await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                    return textResult(msg, true);
+                  }
+                  recycled = true;
+                }
+              }
+              if (!recycled) {
+                await rm(abs, { recursive: st.isDirectory() ? recursive : false });
+              }
+            } finally {
+              releasePin?.();
             }
-            if (diff) {
-              exec.events?.recordDiff({
-                requestId: exec.requestId,
-                repoId: ctx.repoId,
-                path: relClean,
-                action: "edit",
-                diff,
-                ...(snapId ? { snapshotId: snapId } : {}),
-                bytes: 0,
-              });
-            }
-          }
-        }
 
-        let recycled = false;
-        if (!permanent && process.platform === "win32") {
-          const ps = Bun.which("powershell") ?? Bun.which("pwsh");
-          if (ps) {
-            const method = st.isDirectory() ? "DeleteDirectory" : "DeleteFile";
-            const script = [
-              "Add-Type -AssemblyName Microsoft.VisualBasic",
-              `[Microsoft.VisualBasic.FileIO.FileSystem]::${method}($env:GMCP_RECYCLE_PATH, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin, [Microsoft.VisualBasic.FileIO.UICancelOption]::ThrowException)`,
-            ].join("; ");
-            const psRes = await runOneShotCommand({
-              cmd: [ps, "-NoProfile", "-NonInteractive", "-Command", script],
-              env: { ...process.env, GMCP_RECYCLE_PATH: abs },
-              timeoutMs: limits.cmdTimeoutMs,
-              maxStdoutBytes: 8192,
-              maxStderrBytes: 16_384,
-            });
-            if (psRes.timedOut || psRes.exitCode !== 0) {
-              const msg = psRes.timedOut
-                ? "Recycle Bin delete timed out (pass permanent:true to permanently delete)"
-                : `Recycle Bin delete failed (pass permanent:true to permanently delete): ${psRes.stderr.trim() || `exit ${psRes.exitCode}`}`;
-              await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-              return textResult(msg, true);
-            }
-            recycled = true;
-          }
-        }
-        if (!recycled) {
-          await rm(abs, { recursive: st.isDirectory() ? recursive : false });
-        }
-
-        await auditTool(exec, ctx, "fs_manage", started, true, summary);
-        return textResult(
-          JSON.stringify(
-            {
-              ok: true,
-              action,
-              path: relClean,
-              recycled,
-              ...(snapId ? { snapshotId: snapId } : {}),
-              ...(deleteWarning ? { warning: deleteWarning } : {}),
-            },
-            null,
-            2,
-          ),
+            await auditTool(exec, ctx, "fs_manage", started, true, summary);
+            return textResult(
+              JSON.stringify(
+                {
+                  ok: true,
+                  action,
+                  path: relClean,
+                  recycled,
+                  ...(snapId ? { snapshotId: snapId } : {}),
+                  ...(deleteWarning ? { warning: deleteWarning } : {}),
+                },
+                null,
+                2,
+              ),
+            );
+          }),
         );
-        });
       } catch (err) {
         const msg = asErrorMessage(err, rawTargetPath ?? archivePath ?? rawMultiPaths?.[0] ?? sources?.[0]);
         await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
