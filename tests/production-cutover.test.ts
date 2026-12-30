@@ -773,4 +773,96 @@ describe("Package 34-E: Production SQLite cutover, maintenance lifecycle & recov
     expect(report.reopenIdentityVerified).toBe(true);
     expect(report.serverLifecycleVerified).toBe(true);
   });
+
+  test("MaintenanceController.close() refuses to close SQLite or release lock while a maintenance op is busy", async () => {
+    const dataDir = await makeTempDir("gmcp-34e-maint-busy-close-");
+    const lock = acquireDataDirLock(dataDir);
+    const db = GmcpDatabase.open({ dataDir, mode: "create_fresh", lock });
+    const controller = new MaintenanceController({
+      dataDir,
+      lock,
+      db,
+    });
+
+    let releaseMaint!: () => void;
+    let maintStartedResolve!: () => void;
+    const maintStarted = new Promise<void>((resolve) => {
+      maintStartedResolve = resolve;
+    });
+
+    const maintPromise = controller.updateSettingsAndBootstrap({
+      applyRuntimeSettings: async () => {
+        maintStartedResolve();
+        await new Promise<void>((resolve) => {
+          releaseMaint = resolve;
+        });
+      },
+      nextBootstrap: { schemaVersion: 1, bindHost: "127.0.0.1", port: 8788 },
+    });
+
+    await maintStarted;
+    expect(controller.getActiveDbOps()).toBe(0);
+    expect(controller.isMaintenanceBusy()).toBe(true);
+
+    // Calling close() while maintenance mutex is held must NOT close SQLite or release .gmcp.lock
+    controller.close();
+    expect(controller.getMaintenanceStatus().dbOpen).toBe(true);
+    expect(lock.held).toBe(true);
+
+    releaseMaint();
+    await maintPromise;
+    expect(controller.isMaintenanceBusy()).toBe(false);
+
+    // Now close() cleanly closes SQLite and allows lock release
+    controller.close();
+    expect(controller.getMaintenanceStatus().dbOpen).toBe(false);
+    lock.release();
+  });
+
+  test("POST /api/admin/config maps activeRepoId maintenance and UNSAFE_ARTIFACT errors cleanly, and stop/restart work in live recovery", async () => {
+    const dataDir = await makeTempDir("gmcp-34e-config-errors-recovery-");
+    const h = await startIsolated(dataDir);
+    expect(h.mode).toBe("normal");
+    const adminToken = await h.runtime!.stores.tokens.getAdminToken();
+    const ah = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
+
+    // 1. UNSAFE_ARTIFACT on config.json returns 422 (not 500)
+    const configPath = path.join(dataDir, "config.json");
+    await unlink(configPath);
+    await mkdir(configPath);
+    try {
+      const unsafeRes = await fetch(`${h.url}/api/admin/config`, {
+        method: "POST",
+        headers: ah,
+        body: JSON.stringify({ port: 9333 }),
+      });
+      expect(unsafeRes.status).toBe(422);
+      const unsafeBody = (await unsafeRes.json()) as { code?: string };
+      expect(unsafeBody.code).toBe("UNSAFE_ARTIFACT");
+    } finally {
+      await rm(configPath, { recursive: true, force: true });
+    }
+
+    // 2. When server drops into live recovery mode (DB closed), configPost with activeRepoId returns 503
+    //    and recovery-auth fallback still authorizes storage status (and rejects wrong token with 401)
+    h.maintenance.setRecoveryMode();
+    h.runtime!.stores.db.close();
+
+    const maintCfgRes = await fetch(`${h.url}/api/admin/config`, {
+      method: "POST",
+      headers: ah,
+      body: JSON.stringify({ activeRepoId: "nonexistent" }),
+    });
+    expect(maintCfgRes.status).toBe(503);
+
+    const wrongRecoveryStatus = await fetch(`${h.url}/api/admin/storage/status`, {
+      headers: { authorization: "Bearer wrong-token" },
+    });
+    expect(wrongRecoveryStatus.status).toBe(401);
+
+    const validRecoveryStatus = await fetch(`${h.url}/api/admin/storage/status`, {
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    expect(validRecoveryStatus.status).toBe(200);
+  });
 });

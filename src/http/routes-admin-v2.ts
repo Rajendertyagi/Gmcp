@@ -1507,7 +1507,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
   };
 
   const restartServer = async (req: Request): Promise<Response> => {
-    const denied = await guard(req);
+    const denied = await guardWithRecoveryFallback(req);
     if (denied) return denied;
     const supervised = process.env.GMCP_SUPERVISED === "1";
     const scheduled = supervised ? true : scheduleSelfRestart();
@@ -1748,7 +1748,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
   };
 
   const stopServer = async (req: Request): Promise<Response> => {
-    const denied = await guard(req);
+    const denied = await guardWithRecoveryFallback(req);
     if (denied) return denied;
     setTimeout(() => {
       if (deps.requestShutdown) deps.requestShutdown("stop", 0);

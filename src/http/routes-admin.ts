@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
-import { BackupRestoreError } from "../store/backup.ts";
+import { BackupRestoreError, type MaintenanceController } from "../store/backup.ts";
 import type { AppConfig } from "../types.ts";
 import { appConfigSchema, clampLimitsPatch, LIMIT_SPECS, limitsPatchSchema, type AppConfigStore } from "../config.ts";
 import type { OAuthStore } from "../auth/oauth.ts";
@@ -26,6 +26,7 @@ export interface AdminRouteDeps {
   repos: RepoRegistryStore;
   audit: AuditLog;
   events?: RepoEventBus;
+  maintenance?: MaintenanceController;
   watchdog?: TunnelWatchdog;
   tailscale?: TailscaleFunnelController;
   version: string;
@@ -264,50 +265,57 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
       patch.publicBaseUrl = trimmed;
     }
 
-    if (patch.activeRepoId !== undefined) {
-      const trimmedRepoId = patch.activeRepoId.trim();
-      if (trimmedRepoId) {
-        const repo = await deps.repos.getById(trimmedRepoId);
-        if (!repo || !repo.enabled) {
-          return json({ ok: false, error: `Active repo "${trimmedRepoId}" does not exist or is disabled` }, 400);
-        }
-      }
-      patch.activeRepoId = trimmedRepoId;
-    }
-
-    const prevPort = deps.config.port;
-    const prevBindHost = deps.config.bindHost;
-
-    // Stop managed Tailscale Funnel if user overrides or clears publicBaseUrl.
-    let stoppedManagedTailscale = false;
-    if (patch.publicBaseUrl !== undefined && deps.tailscale?.isRunning()) {
-      const managedUrl = deps.tailscale.getPublicUrl();
-      const norm = (s: string) => {
-        try {
-          return new URL(s).origin.toLowerCase();
-        } catch {
-          return s.trim().replace(/\/+$/, "").toLowerCase();
-        }
-      };
-      if (!patch.publicBaseUrl || (managedUrl && norm(patch.publicBaseUrl) !== norm(managedUrl))) {
-        await deps.tailscale.stop();
-        stoppedManagedTailscale = true;
-      }
-    }
-
     const clampedResult = patch.limits ? clampLimitsPatch(patch.limits) : { limits: {}, clamped: [] };
 
-    const prevConfigSnapshot = {
-      ...deps.config,
-      disabledTools: [...deps.config.disabledTools],
-      blockedCommandPatterns: [...deps.config.blockedCommandPatterns],
-      limits: { ...deps.config.limits },
-      gitPolicy: { ...deps.config.gitPolicy },
-    };
-
     try {
+      if (patch.activeRepoId !== undefined) {
+        const trimmedRepoId = patch.activeRepoId.trim();
+        if (trimmedRepoId) {
+          const repo = deps.maintenance
+            ? await deps.maintenance.runDbOperation(() => deps.repos.getById(trimmedRepoId))
+            : await deps.repos.getById(trimmedRepoId);
+          if (!repo || !repo.enabled) {
+            return json({ ok: false, error: `Active repo "${trimmedRepoId}" does not exist or is disabled` }, 400);
+          }
+        }
+        patch.activeRepoId = trimmedRepoId;
+      }
+
+      // Stop managed Tailscale Funnel if user overrides or clears publicBaseUrl.
+      let stoppedManagedTailscale = false;
+      if (patch.publicBaseUrl !== undefined && deps.tailscale?.isRunning()) {
+        const managedUrl = deps.tailscale.getPublicUrl();
+        const norm = (s: string) => {
+          try {
+            return new URL(s).origin.toLowerCase();
+          } catch {
+            return s.trim().replace(/\/+$/, "").toLowerCase();
+          }
+        };
+        if (!patch.publicBaseUrl || (managedUrl && norm(patch.publicBaseUrl) !== norm(managedUrl))) {
+          await deps.tailscale.stop();
+          stoppedManagedTailscale = true;
+        }
+      }
+
+      let prevConfigSnapshot: AppConfig = {
+        ...deps.config,
+        disabledTools: [...deps.config.disabledTools],
+        blockedCommandPatterns: [...deps.config.blockedCommandPatterns],
+        limits: { ...deps.config.limits },
+        gitPolicy: { ...deps.config.gitPolicy },
+      };
+      let restartRequired = false;
+
       const saved = await deps.configStore.update((current) => {
-        const merged = {
+        prevConfigSnapshot = {
+          ...current,
+          disabledTools: [...current.disabledTools],
+          blockedCommandPatterns: [...current.blockedCommandPatterns],
+          limits: { ...current.limits },
+          gitPolicy: { ...current.gitPolicy },
+        };
+        const merged = appConfigSchema.parse({
           ...current,
           ...(patch.port !== undefined ? { port: patch.port } : {}),
           ...(patch.bindHost !== undefined ? { bindHost: patch.bindHost } : {}),
@@ -335,23 +343,25 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
             ...current.limits,
             ...clampedResult.limits,
           },
-        };
-        return appConfigSchema.parse(merged);
+        });
+        restartRequired = merged.port !== current.port || merged.bindHost !== current.bindHost;
+        return merged;
       });
 
-      // Apply live settings immediately in memory; port/bindHost take effect on restart.
-      const restartRequired = saved.port !== prevPort || saved.bindHost !== prevBindHost;
-      deps.config.publicBaseUrl = saved.publicBaseUrl;
-      deps.config.activeRepoId = saved.activeRepoId;
-      deps.config.tailscaleHttpsPort = saved.tailscaleHttpsPort;
-      deps.config.autoStartTailscaleFunnel = saved.autoStartTailscaleFunnel;
-      deps.config.defaultProfile = saved.defaultProfile;
-      deps.config.mcpTransportMode = saved.mcpTransportMode;
-      deps.config.localAuthMode = saved.localAuthMode;
-      deps.config.allowEditsWithoutBackup = saved.allowEditsWithoutBackup;
-      deps.config.allowedRedirectHosts = [...saved.allowedRedirectHosts];
-      deps.config.allowedCorsOrigins = [...saved.allowedCorsOrigins];
-      deps.config.limits = { ...saved.limits };
+      // Keep legacy non-shared config object references synced if configStore returned a separate object.
+      if (deps.config !== saved) {
+        deps.config.publicBaseUrl = saved.publicBaseUrl;
+        deps.config.activeRepoId = saved.activeRepoId;
+        deps.config.tailscaleHttpsPort = saved.tailscaleHttpsPort;
+        deps.config.autoStartTailscaleFunnel = saved.autoStartTailscaleFunnel;
+        deps.config.defaultProfile = saved.defaultProfile;
+        deps.config.mcpTransportMode = saved.mcpTransportMode;
+        deps.config.localAuthMode = saved.localAuthMode;
+        deps.config.allowEditsWithoutBackup = saved.allowEditsWithoutBackup;
+        deps.config.allowedRedirectHosts = [...saved.allowedRedirectHosts];
+        deps.config.allowedCorsOrigins = [...saved.allowedCorsOrigins];
+        deps.config.limits = { ...saved.limits };
+      }
       deps.onConfigUpdated?.(saved);
       await invalidateSessionsForConfigChange(prevConfigSnapshot, saved);
 
@@ -363,7 +373,9 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         }
       }
       const pruned = deps.events
-        ? deps.events.applyPolicy(saved.limits).pruned
+        ? (deps.maintenance
+            ? await deps.maintenance.runDbOperation(() => deps.events!.applyPolicy(saved.limits).pruned)
+            : deps.events.applyPolicy(saved.limits).pruned)
         : { tools: 0, outputs: 0, diffs: 0 };
 
       return json({
@@ -374,11 +386,19 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         pruned,
       });
     } catch (err) {
-      if (err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE") {
-        return Response.json(
-          { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
-          { status: 503, headers: { "Retry-After": "5" } },
-        );
+      if (err instanceof BackupRestoreError) {
+        if (err.code === "MAINTENANCE_ACTIVE") {
+          return Response.json(
+            { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
+            { status: 503, headers: { "Retry-After": "5" } },
+          );
+        }
+        if (err.code === "CONFLICT_JOURNAL" || err.code === "JOURNAL_INVALID" || err.code === "LOCK_ERROR" || err.code === "DRAIN_TIMEOUT") {
+          return json({ ok: false, code: err.code, error: err.message }, 409);
+        }
+        if (err.code === "UNSAFE_ARTIFACT" || err.code === "CONFIG_INVALID" || err.code === "INVALID_BACKUP" || err.code === "INTEGRITY_FAILED") {
+          return json({ ok: false, code: err.code, error: err.message }, 422);
+        }
       }
       throw err;
     }

@@ -243,8 +243,14 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       if (stopped) return;
       stopped = true;
       await recovery.stop(true);
-      await maintenance.drainAndClose();
-      if (lock.held) lock.release();
+      const drainResult = await maintenance.drainAndClose();
+      if (drainResult.drained && drainResult.dbClosed && maintenance.getActiveDbOps() === 0 && !maintenance.isMaintenanceBusy()) {
+        if (lock.held) lock.release();
+      } else {
+        console.warn(
+          `[gmcp] skipping lock release on recovery shutdown because DB drain/close did not complete cleanly (drained=${drainResult.drained}, dbClosed=${drainResult.dbClosed}, activeDbOps=${maintenance.getActiveDbOps()}, maintenanceBusy=${maintenance.isMaintenanceBusy()}).`,
+        );
+      }
     };
 
     if (options.registerSignalHandlers) {
@@ -399,6 +405,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       get repos() { return runtime.stores.repos; },
       get audit() { return runtime.stores.audit; },
       get events() { return runtime.stores.events; },
+      maintenance,
       watchdog,
       tailscale: tailscaleController,
       version: VERSION,
@@ -430,7 +437,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       getFallbackAdminToken: () => runtime.getCachedAdminToken(),
       onConfigReloaded: async () => {
         if (runtime.isReady) {
-          await runtime.reloadConfigFromStorage();
+          await maintenance.runDbOperation(() => runtime.reloadConfigFromStorage());
         }
       },
       version: VERSION,
@@ -585,14 +592,14 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
         3_000,
         "sqlite_drain_close",
       );
-      if (drainResult.drained && drainResult.dbClosed && maintenance.getActiveDbOps() === 0) {
+      if (drainResult.drained && drainResult.dbClosed && maintenance.getActiveDbOps() === 0 && !maintenance.isMaintenanceBusy()) {
         runtime.clearStores();
         if (lock.held) {
           lock.release();
         }
       } else {
         console.warn(
-          `[gmcp] skipping lock release on shutdown because DB drain/close did not complete cleanly (drained=${drainResult.drained}, dbClosed=${drainResult.dbClosed}, activeDbOps=${maintenance.getActiveDbOps()}).`,
+          `[gmcp] skipping lock release on shutdown because DB drain/close did not complete cleanly (drained=${drainResult.drained}, dbClosed=${drainResult.dbClosed}, activeDbOps=${maintenance.getActiveDbOps()}, maintenanceBusy=${maintenance.isMaintenanceBusy()}).`,
         );
       }
 
@@ -615,7 +622,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     const hardTimer = setTimeout(() => {
       console.warn(`[gmcp] shutdown deadline reached (5000ms), forcing exit(${exitCode})`);
       try {
-        if (maintenance.getActiveDbOps() === 0) {
+        if (maintenance.getActiveDbOps() === 0 && !maintenance.isMaintenanceBusy()) {
           maintenance.close();
           if (lock.held && !maintenance.getDatabase()) lock.release();
         }

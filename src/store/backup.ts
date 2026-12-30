@@ -2252,6 +2252,7 @@ export class MaintenanceController {
 
   private state: MaintenanceState = "idle";
   private mutexTail: Promise<void> = Promise.resolve();
+  private activeMaintenanceOps = 0;
   private activeDbOps = 0;
   private drainWaiters: Array<() => void> = [];
   private readonly sseClosers = new Set<() => void>();
@@ -2309,6 +2310,10 @@ export class MaintenanceController {
 
   getActiveDbOps(): number {
     return this.activeDbOps;
+  }
+
+  isMaintenanceBusy(): boolean {
+    return this.activeMaintenanceOps > 0;
   }
 
   setRecoveryMode(): void {
@@ -2451,9 +2456,11 @@ export class MaintenanceController {
       release = resolve;
     });
     await prev;
+    this.activeMaintenanceOps += 1;
     try {
       return await fn();
     } finally {
+      this.activeMaintenanceOps = Math.max(0, this.activeMaintenanceOps - 1);
       release();
     }
   }
@@ -2961,8 +2968,8 @@ export class MaintenanceController {
     if (this.closed && !this.db) return;
     this.stopDailyBackupScheduler();
     this.terminatePassiveSseStreams();
-    if (this.activeDbOps > 0) {
-      // Never close SQLite or release the exclusive lock while async DB ops are still running.
+    if (this.activeDbOps > 0 || this.activeMaintenanceOps > 0) {
+      // Never close SQLite or release the exclusive lock while DB or maintenance ops are still running.
       return;
     }
     this.closed = true;
