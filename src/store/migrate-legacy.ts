@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, statSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -308,7 +308,8 @@ async function peekConfigHostPortsReadonly(dataDir: string): Promise<Array<{ hos
   const found: Array<{ host: string; port: number }> = [];
   for (const name of ["config.json", "config.json.bak"]) {
     const p = path.join(dataDir, name);
-    if (!existsSync(p)) continue;
+    const st = lstatOrNull(p);
+    if (!st || st.isSymbolicLink() || !st.isFile()) continue;
     try {
       const raw = await readFile(p, "utf8");
       const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -412,14 +413,14 @@ const FIXED_INVENTORY: readonly InventorySpec[] = [
 
 async function scanSnapshotFilesStrict(dataDir: string): Promise<{ dirPresent: boolean; relPaths: string[] }> {
   const snapshotsRoot = path.join(dataDir, "snapshots");
-  if (!existsSync(snapshotsRoot)) {
+  const rootStat = lstatOrNull(snapshotsRoot);
+  if (!rootStat) {
     return { dirPresent: false, relPaths: [] };
   }
-  const rootStat = statSync(snapshotsRoot);
-  if (!rootStat.isDirectory()) {
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     throw new LegacyMigrationError(
       "VALIDATION_FAILED",
-      "Expected data/snapshots to be a directory, but found a non-directory entry.",
+      "Expected data/snapshots to be a regular directory, but found a symlink/junction or non-directory entry.",
     );
   }
 
@@ -471,7 +472,8 @@ async function createAndVerifyImmutableArchive(
 
   for (const spec of FIXED_INVENTORY) {
     const srcPath = path.join(dataDir, spec.path);
-    if (!existsSync(srcPath)) {
+    const st = lstatOrNull(srcPath);
+    if (!st) {
       entries.push({
         path: spec.path,
         required: spec.required,
@@ -485,11 +487,10 @@ async function createAndVerifyImmutableArchive(
       continue;
     }
 
-    const st = statSync(srcPath);
-    if (!st.isFile()) {
+    if (st.isSymbolicLink() || !st.isFile()) {
       throw new LegacyMigrationError(
         "VALIDATION_FAILED",
-        `Expected regular file at data/${spec.path}, but found a non-file entry.`,
+        `Expected regular file at data/${spec.path}, but found a symlink or non-file entry.`,
       );
     }
 
@@ -3119,12 +3120,12 @@ async function checkpointAndCloseStagingDb(
     const walPath = `${stagingDbPath}-wal`;
     const shmPath = `${stagingDbPath}-shm`;
     const jrnPath = `${stagingDbPath}-journal`;
-    if (existsSync(walPath)) {
-      const st = statSync(walPath);
-      if (st.size > 0) {
+    const walStat = lstatOrNull(walPath);
+    if (walStat) {
+      if (walStat.isFile() && walStat.size > 0) {
         throw new LegacyMigrationError(
           "CHECKPOINT_FAILED",
-          `Non-empty WAL sidecar (${st.size} bytes) remains ${phase}.`,
+          `Non-empty WAL sidecar (${walStat.size} bytes) remains ${phase}.`,
         );
       }
       throw new LegacyMigrationError(
@@ -3132,13 +3133,13 @@ async function checkpointAndCloseStagingDb(
         `WAL sidecar file remains ${phase}.`,
       );
     }
-    if (existsSync(shmPath)) {
+    if (lstatOrNull(shmPath) !== null) {
       throw new LegacyMigrationError(
         "CHECKPOINT_FAILED",
         `SHM sidecar file remains ${phase}.`,
       );
     }
-    if (existsSync(jrnPath)) {
+    if (lstatOrNull(jrnPath) !== null) {
       throw new LegacyMigrationError(
         "CHECKPOINT_FAILED",
         `Rollback journal sidecar file remains ${phase}.`,
@@ -3457,15 +3458,27 @@ async function verifyArchiveManifestIntegrity(dataDir: string, journal: Migratio
     entries.push({ path: entryPath, required, status, byteSize, sha256 });
   }
 
-  // Verify required legacy inventory entries exist in manifest
-  for (const reqFile of ["repos.json", "oauth.json", "tokens.json", "auth_pin.txt"] as const) {
-    const reqEntry = entries.find((e) => e.path === reqFile);
-    if (!reqEntry || reqEntry.status !== "present") {
+  // Verify required legacy inventory entries exist in manifest (§8.2: primary-or-.bak for required JSON stores, present for auth_pin.txt)
+  for (const [primaryFile, bakFile] of [
+    ["repos.json", "repos.json.bak"],
+    ["tokens.json", "tokens.json.bak"],
+    ["oauth.json", "oauth.json.bak"],
+  ] as const) {
+    const primaryEntry = entries.find((e) => e.path === primaryFile);
+    const bakEntry = entries.find((e) => e.path === bakFile);
+    if (!primaryEntry || !bakEntry || (primaryEntry.status !== "present" && bakEntry.status !== "present")) {
       throw new LegacyMigrationError(
         "ARCHIVE_HASH_MISMATCH",
-        `Archive manifest is missing required present inventory entry "${reqFile}".`,
+        `Archive manifest is missing required ${primaryFile} / ${bakFile} inventory entries.`,
       );
     }
+  }
+  const pinEntry = entries.find((e) => e.path === "auth_pin.txt");
+  if (!pinEntry || pinEntry.status !== "present") {
+    throw new LegacyMigrationError(
+      "ARCHIVE_HASH_MISMATCH",
+      'Archive manifest is missing required present inventory entry "auth_pin.txt".',
+    );
   }
 
   // Bind journal originalConfigSha256 and originalConfigBakSha256 directly to verified manifest entries
@@ -3565,7 +3578,14 @@ async function publishConfigFileFromStagingOrJournal(
   liveTargetPath: string,
   journal: MigrationJournal,
 ): Promise<void> {
-  if (existsSync(stagingFilePath)) {
+  const stagedStat = lstatOrNull(stagingFilePath);
+  if (stagedStat) {
+    if (stagedStat.isSymbolicLink() || !stagedStat.isFile()) {
+      throw new LegacyMigrationError(
+        "RECOVERY_FAILED",
+        `Staged bootstrap config at "${stagingFilePath}" is a symlink or non-file.`,
+      );
+    }
     const stagedHash = await sha256File(stagingFilePath);
     if (stagedHash !== journal.bootstrapConfigSha256) {
       throw new LegacyMigrationError(
@@ -3592,7 +3612,7 @@ async function assertDerivedStagingPathsAndCleanRecoveryState(
   journal: MigrationJournal,
 ): Promise<DerivedStagingPaths> {
   // 1. Reject conflicting recovery journals (e.g. restore.journal or stray *.journal) before modifying anything
-  if (existsSync(dataDir)) {
+  if (lstatOrNull(dataDir) !== null) {
     const dirEntries = await readdir(dataDir);
     const activeJournalCmp =
       process.platform === "win32" ? MIGRATION_JOURNAL_FILENAME.toLowerCase() : MIGRATION_JOURNAL_FILENAME;
@@ -3727,8 +3747,12 @@ async function verifyAllLivePublishedTargets(dataDir: string, journal: Migration
   const liveConfigPath = path.join(dataDir, "config.json");
   const liveConfigBakPath = path.join(dataDir, "config.json.bak");
 
-  if (!existsSync(liveDbPath)) {
+  const liveDbStat = lstatOrNull(liveDbPath);
+  if (!liveDbStat) {
     throw new LegacyMigrationError("RECOVERY_FAILED", "Published gmcp.sqlite is missing during final verification.");
+  }
+  if (liveDbStat.isSymbolicLink() || !liveDbStat.isFile()) {
+    throw new LegacyMigrationError("UNKNOWN_ARTIFACT", "Published gmcp.sqlite is a symlink/junction or non-file during final verification.");
   }
   assertNoLiveDbSidecars(liveDbPath);
   const liveDbHash = await sha256File(liveDbPath);
@@ -3738,16 +3762,24 @@ async function verifyAllLivePublishedTargets(dataDir: string, journal: Migration
   await validateClosedDbWithoutSidecarCreation(liveDbPath);
   assertNoLiveDbSidecars(liveDbPath);
 
-  if (!existsSync(liveConfigBakPath)) {
+  const bakStat = lstatOrNull(liveConfigBakPath);
+  if (!bakStat) {
     throw new LegacyMigrationError("RECOVERY_FAILED", "Published config.json.bak is missing during final verification.");
+  }
+  if (bakStat.isSymbolicLink() || !bakStat.isFile()) {
+    throw new LegacyMigrationError("UNKNOWN_ARTIFACT", "Published config.json.bak is a symlink/junction or non-file during final verification.");
   }
   const bakHash = await sha256File(liveConfigBakPath);
   if (bakHash !== journal.bootstrapConfigSha256) {
     throw new LegacyMigrationError("UNKNOWN_ARTIFACT", "Published config.json.bak SHA-256 mismatch.");
   }
 
-  if (!existsSync(liveConfigPath)) {
+  const cfgStat = lstatOrNull(liveConfigPath);
+  if (!cfgStat) {
     throw new LegacyMigrationError("RECOVERY_FAILED", "Published config.json is missing during final verification.");
+  }
+  if (cfgStat.isSymbolicLink() || !cfgStat.isFile()) {
+    throw new LegacyMigrationError("UNKNOWN_ARTIFACT", "Published config.json is a symlink/junction or non-file during final verification.");
   }
   const cfgHash = await sha256File(liveConfigPath);
   if (cfgHash !== journal.bootstrapConfigSha256) {
@@ -3779,7 +3811,14 @@ async function drivePublicationJournal(
   // Step 2: staging_verified -> db_published
   if (journal.state === "staging_verified") {
     assertNoLiveDbSidecars(liveDbPath);
-    if (existsSync(liveDbPath)) {
+    const liveDbStat = lstatOrNull(liveDbPath);
+    if (liveDbStat) {
+      if (liveDbStat.isSymbolicLink() || !liveDbStat.isFile()) {
+        throw new LegacyMigrationError(
+          "UNKNOWN_ARTIFACT",
+          "Pre-existing data/gmcp.sqlite is a symlink/junction or non-file; refusing to overwrite.",
+        );
+      }
       const liveHash = await sha256File(liveDbPath);
       if (liveHash !== journal.stagingDbSha256) {
         throw new LegacyMigrationError(
@@ -3791,10 +3830,17 @@ async function drivePublicationJournal(
       journal = await writeJournalState(journalPath, journal, "db_published");
     } else {
       assertNoLiveDbSidecars(derived.stagingDbPath);
-      if (!existsSync(derived.stagingDbPath)) {
+      const stagedDbStat = lstatOrNull(derived.stagingDbPath);
+      if (!stagedDbStat) {
         throw new LegacyMigrationError(
           "RECOVERY_FAILED",
           `Verified staging DB missing at "${derived.stagingDbPath}"; cannot roll forward.`,
+        );
+      }
+      if (stagedDbStat.isSymbolicLink() || !stagedDbStat.isFile()) {
+        throw new LegacyMigrationError(
+          "RECOVERY_FAILED",
+          `Verified staging DB at "${derived.stagingDbPath}" is a symlink/junction or non-file; refusing to publish.`,
         );
       }
       const stagedHash = await sha256File(derived.stagingDbPath);
@@ -3822,8 +3868,9 @@ async function drivePublicationJournal(
   // Step 3: db_published -> config_bak_published
   if (journal.state === "db_published") {
     assertNoLiveDbSidecars(liveDbPath);
-    if (!existsSync(liveDbPath) || (await sha256File(liveDbPath)) !== journal.stagingDbSha256) {
-      throw new LegacyMigrationError("UNKNOWN_ARTIFACT", "Live gmcp.sqlite missing or hash mismatch in db_published state.");
+    const liveDbStat = lstatOrNull(liveDbPath);
+    if (!liveDbStat || liveDbStat.isSymbolicLink() || !liveDbStat.isFile() || (await sha256File(liveDbPath)) !== journal.stagingDbSha256) {
+      throw new LegacyMigrationError("UNKNOWN_ARTIFACT", "Live gmcp.sqlite missing, non-regular, or hash mismatch in db_published state.");
     }
     const bakCheck = await checkConfigTargetBeforeReplace(
       liveConfigBakPath,
@@ -3846,11 +3893,13 @@ async function drivePublicationJournal(
   // Step 4: config_bak_published -> config_published
   if (journal.state === "config_bak_published") {
     assertNoLiveDbSidecars(liveDbPath);
-    if (!existsSync(liveDbPath) || (await sha256File(liveDbPath)) !== journal.stagingDbSha256) {
-      throw new LegacyMigrationError("UNKNOWN_ARTIFACT", "Live gmcp.sqlite missing or hash mismatch in config_bak_published state.");
+    const liveDbStat = lstatOrNull(liveDbPath);
+    if (!liveDbStat || liveDbStat.isSymbolicLink() || !liveDbStat.isFile() || (await sha256File(liveDbPath)) !== journal.stagingDbSha256) {
+      throw new LegacyMigrationError("UNKNOWN_ARTIFACT", "Live gmcp.sqlite missing, non-regular, or hash mismatch in config_bak_published state.");
     }
-    if (!existsSync(liveConfigBakPath) || (await sha256File(liveConfigBakPath)) !== journal.bootstrapConfigSha256) {
-      throw new LegacyMigrationError("UNKNOWN_ARTIFACT", "Live config.json.bak missing or hash mismatch in config_bak_published state.");
+    const liveBakStat = lstatOrNull(liveConfigBakPath);
+    if (!liveBakStat || liveBakStat.isSymbolicLink() || !liveBakStat.isFile() || (await sha256File(liveConfigBakPath)) !== journal.bootstrapConfigSha256) {
+      throw new LegacyMigrationError("UNKNOWN_ARTIFACT", "Live config.json.bak missing, non-regular, or hash mismatch in config_bak_published state.");
     }
     const cfgCheck = await checkConfigTargetBeforeReplace(
       liveConfigPath,
@@ -3916,10 +3965,17 @@ export async function recoverMigrationJournal(options: MigrateLegacyOptions): Pr
   const lock = acquireDataDirLock(options.dataDir);
   try {
     const journalPath = path.join(options.dataDir, MIGRATION_JOURNAL_FILENAME);
-    if (!existsSync(journalPath)) {
+    const journalStat = lstatOrNull(journalPath);
+    if (!journalStat) {
       throw new LegacyMigrationError(
         "JOURNAL_INVALID",
         `No migration journal found at ${journalPath}.`,
+      );
+    }
+    if (journalStat.isSymbolicLink() || !journalStat.isFile()) {
+      throw new LegacyMigrationError(
+        "JOURNAL_INVALID",
+        `migration.journal at ${journalPath} is a symlink or non-file; refusing to recover.`,
       );
     }
     let parsed: unknown;
@@ -3944,7 +4000,14 @@ export async function migrateLegacyDataDir(options: MigrateLegacyOptions): Promi
   const lock = acquireDataDirLock(options.dataDir);
   try {
     const journalPath = path.join(options.dataDir, MIGRATION_JOURNAL_FILENAME);
-    if (existsSync(journalPath)) {
+    const journalStat = lstatOrNull(journalPath);
+    if (journalStat) {
+      if (journalStat.isSymbolicLink() || !journalStat.isFile()) {
+        throw new LegacyMigrationError(
+          "JOURNAL_INVALID",
+          `migration.journal at ${journalPath} is a symlink or non-file; refusing to proceed.`,
+        );
+      }
       let parsed: unknown;
       try {
         parsed = JSON.parse(await readFile(journalPath, "utf8"));
@@ -3969,7 +4032,7 @@ export async function migrateLegacyDataDir(options: MigrateLegacyOptions): Promi
     ];
     for (const name of blockingArtifacts) {
       const full = path.join(options.dataDir, name);
-      if (existsSync(full)) {
+      if (lstatOrNull(full) !== null) {
         throw new LegacyMigrationError(
           "PREEXISTING_ARTIFACT",
           `Refusing to start migration because "${name}" already exists in ${options.dataDir} without an active migration.journal. Inspect or archive it explicitly before retrying.`,
@@ -3977,7 +4040,7 @@ export async function migrateLegacyDataDir(options: MigrateLegacyOptions): Promi
         );
       }
     }
-    if (existsSync(options.dataDir)) {
+    if (lstatOrNull(options.dataDir) !== null) {
       const dirEntries = await readdir(options.dataDir);
       for (const name of dirEntries) {
         const lower = process.platform === "win32" ? name.toLowerCase() : name;

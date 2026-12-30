@@ -1755,4 +1755,112 @@ describe("Package 34-C — Offline Legacy Migration", () => {
       recoverMigrationJournal({ dataDir: dirReq, quiesceConfirmed: true, healthProbeFn: async () => false }),
     ).rejects.toMatchObject({ code: "ARCHIVE_HASH_MISMATCH" });
   });
+  test("regression (re-audit P1): preserves primary-or-.bak recovery for repos.json, tokens.json, and oauth.json across fresh migration and journal recovery", async () => {
+    const dir = await makeTempDir();
+    const fixture = await createLegacyFixture(dir, { omitOptional: true });
+
+    // Remove primary repos.json, tokens.json, and oauth.json, leaving only valid .bak files (§8.2)
+    for (const name of ["repos.json", "tokens.json", "oauth.json"] as const) {
+      const primaryPath = path.join(dir, name);
+      const bakPath = path.join(dir, `${name}.bak`);
+      await writeFile(bakPath, await readFile(primaryPath));
+      await rm(primaryPath, { force: true });
+    }
+
+    await expect(
+      migrateLegacyDataDir({
+        dataDir: dir,
+        quiesceConfirmed: true,
+        healthProbeFn: async () => false,
+        testHooks: {
+          onBoundary(b) {
+            if (b === "after_staging_verified_before_db_rename") {
+              throw new Error("STOP_FOR_BAK_RECOVERY");
+            }
+          },
+        },
+      }),
+    ).rejects.toThrow("STOP_FOR_BAK_RECOVERY");
+
+    const res = await recoverMigrationJournal({
+      dataDir: dir,
+      quiesceConfirmed: true,
+      healthProbeFn: async () => false,
+    });
+
+    expect(res.recoveredFromJournal).toBe(true);
+    expect(res.recoveredFromBak).toContain("repos.json");
+    expect(res.recoveredFromBak).toContain("tokens.json");
+    expect(res.recoveredFromBak).toContain("oauth.json");
+    expect(res.counts.repositories).toBe(2);
+    expect(res.counts.oauthClients).toBeGreaterThanOrEqual(1);
+    expect(res.counts.accessTokens).toBeGreaterThanOrEqual(1);
+
+    const db = GmcpDatabase.open({ dataDir: dir, mode: "existing", registerMemoryPressure: false });
+    try {
+      const tokenStore = new SqliteTokenStore(db);
+      await tokenStore.load();
+      const val = await tokenStore.validateAccessToken(fixture.rawLegacyAccessToken, {
+        repoId: null,
+        readOnlyRoute: false,
+      });
+      expect(val.ok).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("regression (re-audit P2): rejects dangling symlinks/junctions in fresh migration pre-existing artifact guard and live DB publication", async () => {
+    // 1. Fresh migration must reject a dangling junction at gmcp.sqlite before creating archive
+    const dirFresh = await makeTempDir();
+    await createLegacyFixture(dirFresh, { omitOptional: true });
+    const freshDbPath = path.join(dirFresh, GMCP_DB_FILENAME);
+    await symlink(
+      path.join(dirFresh, "missing-db-target"),
+      freshDbPath,
+      process.platform === "win32" ? "junction" : "file",
+    );
+
+    await expect(
+      migrateLegacyDataDir({
+        dataDir: dirFresh,
+        quiesceConfirmed: true,
+        healthProbeFn: async () => false,
+      }),
+    ).rejects.toMatchObject({ code: "PREEXISTING_ARTIFACT" });
+    expect(existsSync(path.join(dirFresh, MIGRATION_ARCHIVE_DIRNAME))).toBe(false);
+
+    // 2. Live DB publication (staging_verified -> db_published) must reject a dangling junction at gmcp.sqlite
+    const dirPub = await makeTempDir();
+    await createLegacyFixture(dirPub, { omitOptional: true });
+    await expect(
+      migrateLegacyDataDir({
+        dataDir: dirPub,
+        quiesceConfirmed: true,
+        healthProbeFn: async () => false,
+        testHooks: {
+          onBoundary(b) {
+            if (b === "after_staging_verified_before_db_rename") {
+              throw new Error("STOP_FOR_LIVE_DB_DANGLING");
+            }
+          },
+        },
+      }),
+    ).rejects.toThrow("STOP_FOR_LIVE_DB_DANGLING");
+
+    const pubDbPath = path.join(dirPub, GMCP_DB_FILENAME);
+    await symlink(
+      path.join(dirPub, "missing-live-db-target"),
+      pubDbPath,
+      process.platform === "win32" ? "junction" : "file",
+    );
+
+    await expect(
+      recoverMigrationJournal({
+        dataDir: dirPub,
+        quiesceConfirmed: true,
+        healthProbeFn: async () => false,
+      }),
+    ).rejects.toMatchObject({ code: "UNKNOWN_ARTIFACT" });
+  });
 });
