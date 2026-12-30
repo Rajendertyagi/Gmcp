@@ -2291,14 +2291,30 @@ export class MaintenanceController {
       if (this.db && !this.db.isClosed) {
         return this.db;
       }
-      const opened = GmcpDatabase.open({
-        dataDir: this.dataDir,
-        mode: "existing",
-        lock: this.lock,
-      });
+      let opened: GmcpDatabase;
+      try {
+        opened = GmcpDatabase.open({
+          dataDir: this.dataDir,
+          mode: "existing",
+          lock: this.lock,
+        });
+      } catch (openErr) {
+        this.db = null;
+        this.state = "recovery";
+        throw openErr;
+      }
       this.db = opened;
+      try {
+        await this.onDatabaseReopened?.(opened);
+      } catch (reopenErr) {
+        if (!opened.isClosed) {
+          opened.close();
+        }
+        this.db = null;
+        this.state = "recovery";
+        throw reopenErr;
+      }
       this.state = "idle";
-      await this.onDatabaseReopened?.(opened);
       return opened;
     });
   }

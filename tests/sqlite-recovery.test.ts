@@ -1738,4 +1738,38 @@ describe("Package 34-D §9 hardening regressions", () => {
       controller.close();
     }
   });
+
+  test("openExistingDatabase only enters idle after onDatabaseReopened succeeds; on failure it closes the handle, clears db, and enters recovery", async () => {
+    const dataDir = await makeTempDir("gmcp-34d-open-failsafe-");
+    await seedSqliteFixture(dataDir);
+
+    let capturedHandle: GmcpDatabase | null = null;
+    let shouldFailRebuild = true;
+    const controller = new MaintenanceController({
+      dataDir,
+      onDatabaseReopened: async (db) => {
+        capturedHandle = db;
+        if (shouldFailRebuild) {
+          throw new Error("store rebuild failed");
+        }
+      },
+    });
+    try {
+      await expect(controller.openExistingDatabase()).rejects.toThrow("store rebuild failed");
+      expect(capturedHandle).not.toBeNull();
+      expect(capturedHandle!.isClosed).toBe(true);
+      expect(controller.getDatabase()).toBeNull();
+      expect(controller.getState()).toBe("recovery");
+      await expect(controller.runDbOperation(() => "nope")).rejects.toMatchObject({ code: "MAINTENANCE_ACTIVE" });
+
+      // Once store rebuild succeeds, openExistingDatabase transitions cleanly to idle
+      shouldFailRebuild = false;
+      const reopened = await controller.openExistingDatabase();
+      expect(reopened.isClosed).toBe(false);
+      expect(controller.getDatabase()).toBe(reopened);
+      expect(controller.getState()).toBe("idle");
+    } finally {
+      controller.close();
+    }
+  });
 });
