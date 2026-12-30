@@ -1077,6 +1077,30 @@ describe("Package 34-B: EXPLAIN QUERY PLAN index verification (zero full-table s
           params: ["c1"],
           expectedIndex: "oauth_refresh_client",
         },
+        {
+          name: "steer markShown unacked lookup",
+          sql: "SELECT id FROM steer_notes WHERE repo_id = ? AND status IN ('pending', 'shown') ORDER BY seq ASC",
+          params: ["r1"],
+          expectedIndex: "steer_repo_seq",
+        },
+        {
+          name: "audit dailyCounts generation IN",
+          sql: "SELECT ts_ms, ok FROM audit_events WHERE generation IN (?, ?)",
+          params: [0, 1],
+          expectedIndex: "audit_generation_time",
+        },
+        {
+          name: "oauth refresh revokeById prefix seek",
+          sql: "SELECT token_hash FROM oauth_refresh_tokens WHERE token_hash >= ? AND token_hash < ?",
+          params: ["abcdef012345", "abcdef012345\uffff"],
+          expectedIndex: "sqlite_autoindex_oauth_refresh_tokens_1",
+        },
+        {
+          name: "oauth access revokeById prefix seek",
+          sql: "SELECT token_hash FROM oauth_access_tokens WHERE token_hash >= ? AND token_hash < ?",
+          params: ["abcdef012345", "abcdef012345\uffff"],
+          expectedIndex: "sqlite_autoindex_oauth_access_tokens_1",
+        },
       ];
 
       for (const c of checks) {
@@ -1085,6 +1109,123 @@ describe("Package 34-B: EXPLAIN QUERY PLAN index verification (zero full-table s
         expect(joined, `${c.name} should use ${c.expectedIndex}, got: ${joined}`).toContain(c.expectedIndex);
         expect(joined, `${c.name} should not use temp B-tree sort, got: ${joined}`).not.toContain("USE TEMP B-TREE");
       }
+    } finally {
+      db.close();
+    }
+  });
+
+  test("preserves post-commit cache isolation on rollback and edge-case parity across AuditLog, EventBus, and SnapshotStore", async () => {
+    const dir = makeTempDir("gmcp-34b-audit-fixes-");
+    const db = openFreshDb(dir);
+    try {
+      // 1. SqliteAuditLog: rollback during append() & clear() must NOT corrupt in-memory generation/byte cache
+      const audit = new SqliteAuditLog(db, () => 400);
+      await audit.append({
+        ts: new Date().toISOString(),
+        requestId: "ok-1",
+        event: "tool_call",
+        repoId: "r1",
+        tool: "fs_read",
+        summary: "initial entry",
+        ok: true,
+      });
+      expect(audit.getCurrentGeneration()).toBe(0);
+      expect(await audit.query({}, 0)).toEqual([]);
+
+      db.raw.exec(`
+        CREATE TRIGGER test_fail_audit_insert BEFORE INSERT ON audit_events
+        WHEN NEW.tool = 'boom_tool'
+        BEGIN
+          SELECT RAISE(ABORT, 'injected_audit_insert_fail');
+        END;
+      `);
+      await expect(
+        audit.append({
+          ts: new Date().toISOString(),
+          requestId: "fail-1",
+          event: "tool_call",
+          repoId: "r1",
+          tool: "boom_tool",
+          summary: "x".repeat(500),
+          ok: false,
+        }),
+      ).rejects.toThrow("injected_audit_insert_fail");
+      db.raw.exec("DROP TRIGGER test_fail_audit_insert;");
+
+      // Generation stayed 0 and next small append must NOT falsely rotate from rolled-back bytes
+      await audit.append({
+        ts: new Date().toISOString(),
+        requestId: "ok-2",
+        event: "tool_call",
+        repoId: "r1",
+        tool: "fs_read",
+        summary: "second small entry",
+        ok: true,
+      });
+      expect(audit.getCurrentGeneration()).toBe(0);
+      expect((await audit.query()).length).toBe(2);
+
+      // Rollback during clear() leaves generation and cached state intact
+      db.raw.exec(`
+        CREATE TRIGGER test_fail_audit_clear BEFORE UPDATE ON audit_meta
+        BEGIN
+          SELECT RAISE(ABORT, 'injected_audit_clear_fail');
+        END;
+      `);
+      await expect(audit.clear()).rejects.toThrow("injected_audit_clear_fail");
+      db.raw.exec("DROP TRIGGER test_fail_audit_clear;");
+      expect(audit.getCurrentGeneration()).toBe(0);
+      expect((await audit.query()).length).toBe(2);
+
+      // 2. SqliteEventBus: rollback during applyPolicy() must NOT mutate this.policy or evictedBySize
+      const bus = new SqliteEventBus(db, {
+        eventRetentionDays: 7,
+        eventMaxItemsPerRepo: 50,
+        eventTotalByteBudgetMb: 2,
+      });
+      await bus.enablePersistence(dir);
+      await bus.flushPersistence();
+      expect(bus.getPersistWriteCount()).toBe(0);
+
+      for (let i = 0; i < 6; i++) {
+        bus.recordTool({
+          requestId: `ev-${i}`,
+          repoId: "r1",
+          tool: "fs_read",
+          summary: `ev ${i}`,
+          ok: true,
+          durationMs: 1,
+        });
+      }
+
+      db.raw.exec(`
+        CREATE TRIGGER test_fail_event_delete BEFORE DELETE ON events
+        BEGIN
+          SELECT RAISE(ABORT, 'injected_event_prune_fail');
+        END;
+      `);
+      expect(() => bus.applyPolicy({ eventMaxItemsPerRepo: 2 })).toThrow("injected_event_prune_fail");
+      db.raw.exec("DROP TRIGGER test_fail_event_delete;");
+
+      // Policy remained at 50 (not 2) and all 6 events survived rollback
+      expect(bus.getPolicy().maxItemsPerRepo).toBe(50);
+      expect(bus.getRepoSummarySnapshot("r1").meta.totals.tools).toBe(6);
+
+      // 3. SqliteSnapshotStore: existed === false normalizes originalContent to "" and bytes to 0
+      const snaps = new SqliteSnapshotStore(db);
+      const absent = await snaps.save({
+        repoId: "r1",
+        relPath: "brand-new.ts",
+        existed: false,
+        originalContent: "ignored-non-empty-payload",
+      });
+      expect(absent).not.toBeNull();
+      expect(absent!.originalContent).toBe("");
+      const listed = await snaps.list("r1", { path: "brand-new.ts" });
+      expect(listed[0]?.bytes).toBe(0);
+      const fetched = await snaps.get("r1", absent!.id);
+      expect(fetched?.existed).toBe(false);
+      expect(fetched?.originalContent).toBe("");
     } finally {
       db.close();
     }

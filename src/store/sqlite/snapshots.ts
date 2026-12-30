@@ -33,7 +33,8 @@ export class SqliteSnapshotStore {
     existed: boolean;
     originalContent: string;
   }): Promise<SnapshotRecord | null> {
-    const byteLength = Buffer.byteLength(params.originalContent, "utf8");
+    const effectiveContent = params.existed ? params.originalContent : "";
+    const byteLength = Buffer.byteLength(effectiveContent, "utf8");
     if (byteLength > MAX_SNAPSHOT_BYTES) {
       return null;
     }
@@ -42,7 +43,7 @@ export class SqliteSnapshotStore {
     const relPath = params.relPath.replaceAll("\\", "/");
     const createdMs = Date.now();
     const createdAt = new Date(createdMs).toISOString();
-    const originalSha256 = sha256Hex(params.originalContent);
+    const originalSha256 = sha256Hex(effectiveContent);
 
     const summary: SnapshotSummary = {
       id,
@@ -55,23 +56,24 @@ export class SqliteSnapshotStore {
     };
 
     const contentBlob: Uint8Array | null = params.existed
-      ? Buffer.from(params.originalContent, "utf8")
+      ? Buffer.from(effectiveContent, "utf8")
       : null;
 
     await this.db.withBusyRetry(() =>
       this.db.immediate(() => {
-        using insertStmt = this.db.raw.prepare(
-          "INSERT INTO snapshots (repo_id, id, rel_path, existed, created_ms, metadata_json, content) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        );
-        insertStmt.run(
-          params.repoId,
-          id,
-          relPath,
-          params.existed ? 1 : 0,
-          createdMs,
-          JSON.stringify(summary),
-          contentBlob,
-        );
+        this.db.raw
+          .query(
+            "INSERT INTO snapshots (repo_id, id, rel_path, existed, created_ms, metadata_json, content) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(
+            params.repoId,
+            id,
+            relPath,
+            params.existed ? 1 : 0,
+            createdMs,
+            JSON.stringify(summary),
+            contentBlob,
+          );
       }),
     );
 
@@ -83,20 +85,19 @@ export class SqliteSnapshotStore {
       repoId: params.repoId,
       relPath,
       existed: params.existed,
-      originalContent: params.originalContent,
+      originalContent: effectiveContent,
       createdAt,
     };
   }
 
   async get(repoId: string, id: string): Promise<SnapshotRecord | null> {
     if (!SAFE_ID_RE.test(id)) return null;
-    using stmt = this.db.raw.prepare<
-      { metadata_json: string; existed: number; content: Uint8Array | null },
-      [string, string]
-    >(
-      "SELECT metadata_json, existed, content FROM snapshots WHERE repo_id = ? AND id = ?",
-    );
-    const row = stmt.get(repoId, id);
+    const row = this.db.raw
+      .query<
+        { metadata_json: string; existed: number; content: Uint8Array | null },
+        [string, string]
+      >("SELECT metadata_json, existed, content FROM snapshots WHERE repo_id = ? AND id = ?")
+      .get(repoId, id);
     if (!row) return null;
     const meta = JSON.parse(row.metadata_json) as SnapshotSummary;
     const originalContent =
@@ -122,16 +123,20 @@ export class SqliteSnapshotStore {
 
     // Never select `content` BLOB for metadata listings.
     if (filterPath) {
-      using stmt = this.db.raw.prepare<{ metadata_json: string }, [string, string, number]>(
-        "SELECT metadata_json FROM snapshots WHERE repo_id = ? AND rel_path = ? ORDER BY created_ms DESC, id DESC LIMIT ?",
-      );
-      return stmt.all(repoId, filterPath, limit).map((r) => JSON.parse(r.metadata_json) as SnapshotSummary);
+      return this.db.raw
+        .query<{ metadata_json: string }, [string, string, number]>(
+          "SELECT metadata_json FROM snapshots WHERE repo_id = ? AND rel_path = ? ORDER BY created_ms DESC, id DESC LIMIT ?",
+        )
+        .all(repoId, filterPath, limit)
+        .map((r) => JSON.parse(r.metadata_json) as SnapshotSummary);
     }
 
-    using stmt = this.db.raw.prepare<{ metadata_json: string }, [string, number]>(
-      "SELECT metadata_json FROM snapshots WHERE repo_id = ? ORDER BY created_ms DESC, id DESC LIMIT ?",
-    );
-    return stmt.all(repoId, limit).map((r) => JSON.parse(r.metadata_json) as SnapshotSummary);
+    return this.db.raw
+      .query<{ metadata_json: string }, [string, number]>(
+        "SELECT metadata_json FROM snapshots WHERE repo_id = ? ORDER BY created_ms DESC, id DESC LIMIT ?",
+      )
+      .all(repoId, limit)
+      .map((r) => JSON.parse(r.metadata_json) as SnapshotSummary);
   }
 
   async diff(
@@ -207,16 +212,19 @@ export class SqliteSnapshotStore {
     try {
       await this.db.withBusyRetry(() =>
         this.db.immediate(() => {
-          using countStmt = this.db.raw.prepare<{ cnt: number }, [string]>(
-            "SELECT COUNT(*) AS cnt FROM snapshots WHERE repo_id = ?",
-          );
-          const count = countStmt.get(repoId)?.cnt ?? 0;
+          const count =
+            this.db.raw
+              .query<{ cnt: number }, [string]>(
+                "SELECT COUNT(*) AS cnt FROM snapshots WHERE repo_id = ?",
+              )
+              .get(repoId)?.cnt ?? 0;
           if (count <= MAX_SNAPSHOTS_PER_REPO) return;
           const excess = count - MAX_SNAPSHOTS_PER_REPO;
-          using pruneStmt = this.db.raw.prepare(
-            "DELETE FROM snapshots WHERE repo_id = ? AND id IN (SELECT id FROM snapshots WHERE repo_id = ? ORDER BY created_ms ASC, id ASC LIMIT ?)",
-          );
-          pruneStmt.run(repoId, repoId, excess);
+          this.db.raw
+            .query(
+              "DELETE FROM snapshots WHERE repo_id = ? AND id IN (SELECT id FROM snapshots WHERE repo_id = ? ORDER BY created_ms ASC, id ASC LIMIT ?)",
+            )
+            .run(repoId, repoId, excess);
         }),
       );
     } catch {

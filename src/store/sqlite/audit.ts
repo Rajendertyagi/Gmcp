@@ -54,27 +54,27 @@ export class SqliteAuditLog {
   }
 
   private readCurrentGenerationSync(): number {
-    using stmt = this.db.raw.prepare<{ current_generation: number }, []>(
-      "SELECT current_generation FROM audit_meta WHERE singleton = 1",
-    );
-    const row = stmt.get();
+    const row = this.db.raw
+      .query<{ current_generation: number }, []>(
+        "SELECT current_generation FROM audit_meta WHERE singleton = 1",
+      )
+      .get();
     if (!row) {
       throw new Error("audit_meta singleton row is missing.");
     }
     return row.current_generation;
   }
 
-  private ensureCurrentGenBytesSync(currentGen: number): number {
+  private readCurrentGenBytesSync(currentGen: number): number {
     if (this.currentGenBytes !== null && this.cachedGeneration === currentGen) {
       return this.currentGenBytes;
     }
-    using sumStmt = this.db.raw.prepare<{ total: number }, [number]>(
-      "SELECT COALESCE(SUM(byte_size), 0) AS total FROM audit_events WHERE generation = ?",
-    );
-    const total = sumStmt.get(currentGen)?.total ?? 0;
-    this.currentGenBytes = total;
-    this.cachedGeneration = currentGen;
-    return total;
+    const row = this.db.raw
+      .query<{ total: number }, [number]>(
+        "SELECT COALESCE(SUM(byte_size), 0) AS total FROM audit_events WHERE generation = ?",
+      )
+      .get(currentGen);
+    return row?.total ?? 0;
   }
 
   getCurrentGeneration(): number {
@@ -90,42 +90,42 @@ export class SqliteAuditLog {
     const tool = typeof redacted.tool === "string" && redacted.tool ? redacted.tool : null;
     const okVal = redacted.ok === true ? 1 : 0;
 
-    const rotated = await this.db.withBusyRetry(() =>
+    const committed = await this.db.withBusyRetry(() =>
       this.db.immediate(() => {
         let gen = this.readCurrentGenerationSync();
-        let genBytes = this.ensureCurrentGenBytesSync(gen);
+        let genBytes = this.readCurrentGenBytesSync(gen);
         const limit = Math.max(1, this.maxBytes());
         let didRotate = false;
 
         // Match AuditLog rotation semantics: rotate before appending when current generation exceeds limit.
         if (genBytes > limit) {
           gen = gen + 1;
-          using bumpGen = this.db.raw.prepare(
-            "UPDATE audit_meta SET current_generation = ? WHERE singleton = 1",
-          );
-          bumpGen.run(gen);
+          this.db.raw
+            .query("UPDATE audit_meta SET current_generation = ? WHERE singleton = 1")
+            .run(gen);
 
           if (gen >= 2) {
-            using pruneOld = this.db.raw.prepare("DELETE FROM audit_events WHERE generation < ?");
-            pruneOld.run(gen - 1);
+            this.db.raw.query("DELETE FROM audit_events WHERE generation < ?").run(gen - 1);
           }
 
           genBytes = 0;
           didRotate = true;
         }
 
-        using insertStmt = this.db.raw.prepare(
-          "INSERT INTO audit_events (generation, repo_id, ts_ms, tool, ok, record_json, byte_size) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        );
-        insertStmt.run(gen, repoId, tsMs, tool, okVal, recordJson, lineBytes);
+        this.db.raw
+          .query(
+            "INSERT INTO audit_events (generation, repo_id, ts_ms, tool, ok, record_json, byte_size) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(gen, repoId, tsMs, tool, okVal, recordJson, lineBytes);
 
-        this.currentGenBytes = genBytes + lineBytes;
-        this.cachedGeneration = gen;
-        return didRotate;
+        return { didRotate, nextGen: gen, nextGenBytes: genBytes + lineBytes };
       }),
     );
 
-    if (rotated) {
+    // Update in-memory byte/generation cache and invalidate daily cache strictly AFTER commit.
+    this.cachedGeneration = committed.nextGen;
+    this.currentGenBytes = committed.nextGenBytes;
+    if (committed.didRotate) {
       this.dailyCache.clear();
     }
   }
@@ -163,34 +163,34 @@ export class SqliteAuditLog {
    * resets current-generation byte counter, and clears the 60s dailyCounts cache after commit.
    */
   async clear(): Promise<void> {
-    await this.db.withBusyRetry(() =>
+    const nextGen = await this.db.withBusyRetry(() =>
       this.db.immediate(() => {
         const gen = this.readCurrentGenerationSync();
-        const nextGen = gen + 1;
-        using bumpGen = this.db.raw.prepare(
-          "UPDATE audit_meta SET current_generation = ? WHERE singleton = 1",
-        );
-        bumpGen.run(nextGen);
+        const bumped = gen + 1;
+        this.db.raw
+          .query("UPDATE audit_meta SET current_generation = ? WHERE singleton = 1")
+          .run(bumped);
 
-        if (nextGen >= 2) {
-          using pruneOld = this.db.raw.prepare("DELETE FROM audit_events WHERE generation < ?");
-          pruneOld.run(nextGen - 1);
+        if (bumped >= 2) {
+          this.db.raw.query("DELETE FROM audit_events WHERE generation < ?").run(bumped - 1);
         }
 
-        this.currentGenBytes = 0;
-        this.cachedGeneration = nextGen;
+        return bumped;
       }),
     );
 
+    // Update in-memory state strictly AFTER commit.
+    this.currentGenBytes = 0;
+    this.cachedGeneration = nextGen;
     this.dailyCache.clear();
   }
 
   async query(filter: AuditQueryFilter = {}, maxReadBytes = 524_288): Promise<AuditEntry[]> {
+    const readBudget = Math.max(0, Math.trunc(maxReadBytes));
+    if (readBudget === 0) return [];
     const gen = this.readCurrentGenerationSync();
     const limit = Math.max(1, Math.min(filter.limit ?? 200, 2000));
-    const readBudget = Math.max(0, Math.trunc(maxReadBytes));
     const q = filter.q?.trim().toLowerCase() ?? "";
-
     const whereParts: string[] = [];
     const params: Array<string | number> = [];
 
@@ -272,7 +272,7 @@ export class SqliteAuditLog {
     const minGen = Math.max(0, currentGen - 1);
 
     using stmt = this.db.raw.prepare<{ ts_ms: number; ok: number | null }, [number, number]>(
-      "SELECT ts_ms, ok FROM audit_events WHERE generation >= ? AND generation <= ?",
+      "SELECT ts_ms, ok FROM audit_events WHERE generation IN (?, ?)",
     );
 
     let earliestMs: number | null = null;

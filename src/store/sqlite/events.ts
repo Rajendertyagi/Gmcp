@@ -73,14 +73,23 @@ export class SqliteEventBus {
   }
 
   getTotalBytes(): number {
-    using stmt = this.db.raw.prepare<{ total: number }, []>(
-      "SELECT COALESCE(SUM(byte_size), 0) AS total FROM events",
+    return (
+      this.db.raw
+        .query<{ total: number }, []>("SELECT COALESCE(SUM(byte_size), 0) AS total FROM events")
+        .get()?.total ?? 0
     );
-    return stmt.get()?.total ?? 0;
+  }
+
+  private applyEvictionStateAfterCommit(sizeEvicted: number, remainingBytes: number, budgetBytes?: number): void {
+    if (sizeEvicted > 0) {
+      this.evictedBySize = true;
+    } else if (remainingBytes === 0 || (budgetBytes !== undefined && remainingBytes <= budgetBytes)) {
+      this.evictedBySize = false;
+    }
   }
 
   applyPolicy(limits: Partial<AppLimits>): { pruned: PrunedCounts } {
-    this.policy = buildPolicy({
+    const nextPolicy = buildPolicy({
       eventRetentionDays: limits.eventRetentionDays ?? this.policy.retentionDays,
       eventMaxItemsPerRepo: limits.eventMaxItemsPerRepo ?? this.policy.maxItemsPerRepo,
       eventInitialPageSize: limits.eventInitialPageSize ?? this.policy.initialPageSize,
@@ -88,44 +97,49 @@ export class SqliteEventBus {
       eventMaxOutputChars: limits.eventMaxOutputChars ?? this.policy.maxOutputChars,
       eventMaxDiffChars: limits.eventMaxDiffChars ?? this.policy.maxDiffChars,
     });
-    const budgetBytes = this.policy.totalByteBudgetMb * 1024 * 1024;
+    const budgetBytes = nextPolicy.totalByteBudgetMb * 1024 * 1024;
     const { pruned, sizeEvicted, remainingBytes } = this.db.immediate(() =>
-      this.pruneAllInTx(Date.now()),
+      this.pruneAllInTx(Date.now(), nextPolicy),
     );
-    if (sizeEvicted === 0 && remainingBytes <= budgetBytes) {
-      this.evictedBySize = false;
-    }
+    // Update in-memory policy & eviction flag strictly AFTER commit.
+    this.policy = nextPolicy;
+    this.applyEvictionStateAfterCommit(sizeEvicted, remainingBytes, budgetBytes);
     return { pruned };
   }
 
   private pruneRepoKindCapInTx(repoId: string, kind: EventKind, maxItems: number): number {
-    using countStmt = this.db.raw.prepare<{ cnt: number }, [string, string]>(
-      "SELECT COUNT(*) AS cnt FROM events WHERE repo_id = ? AND kind = ?",
-    );
-    const cnt = countStmt.get(repoId, kind)?.cnt ?? 0;
+    const cnt =
+      this.db.raw
+        .query<{ cnt: number }, [string, string]>(
+          "SELECT COUNT(*) AS cnt FROM events WHERE repo_id = ? AND kind = ?",
+        )
+        .get(repoId, kind)?.cnt ?? 0;
     if (cnt <= maxItems) return 0;
     const excess = cnt - maxItems;
-    using delStmt = this.db.raw.prepare(
-      "DELETE FROM events WHERE kind = ? AND id IN (SELECT id FROM events WHERE repo_id = ? AND kind = ? ORDER BY ts_ms ASC, id ASC LIMIT ?)",
-    );
-    return delStmt.run(kind, repoId, kind, excess).changes;
+    return this.db.raw
+      .query(
+        "DELETE FROM events WHERE kind = ? AND id IN (SELECT id FROM events WHERE repo_id = ? AND kind = ? ORDER BY ts_ms ASC, id ASC LIMIT ?)",
+      )
+      .run(kind, repoId, kind, excess).changes;
   }
 
-  private evictOverBudgetInTx(): { pruned: PrunedCounts; remainingBytes: number; sizeEvicted: number } {
-    const budgetBytes = this.policy.totalByteBudgetMb * 1024 * 1024;
+  private evictOverBudgetInTx(
+    policy: EventHistoryPolicy,
+  ): { pruned: PrunedCounts; remainingBytes: number; sizeEvicted: number } {
+    const budgetBytes = policy.totalByteBudgetMb * 1024 * 1024;
     const pruned: PrunedCounts = { tools: 0, outputs: 0, diffs: 0 };
 
-    using sumStmt = this.db.raw.prepare<{ total: number }, []>(
-      "SELECT COALESCE(SUM(byte_size), 0) AS total FROM events",
-    );
-    let totalBytes = sumStmt.get()?.total ?? 0;
+    let totalBytes =
+      this.db.raw
+        .query<{ total: number }, []>("SELECT COALESCE(SUM(byte_size), 0) AS total FROM events")
+        .get()?.total ?? 0;
     let sizeEvicted = 0;
 
     if (totalBytes > budgetBytes) {
-      using oldestStmt = this.db.raw.prepare<{ kind: EventKind; id: string; byte_size: number }, [number]>(
+      const oldestStmt = this.db.raw.query<{ kind: EventKind; id: string; byte_size: number }, [number]>(
         "SELECT kind, id, byte_size FROM events ORDER BY ts_ms ASC, id ASC, kind ASC LIMIT ?",
       );
-      using delByPk = this.db.raw.prepare("DELETE FROM events WHERE kind = ? AND id = ?");
+      const delByPk = this.db.raw.query("DELETE FROM events WHERE kind = ? AND id = ?");
 
       while (totalBytes > budgetBytes) {
         const batch = oldestStmt.all(EVICTION_BATCH_SIZE);
@@ -140,42 +154,41 @@ export class SqliteEventBus {
           else pruned.diffs++;
         }
       }
-      if (sizeEvicted > 0) {
-        this.evictedBySize = true;
-      }
     }
 
-    if (totalBytes === 0) {
-      this.evictedBySize = false;
-    }
     return { pruned, remainingBytes: totalBytes, sizeEvicted };
   }
 
-  private pruneAllInTx(nowMs: number): { pruned: PrunedCounts; sizeEvicted: number; remainingBytes: number } {
-    const cutoffMs = nowMs - this.policy.retentionDays * MS_PER_DAY;
-    const maxItems = this.policy.maxItemsPerRepo;
+  private pruneAllInTx(
+    nowMs: number,
+    policy: EventHistoryPolicy = this.policy,
+  ): { pruned: PrunedCounts; sizeEvicted: number; remainingBytes: number } {
+    const cutoffMs = nowMs - policy.retentionDays * MS_PER_DAY;
+    const maxItems = policy.maxItemsPerRepo;
     const pruned: PrunedCounts = { tools: 0, outputs: 0, diffs: 0 };
 
     // 1. Prune expired rows using events_retention index (ts_ms, id, kind).
-    using expiredCounts = this.db.raw.prepare<{ kind: EventKind; cnt: number }, [number]>(
-      "SELECT kind, COUNT(*) AS cnt FROM events WHERE ts_ms < ? GROUP BY kind",
-    );
-    const expiredRows = expiredCounts.all(cutoffMs);
+    const expiredRows = this.db.raw
+      .query<{ kind: EventKind; cnt: number }, [number]>(
+        "SELECT kind, COUNT(*) AS cnt FROM events WHERE ts_ms < ? GROUP BY kind",
+      )
+      .all(cutoffMs);
     if (expiredRows.length > 0) {
       for (const r of expiredRows) {
         if (r.kind === "tool") pruned.tools += r.cnt;
         else if (r.kind === "output") pruned.outputs += r.cnt;
         else pruned.diffs += r.cnt;
       }
-      using delExpired = this.db.raw.prepare("DELETE FROM events WHERE ts_ms < ?");
-      delExpired.run(cutoffMs);
+      this.db.raw.query("DELETE FROM events WHERE ts_ms < ?").run(cutoffMs);
     }
 
     // 2. Enforce per-repo-per-kind cap for any group exceeding maxItems.
-    using overCapStmt = this.db.raw.prepare<{ repo_id: string; kind: EventKind }, [number]>(
-      "SELECT repo_id, kind FROM events GROUP BY repo_id, kind HAVING COUNT(*) > ?",
-    );
-    for (const grp of overCapStmt.all(maxItems)) {
+    const overCapGroups = this.db.raw
+      .query<{ repo_id: string; kind: EventKind }, [number]>(
+        "SELECT repo_id, kind FROM events GROUP BY repo_id, kind HAVING COUNT(*) > ?",
+      )
+      .all(maxItems);
+    for (const grp of overCapGroups) {
       const removed = this.pruneRepoKindCapInTx(grp.repo_id, grp.kind, maxItems);
       if (grp.kind === "tool") pruned.tools += removed;
       else if (grp.kind === "output") pruned.outputs += removed;
@@ -183,7 +196,7 @@ export class SqliteEventBus {
     }
 
     // 3. Enforce global UTF-8 byte budget.
-    const evicted = this.evictOverBudgetInTx();
+    const evicted = this.evictOverBudgetInTx(policy);
     pruned.tools += evicted.pruned.tools;
     pruned.outputs += evicted.pruned.outputs;
     pruned.diffs += evicted.pruned.diffs;
@@ -201,11 +214,14 @@ export class SqliteEventBus {
    */
   private pruneExpiredIfNeeded(nowMs = Date.now()): void {
     const cutoffMs = nowMs - this.policy.retentionDays * MS_PER_DAY;
-    using checkStmt = this.db.raw.prepare<{ hit: number }, [number]>(
-      "SELECT 1 AS hit FROM events WHERE ts_ms < ? LIMIT 1",
-    );
-    if (checkStmt.get(cutoffMs)) {
-      this.db.immediate(() => this.pruneAllInTx(nowMs));
+    const hit = this.db.raw
+      .query<{ hit: number }, [number]>("SELECT 1 AS hit FROM events WHERE ts_ms < ? LIMIT 1")
+      .get(cutoffMs);
+    if (hit) {
+      const { sizeEvicted, remainingBytes } = this.db.immediate(() =>
+        this.pruneAllInTx(nowMs, this.policy),
+      );
+      this.applyEvictionStateAfterCommit(sizeEvicted, remainingBytes);
     }
   }
 
@@ -323,21 +339,23 @@ export class SqliteEventBus {
     payloadJson: string,
     byteSize: number,
   ): void {
-    this.db.immediate(() => {
+    const { sizeEvicted, remainingBytes } = this.db.immediate(() => {
       const cutoffMs = Date.now() - this.policy.retentionDays * MS_PER_DAY;
       if (tsMs >= cutoffMs) {
-        using insertStmt = this.db.raw.prepare(
-          "INSERT INTO events (kind, id, repo_id, ts_ms, summary_json, payload_json, byte_size) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        );
-        insertStmt.run(kind, id, repoId, tsMs, summaryJson, payloadJson, byteSize);
+        this.db.raw
+          .query(
+            "INSERT INTO events (kind, id, repo_id, ts_ms, summary_json, payload_json, byte_size) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(kind, id, repoId, tsMs, summaryJson, payloadJson, byteSize);
       }
 
       // Prune expired rows and enforce per-repo-per-kind cap + global UTF-8 byte budget.
-      using delExpired = this.db.raw.prepare("DELETE FROM events WHERE ts_ms < ?");
-      delExpired.run(cutoffMs);
+      this.db.raw.query("DELETE FROM events WHERE ts_ms < ?").run(cutoffMs);
       this.pruneRepoKindCapInTx(repoId, kind, this.policy.maxItemsPerRepo);
-      this.evictOverBudgetInTx();
+      return this.evictOverBudgetInTx(this.policy);
     });
+    // Update in-memory eviction flag strictly AFTER commit.
+    this.applyEvictionStateAfterCommit(sizeEvicted, remainingBytes);
   }
 
   recordTool(event: Omit<ToolEvent, "id" | "ts"> & { ts?: string }): ToolEvent {
@@ -406,7 +424,7 @@ export class SqliteEventBus {
 
   getRepoSnapshot(repoId: string): RepoEventsSnapshot {
     this.pruneExpiredIfNeeded();
-    using stmt = this.db.raw.prepare<{ payload_json: string }, [string, string]>(
+    const stmt = this.db.raw.query<{ payload_json: string }, [string, string]>(
       "SELECT payload_json FROM events WHERE repo_id = ? AND kind = ? ORDER BY ts_ms DESC, id DESC",
     );
     const tools = stmt.all(repoId, "tool").map((r) => JSON.parse(r.payload_json) as ToolEvent);
@@ -424,10 +442,12 @@ export class SqliteEventBus {
   private getKindTotals(repoId?: string): { tools: number; outputs: number; diffs: number } {
     const totals = { tools: 0, outputs: 0, diffs: 0 };
     if (repoId) {
-      using stmt = this.db.raw.prepare<{ kind: EventKind; cnt: number }, [string]>(
-        "SELECT kind, COUNT(*) AS cnt FROM events WHERE repo_id = ? GROUP BY kind",
-      );
-      for (const row of stmt.all(repoId)) {
+      const rows = this.db.raw
+        .query<{ kind: EventKind; cnt: number }, [string]>(
+          "SELECT kind, COUNT(*) AS cnt FROM events WHERE repo_id = ? GROUP BY kind",
+        )
+        .all(repoId);
+      for (const row of rows) {
         if (row.kind === "tool") totals.tools = row.cnt;
         else if (row.kind === "output") totals.outputs = row.cnt;
         else totals.diffs = row.cnt;
@@ -435,10 +455,10 @@ export class SqliteEventBus {
       return totals;
     }
 
-    using stmt = this.db.raw.prepare<{ kind: EventKind; cnt: number }, []>(
-      "SELECT kind, COUNT(*) AS cnt FROM events GROUP BY kind",
-    );
-    for (const row of stmt.all()) {
+    const rows = this.db.raw
+      .query<{ kind: EventKind; cnt: number }, []>("SELECT kind, COUNT(*) AS cnt FROM events GROUP BY kind")
+      .all();
+    for (const row of rows) {
       if (row.kind === "tool") totals.tools = row.cnt;
       else if (row.kind === "output") totals.outputs = row.cnt;
       else totals.diffs = row.cnt;
@@ -457,7 +477,7 @@ export class SqliteEventBus {
     const diffCap = Math.max(1, Math.min(200, limits?.diffs ?? this.policy.initialPageSize));
 
     // Summary-only queries: NEVER select payload_json.
-    using summaryStmt = this.db.raw.prepare<{ summary_json: string }, [string, string, number]>(
+    const summaryStmt = this.db.raw.query<{ summary_json: string }, [string, string, number]>(
       "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
     );
     const tools = summaryStmt.all(repoId, "tool", toolCap).map((r) => JSON.parse(r.summary_json) as ToolEvent);
@@ -467,7 +487,6 @@ export class SqliteEventBus {
     const diffs = summaryStmt
       .all(repoId, "diff", diffCap)
       .map((r) => JSON.parse(r.summary_json) as DiffEventSummary);
-
     const totals = this.getKindTotals(repoId);
     const totalBytes = this.getTotalBytes();
 
@@ -502,7 +521,7 @@ export class SqliteEventBus {
     const diffCap = Math.max(1, Math.min(200, limits?.diffs ?? this.policy.initialPageSize));
 
     // Summary-only queries: NEVER select payload_json.
-    using summaryStmt = this.db.raw.prepare<{ summary_json: string }, [string, number]>(
+    const summaryStmt = this.db.raw.query<{ summary_json: string }, [string, number]>(
       "SELECT summary_json FROM events WHERE kind = ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
     );
     const tools = summaryStmt.all("tool", toolCap).map((r) => JSON.parse(r.summary_json) as ToolEvent);
@@ -512,7 +531,6 @@ export class SqliteEventBus {
     const diffs = summaryStmt
       .all("diff", diffCap)
       .map((r) => JSON.parse(r.summary_json) as DiffEventSummary);
-
     const totals = this.getKindTotals();
     const totalBytes = this.getTotalBytes();
 
@@ -559,15 +577,17 @@ export class SqliteEventBus {
 
     let total: number;
     if (params.repoId) {
-      using countStmt = this.db.raw.prepare<{ cnt: number }, [string, string]>(
-        "SELECT COUNT(*) AS cnt FROM events WHERE repo_id = ? AND kind = ?",
-      );
-      total = countStmt.get(params.repoId, params.kind)?.cnt ?? 0;
+      total =
+        this.db.raw
+          .query<{ cnt: number }, [string, string]>(
+            "SELECT COUNT(*) AS cnt FROM events WHERE repo_id = ? AND kind = ?",
+          )
+          .get(params.repoId, params.kind)?.cnt ?? 0;
     } else {
-      using countStmt = this.db.raw.prepare<{ cnt: number }, [string]>(
-        "SELECT COUNT(*) AS cnt FROM events WHERE kind = ?",
-      );
-      total = countStmt.get(params.kind)?.cnt ?? 0;
+      total =
+        this.db.raw
+          .query<{ cnt: number }, [string]>("SELECT COUNT(*) AS cnt FROM events WHERE kind = ?")
+          .get(params.kind)?.cnt ?? 0;
     }
 
     let rows: Array<{ summary_json: string }>;
@@ -576,36 +596,42 @@ export class SqliteEventBus {
 
     if (params.repoId) {
       if (hasCursor && params.beforeId) {
-        using stmt = this.db.raw.prepare<{ summary_json: string }, [string, string, number, string, number]>(
-          "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? AND (ts_ms, id) < (?, ?) ORDER BY ts_ms DESC, id DESC LIMIT ?",
-        );
-        rows = stmt.all(params.repoId, params.kind, Math.trunc(beforeMs), params.beforeId, fetchLimit);
+        rows = this.db.raw
+          .query<{ summary_json: string }, [string, string, number, string, number]>(
+            "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? AND (ts_ms, id) < (?, ?) ORDER BY ts_ms DESC, id DESC LIMIT ?",
+          )
+          .all(params.repoId, params.kind, Math.trunc(beforeMs), params.beforeId, fetchLimit);
       } else if (hasCursor) {
-        using stmt = this.db.raw.prepare<{ summary_json: string }, [string, string, number, number]>(
-          "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? AND ts_ms < ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
-        );
-        rows = stmt.all(params.repoId, params.kind, Math.trunc(beforeMs), fetchLimit);
+        rows = this.db.raw
+          .query<{ summary_json: string }, [string, string, number, number]>(
+            "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? AND ts_ms < ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
+          )
+          .all(params.repoId, params.kind, Math.trunc(beforeMs), fetchLimit);
       } else {
-        using stmt = this.db.raw.prepare<{ summary_json: string }, [string, string, number]>(
-          "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
-        );
-        rows = stmt.all(params.repoId, params.kind, fetchLimit);
+        rows = this.db.raw
+          .query<{ summary_json: string }, [string, string, number]>(
+            "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
+          )
+          .all(params.repoId, params.kind, fetchLimit);
       }
     } else if (hasCursor && params.beforeId) {
-      using stmt = this.db.raw.prepare<{ summary_json: string }, [string, number, string, number]>(
-        "SELECT summary_json FROM events WHERE kind = ? AND (ts_ms, id) < (?, ?) ORDER BY ts_ms DESC, id DESC LIMIT ?",
-      );
-      rows = stmt.all(params.kind, Math.trunc(beforeMs), params.beforeId, fetchLimit);
+      rows = this.db.raw
+        .query<{ summary_json: string }, [string, number, string, number]>(
+          "SELECT summary_json FROM events WHERE kind = ? AND (ts_ms, id) < (?, ?) ORDER BY ts_ms DESC, id DESC LIMIT ?",
+        )
+        .all(params.kind, Math.trunc(beforeMs), params.beforeId, fetchLimit);
     } else if (hasCursor) {
-      using stmt = this.db.raw.prepare<{ summary_json: string }, [string, number, number]>(
-        "SELECT summary_json FROM events WHERE kind = ? AND ts_ms < ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
-      );
-      rows = stmt.all(params.kind, Math.trunc(beforeMs), fetchLimit);
+      rows = this.db.raw
+        .query<{ summary_json: string }, [string, number, number]>(
+          "SELECT summary_json FROM events WHERE kind = ? AND ts_ms < ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
+        )
+        .all(params.kind, Math.trunc(beforeMs), fetchLimit);
     } else {
-      using stmt = this.db.raw.prepare<{ summary_json: string }, [string, number]>(
-        "SELECT summary_json FROM events WHERE kind = ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
-      );
-      rows = stmt.all(params.kind, fetchLimit);
+      rows = this.db.raw
+        .query<{ summary_json: string }, [string, number]>(
+          "SELECT summary_json FROM events WHERE kind = ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
+        )
+        .all(params.kind, fetchLimit);
     }
 
     const hasMore = rows.length > cap;
@@ -625,20 +651,22 @@ export class SqliteEventBus {
 
   getOutputById(id: string): OutputEvent | null {
     this.pruneExpiredIfNeeded();
-    using stmt = this.db.raw.prepare<{ payload_json: string }, [string]>(
-      "SELECT payload_json FROM events WHERE kind = 'output' AND id = ?",
-    );
-    const row = stmt.get(id);
+    const row = this.db.raw
+      .query<{ payload_json: string }, [string]>(
+        "SELECT payload_json FROM events WHERE kind = 'output' AND id = ?",
+      )
+      .get(id);
     if (!row) return null;
     return JSON.parse(row.payload_json) as OutputEvent;
   }
 
   getDiffById(id: string): DiffEvent | null {
     this.pruneExpiredIfNeeded();
-    using stmt = this.db.raw.prepare<{ payload_json: string }, [string]>(
-      "SELECT payload_json FROM events WHERE kind = 'diff' AND id = ?",
-    );
-    const row = stmt.get(id);
+    const row = this.db.raw
+      .query<{ payload_json: string }, [string]>(
+        "SELECT payload_json FROM events WHERE kind = 'diff' AND id = ?",
+      )
+      .get(id);
     if (!row) return null;
     return JSON.parse(row.payload_json) as DiffEvent;
   }
@@ -646,10 +674,12 @@ export class SqliteEventBus {
   getGlobalRecentTools(limit = 10): ToolEvent[] {
     this.pruneExpiredIfNeeded();
     const cap = Math.max(1, limit);
-    using stmt = this.db.raw.prepare<{ summary_json: string }, [number]>(
-      "SELECT summary_json FROM events WHERE kind = 'tool' ORDER BY ts_ms DESC, id DESC LIMIT ?",
-    );
-    return stmt.all(cap).map((r) => JSON.parse(r.summary_json) as ToolEvent);
+    return this.db.raw
+      .query<{ summary_json: string }, [number]>(
+        "SELECT summary_json FROM events WHERE kind = 'tool' ORDER BY ts_ms DESC, id DESC LIMIT ?",
+      )
+      .all(cap)
+      .map((r) => JSON.parse(r.summary_json) as ToolEvent);
   }
 
   setPanelState(repoId: string, panel: PanelState | null): void {
@@ -670,6 +700,18 @@ export class SqliteEventBus {
     this.emit(repoId, { type: "steer" });
   }
 
+  async enablePersistence(_dataDir: string, _options?: { minIntervalMs?: number }): Promise<void> {
+    // SQLite writes are committed synchronously on every record* call.
+  }
+
+  async flushPersistence(): Promise<void> {
+    // No debounced JSON write queue exists in SQLite mode.
+  }
+
+  getPersistWriteCount(): number {
+    return 0;
+  }
+
   /**
    * Idempotent audit-to-tool-event hydration helper (used by migration / parity tests).
    * Does not emit SSE events. Uses deterministic IDs when provided.
@@ -678,13 +720,13 @@ export class SqliteEventBus {
     const cutoffMs = Date.now() - this.policy.retentionDays * MS_PER_DAY;
     const maxItems = this.policy.maxItemsPerRepo;
 
-    return this.db.immediate(() => {
+    const committed = this.db.immediate(() => {
       let count = 0;
       const insertedPerRepo = new Map<string, number>();
-      using existingCountStmt = this.db.raw.prepare<{ cnt: number }, [string]>(
+      const existingCountStmt = this.db.raw.query<{ cnt: number }, [string]>(
         "SELECT COUNT(*) AS cnt FROM events WHERE repo_id = ? AND kind = 'tool'",
       );
-      using insertStmt = this.db.raw.prepare(
+      const insertStmt = this.db.raw.query(
         "INSERT OR IGNORE INTO events (kind, id, repo_id, ts_ms, summary_json, payload_json, byte_size) VALUES ('tool', ?, ?, ?, ?, ?, ?)",
       );
 
@@ -724,8 +766,15 @@ export class SqliteEventBus {
         }
       }
 
-      this.evictOverBudgetInTx();
-      return count;
+      const evicted = this.evictOverBudgetInTx(this.policy);
+      return {
+        count,
+        sizeEvicted: evicted.sizeEvicted,
+        remainingBytes: evicted.remainingBytes,
+      };
     });
+
+    this.applyEvictionStateAfterCommit(committed.sizeEvicted, committed.remainingBytes);
+    return committed.count;
   }
 }

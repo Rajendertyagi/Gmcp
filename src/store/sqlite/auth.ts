@@ -317,10 +317,11 @@ export class SqliteTokenStore {
   ): Promise<TokenValidationResult | TokenValidationFailure> {
     if (!token) return { ok: false, reason: "missing" };
     const tokenHash = hashToken(token);
-    using stmt = this.db.raw.prepare<{ expires_ms: number; record_json: string }, [string]>(
-      "SELECT expires_ms, record_json FROM oauth_access_tokens WHERE token_hash = ?",
-    );
-    const row = stmt.get(tokenHash);
+    const row = this.db.raw
+      .query<{ expires_ms: number; record_json: string }, [string]>(
+        "SELECT expires_ms, record_json FROM oauth_access_tokens WHERE token_hash = ?",
+      )
+      .get(tokenHash);
     if (!row) return { ok: false, reason: "invalid" };
     if (row.expires_ms <= Date.now()) return { ok: false, reason: "expired" };
 
@@ -404,41 +405,48 @@ export class SqliteTokenStore {
   async revokeById(summaryId: string): Promise<number> {
     const prefix = summaryId.trim();
     if (!prefix) return 0;
+    const upperBound = `${prefix}\uffff`;
     return this.db.withBusyRetry(() =>
       this.db.immediate(() => {
         pruneExpiredTokensInTx(this.db, Date.now());
         let removed = 0;
         const revokedRefreshHashes: string[] = [];
 
-        using findRefresh = this.db.raw.prepare<{ token_hash: string }, []>(
-          "SELECT token_hash FROM oauth_refresh_tokens",
-        );
-        for (const row of findRefresh.all()) {
+        const refreshMatches = this.db.raw
+          .query<{ token_hash: string }, [string, string]>(
+            "SELECT token_hash FROM oauth_refresh_tokens WHERE token_hash >= ? AND token_hash < ?",
+          )
+          .all(prefix, upperBound);
+        for (const row of refreshMatches) {
           if (summaryIdFromHash(row.token_hash) === prefix) {
             revokedRefreshHashes.push(row.token_hash);
           }
         }
 
         if (revokedRefreshHashes.length > 0) {
-          using delRefresh = this.db.raw.prepare("DELETE FROM oauth_refresh_tokens WHERE token_hash = ?");
-          using delLinkedAccess = this.db.raw.prepare("DELETE FROM oauth_access_tokens WHERE refresh_token_id = ?");
+          const delRefresh = this.db.raw.query("DELETE FROM oauth_refresh_tokens WHERE token_hash = ?");
+          const delLinkedAccess = this.db.raw.query(
+            "DELETE FROM oauth_access_tokens WHERE refresh_token_id = ?",
+          );
           for (const h of revokedRefreshHashes) {
             removed += delRefresh.run(h).changes;
             removed += delLinkedAccess.run(h).changes;
           }
         }
 
-        using findAccess = this.db.raw.prepare<{ token_hash: string }, []>(
-          "SELECT token_hash FROM oauth_access_tokens",
-        );
+        const accessMatches = this.db.raw
+          .query<{ token_hash: string }, [string, string]>(
+            "SELECT token_hash FROM oauth_access_tokens WHERE token_hash >= ? AND token_hash < ?",
+          )
+          .all(prefix, upperBound);
         const directAccessHashes: string[] = [];
-        for (const row of findAccess.all()) {
+        for (const row of accessMatches) {
           if (summaryIdFromHash(row.token_hash) === prefix) {
             directAccessHashes.push(row.token_hash);
           }
         }
         if (directAccessHashes.length > 0) {
-          using delAccess = this.db.raw.prepare("DELETE FROM oauth_access_tokens WHERE token_hash = ?");
+          const delAccess = this.db.raw.query("DELETE FROM oauth_access_tokens WHERE token_hash = ?");
           for (const h of directAccessHashes) {
             removed += delAccess.run(h).changes;
           }
