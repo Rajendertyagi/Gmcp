@@ -15,6 +15,8 @@ import {
   RefreshCw,
   ShieldAlert,
   Sparkles,
+  ChevronDown,
+  ChevronRight,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -87,6 +89,7 @@ export function SettingsPage({
   const [publicBaseUrl, setPublicBaseUrl] = useState("");
   const [bindHost, setBindHost] = useState("127.0.0.1");
   const [port, setPort] = useState(8788);
+  const [autoStartTailscaleFunnel, setAutoStartTailscaleFunnel] = useState(false);
   const [defaultProfile, setDefaultProfile] = useState<"readonly" | "standard" | "power">("standard");
   const [transportMode, setTransportMode] = useState<"stateless" | "stateful">("stateless");
   const [localAuthMode, setLocalAuthMode] = useState<"loopback_open" | "require_token">("loopback_open");
@@ -94,6 +97,7 @@ export function SettingsPage({
   const [redirectHosts, setRedirectHosts] = useState("");
   const [corsOrigins, setCorsOrigins] = useState("");
   const [limits, setLimits] = useState<Record<string, string>>({});
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [pruneConfirmOpen, setPruneConfirmOpen] = useState(false);
 
@@ -116,11 +120,30 @@ export function SettingsPage({
 
   const limitSpecs = useMemo<LimitSpec[]>(() => state?.limitSpecs ?? [], [state?.limitSpecs]);
 
-  const specsByGroup = useMemo(() => {
+  const commonLimitSpecs = useMemo(() => {
+    const order: Array<keyof AppLimits> = [
+      "statefulSessionIdleMinutes",
+      "requestTimeoutMs",
+      "cmdTimeoutMs",
+      "maxFileReadBytes",
+      "maxFileWriteBytes",
+      "eventRetentionDays",
+    ];
+    const common = limitSpecs.filter((s) => s.tier === "common");
+    return [...common].sort((a, b) => {
+      const ai = order.indexOf(a.key);
+      const bi = order.indexOf(b.key);
+      return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi);
+    });
+  }, [limitSpecs]);
+
+  const advancedSpecsByGroup = useMemo(() => {
     const map = new Map<LimitGroup, LimitSpec[]>();
     for (const g of GROUP_META) map.set(g.id, []);
     for (const spec of limitSpecs) {
-      map.get(spec.group)?.push(spec);
+      if (spec.tier !== "common") {
+        map.get(spec.group)?.push(spec);
+      }
     }
     return map;
   }, [limitSpecs]);
@@ -150,6 +173,7 @@ export function SettingsPage({
     setPublicBaseUrl(c.publicBaseUrl);
     setBindHost(c.bindHost);
     setPort(c.port);
+    setAutoStartTailscaleFunnel(Boolean(c.autoStartTailscaleFunnel));
     setDefaultProfile(c.defaultProfile);
     setTransportMode(c.mcpTransportMode);
     setLocalAuthMode(c.localAuthMode ?? "loopback_open");
@@ -195,6 +219,17 @@ export function SettingsPage({
   }, [limitSpecs, limits, state?.config.limits]);
 
   const hasLimitValidationErrors = Object.keys(limitErrors).length > 0;
+
+  const advancedLimitErrorCount = useMemo(
+    () => limitSpecs.filter((s) => s.tier !== "common" && Boolean(limitErrors[s.key])).length,
+    [limitSpecs, limitErrors],
+  );
+
+  useEffect(() => {
+    if (advancedLimitErrorCount > 0) {
+      setAdvancedOpen(true);
+    }
+  }, [advancedLimitErrorCount]);
 
   const loweringPruneLimits = useMemo(() => {
     const current = state?.config.limits;
@@ -298,6 +333,9 @@ export function SettingsPage({
       if (!cur || publicBaseUrl.trim() !== cur.publicBaseUrl) patch.publicBaseUrl = publicBaseUrl.trim();
       if (!cur || bindHost.trim() !== cur.bindHost) patch.bindHost = bindHost.trim();
       if (!cur || Number(port) !== cur.port) patch.port = Number(port);
+      if (!cur || autoStartTailscaleFunnel !== Boolean(cur.autoStartTailscaleFunnel)) {
+        patch.autoStartTailscaleFunnel = autoStartTailscaleFunnel;
+      }
       if (!cur || defaultProfile !== cur.defaultProfile) patch.defaultProfile = defaultProfile;
       if (!cur || transportMode !== cur.mcpTransportMode) patch.mcpTransportMode = transportMode;
       if (!cur || localAuthMode !== (cur.localAuthMode ?? "loopback_open")) patch.localAuthMode = localAuthMode;
@@ -587,210 +625,378 @@ export function SettingsPage({
       <form onSubmit={handleSubmit} noValidate className="space-y-5">
         <Card>
           <CardHeader>
-            <CardTitle>Server &amp; Transport</CardTitle>
-            <CardDescription>Port and bind host changes require restarting gmcp.exe; everything else applies live.</CardDescription>
+            <CardTitle>Common Settings</CardTitle>
+            <CardDescription>
+              Core server, tunnel, timeout, file size, and retention controls. Badges show whether each setting applies live, on next startup, or after restarting gmcp.exe.
+            </CardDescription>
           </CardHeader>
-          <CardContent className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            <div className="space-y-1 sm:col-span-2 lg:col-span-3">
-              <label className="text-xs font-medium">Public Base URL</label>
-              <Input value={publicBaseUrl} onChange={(e) => setPublicBaseUrl(e.target.value)} placeholder="https://your-host.ts.net" className="font-mono text-xs" />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Bind Host (restart)</label>
-              <Input value={bindHost} onChange={(e) => setBindHost(e.target.value)} required className="font-mono text-xs" />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Port (restart)</label>
-              <Input type="number" min={1} max={65535} value={port} onChange={(e) => setPort(Number(e.target.value))} required />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">MCP Transport Mode</label>
-              <Select
-                value={transportMode}
-                onValueChange={(v) => setTransportMode(v as "stateless" | "stateful")}
-                ariaLabel="MCP Transport Mode"
-                options={[
-                  { value: "stateless", label: "stateless (recommended)" },
-                  { value: "stateful", label: "stateful (sessions)" },
-                ]}
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Local MCP Auth Mode</label>
-              <Select
-                value={localAuthMode}
-                onValueChange={(v) => setLocalAuthMode(v as "loopback_open" | "require_token")}
-                ariaLabel="Local MCP Auth Mode"
-                options={[
-                  { value: "loopback_open", label: "loopback_open (no token on 127.0.0.1; OAuth for tunnels)" },
-                  { value: "require_token", label: "require_token (strict everywhere)" },
-                ]}
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Default Profile</label>
-              <Select
-                value={defaultProfile}
-                onValueChange={(v) => setDefaultProfile(v as "readonly" | "standard" | "power")}
-                ariaLabel="Default Profile"
-                options={[
-                  { value: "readonly", label: "readonly" },
-                  { value: "standard", label: "standard" },
-                  { value: "power", label: "power" },
-                ]}
-              />
-            </div>
-            <div className="sm:col-span-2 lg:col-span-3 flex items-center justify-between gap-4 pt-2 border-t border-border">
-              <div>
-                <div className="text-xs font-medium">Allow edits without backup snapshot</div>
-                <div className="text-xs text-muted-foreground">
-                  Off by default. Only turn on if you intentionally want edits/overwrites to proceed when a backup cannot be created (e.g. files over 1 MB).
+          <CardContent className="space-y-5">
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium">Server port</label>
+                  <Badge variant="warning">Restart required</Badge>
                 </div>
+                <Input type="number" min={1} max={65535} value={port} onChange={(e) => setPort(Number(e.target.value))} required />
               </div>
-              <Switch
-                checked={allowEditsWithoutBackup}
-                onChange={setAllowEditsWithoutBackup}
-                label={allowEditsWithoutBackup ? "Allowed" : "Blocked"}
-                ariaLabel="Allow edits without backup snapshot"
-              />
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium">Bind host</label>
+                  <Badge variant="warning">Restart required</Badge>
+                </div>
+                <Input value={bindHost} onChange={(e) => setBindHost(e.target.value)} required className="font-mono text-xs" />
+              </div>
+              <div className="space-y-1 sm:col-span-2 lg:col-span-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium">Public HTTPS URL</label>
+                  <Badge variant="success">Applies live</Badge>
+                </div>
+                <Input value={publicBaseUrl} onChange={(e) => setPublicBaseUrl(e.target.value)} placeholder="https://your-host.ts.net" className="font-mono text-xs" />
+              </div>
             </div>
+
+            <div className="grid sm:grid-cols-2 gap-3 pt-2 border-t border-border">
+              <div className="flex items-center justify-between gap-4 rounded-md border border-border bg-background p-3">
+                <div className="min-w-0 space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-medium">Tailscale auto-start</span>
+                    <Badge variant="outline">On next startup</Badge>
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    Automatically start managed Tailscale Funnel when GMcp boots.
+                  </div>
+                </div>
+                <Switch
+                  checked={autoStartTailscaleFunnel}
+                  onChange={setAutoStartTailscaleFunnel}
+                  label={autoStartTailscaleFunnel ? "Enabled" : "Off"}
+                  ariaLabel="Tailscale auto-start"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-4 rounded-md border border-border bg-background p-3">
+                <div className="min-w-0 space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-medium">Allow edits without backup</span>
+                    <Badge variant="success">Applies live</Badge>
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    Off by default. Allow edits/overwrites to proceed even if a backup snapshot cannot be created.
+                  </div>
+                </div>
+                <Switch
+                  checked={allowEditsWithoutBackup}
+                  onChange={setAllowEditsWithoutBackup}
+                  label={allowEditsWithoutBackup ? "Allowed" : "Blocked"}
+                  ariaLabel="Allow edits without backup"
+                />
+              </div>
+            </div>
+
+            {commonLimitSpecs.length > 0 ? (
+              <div className="grid sm:grid-cols-2 gap-3 pt-2 border-t border-border">
+                {commonLimitSpecs.map((spec) => {
+                  const raw = limits[spec.key] ?? "";
+                  const num = Number(raw.trim());
+                  const isModified = Number.isInteger(num) && num !== spec.defaultValue;
+                  const err = limitErrors[spec.key];
+                  const isLegacy = Boolean(legacyOutOfRange[spec.key]);
+                  const inputId = `limit-${spec.key}`;
+                  return (
+                    <div
+                      key={spec.key}
+                      className="rounded-md border border-border bg-background p-3 space-y-1.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <label htmlFor={inputId} className="text-xs font-medium">
+                              {spec.label}
+                            </label>
+                            <Badge variant={spec.applies === "live" ? "success" : "warning"}>
+                              {spec.applies === "live" ? "Applies live" : "Restart required"}
+                            </Badge>
+                          </div>
+                          <span className="text-xs font-mono text-muted-foreground">{spec.key}</span>
+                        </div>
+                        {isModified ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-6 px-1.5 text-xs text-muted-foreground"
+                            onClick={() =>
+                              setLimits((prev) => ({ ...prev, [spec.key]: String(spec.defaultValue) }))
+                            }
+                            title={`Reset to default (${formatNumber(spec.defaultValue)})`}
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            Reset
+                          </Button>
+                        ) : null}
+                      </div>
+                      <p className="text-xs text-muted-foreground">{spec.description}</p>
+                      <div className="flex items-center gap-2">
+                        <Input
+                          id={inputId}
+                          type="number"
+                          step={1}
+                          min={spec.min}
+                          max={spec.max}
+                          value={raw}
+                          onChange={(e) =>
+                            setLimits((prev) => ({ ...prev, [spec.key]: e.target.value }))
+                          }
+                          className="font-mono text-xs"
+                          aria-invalid={Boolean(err)}
+                        />
+                        <span className="text-xs text-muted-foreground shrink-0">{spec.unit}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground flex-wrap">
+                        <span>
+                          Min {formatNumber(spec.min)} · Max {formatNumber(spec.max)} · Default{" "}
+                          {formatNumber(spec.defaultValue)}
+                        </span>
+                      </div>
+                      {err ? (
+                        <p className="text-xs text-destructive">{err}</p>
+                      ) : isLegacy ? (
+                        <p className="text-xs text-warning">
+                          Legacy value outside Settings range (kept as-is unless you edit this field).
+                        </p>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
           </CardContent>
         </Card>
 
         <Card>
-          <CardHeader>
-            <CardTitle>OAuth Redirect Hosts &amp; CORS</CardTitle>
-            <CardDescription>Comma-separated values. Loopback (127.0.0.1 / localhost) is always allowed.</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Allowed OAuth Redirect Hosts</label>
-              <Input value={redirectHosts} onChange={(e) => setRedirectHosts(e.target.value)} className="font-mono text-xs" />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Allowed Browser CORS Origins</label>
-              <Input value={corsOrigins} onChange={(e) => setCorsOrigins(e.target.value)} placeholder="https://inspector.example.com" className="font-mono text-xs" />
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="flex-row items-start justify-between gap-3 flex-wrap">
-            <div>
-              <CardTitle>Limits &amp; Retention</CardTitle>
-              <CardDescription>
-                All limits apply live when saved. Total history budget is measured in UTF-8 bytes (MB); per-item output and diff caps are measured in characters.
-              </CardDescription>
+          <CardHeader
+            className="flex-row items-center justify-between gap-3 cursor-pointer select-none"
+            onClick={() => setAdvancedOpen((v) => !v)}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {advancedOpen ? (
+                <ChevronDown className="h-4 w-4 text-muted-foreground shrink-0" />
+              ) : (
+                <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
+              )}
+              <div>
+                <CardTitle className="flex items-center gap-2 flex-wrap">
+                  Advanced Settings
+                  {advancedLimitErrorCount > 0 ? (
+                    <Badge variant="destructive">{advancedLimitErrorCount} error{advancedLimitErrorCount === 1 ? "" : "s"}</Badge>
+                  ) : null}
+                </CardTitle>
+                <CardDescription>
+                  Transport mode, local auth, OAuth redirect hosts, CORS, and granular payload/history limits.
+                </CardDescription>
+              </div>
             </div>
             <Button
               type="button"
               variant="outline"
               size="sm"
-              onClick={resetAllLimitsToDefaults}
-              disabled={limitSpecs.length === 0}
+              onClick={(e) => {
+                e.stopPropagation();
+                setAdvancedOpen((v) => !v);
+              }}
             >
-              <RotateCcw className="h-3.5 w-3.5" />
-              Reset all to defaults
+              {advancedOpen ? "Hide" : "Show"}
             </Button>
           </CardHeader>
-          <CardContent className="space-y-6">
-            {GROUP_META.map((group) => {
-              const specs = specsByGroup.get(group.id) ?? [];
-              if (specs.length === 0) return null;
-              return (
-                <div key={group.id} className="space-y-3">
-                  <div className="border-b border-border pb-1.5">
-                    <h3 className="text-sm font-medium">{group.title}</h3>
-                    <p className="text-xs text-muted-foreground">{group.description}</p>
+          {advancedOpen ? (
+            <CardContent className="space-y-6 pt-2">
+              <div className="space-y-3">
+                <div className="border-b border-border pb-1.5 flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-medium">Transport &amp; Access</h3>
+                    <p className="text-xs text-muted-foreground">MCP session mode, local loopback authentication, and default repository profile.</p>
                   </div>
-
-                  {group.id === "Activity & History" ? (
-                    <div className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-                      <strong className="text-foreground">How limits interact:</strong> History keeps items for up to{" "}
-                      <span className="font-mono text-foreground">{effectiveRetention}d</span> and up to{" "}
-                      <span className="font-mono text-foreground">{formatNumber(effectivePerRepo)}</span> items per
-                      category per repo, bounded by the{" "}
-                      <span className="font-mono text-foreground">{effectiveBudgetMb} MB</span> total UTF-8 byte
-                      budget across all repos (oldest items drop first if the budget is reached). Lowering output or
-                      diff character limits applies only to new items.
-                    </div>
-                  ) : null}
-
-                  <div className="grid sm:grid-cols-2 gap-3">
-                    {specs.map((spec) => {
-                      const raw = limits[spec.key] ?? "";
-                      const num = Number(raw.trim());
-                      const isModified = Number.isInteger(num) && num !== spec.defaultValue;
-                      const err = limitErrors[spec.key];
-                      const isLegacy = Boolean(legacyOutOfRange[spec.key]);
-                      const inputId = `limit-${spec.key}`;
-                      return (
-                        <div
-                          key={spec.key}
-                          className="rounded-md border border-border bg-background p-3 space-y-1.5"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0">
-                              <label htmlFor={inputId} className="text-xs font-medium block">
-                                {spec.label}
-                              </label>
-                              <span className="text-xs font-mono text-muted-foreground">{spec.key}</span>
-                            </div>
-                            {isModified ? (
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                className="h-6 px-1.5 text-xs text-muted-foreground"
-                                onClick={() =>
-                                  setLimits((prev) => ({ ...prev, [spec.key]: String(spec.defaultValue) }))
-                                }
-                                title={`Reset to default (${formatNumber(spec.defaultValue)})`}
-                              >
-                                <RotateCcw className="h-3 w-3" />
-                                Reset
-                              </Button>
-                            ) : null}
-                          </div>
-                          <p className="text-xs text-muted-foreground">{spec.description}</p>
-                          <div className="flex items-center gap-2">
-                            <Input
-                              id={inputId}
-                              type="number"
-                              step={1}
-                              min={spec.min}
-                              max={spec.max}
-                              value={raw}
-                              onChange={(e) =>
-                                setLimits((prev) => ({ ...prev, [spec.key]: e.target.value }))
-                              }
-                              className="font-mono text-xs"
-                              aria-invalid={Boolean(err)}
-                            />
-                            <span className="text-xs text-muted-foreground shrink-0">{spec.unit}</span>
-                          </div>
-                          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground flex-wrap">
-                            <span>
-                              Min {formatNumber(spec.min)} · Max {formatNumber(spec.max)} · Default{" "}
-                              {formatNumber(spec.defaultValue)}
-                            </span>
-                            <span>{spec.applies === "live" ? "Live" : "Restart"}</span>
-                          </div>
-                          {err ? (
-                            <p className="text-xs text-destructive">{err}</p>
-                          ) : isLegacy ? (
-                            <p className="text-xs text-warning">
-                              Legacy value outside Settings range (kept as-is unless you edit this field).
-                            </p>
-                          ) : null}
-                        </div>
-                      );
-                    })}
+                  <Badge variant="success">Applies live</Badge>
+                </div>
+                <div className="grid sm:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium">MCP Transport Mode</label>
+                    <Select
+                      value={transportMode}
+                      onValueChange={(v) => setTransportMode(v as "stateless" | "stateful")}
+                      ariaLabel="MCP Transport Mode"
+                      options={[
+                        { value: "stateless", label: "stateless (recommended)" },
+                        { value: "stateful", label: "stateful (sessions)" },
+                      ]}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium">Local MCP Auth Mode</label>
+                    <Select
+                      value={localAuthMode}
+                      onValueChange={(v) => setLocalAuthMode(v as "loopback_open" | "require_token")}
+                      ariaLabel="Local MCP Auth Mode"
+                      options={[
+                        { value: "loopback_open", label: "loopback_open (no token on 127.0.0.1; OAuth for tunnels)" },
+                        { value: "require_token", label: "require_token (strict everywhere)" },
+                      ]}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium">Default Profile</label>
+                    <Select
+                      value={defaultProfile}
+                      onValueChange={(v) => setDefaultProfile(v as "readonly" | "standard" | "power")}
+                      ariaLabel="Default Profile"
+                      options={[
+                        { value: "readonly", label: "readonly" },
+                        { value: "standard", label: "standard" },
+                        { value: "power", label: "power" },
+                      ]}
+                    />
                   </div>
                 </div>
-              );
-            })}
-          </CardContent>
+              </div>
+
+              <div className="space-y-3">
+                <div className="border-b border-border pb-1.5 flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-medium">OAuth Redirect Hosts &amp; CORS</h3>
+                    <p className="text-xs text-muted-foreground">Comma-separated values. Loopback (127.0.0.1 / localhost) is always allowed.</p>
+                  </div>
+                  <Badge variant="success">Applies live</Badge>
+                </div>
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium">Allowed OAuth Redirect Hosts</label>
+                    <Input value={redirectHosts} onChange={(e) => setRedirectHosts(e.target.value)} className="font-mono text-xs" />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium">Allowed Browser CORS Origins</label>
+                    <Input value={corsOrigins} onChange={(e) => setCorsOrigins(e.target.value)} placeholder="https://inspector.example.com" className="font-mono text-xs" />
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-5">
+                <div className="flex items-start justify-between gap-3 flex-wrap border-b border-border pb-2">
+                  <div>
+                    <h3 className="text-sm font-medium">Advanced Limits &amp; Retention</h3>
+                    <p className="text-xs text-muted-foreground">
+                      All limits apply live when saved. Total history budget is measured in UTF-8 bytes (MB); per-item output and diff caps are measured in characters.
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={resetAllLimitsToDefaults}
+                    disabled={limitSpecs.length === 0}
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Reset all to defaults
+                  </Button>
+                </div>
+
+                {GROUP_META.map((group) => {
+                  const specs = advancedSpecsByGroup.get(group.id) ?? [];
+                  if (specs.length === 0) return null;
+                  return (
+                    <div key={group.id} className="space-y-3">
+                      <div className="border-b border-border pb-1.5">
+                        <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{group.title}</h4>
+                        <p className="text-xs text-muted-foreground">{group.description}</p>
+                      </div>
+
+                      {group.id === "Activity & History" ? (
+                        <div className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                          <strong className="text-foreground">How limits interact:</strong> History keeps items for up to{" "}
+                          <span className="font-mono text-foreground">{effectiveRetention}d</span> and up to{" "}
+                          <span className="font-mono text-foreground">{formatNumber(effectivePerRepo)}</span> items per
+                          category per repo, bounded by the{" "}
+                          <span className="font-mono text-foreground">{effectiveBudgetMb} MB</span> total UTF-8 byte
+                          budget across all repos (oldest items drop first if the budget is reached). Lowering output or
+                          diff character limits applies only to new items.
+                        </div>
+                      ) : null}
+
+                      <div className="grid sm:grid-cols-2 gap-3">
+                        {specs.map((spec) => {
+                          const raw = limits[spec.key] ?? "";
+                          const num = Number(raw.trim());
+                          const isModified = Number.isInteger(num) && num !== spec.defaultValue;
+                          const err = limitErrors[spec.key];
+                          const isLegacy = Boolean(legacyOutOfRange[spec.key]);
+                          const inputId = `limit-${spec.key}`;
+                          return (
+                            <div
+                              key={spec.key}
+                              className="rounded-md border border-border bg-background p-3 space-y-1.5"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <label htmlFor={inputId} className="text-xs font-medium block">
+                                    {spec.label}
+                                  </label>
+                                  <span className="text-xs font-mono text-muted-foreground">{spec.key}</span>
+                                </div>
+                                {isModified ? (
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-6 px-1.5 text-xs text-muted-foreground"
+                                    onClick={() =>
+                                      setLimits((prev) => ({ ...prev, [spec.key]: String(spec.defaultValue) }))
+                                    }
+                                    title={`Reset to default (${formatNumber(spec.defaultValue)})`}
+                                  >
+                                    <RotateCcw className="h-3 w-3" />
+                                    Reset
+                                  </Button>
+                                ) : null}
+                              </div>
+                              <p className="text-xs text-muted-foreground">{spec.description}</p>
+                              <div className="flex items-center gap-2">
+                                <Input
+                                  id={inputId}
+                                  type="number"
+                                  step={1}
+                                  min={spec.min}
+                                  max={spec.max}
+                                  value={raw}
+                                  onChange={(e) =>
+                                    setLimits((prev) => ({ ...prev, [spec.key]: e.target.value }))
+                                  }
+                                  className="font-mono text-xs"
+                                  aria-invalid={Boolean(err)}
+                                />
+                                <span className="text-xs text-muted-foreground shrink-0">{spec.unit}</span>
+                              </div>
+                              <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground flex-wrap">
+                                <span>
+                                  Min {formatNumber(spec.min)} · Max {formatNumber(spec.max)} · Default{" "}
+                                  {formatNumber(spec.defaultValue)}
+                                </span>
+                                <span>{spec.applies === "live" ? "Applies live" : "Restart required"}</span>
+                              </div>
+                              {err ? (
+                                <p className="text-xs text-destructive">{err}</p>
+                              ) : isLegacy ? (
+                                <p className="text-xs text-warning">
+                                  Legacy value outside Settings range (kept as-is unless you edit this field).
+                                </p>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </CardContent>
+          ) : null}
         </Card>
 
         <div className="flex justify-end">

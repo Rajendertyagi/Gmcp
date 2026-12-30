@@ -19,11 +19,13 @@ export interface AppLimits {
 }
 
 export type LimitGroup = "Activity & History" | "MCP & Requests" | "Files & Logs";
+export type LimitTier = "common" | "advanced";
 
 export interface LimitSpec {
   key: keyof AppLimits;
   label: string;
   group: LimitGroup;
+  tier: LimitTier;
   unit: string;
   defaultValue: number;
   min: number;
@@ -256,7 +258,12 @@ export interface WatchdogStatus {
   consecutiveFailures: number;
   zombieFunnelSuspected: boolean;
   healAttempts: number;
-  maxHealAttempts: number;
+  maxHealAttempts: number | null;
+  recovering?: boolean;
+  nextRetryAt?: string;
+  nextRetryDelayMs?: number;
+  healthySinceAt?: string;
+  stableResetRemainingMs?: number;
   lastCheckAt?: string;
   lastOkAt?: string;
   lastError?: string;

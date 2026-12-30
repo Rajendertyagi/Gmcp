@@ -12,19 +12,27 @@ export async function checkPublicHealth(
   publicBaseUrl: string,
   expectedInstanceId: string,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<PublicHealthStatus> {
   const base = publicBaseUrl.trim().replace(/\/+$/, "");
   if (!base) {
     return { configured: false, ok: false, reason: "publicBaseUrl not set" };
   }
 
+  if (signal?.aborted) {
+    return { configured: true, ok: false, url: `${base}/health`, reason: "Health probe aborted" };
+  }
+
   const url = `${base}/health`;
   const started = Date.now();
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const combinedSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
+
   try {
     const res = await fetch(url, {
       method: "GET",
       headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: combinedSignal,
     });
     const latencyMs = Date.now() - started;
     const statusCode = res.status;

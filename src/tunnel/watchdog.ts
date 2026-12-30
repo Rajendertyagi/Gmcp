@@ -2,17 +2,34 @@ import { checkPublicHealth, type PublicHealthStatus } from "./health-check.ts";
 
 export type WatchdogState = "idle" | "healthy" | "degraded" | "offline";
 
+export const RECOVERY_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000] as const;
+export const RECOVERY_MAX_BACKOFF_MS = 300_000;
+export const RECOVERY_JITTER_RATIO = 0.15;
+export const POST_RESTART_VERIFY_DELAY_MS = 5_000;
+export const STABLE_HEALTH_RESET_MS = 120_000;
+
 export interface WatchdogStatus {
   state: WatchdogState;
   consecutiveFailures: number;
   zombieFunnelSuspected: boolean;
   healAttempts: number;
-  maxHealAttempts: number;
+  maxHealAttempts: number | null;
+  recovering: boolean;
+  nextRetryAt?: string;
+  nextRetryDelayMs?: number;
+  healthySinceAt?: string;
+  stableResetRemainingMs?: number;
   lastCheckAt?: string;
   lastOkAt?: string;
   lastError?: string;
   lastHealAttemptAt?: string;
   lastHealResult?: string;
+}
+
+export interface WatchdogRestartContext {
+  signal: AbortSignal;
+  expectedManagedOrigin: string;
+  generation: number;
 }
 
 export interface TunnelWatchdogOptions {
@@ -25,14 +42,25 @@ export interface TunnelWatchdogOptions {
   allowAutoHeal?: boolean;
   isManagedTailscaleActive?: () => boolean;
   getManagedTailscaleUrl?: () => string | null;
-  restartManagedTailscaleFn?: () => Promise<{ ok: boolean; error?: string }>;
+  restartManagedTailscaleFn?: (
+    ctx: WatchdogRestartContext,
+  ) => Promise<{ ok: boolean; cancelled?: boolean; error?: string }>;
   // Injectable dependencies for deterministic unit testing
   now?: () => number;
-  probeFn?: (publicBaseUrl: string, expectedInstanceId: string, timeoutMs: number) => Promise<PublicHealthStatus>;
+  random?: () => number;
+  stableHealthResetMs?: number;
+  backoffScheduleMs?: readonly number[];
+  jitterRatio?: number;
+  postRestartVerifyDelayMs?: number;
+  scheduleFn?: (cb: () => void, delayMs: number) => unknown;
+  clearScheduleFn?: (handle: unknown) => void;
+  probeFn?: (
+    publicBaseUrl: string,
+    expectedInstanceId: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ) => Promise<PublicHealthStatus>;
 }
-
-const MAX_HEAL_ATTEMPTS = 3;
-const HEAL_COOLDOWNS_MS = [30_000, 60_000, 120_000] as const;
 
 function normalizeOrigin(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
@@ -44,11 +72,41 @@ function normalizeOrigin(raw: string): string {
   }
 }
 
+export function computeBackoffDelayMs(
+  attempt: number,
+  opts?: {
+    scheduleMs?: readonly number[];
+    jitterRatio?: number;
+    maxBackoffMs?: number;
+    random?: () => number;
+  },
+): number {
+  const schedule = opts?.scheduleMs && opts.scheduleMs.length > 0 ? opts.scheduleMs : RECOVERY_BACKOFF_MS;
+  const idx = Math.min(Math.max(0, attempt - 1), schedule.length - 1);
+  const base = schedule[idx] ?? RECOVERY_MAX_BACKOFF_MS;
+  const maxMs = opts?.maxBackoffMs ?? RECOVERY_MAX_BACKOFF_MS;
+  const ratio = Math.max(0, opts?.jitterRatio ?? RECOVERY_JITTER_RATIO);
+  if (ratio === 0) {
+    return Math.min(maxMs, Math.max(1_000, Math.round(base)));
+  }
+  const r = opts?.random ? opts.random() : Math.random();
+  // Map [0, 1] -> [-1, +1]
+  const factor = 1 + (r * 2 - 1) * ratio;
+  const jittered = Math.round(base * factor);
+  return Math.min(maxMs, Math.max(1_000, jittered));
+}
+
 /**
- * 60s background tunnel watchdog:
- * - Never overlaps concurrent probes.
- * - Initial non-blocking probe ~3s after boot.
- * - Only blames/restarts Tailscale when the active publicBaseUrl matches the managed Funnel URL.
+ * Single-timer background tunnel watchdog:
+ * - Never overlaps concurrent probes or schedules overlapping timers.
+ * - Normal healthy polling stays on `intervalMs` (60s).
+ * - Continuous capped backoff recovery (5s -> 15s -> 30s -> 60s -> 120s -> 300s)
+ *   for managed Tailscale Funnel; never permanently abandons recovery.
+ * - Enforces escalating backoff even when CLI restart succeeds but subsequent
+ *   5s health verification fails (P1-3).
+ * - Resets backoff only after 2 minutes of continuous observed healthy operation.
+ * - Propagates per-attempt AbortSignal + generation cancellation (P1-4).
+ * - Leaves external tunnel providers (Cloudflare, ngrok, custom HTTPS) untouched.
  */
 export class TunnelWatchdog {
   private readonly instanceId: string;
@@ -59,24 +117,38 @@ export class TunnelWatchdog {
   private readonly allowAutoHeal: boolean;
   private readonly isManagedTailscaleActive: () => boolean;
   private readonly getManagedTailscaleUrl: () => string | null;
-  private readonly restartManagedTailscaleFn: (() => Promise<{ ok: boolean; error?: string }>) | undefined;
+  private readonly restartManagedTailscaleFn: TunnelWatchdogOptions["restartManagedTailscaleFn"];
   private readonly now: () => number;
+  private readonly random: () => number;
+  private readonly stableHealthResetMs: number;
+  private readonly backoffScheduleMs: readonly number[];
+  private readonly jitterRatio: number;
+  private readonly postRestartVerifyDelayMs: number;
+  private readonly scheduleFn: (cb: () => void, delayMs: number) => unknown;
+  private readonly clearScheduleFn: (handle: unknown) => void;
   private readonly probeFn: NonNullable<TunnelWatchdogOptions["probeFn"]>;
 
-  private timer: ReturnType<typeof setInterval> | null = null;
-  private initialTimer: ReturnType<typeof setTimeout> | null = null;
+  private nextTimer: unknown = null;
+  private started = false;
   private probing = false;
   private suspended = false;
+  private generation = 0;
+  private activeAttemptAbort: AbortController | null = null;
   private activeProbePromise: Promise<WatchdogStatus> | null = null;
+  private lastObservedOrigin = "";
+
   private state: WatchdogState = "idle";
   private consecutiveFailures = 0;
   private zombieFunnelSuspected = false;
   private healAttempts = 0;
+  private nextHealAllowedAtMs: number | null = null;
+  private nextRetryAt: string | undefined;
+  private nextRetryDelayMs: number | undefined;
+  private healthySinceMs: number | undefined;
   private lastCheckAt: string | undefined;
   private lastOkAt: string | undefined;
   private lastError: string | undefined;
   private lastHealAttemptAt: string | undefined;
-  private lastHealAttemptMs = 0;
   private lastHealResult: string | undefined;
 
   constructor(opts: TunnelWatchdogOptions) {
@@ -90,47 +162,111 @@ export class TunnelWatchdog {
     this.getManagedTailscaleUrl = opts.getManagedTailscaleUrl ?? (() => null);
     this.restartManagedTailscaleFn = opts.restartManagedTailscaleFn;
     this.now = opts.now ?? (() => Date.now());
+    this.random = opts.random ?? (() => Math.random());
+    this.stableHealthResetMs = opts.stableHealthResetMs ?? STABLE_HEALTH_RESET_MS;
+    this.backoffScheduleMs = opts.backoffScheduleMs ?? RECOVERY_BACKOFF_MS;
+    this.jitterRatio = opts.jitterRatio ?? RECOVERY_JITTER_RATIO;
+    this.postRestartVerifyDelayMs = opts.postRestartVerifyDelayMs ?? POST_RESTART_VERIFY_DELAY_MS;
+    this.scheduleFn =
+      opts.scheduleFn ??
+      ((cb, delayMs) => {
+        const handle = setTimeout(cb, delayMs);
+        if (typeof handle.unref === "function") handle.unref();
+        return handle;
+      });
+    this.clearScheduleFn =
+      opts.clearScheduleFn ??
+      ((handle) => {
+        clearTimeout(handle as ReturnType<typeof setTimeout>);
+      });
     this.probeFn = opts.probeFn ?? checkPublicHealth;
   }
 
-  start(): void {
-    if (this.timer) return;
-    if (this.initialDelayMs > 0) {
-      this.initialTimer = setTimeout(() => {
-        this.initialTimer = null;
-        void this.probeNow();
-      }, this.initialDelayMs);
-      if (typeof this.initialTimer.unref === "function") this.initialTimer.unref();
+  private clearNextTimer(): void {
+    if (this.nextTimer !== null) {
+      this.clearScheduleFn(this.nextTimer);
+      this.nextTimer = null;
     }
-    this.timer = setInterval(() => {
+  }
+
+  private abortActiveAttempt(reason: string): void {
+    if (this.activeAttemptAbort) {
+      try {
+        this.activeAttemptAbort.abort(reason);
+      } catch {
+        // ignore
+      }
+      this.activeAttemptAbort = null;
+    }
+  }
+
+  private clearRecoveryScheduleFields(): void {
+    this.nextHealAllowedAtMs = null;
+    this.nextRetryAt = undefined;
+    this.nextRetryDelayMs = undefined;
+  }
+
+  private scheduleNext(delayMs: number, expectedGen: number): void {
+    if (!this.started || this.suspended || expectedGen !== this.generation) return;
+    this.clearNextTimer();
+    const safeDelay = Math.max(0, delayMs);
+    this.nextTimer = this.scheduleFn(() => {
+      this.nextTimer = null;
+      if (!this.started || this.suspended || expectedGen !== this.generation) return;
       void this.probeNow();
-    }, this.intervalMs);
-    if (typeof this.timer.unref === "function") this.timer.unref();
+    }, safeDelay);
+  }
+
+  start(): void {
+    if (this.started && this.nextTimer !== null) return;
+    this.started = true;
+    if (this.suspended) return;
+    const gen = this.generation;
+    const delay = this.initialDelayMs > 0 ? this.initialDelayMs : this.intervalMs;
+    this.scheduleNext(delay, gen);
   }
 
   stop(): void {
-    if (this.initialTimer) {
-      clearTimeout(this.initialTimer);
-      this.initialTimer = null;
-    }
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
+    this.started = false;
+    this.generation += 1;
+    this.abortActiveAttempt("watchdog_stop");
+    this.clearNextTimer();
+    this.clearRecoveryScheduleFields();
+  }
+
+  /**
+   * Cancels any in-flight or scheduled recovery attempt (e.g., manual tunnel stop
+   * or publicBaseUrl change) without necessarily forcing `idle` when an external URL
+   * remains configured.
+   */
+  cancelRecovery(): void {
+    this.generation += 1;
+    this.abortActiveAttempt("recovery_cancelled");
+    this.clearNextTimer();
+    this.clearRecoveryScheduleFields();
+    this.healAttempts = 0;
+    this.healthySinceMs = undefined;
+    this.zombieFunnelSuspected = false;
+    if (this.started && !this.suspended) {
+      this.scheduleNext(this.intervalMs, this.generation);
     }
   }
 
   /**
-   * Suspends watchdog timers and awaits any in-flight probe while suppressing
-   * auto-heal tunnel restarts (used during Package 34-D storage maintenance).
+   * Suspends watchdog timers, immediately aborts any in-flight probe or tunnel restart,
+   * and awaits completion while suppressing auto-heal (used during maintenance and shutdown).
    */
   async suspend(): Promise<void> {
     this.suspended = true;
-    this.stop();
+    this.generation += 1;
+    this.abortActiveAttempt("watchdog_suspend");
+    this.clearNextTimer();
+    this.clearRecoveryScheduleFields();
     if (this.activeProbePromise) {
       try {
         await this.activeProbePromise;
       } catch {
-        // Ignore probe errors during maintenance suspension.
+        // Ignore probe errors during maintenance/shutdown suspension.
       }
     }
   }
@@ -138,7 +274,10 @@ export class TunnelWatchdog {
   resume(restartTimers = true): void {
     this.suspended = false;
     if (restartTimers) {
-      this.start();
+      this.started = true;
+      const gen = this.generation;
+      const delay = this.initialDelayMs > 0 ? this.initialDelayMs : this.intervalMs;
+      this.scheduleNext(delay, gen);
     }
   }
 
@@ -147,30 +286,64 @@ export class TunnelWatchdog {
   }
 
   markIdle(): void {
+    this.generation += 1;
+    this.abortActiveAttempt("mark_idle");
+    this.clearNextTimer();
+    this.clearRecoveryScheduleFields();
     this.state = "idle";
     this.consecutiveFailures = 0;
     this.zombieFunnelSuspected = false;
     this.healAttempts = 0;
-    this.lastHealAttemptMs = 0;
+    this.healthySinceMs = undefined;
     this.lastError = undefined;
+    this.lastObservedOrigin = "";
+    if (this.started && !this.suspended) {
+      this.scheduleNext(this.intervalMs, this.generation);
+    }
   }
 
   async resetAndProbe(): Promise<WatchdogStatus> {
+    this.generation += 1;
+    this.abortActiveAttempt("reset_and_probe");
+    this.clearNextTimer();
+    this.clearRecoveryScheduleFields();
     this.consecutiveFailures = 0;
     this.zombieFunnelSuspected = false;
     this.healAttempts = 0;
-    this.lastHealAttemptMs = 0;
+    this.healthySinceMs = undefined;
     this.lastError = undefined;
+    if (this.activeProbePromise) {
+      try {
+        await this.activeProbePromise;
+      } catch {
+        // ignore
+      }
+    }
     return this.probeNow();
   }
 
   getStatus(): WatchdogStatus {
+    const nowMs = this.now();
+    const stableRemaining =
+      this.healthySinceMs !== undefined && this.healAttempts > 0
+        ? Math.max(0, this.stableHealthResetMs - (nowMs - this.healthySinceMs))
+        : undefined;
+    const recovering =
+      this.state === "offline" &&
+      this.zombieFunnelSuspected &&
+      (this.healAttempts > 0 || this.nextRetryAt !== undefined);
+
     return {
       state: this.state,
       consecutiveFailures: this.consecutiveFailures,
       zombieFunnelSuspected: this.zombieFunnelSuspected,
       healAttempts: this.healAttempts,
-      maxHealAttempts: MAX_HEAL_ATTEMPTS,
+      maxHealAttempts: null,
+      recovering,
+      ...(this.nextRetryAt ? { nextRetryAt: this.nextRetryAt } : {}),
+      ...(this.nextRetryDelayMs !== undefined ? { nextRetryDelayMs: this.nextRetryDelayMs } : {}),
+      ...(this.healthySinceMs !== undefined ? { healthySinceAt: new Date(this.healthySinceMs).toISOString() } : {}),
+      ...(stableRemaining !== undefined ? { stableResetRemainingMs: stableRemaining } : {}),
       ...(this.lastCheckAt ? { lastCheckAt: this.lastCheckAt } : {}),
       ...(this.lastOkAt ? { lastOkAt: this.lastOkAt } : {}),
       ...(this.lastError ? { lastError: this.lastError } : {}),
@@ -181,82 +354,165 @@ export class TunnelWatchdog {
 
   async probeNow(): Promise<WatchdogStatus> {
     if (this.suspended || this.probing) return this.getStatus();
+
     const baseUrl = this.getPublicBaseUrl().trim();
+    const currentOrigin = normalizeOrigin(baseUrl);
+
     if (!baseUrl) {
       this.markIdle();
       return this.getStatus();
     }
 
+    // Detect publicBaseUrl change and cancel any stale recovery state from a prior origin.
+    if (this.lastObservedOrigin && currentOrigin !== this.lastObservedOrigin) {
+      this.generation += 1;
+      this.abortActiveAttempt("origin_changed");
+      this.clearNextTimer();
+      this.clearRecoveryScheduleFields();
+      this.consecutiveFailures = 0;
+      this.healAttempts = 0;
+      this.healthySinceMs = undefined;
+      this.zombieFunnelSuspected = false;
+      this.lastError = undefined;
+    }
+    this.lastObservedOrigin = currentOrigin;
+
+    const gen = this.generation;
+    const attemptAbort = new AbortController();
+    this.activeAttemptAbort = attemptAbort;
     this.probing = true;
+    this.clearNextTimer();
+
+    const isStale = () => this.suspended || gen !== this.generation || attemptAbort.signal.aborted;
+
     const runProbe = (async (): Promise<WatchdogStatus> => {
       try {
         const tsMs = this.now();
         this.lastCheckAt = new Date(tsMs).toISOString();
-        const res = await this.probeFn(baseUrl, this.instanceId, this.probeTimeoutMs);
-        if (this.suspended) {
+        const res = await this.probeFn(baseUrl, this.instanceId, this.probeTimeoutMs, attemptAbort.signal);
+        if (isStale()) {
           return this.getStatus();
         }
-      if (res.ok) {
-        this.state = "healthy";
-        this.consecutiveFailures = 0;
-        this.healAttempts = 0;
-        this.lastHealAttemptMs = 0;
-        this.zombieFunnelSuspected = false;
-        this.lastOkAt = this.lastCheckAt;
-        this.lastError = undefined;
-        return this.getStatus();
-      }
 
-      this.consecutiveFailures += 1;
-      this.lastError = res.reason ?? "Public health probe failed";
+        if (res.ok) {
+          this.state = "healthy";
+          this.consecutiveFailures = 0;
+          this.zombieFunnelSuspected = false;
+          this.lastOkAt = this.lastCheckAt;
+          this.lastError = undefined;
+          this.clearRecoveryScheduleFields();
 
-      if (this.consecutiveFailures === 1) {
-        this.state = "degraded";
-        this.zombieFunnelSuspected = false;
-        return this.getStatus();
-      }
-
-      this.state = "offline";
-      const managedUrl = this.getManagedTailscaleUrl();
-      const matchesManaged =
-        this.isManagedTailscaleActive() &&
-        Boolean(managedUrl) &&
-        normalizeOrigin(baseUrl) === normalizeOrigin(managedUrl!);
-
-      this.zombieFunnelSuspected = matchesManaged;
-
-      if (
-        !this.suspended &&
-        this.allowAutoHeal &&
-        matchesManaged &&
-        this.restartManagedTailscaleFn &&
-        this.healAttempts < MAX_HEAL_ATTEMPTS
-      ) {
-        const cooldown =
-          this.healAttempts === 0
-            ? 0
-            : (HEAL_COOLDOWNS_MS[Math.min(this.healAttempts - 1, HEAL_COOLDOWNS_MS.length - 1)] ?? 30_000);
-        if (this.lastHealAttemptMs === 0 || tsMs - this.lastHealAttemptMs >= cooldown) {
-          this.healAttempts += 1;
-          this.lastHealAttemptMs = tsMs;
-          this.lastHealAttemptAt = new Date(tsMs).toISOString();
-          try {
-            const restarted = await this.restartManagedTailscaleFn();
-            this.lastHealResult = restarted.ok
-              ? "restarted"
-              : `restart failed: ${restarted.error ?? "unknown"}`;
-          } catch (err) {
-            this.lastHealResult = `error: ${err instanceof Error ? err.message : String(err)}`;
+          if (this.healAttempts > 0) {
+            if (this.healthySinceMs === undefined) {
+              this.healthySinceMs = tsMs;
+            }
+            if (tsMs - this.healthySinceMs >= this.stableHealthResetMs) {
+              this.healAttempts = 0;
+              this.healthySinceMs = undefined;
+            }
+          } else {
+            this.healthySinceMs = undefined;
           }
-        }
-      }
 
-      return this.getStatus();
+          this.scheduleNext(this.intervalMs, gen);
+          return this.getStatus();
+        }
+
+        // Probe failed
+        this.consecutiveFailures += 1;
+        this.healthySinceMs = undefined;
+        this.lastError = res.reason ?? "Public health probe failed";
+
+        if (this.consecutiveFailures === 1) {
+          this.state = "degraded";
+          this.zombieFunnelSuspected = false;
+          this.scheduleNext(this.intervalMs, gen);
+          return this.getStatus();
+        }
+
+        this.state = "offline";
+        const managedUrl = this.getManagedTailscaleUrl();
+        const matchesManaged =
+          this.isManagedTailscaleActive() &&
+          Boolean(managedUrl) &&
+          currentOrigin === normalizeOrigin(managedUrl!);
+
+        this.zombieFunnelSuspected = matchesManaged;
+
+        if (!matchesManaged || !this.allowAutoHeal || !this.restartManagedTailscaleFn) {
+          // External provider (Cloudflare Tunnel, ngrok, custom HTTPS) or auto-heal disabled:
+          // monitor only, never restart or mutate external providers.
+          this.clearRecoveryScheduleFields();
+          if (!matchesManaged) {
+            this.healAttempts = 0;
+          }
+          this.scheduleNext(this.intervalMs, gen);
+          return this.getStatus();
+        }
+
+        // P1-3: If a prior recovery attempt set a backoff ceiling that has not elapsed yet
+        // (e.g., fast 5s post-restart verification probe failed after CLI restart succeeded),
+        // wait out the remaining backoff before invoking another restart.
+        if (this.nextHealAllowedAtMs !== null && tsMs < this.nextHealAllowedAtMs) {
+          const remainingMs = Math.max(1, this.nextHealAllowedAtMs - tsMs);
+          this.nextRetryAt = new Date(this.nextHealAllowedAtMs).toISOString();
+          this.nextRetryDelayMs = remainingMs;
+          this.scheduleNext(remainingMs, gen);
+          return this.getStatus();
+        }
+
+        // Escalate attempt and compute bounded backoff immediately before invoking restart.
+        this.healAttempts += 1;
+        const backoffMs = computeBackoffDelayMs(this.healAttempts, {
+          scheduleMs: this.backoffScheduleMs,
+          jitterRatio: this.jitterRatio,
+          maxBackoffMs: RECOVERY_MAX_BACKOFF_MS,
+          random: this.random,
+        });
+        this.nextHealAllowedAtMs = tsMs + backoffMs;
+        this.lastHealAttemptAt = new Date(tsMs).toISOString();
+
+        let restarted: { ok: boolean; cancelled?: boolean; error?: string };
+        try {
+          restarted = await this.restartManagedTailscaleFn({
+            signal: attemptAbort.signal,
+            expectedManagedOrigin: currentOrigin,
+            generation: gen,
+          });
+        } catch (err) {
+          if (isStale()) return this.getStatus();
+          restarted = { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+
+        if (isStale() || restarted.cancelled) {
+          return this.getStatus();
+        }
+
+        this.lastHealResult = restarted.ok
+          ? "restarted"
+          : `restart failed: ${restarted.error ?? "unknown"}`;
+
+        this.nextRetryAt = new Date(this.nextHealAllowedAtMs).toISOString();
+        this.nextRetryDelayMs = backoffMs;
+
+        if (restarted.ok) {
+          // Run a fast read-only verification probe without allowing early restart if it fails.
+          const verifyDelayMs = Math.min(this.postRestartVerifyDelayMs, backoffMs);
+          this.scheduleNext(verifyDelayMs, gen);
+        } else {
+          this.scheduleNext(backoffMs, gen);
+        }
+
+        return this.getStatus();
       } finally {
+        if (this.activeAttemptAbort === attemptAbort) {
+          this.activeAttemptAbort = null;
+        }
         this.probing = false;
         this.activeProbePromise = null;
       }
     })();
+
     this.activeProbePromise = runProbe;
     return runProbe;
   }

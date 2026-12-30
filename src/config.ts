@@ -5,11 +5,13 @@ import { DEFAULT_BLOCKED_COMMAND_PATTERNS } from "./security/command-guard.ts";
 import { gitPolicySchema } from "./git/types.ts";
 
 export type LimitGroup = "Activity & History" | "MCP & Requests" | "Files & Logs";
+export type LimitTier = "common" | "advanced";
 
 export interface LimitSpec {
   key: keyof AppLimits;
   label: string;
   group: LimitGroup;
+  tier: LimitTier;
   unit: string;
   defaultValue: number;
   min: number;
@@ -42,6 +44,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "eventRetentionDays",
     label: "Event retention",
     group: "Activity & History",
+    tier: "common",
     unit: "days",
     defaultValue: 7,
     min: 1,
@@ -54,6 +57,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "eventMaxItemsPerRepo",
     label: "Max items per repo",
     group: "Activity & History",
+    tier: "advanced",
     unit: "items",
     defaultValue: 500,
     min: 50,
@@ -66,6 +70,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "eventInitialPageSize",
     label: "Initial page size",
     group: "Activity & History",
+    tier: "advanced",
     unit: "items",
     defaultValue: 40,
     min: 10,
@@ -77,6 +82,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "eventTotalByteBudgetMb",
     label: "Total history budget",
     group: "Activity & History",
+    tier: "advanced",
     unit: "MB (UTF-8 bytes)",
     defaultValue: 16,
     min: 2,
@@ -89,6 +95,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "eventMaxOutputChars",
     label: "Max output length",
     group: "Activity & History",
+    tier: "advanced",
     unit: "characters",
     defaultValue: 32_768,
     min: 4_096,
@@ -100,6 +107,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "eventMaxDiffChars",
     label: "Max diff length",
     group: "Activity & History",
+    tier: "advanced",
     unit: "characters",
     defaultValue: 65_536,
     min: 8_192,
@@ -112,6 +120,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "statefulSessionIdleMinutes",
     label: "Stateful session idle timeout",
     group: "MCP & Requests",
+    tier: "common",
     unit: "minutes",
     defaultValue: 30,
     min: 5,
@@ -123,6 +132,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "maxJsonBodyBytes",
     label: "Max JSON request body",
     group: "MCP & Requests",
+    tier: "advanced",
     unit: "bytes",
     defaultValue: 2_097_152,
     min: 65_536,
@@ -134,6 +144,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "maxToolArgBytes",
     label: "Max tool arguments size",
     group: "MCP & Requests",
+    tier: "advanced",
     unit: "bytes",
     defaultValue: 1_048_576,
     min: 16_384,
@@ -145,6 +156,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "maxConcurrentCmdPerRepo",
     label: "Max concurrent commands per repo",
     group: "MCP & Requests",
+    tier: "advanced",
     unit: "commands",
     defaultValue: 3,
     min: 1,
@@ -156,6 +168,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "requestTimeoutMs",
     label: "Request timeout",
     group: "MCP & Requests",
+    tier: "common",
     unit: "ms",
     defaultValue: 60_000,
     min: 1_000,
@@ -167,6 +180,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "cmdTimeoutMs",
     label: "Command timeout",
     group: "MCP & Requests",
+    tier: "common",
     unit: "ms",
     defaultValue: 120_000,
     min: 1_000,
@@ -179,6 +193,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "maxFileReadBytes",
     label: "Max file read size",
     group: "Files & Logs",
+    tier: "common",
     unit: "bytes",
     defaultValue: 5_242_880,
     min: 4_096,
@@ -190,6 +205,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "maxFileWriteBytes",
     label: "Max file write size",
     group: "Files & Logs",
+    tier: "common",
     unit: "bytes",
     defaultValue: 5_242_880,
     min: 4_096,
@@ -201,6 +217,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "maxCmdOutputBytes",
     label: "Max command output capture",
     group: "Files & Logs",
+    tier: "advanced",
     unit: "bytes",
     defaultValue: 262_144,
     min: 4_096,
@@ -212,6 +229,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "maxLogTailBytes",
     label: "Max log tail read",
     group: "Files & Logs",
+    tier: "advanced",
     unit: "bytes",
     defaultValue: 131_072,
     min: 4_096,
@@ -223,6 +241,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     key: "maxAuditFileBytes",
     label: "Audit log rotation size",
     group: "Files & Logs",
+    tier: "advanced",
     unit: "bytes",
     defaultValue: 10_485_760,
     min: 65_536,

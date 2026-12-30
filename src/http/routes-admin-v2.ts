@@ -1451,7 +1451,8 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
   const tsStop = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
-    const prevManagedUrl = tsController.getPublicUrl();
+    const prevManagedUrl = tsController.getManagedUrl();
+    deps.watchdog?.cancelRecovery();
     const res = await tsController.stop();
     const clearPublic = (() => {
       if (!prevManagedUrl || !deps.config.publicBaseUrl) return false;
@@ -1629,10 +1630,25 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     return json({ ok: res.ok, autostart: res.status, ...(res.error ? { error: res.error } : {}) }, res.ok ? 200 : 500);
   };
 
+  let lifecycleActionInProgress: "restart" | "stop" | null = null;
+
   const restartServer = async (req: Request): Promise<Response> => {
     const denied = await guardWithRecoveryFallback(req);
     if (denied) return denied;
     const supervised = process.env.GMCP_SUPERVISED === "1";
+    if (lifecycleActionInProgress !== null) {
+      return json({
+        ok: true,
+        alreadyInProgress: true,
+        scheduled: lifecycleActionInProgress === "restart",
+        mode: supervised ? "supervisor" : "detached",
+        message:
+          lifecycleActionInProgress === "restart"
+            ? "Restart already in progress..."
+            : "Shutdown already in progress...",
+      });
+    }
+    lifecycleActionInProgress = "restart";
     const scheduled = supervised ? true : scheduleSelfRestart();
     const exitCode = supervised ? RESTART_EXIT_CODE : 0;
     setTimeout(() => {
@@ -1873,6 +1889,19 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
   const stopServer = async (req: Request): Promise<Response> => {
     const denied = await guardWithRecoveryFallback(req);
     if (denied) return denied;
+    if (lifecycleActionInProgress !== null) {
+      return json({
+        ok: true,
+        alreadyInProgress: true,
+        scheduled: lifecycleActionInProgress === "restart",
+        mode: process.env.GMCP_SUPERVISED === "1" ? "supervisor" : "detached",
+        message:
+          lifecycleActionInProgress === "stop"
+            ? "Shutdown already in progress..."
+            : "Restart already in progress...",
+      });
+    }
+    lifecycleActionInProgress = "stop";
     setTimeout(() => {
       if (deps.requestShutdown) deps.requestShutdown("stop", 0);
       else process.emit("SIGTERM", "SIGTERM");

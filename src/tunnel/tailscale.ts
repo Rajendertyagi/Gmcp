@@ -1,5 +1,5 @@
-import { resolveTailscaleBin } from "../ops/binaries.ts";
 import { killPidTreeSafe } from "../mcp/tools/proc.ts";
+import { resolveTailscaleBin } from "../ops/binaries.ts";
 import type { TailscaleHttpsPort } from "../types.ts";
 
 export const TAILSCALE_DNS_ADMIN_URL = "https://login.tailscale.com/admin/dns";
@@ -45,8 +45,15 @@ export type TailscaleErrorCode =
   | "operator_required"
   | "https_certs_disabled"
   | "port_in_use"
+  | "cancelled"
   | "failed"
   | "timeout";
+
+export interface TailscaleStartOptions {
+  signal?: AbortSignal;
+  expectedManagedOrigin?: string;
+  requireManagedIntent?: boolean;
+}
 
 export interface TailscaleStartResult {
   ok: boolean;
@@ -63,8 +70,15 @@ export interface TailscaleStartResult {
 export interface TailscaleStopResult {
   ok: boolean;
   stopped: boolean;
+  funnelTurnedOff?: boolean;
   status: TailscaleStatus;
 }
+
+export type TailscaleCommandRunner = (
+  bin: string,
+  args: string[],
+  timeoutMs?: number,
+) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
 
 export function findTailscaleBin(env: Record<string, string | undefined> = process.env): string | undefined {
   return resolveTailscaleBin(env) ?? undefined;
@@ -84,7 +98,7 @@ function normalizeOrigin(rawUrl: string): string | undefined {
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== "https:") return undefined;
-    return u.origin;
+    return u.origin.toLowerCase();
   } catch {
     return undefined;
   }
@@ -125,6 +139,74 @@ export function parseTailscaleOutput(text: string, opts?: { complete?: boolean }
   }
 
   return out;
+}
+
+/**
+ * Inspects `tailscale funnel status --json` output and verifies that the active
+ * Funnel handler on `httpsPort` proxies exclusively to GMcp's local loopback
+ * port (`127.0.0.1:<expectedLocalPort>` or `localhost:<expectedLocalPort>`).
+ * Returns `owned: false` for foreign, ambiguous, or unparseable configs so GMcp
+ * never disables a user-managed Funnel rule it does not own.
+ */
+export function inspectFunnelOwnerForPort(
+  statusJson: string,
+  httpsPort: number,
+  expectedLocalPort: number,
+): { owned: boolean; reason: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(statusJson);
+  } catch {
+    return { owned: false, reason: "invalid_json" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { owned: false, reason: "empty_status" };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  const web = obj.Web;
+  if (!web || typeof web !== "object" || Array.isArray(web)) {
+    return { owned: false, reason: "no_web_handlers" };
+  }
+
+  const portSuffix = `:${httpsPort}`;
+  const matchingProxies: string[] = [];
+  const foreignProxies: string[] = [];
+
+  for (const [hostPort, entry] of Object.entries(web as Record<string, unknown>)) {
+    if (!hostPort.endsWith(portSuffix)) continue;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const handlers = (entry as Record<string, unknown>).Handlers;
+    if (!handlers || typeof handlers !== "object" || Array.isArray(handlers)) continue;
+
+    for (const handler of Object.values(handlers as Record<string, unknown>)) {
+      if (!handler || typeof handler !== "object" || Array.isArray(handler)) continue;
+      const proxy = (handler as Record<string, unknown>).Proxy;
+      if (typeof proxy !== "string" || !proxy.trim()) {
+        foreignProxies.push("non_proxy_handler");
+        continue;
+      }
+      const trimmed = proxy.trim().replace(/\/+$/, "").toLowerCase();
+      const expectedLoopback = `http://127.0.0.1:${expectedLocalPort}`;
+      const expectedLocalhost = `http://localhost:${expectedLocalPort}`;
+      if (trimmed === expectedLoopback || trimmed === expectedLocalhost) {
+        matchingProxies.push(trimmed);
+      } else {
+        foreignProxies.push(trimmed);
+      }
+    }
+  }
+
+  if (matchingProxies.length === 0) {
+    return {
+      owned: false,
+      reason: foreignProxies.length > 0 ? `foreign_handler:${foreignProxies[0]}` : "port_not_configured",
+    };
+  }
+  if (foreignProxies.length > 0) {
+    return { owned: false, reason: `mixed_handlers:${foreignProxies[0]}` };
+  }
+  return { owned: true, reason: "matched_gmcp_handler" };
 }
 
 async function runTailscaleCommand(
@@ -230,6 +312,7 @@ export interface TailscaleFunnelControllerOptions {
   startupTimeoutMs?: number;
   preflightFn?: () => Promise<TailscaleBackendCheck>;
   spawnFn?: (bin: string, args: string[]) => ManagedFunnelProcess;
+  runCommandFn?: TailscaleCommandRunner;
 }
 
 function defaultSpawn(bin: string, args: string[]): ManagedFunnelProcess {
@@ -257,19 +340,23 @@ function defaultSpawn(bin: string, args: string[]): ManagedFunnelProcess {
 /**
  * Managed foreground Tailscale Funnel controller.
  * - Serializes start/stop via internal async mutex.
- * - Tracks `wantRunning` + `lastManagedUrl` so watchdog can auto-heal unexpected child crashes.
- * - Drains stdout/stderr on fast exit before classifying error reason.
+ * - Validates AbortSignal, managed intent, and origin inside the mutex before spawning.
+ * - Tracks `ownedHttpsPort` + `ownedLocalPort` and verifies Funnel handler ownership
+ *   via `tailscale funnel status --json` before targeted `--https=<port> off` (never `reset`).
  */
 export class TailscaleFunnelController {
   private readonly startupTimeoutMs: number;
   private readonly preflightFn: () => Promise<TailscaleBackendCheck>;
   private readonly spawnFn: (bin: string, args: string[]) => ManagedFunnelProcess;
+  private readonly runCommandFn: TailscaleCommandRunner;
 
   private lock: Promise<void> = Promise.resolve();
   private proc: ManagedFunnelProcess | null = null;
   private running = false;
   private wantRunning = false;
   private lastManagedUrl: string | null = null;
+  private ownedLocalPort: number | null = null;
+  private ownedHttpsPort: TailscaleHttpsPort | null = null;
   private httpsPort: TailscaleHttpsPort;
   private publicUrl: string | undefined;
   private approvalUrl: string | undefined;
@@ -284,6 +371,7 @@ export class TailscaleFunnelController {
     this.startupTimeoutMs = opts.startupTimeoutMs ?? 30_000;
     this.preflightFn = opts.preflightFn ?? (() => checkTailscaleBackend());
     this.spawnFn = opts.spawnFn ?? defaultSpawn;
+    this.runCommandFn = opts.runCommandFn ?? runTailscaleCommand;
   }
 
   private withLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -315,6 +403,33 @@ export class TailscaleFunnelController {
     return true;
   }
 
+  private async turnOffOwnedFunnelPort(
+    bin: string,
+    httpsPort: TailscaleHttpsPort,
+    expectedLocalPort: number,
+    timeoutMs: number,
+  ): Promise<boolean> {
+    try {
+      const statusRes = await this.runCommandFn(bin, ["funnel", "status", "--json"], timeoutMs);
+      if (statusRes.exitCode !== 0) {
+        return false;
+      }
+      const ownership = inspectFunnelOwnerForPort(statusRes.stdout, httpsPort, expectedLocalPort);
+      if (!ownership.owned) {
+        if (ownership.reason !== "port_not_configured" && ownership.reason !== "no_web_handlers") {
+          console.warn(
+            `[gmcp] skipping targeted Tailscale Funnel off on HTTPS port ${httpsPort}: handler ownership unverified (${ownership.reason})`,
+          );
+        }
+        return false;
+      }
+      const offRes = await this.runCommandFn(bin, ["funnel", `--https=${httpsPort}`, "off"], timeoutMs);
+      return offRes.exitCode === 0;
+    } catch {
+      return false;
+    }
+  }
+
   isRunning(): boolean {
     return this.running && this.proc !== null;
   }
@@ -329,6 +444,11 @@ export class TailscaleFunnelController {
 
   getManagedUrl(): string | null {
     return this.publicUrl ?? this.lastManagedUrl;
+  }
+
+  getOwnedTarget(): { httpsPort: TailscaleHttpsPort; localPort: number } | null {
+    if (this.ownedHttpsPort === null || this.ownedLocalPort === null) return null;
+    return { httpsPort: this.ownedHttpsPort, localPort: this.ownedLocalPort };
   }
 
   async getStatus(): Promise<TailscaleStatus> {
@@ -378,8 +498,52 @@ export class TailscaleFunnelController {
     this.lastError = undefined;
   }
 
-  async start(localPort: number, httpsPort: TailscaleHttpsPort = this.httpsPort): Promise<TailscaleStartResult> {
+  async start(
+    localPort: number,
+    httpsPort: TailscaleHttpsPort = this.httpsPort,
+    opts?: TailscaleStartOptions,
+  ): Promise<TailscaleStartResult> {
     return this.withLock(async () => {
+      const signal = opts?.signal;
+      const checkCancelledBeforeSpawn = (): TailscaleStartResult | null => {
+        if (signal?.aborted) {
+          return {
+            ok: false,
+            code: "cancelled",
+            httpsPort,
+            error: "Tailscale Funnel start cancelled.",
+            status: this.getCachedStatus(),
+          };
+        }
+        if (opts?.requireManagedIntent && !this.wantRunning) {
+          return {
+            ok: false,
+            code: "cancelled",
+            httpsPort,
+            error: "Tailscale managed intent is no longer active.",
+            status: this.getCachedStatus(),
+          };
+        }
+        if (opts?.expectedManagedOrigin) {
+          const currentManaged = this.getManagedUrl();
+          const expected = normalizeOrigin(opts.expectedManagedOrigin) ?? opts.expectedManagedOrigin.trim().toLowerCase();
+          const actual = currentManaged ? (normalizeOrigin(currentManaged) ?? currentManaged.trim().toLowerCase()) : "";
+          if (!actual || actual !== expected) {
+            return {
+              ok: false,
+              code: "cancelled",
+              httpsPort,
+              error: "Managed Tailscale origin changed before restart.",
+              status: this.getCachedStatus(),
+            };
+          }
+        }
+        return null;
+      };
+
+      const preCancel = checkCancelledBeforeSpawn();
+      if (preCancel) return preCancel;
+
       await this.killManagedProc();
       this.httpsPort = httpsPort;
       this.publicUrl = undefined;
@@ -387,6 +551,10 @@ export class TailscaleFunnelController {
 
       const backend = await this.preflightFn();
       this.lastBackend = backend;
+
+      const postPreflightCancel = checkCancelledBeforeSpawn();
+      if (postPreflightCancel) return postPreflightCancel;
+
       if (!backend.installed || !backend.binPath) {
         this.lastErrorCode = "not_installed";
         this.lastError = backend.detail;
@@ -430,9 +598,43 @@ export class TailscaleFunnelController {
         resolveStartup = resolve;
       });
 
+      const finish = (res: TailscaleStartResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        resolveStartup(res);
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        void (async () => {
+          await this.killManagedProc(1_000);
+          resolveStartup({
+            ok: false,
+            code: "cancelled",
+            httpsPort,
+            error: "Tailscale Funnel start cancelled.",
+            status: this.getCachedStatus(),
+          });
+        })();
+      };
+
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return startupPromise;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
+        signal?.removeEventListener("abort", onAbort);
         void (async () => {
           await this.killManagedProc();
           const lastLine = combinedOutput.trim().split(/\r?\n/).filter(Boolean).pop();
@@ -514,6 +716,7 @@ export class TailscaleFunnelController {
         if (fatal) {
           settled = true;
           clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
           void (async () => {
             await this.killManagedProc();
             resolveStartup({ ...fatal, status: this.getCachedStatus() });
@@ -521,14 +724,18 @@ export class TailscaleFunnelController {
           return;
         }
         if (parsed.publicUrl) {
-          settled = true;
-          clearTimeout(timer);
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
           this.running = true;
           this.wantRunning = true;
           this.publicUrl = parsed.publicUrl;
           this.lastManagedUrl = parsed.publicUrl;
+          this.ownedLocalPort = localPort;
+          this.ownedHttpsPort = httpsPort;
           this.clearErrorState();
-          resolveStartup({
+          finish({
             ok: true,
             httpsPort,
             publicUrl: parsed.publicUrl,
@@ -575,8 +782,6 @@ export class TailscaleFunnelController {
         }
         await Promise.race([Promise.all([stdoutDone, stderrDone]), Bun.sleep(250)]);
         if (!settled) {
-          settled = true;
-          clearTimeout(timer);
           if (this.proc === child) {
             this.proc = null;
             this.running = false;
@@ -584,13 +789,13 @@ export class TailscaleFunnelController {
           const finalParsed = parseTailscaleOutput(combinedOutput, { complete: true });
           const fatal = classifyParsed(finalParsed);
           if (fatal) {
-            resolveStartup({ ...fatal, status: this.getCachedStatus() });
+            finish({ ...fatal, status: this.getCachedStatus() });
             return;
           }
           const lastLine = combinedOutput.trim().split(/\r?\n/).filter(Boolean).pop();
           this.lastErrorCode = "failed";
           this.lastError = lastLine || `Tailscale Funnel exited with code ${code}.`;
-          resolveStartup({
+          finish({
             ok: false,
             code: "failed",
             httpsPort,
@@ -607,13 +812,30 @@ export class TailscaleFunnelController {
   async stop(opts?: { skipStatus?: boolean }): Promise<TailscaleStopResult> {
     return this.withLock(async () => {
       const skipStatus = opts?.skipStatus === true;
+      const ownedHttpsPort = this.ownedHttpsPort;
+      const ownedLocalPort = this.ownedLocalPort;
+      const binPath = this.lastBackend?.binPath ?? findTailscaleBin();
+
       const stopped = await this.killManagedProc(skipStatus ? 1_000 : 2_500);
       this.wantRunning = false;
       this.lastManagedUrl = null;
       this.publicUrl = undefined;
+      this.ownedLocalPort = null;
+      this.ownedHttpsPort = null;
       this.clearErrorState();
+
+      let funnelTurnedOff = false;
+      if (ownedHttpsPort !== null && ownedLocalPort !== null && binPath) {
+        funnelTurnedOff = await this.turnOffOwnedFunnelPort(
+          binPath,
+          ownedHttpsPort,
+          ownedLocalPort,
+          skipStatus ? 1_500 : 4_000,
+        );
+      }
+
       const status = skipStatus ? this.getCachedStatus() : await this.getStatus();
-      return { ok: true, stopped, status };
+      return { ok: true, stopped, funnelTurnedOff, status };
     });
   }
 }

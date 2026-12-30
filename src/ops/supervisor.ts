@@ -1,18 +1,38 @@
 import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
 import path from "node:path";
+import { killPidTreeSafe } from "../mcp/tools/proc.ts";
 import { redactString } from "../security/redact.ts";
-import { evaluateRestartBudget, waitForRestartDelay } from "./restart-policy.ts";
+import {
+  applyBootstrapEnvOverrides,
+  DEFAULT_BOOTSTRAP_CONFIG,
+  loadBootstrapConfig,
+} from "../store/bootstrap-config.ts";
+import {
+  evaluateRestartBudget,
+  isPortAvailable,
+  waitForPortAvailable,
+  waitForRestartDelay,
+} from "./restart-policy.ts";
+import {
+  createWinJobObject,
+  verifyWinProcessIdentity,
+  type WinJobHandle,
+  type WinProcessIdentityCheck,
+} from "./win-job.ts";
 
 export const DEFAULT_MAX_CRASH_RESTARTS = 3;
 export const DEFAULT_RESTART_DELAY_MS = 1_000;
 export const DEFAULT_STABLE_UPTIME_MS = 60_000;
+export const DEFAULT_GRACEFUL_STOP_TIMEOUT_MS = 6_000;
+export const DEFAULT_PORT_RELEASE_TIMEOUT_MS = 5_000;
+export const DEFAULT_JOB_BARRIER_TIMEOUT_MS = 5_000;
 export const RESTART_EXIT_CODE = 75; // EX_TEMPFAIL: intentional worker self-restart requested
 const MAX_CRASH_LOG_BYTES = 1_048_576; // Rotate crash.log -> crash.log.1 above 1 MB
 
 export interface CrashLogEntry {
   ts?: string;
   source: string;
-  action: "fatal_shutdown" | "restarting" | "restart_limit_reached";
+  action: "fatal_shutdown" | "restarting" | "restart_limit_reached" | "port_occupied";
   exitCode?: number | null;
   attempt?: number;
   maxRestarts?: number;
@@ -80,38 +100,173 @@ export interface SupervisorOptions {
   maxRestarts?: number;
   restartDelayMs?: number;
   stableUptimeMs?: number;
+  gracefulStopTimeoutMs?: number;
+  portReleaseTimeoutMs?: number;
+  jobBarrierTimeoutMs?: number;
+  enableJobBarrier?: boolean;
+  skipPortCheck?: boolean;
+  portCheckHost?: string;
+  portCheckPort?: number;
   signal?: AbortSignal;
   stdio?: "inherit" | "pipe" | "ignore";
   onEvent?: (entry: CrashLogEntry) => void;
+  // Injectable hooks for deterministic testing
+  checkPortFn?: (host: string, port: number) => Promise<boolean>;
+  createJobObjectFn?: () => WinJobHandle | null;
+  killPidTreeFn?: (pid: number) => Promise<void> | void;
+  verifyProcessIdentityFn?: (
+    pid: number,
+    expected: { startedAtMs?: number; execPath?: string },
+  ) => WinProcessIdentityCheck;
+}
+
+interface ActiveWorkerState {
+  proc: ReturnType<typeof Bun.spawn>;
+  job: WinJobHandle | null;
+  jobAttached: boolean;
+  startedAtMs: number;
+  ipcCapable: boolean;
+  shutdownSent: boolean;
+  stopEscalationTimer: ReturnType<typeof setTimeout> | null;
+}
+
+async function resolvePortTarget(
+  options: SupervisorOptions,
+  baseEnv: Record<string, string | undefined>,
+): Promise<{ bindHost: string; port: number }> {
+  if (options.portCheckHost !== undefined && options.portCheckPort !== undefined) {
+    return { bindHost: options.portCheckHost, port: options.portCheckPort };
+  }
+  try {
+    const loaded = await loadBootstrapConfig(options.dataDir, baseEnv);
+    return {
+      bindHost: options.portCheckHost ?? loaded.effectiveConfig.bindHost,
+      port: options.portCheckPort ?? loaded.effectiveConfig.port,
+    };
+  } catch {
+    try {
+      const effective = applyBootstrapEnvOverrides({ ...DEFAULT_BOOTSTRAP_CONFIG }, baseEnv);
+      return {
+        bindHost: options.portCheckHost ?? effective.bindHost,
+        port: options.portCheckPort ?? effective.port,
+      };
+    } catch {
+      return {
+        bindHost: options.portCheckHost ?? DEFAULT_BOOTSTRAP_CONFIG.bindHost,
+        port: options.portCheckPort ?? DEFAULT_BOOTSTRAP_CONFIG.port,
+      };
+    }
+  }
 }
 
 export async function runSupervised(options: SupervisorOptions): Promise<number> {
   const maxRestarts = Math.max(0, options.maxRestarts ?? DEFAULT_MAX_CRASH_RESTARTS);
   const restartDelayMs = Math.max(0, options.restartDelayMs ?? DEFAULT_RESTART_DELAY_MS);
   const stableUptimeMs = Math.max(0, options.stableUptimeMs ?? DEFAULT_STABLE_UPTIME_MS);
+  const gracefulStopTimeoutMs = Math.max(50, options.gracefulStopTimeoutMs ?? DEFAULT_GRACEFUL_STOP_TIMEOUT_MS);
+  const portReleaseTimeoutMs = Math.max(0, options.portReleaseTimeoutMs ?? DEFAULT_PORT_RELEASE_TIMEOUT_MS);
+  const jobBarrierTimeoutMs = Math.max(50, options.jobBarrierTimeoutMs ?? DEFAULT_JOB_BARRIER_TIMEOUT_MS);
+  const enableJobBarrier = options.enableJobBarrier ?? options.argv === undefined;
+  const skipPortCheck =
+    options.skipPortCheck ??
+    (options.argv !== undefined && options.portCheckPort === undefined && options.checkPortFn === undefined);
+
   const workerArgv = options.argv ?? buildWorkerArgv();
+  const workerExecPath = workerArgv[0];
   const baseEnv = options.env ?? process.env;
   const stdio = options.stdio ?? "inherit";
+  const checkPort = options.checkPortFn ?? isPortAvailable;
+  const createJob = options.createJobObjectFn ?? createWinJobObject;
+  const killPidTree = options.killPidTreeFn ?? killPidTreeSafe;
+  const verifyIdentity = options.verifyProcessIdentityFn ?? verifyWinProcessIdentity;
 
   let stopRequested = false;
-  let activeProc: ReturnType<typeof Bun.spawn> | null = null;
+  let stopReason = "stop";
+  let activeWorker: ActiveWorkerState | null = null;
   let restarts = 0;
+  let loggedDegradedWarning = false;
   const stopController = new AbortController();
   const stopSignal = options.signal
     ? AbortSignal.any([stopController.signal, options.signal])
     : stopController.signal;
 
-  const requestStop = (reason: string) => {
-    if (stopRequested) return;
-    stopRequested = true;
-    stopController.abort(reason);
-    console.log(`[gmcp-supervisor] stopping (${reason})`);
-    if (activeProc) {
+  const escalateKill = (worker: ActiveWorkerState, reason: string): void => {
+    const { proc, job, jobAttached, startedAtMs } = worker;
+    // Never terminate by PID after the worker subprocess has exited (prevents PID-reuse kills).
+    if (proc.exitCode !== null) return;
+
+    if (jobAttached && job && !job.isClosed()) {
       try {
-        activeProc.kill();
+        job.terminate(1);
+        return;
+      } catch {
+        // Fall through to handle-safe fallback below if TerminateJobObject threw.
+      }
+    }
+
+    // Degraded mode (no Job Object attached): verify process identity & lifetime
+    // before invoking PID-tree termination while the live Subprocess handle reserves the PID.
+    if (process.platform === "win32" && typeof proc.pid === "number" && proc.pid > 0) {
+      const idCheck = verifyIdentity(proc.pid, {
+        startedAtMs,
+        ...(workerExecPath ? { execPath: workerExecPath } : {}),
+      });
+      if (idCheck.alive && idCheck.verified && proc.exitCode === null) {
+        void Promise.resolve(killPidTree(proc.pid)).catch(() => {});
+        return;
+      }
+      console.warn(
+        `[gmcp-supervisor] skipping fallback PID-tree kill for pid=${proc.pid} (${reason}): identity check failed (${idCheck.reason ?? "unverified"})`,
+      );
+    }
+
+    if (proc.exitCode === null) {
+      try {
+        proc.kill();
       } catch {
         // ignore
       }
+    }
+  };
+
+  const stopWorkerGracefullyOrEscalate = (worker: ActiveWorkerState, reason: string): void => {
+    if (worker.proc.exitCode !== null) return;
+
+    if (worker.ipcCapable && !worker.shutdownSent) {
+      worker.shutdownSent = true;
+      let sent: boolean;
+      try {
+        worker.proc.send({ type: "gmcp:shutdown", reason });
+        sent = true;
+      } catch {
+        sent = false;
+      }
+      if (sent) {
+        worker.stopEscalationTimer = setTimeout(() => {
+          worker.stopEscalationTimer = null;
+          if (worker.proc.exitCode === null) {
+            console.warn(
+              `[gmcp-supervisor] worker did not exit within ${gracefulStopTimeoutMs}ms after IPC shutdown; escalating termination`,
+            );
+            escalateKill(worker, "graceful_stop_timeout");
+          }
+        }, gracefulStopTimeoutMs);
+        worker.stopEscalationTimer.unref?.();
+        return;
+      }
+    }
+
+    escalateKill(worker, reason);
+  };
+
+  const requestStop = (reason: string) => {
+    if (stopRequested) return;
+    stopRequested = true;
+    stopReason = reason;
+    stopController.abort(reason);
+    console.log(`[gmcp-supervisor] stopping (${reason})`);
+    if (activeWorker) {
+      stopWorkerGracefullyOrEscalate(activeWorker, reason);
     }
   };
 
@@ -125,28 +280,173 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
 
   try {
     while (!stopRequested) {
-      const startedAt = Date.now();
+      const startedAtMs = Date.now();
+      const job = createJob();
+      let jobAttached = false;
+      let assignDone = false;
+      let pendingBootWait = false;
+      let barrierComplete = !enableJobBarrier;
+      let jobBarrierTimer: ReturnType<typeof setTimeout> | null = null;
+      let currentWorker: ActiveWorkerState | null = null;
+
+      const sendJobAssigned = () => {
+        if (!currentWorker || barrierComplete) return;
+        barrierComplete = true;
+        if (jobBarrierTimer) {
+          clearTimeout(jobBarrierTimer);
+          jobBarrierTimer = null;
+        }
+        try {
+          if (stopRequested) {
+            currentWorker.shutdownSent = true;
+            currentWorker.proc.send({ type: "gmcp:shutdown", reason: stopReason });
+          } else {
+            currentWorker.proc.send({ type: "gmcp:job_assigned", jobAttached });
+          }
+        } catch {
+          // IPC channel closed before reply; worker exit handler will resolve cleanly.
+        }
+      };
+
+      const spawnEnv: Record<string, string | undefined> = {
+        ...baseEnv,
+        GMCP_SUPERVISED: "1",
+        ...(enableJobBarrier ? { GMCP_JOB_BARRIER: "1" } : {}),
+      };
+
       const proc = Bun.spawn(workerArgv, {
-        env: { ...baseEnv, GMCP_SUPERVISED: "1" },
+        env: spawnEnv,
         stdin: stdio,
         stdout: stdio,
         stderr: stdio,
+        ipc(message: unknown) {
+          if (!message || typeof message !== "object") return;
+          const msg = message as { type?: unknown };
+          if (msg.type === "gmcp:boot_wait") {
+            if (currentWorker) currentWorker.ipcCapable = true;
+            if (assignDone) {
+              sendJobAssigned();
+            } else {
+              pendingBootWait = true;
+            }
+            return;
+          }
+          if (msg.type === "gmcp:ready") {
+            if (currentWorker) currentWorker.ipcCapable = true;
+          }
+        },
       });
-      activeProc = proc;
 
-      const exitCode = await proc.exited.catch(() => -1);
-      activeProc = null;
-      const uptimeMs = Date.now() - startedAt;
+      currentWorker = {
+        proc,
+        job,
+        jobAttached: false,
+        startedAtMs,
+        ipcCapable: enableJobBarrier,
+        shutdownSent: false,
+        stopEscalationTimer: null,
+      };
+      activeWorker = currentWorker;
+
+      // Immediately assign worker to its fresh per-generation Job Object before releasing the barrier.
+      try {
+        jobAttached = job ? job.assignPid(proc.pid) : false;
+      } catch {
+        jobAttached = false;
+      }
+      currentWorker.jobAttached = jobAttached;
+      assignDone = true;
+
+      if (!jobAttached && process.platform === "win32" && !loggedDegradedWarning) {
+        loggedDegradedWarning = true;
+        console.warn(
+          "[gmcp-supervisor] Windows Job Object attachment unavailable; running in degraded mode (abrupt-crash descendant cleanup cannot be guaranteed without Job Object ownership)",
+        );
+      }
+
+      if (pendingBootWait) {
+        sendJobAssigned();
+      } else if (enableJobBarrier && !barrierComplete) {
+        jobBarrierTimer = setTimeout(() => {
+          jobBarrierTimer = null;
+          if (!barrierComplete && currentWorker && currentWorker.proc.exitCode === null) {
+            console.error(
+              `[gmcp-supervisor] worker failed to complete startup IPC barrier within ${jobBarrierTimeoutMs}ms; terminating`,
+            );
+            escalateKill(currentWorker, "job_barrier_timeout");
+          }
+        }, jobBarrierTimeoutMs);
+        jobBarrierTimer.unref?.();
+      }
+
+      if (stopRequested) {
+        stopWorkerGracefullyOrEscalate(currentWorker, stopReason);
+      }
+
+      let exitCode = -1;
+      try {
+        exitCode = await proc.exited.catch(() => -1);
+      } finally {
+        if (jobBarrierTimer) {
+          clearTimeout(jobBarrierTimer);
+          jobBarrierTimer = null;
+        }
+        if (currentWorker.stopEscalationTimer) {
+          clearTimeout(currentWorker.stopEscalationTimer);
+          currentWorker.stopEscalationTimer = null;
+        }
+        activeWorker = null;
+        // Deterministic OS-level cleanup: closing the Job handle triggers KILL_ON_JOB_CLOSE
+        // for any surviving owned descendants with zero PID-reuse risk.
+        // In degraded mode (!jobAttached), NEVER invoke taskkill after proc.exited resolves.
+        try {
+          job?.close();
+        } catch {
+          // ignore
+        }
+      }
+
+      const uptimeMs = Date.now() - startedAtMs;
 
       if (stopRequested || exitCode === 0) {
         return 0;
       }
+
+      const verifyPortBeforeRespawn = async (): Promise<"ready" | "aborted" | "occupied"> => {
+        if (skipPortCheck) return "ready";
+        const target = await resolvePortTarget(options, baseEnv);
+        const portRes = await waitForPortAvailable(target.bindHost, target.port, {
+          timeoutMs: portReleaseTimeoutMs,
+          signal: stopSignal,
+          checkPortFn: checkPort,
+        });
+        if (portRes.aborted || stopRequested) return "aborted";
+        if (!portRes.available) {
+          const entry: CrashLogEntry = {
+            source: "supervisor",
+            action: "port_occupied",
+            exitCode,
+            uptimeMs,
+            error: `Port ${target.bindHost}:${target.port} still occupied after ${portRes.waitedMs}ms; refusing to terminate unrelated process`,
+          };
+          logCrashCause(options.dataDir, entry);
+          options.onEvent?.(entry);
+          console.error(
+            `[gmcp-supervisor] port ${target.bindHost}:${target.port} still occupied after ${portRes.waitedMs}ms; refusing to terminate unrelated process`,
+          );
+          return "occupied";
+        }
+        return "ready";
+      };
 
       if (exitCode === RESTART_EXIT_CODE) {
         restarts = 0;
         console.log(`[gmcp-supervisor] restart requested (exit code ${RESTART_EXIT_CODE}); restarting worker`);
         const keepGoing = await waitForRestartDelay(Math.min(restartDelayMs, 200), stopSignal);
         if (!keepGoing) return 0;
+        const portState = await verifyPortBeforeRespawn();
+        if (portState === "aborted") return 0;
+        if (portState === "occupied") return 1;
         continue;
       }
 
@@ -193,6 +493,9 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
 
       const keepGoing = await waitForRestartDelay(restartDelayMs, stopSignal);
       if (!keepGoing) return 0;
+      const portState = await verifyPortBeforeRespawn();
+      if (portState === "aborted") return 0;
+      if (portState === "occupied") return 1;
     }
     return 0;
   } finally {

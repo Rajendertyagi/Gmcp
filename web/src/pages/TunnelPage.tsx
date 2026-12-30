@@ -308,9 +308,20 @@ export function TunnelPage({
                 {wd ? (
                   <>
                     <div>
-                      state={wd.state} · heals={wd.healAttempts}/{wd.maxHealAttempts}
+                      state={wd.state} · retries={wd.healAttempts}
                       {wd.lastCheckAt ? ` · ${new Date(wd.lastCheckAt).toLocaleTimeString()}` : ""}
                     </div>
+                    {wd.nextRetryAt ? (
+                      <div className="text-xs text-warning">
+                        nextRetry: {new Date(wd.nextRetryAt).toLocaleTimeString()}
+                        {wd.nextRetryDelayMs ? ` (${Math.round(wd.nextRetryDelayMs / 1000)}s)` : ""}
+                      </div>
+                    ) : null}
+                    {wd.state === "healthy" && wd.healAttempts > 0 && wd.stableResetRemainingMs !== undefined ? (
+                      <div className="text-xs text-muted-foreground">
+                        stabilizing: backoff resets in {Math.ceil(wd.stableResetRemainingMs / 1000)}s
+                      </div>
+                    ) : null}
                     {wd.lastOkAt ? (
                       <div className="text-xs text-muted-foreground">
                         lastOk: {new Date(wd.lastOkAt).toLocaleTimeString()}

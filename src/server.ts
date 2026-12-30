@@ -181,6 +181,16 @@ function formatErrorCode(err: unknown): { code: string; message: string } {
   };
 }
 
+function normalizeOrigin(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  try {
+    return new URL(trimmed).origin.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
 export async function startGmcpServer(options: StartGmcpServerOptions = {}): Promise<GmcpServerHandle | null> {
   const env = options.env ?? process.env;
   const logger = options.logger ?? ((msg: string) => console.log(msg));
@@ -241,9 +251,17 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     });
 
     let stopped = false;
+    const onRecoveryIpc = (message: unknown) => {
+      if (!message || typeof message !== "object") return;
+      const msg = message as { type?: unknown };
+      if (msg.type === "gmcp:shutdown") {
+        void stop().finally(() => (options.onExit ?? ((c) => process.exit(c)))(0));
+      }
+    };
     const stop = async (): Promise<void> => {
       if (stopped) return;
       stopped = true;
+      process.off("message", onRecoveryIpc);
       await recovery.stop(true);
       const drainResult = await maintenance.drainAndClose();
       if (drainResult.drained && drainResult.dbClosed && maintenance.getActiveDbOps() === 0 && !maintenance.isMaintenanceBusy()) {
@@ -262,6 +280,14 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       process.on("SIGTERM", () => {
         void stop().finally(() => (options.onExit ?? ((c) => process.exit(c)))(0));
       });
+      if (env.GMCP_SUPERVISED === "1") {
+        process.on("message", onRecoveryIpc);
+        try {
+          process.send?.({ type: "gmcp:ready", mode: "recovery", port: recovery.port });
+        } catch {
+          // ignore
+        }
+      }
     }
 
     return {
@@ -338,6 +364,10 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
   });
   tailscale = tailscaleController;
 
+  const gitService = new GitService();
+  const gitApprovals = new GitApprovalQueue();
+  const shutdownAbort = new AbortController();
+
   const watchdog = new TunnelWatchdog({
     port: listenPort,
     instanceId,
@@ -348,20 +378,41 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     allowAutoHeal: true,
     isManagedTailscaleActive: () => tailscaleController.isManagedIntentActive(),
     getManagedTailscaleUrl: () => tailscaleController.getManagedUrl(),
-    restartManagedTailscaleFn: async () => {
-      const res = await tailscaleController.start(boundPort, runtime.config.tailscaleHttpsPort);
+    restartManagedTailscaleFn: async (ctx) => {
+      const combinedSignal = AbortSignal.any([ctx.signal, shutdownAbort.signal]);
+      if (combinedSignal.aborted || maintenance.getState() !== "idle") {
+        return { ok: false, cancelled: true, error: "cancelled" };
+      }
+      const res = await tailscaleController.start(boundPort, runtime.config.tailscaleHttpsPort, {
+        signal: combinedSignal,
+        expectedManagedOrigin: ctx.expectedManagedOrigin,
+        requireManagedIntent: true,
+      });
+      if (res.code === "cancelled" || combinedSignal.aborted) {
+        if (res.ok) {
+          await tailscaleController.stop({ skipStatus: true });
+        }
+        return { ok: false, cancelled: true, error: res.error ?? "cancelled" };
+      }
       if (res.ok && res.publicUrl) {
-        await runtime.configStore.update((c) => ({ ...c, publicBaseUrl: res.publicUrl! }));
+        const stillValid =
+          !combinedSignal.aborted &&
+          maintenance.getState() === "idle" &&
+          tailscaleController.isManagedIntentActive() &&
+          normalizeOrigin(runtime.config.publicBaseUrl) === ctx.expectedManagedOrigin;
+        if (!stillValid) {
+          await tailscaleController.stop({ skipStatus: true });
+          return { ok: false, cancelled: true, error: "cancelled" };
+        }
+        if (res.publicUrl !== runtime.config.publicBaseUrl) {
+          await runtime.configStore.update((c) => ({ ...c, publicBaseUrl: res.publicUrl! }));
+        }
         return { ok: true };
       }
       return { ok: false, ...(res.error ? { error: res.error } : {}) };
     },
   });
   maintenance.attachWatchdog(watchdog);
-
-  const gitService = new GitService();
-  const gitApprovals = new GitApprovalQueue();
-  const shutdownAbort = new AbortController();
 
   let triggerShutdown: (reason: string, exitCode?: number) => void = () => {};
 
@@ -520,17 +571,30 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     if (runtime.config.autoStartTailscaleFunnel) {
       void (async () => {
         try {
+          if (shutdownAbort.signal.aborted) return;
           logger(`[gmcp] auto-starting Tailscale Funnel on HTTPS port ${runtime.config.tailscaleHttpsPort}...`);
-          const res = await tailscale.start(boundPort, runtime.config.tailscaleHttpsPort);
+          const res = await tailscale.start(boundPort, runtime.config.tailscaleHttpsPort, {
+            signal: shutdownAbort.signal,
+          });
+          if (shutdownAbort.signal.aborted || res.code === "cancelled") {
+            if (res.ok) await tailscale.stop({ skipStatus: true });
+            return;
+          }
           if (res.ok && res.publicUrl) {
-            await runtime.configStore.update((c) => ({ ...c, publicBaseUrl: res.publicUrl! }));
+            if (res.publicUrl !== runtime.config.publicBaseUrl) {
+              await runtime.configStore.update((c) => ({ ...c, publicBaseUrl: res.publicUrl! }));
+            }
             logger(`[gmcp] Tailscale Funnel active at ${res.publicUrl}`);
-            void watchdog.resetAndProbe();
+            if (!shutdownAbort.signal.aborted) {
+              void watchdog.resetAndProbe();
+            }
           } else {
             console.warn(`[gmcp] Tailscale Funnel auto-start failed: ${res.error ?? res.code ?? "unknown"}`);
           }
         } catch (err) {
-          console.warn("[gmcp] Tailscale Funnel auto-start error", err);
+          if (!shutdownAbort.signal.aborted) {
+            console.warn("[gmcp] Tailscale Funnel auto-start error", err);
+          }
         }
       })();
     }
@@ -564,19 +628,32 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
   let stopPromise: Promise<void> | null = null;
   let exitCodeOnForce = 130;
 
+  const onSupervisorIpc = (message: unknown) => {
+    if (!message || typeof message !== "object") return;
+    const msg = message as { type?: unknown; reason?: unknown };
+    if (msg.type === "gmcp:shutdown") {
+      const reason = typeof msg.reason === "string" && msg.reason.trim() ? msg.reason : "supervisor_stop";
+      triggerShutdown(reason, 0);
+    }
+  };
+
   const stop = async (reason = "stop"): Promise<void> => {
     if (stopPromise) return stopPromise;
     stopping = true;
     stopPromise = (async () => {
-      // 1. Stop new HTTP intake and DB-gated requests immediately, stop watchdogs/approvals, and close passive SSE streams.
+      process.off("message", onSupervisorIpc);
+      // 1. Stop new HTTP intake and DB-gated requests immediately, dispose approvals, and abort shutdown signal.
       maintenance.beginShutdownDrain();
-      watchdog.stop();
       gitApprovals.dispose();
       shutdownAbort.abort();
       const gracefulHttpStop = server.stop(false).catch(() => {});
       logger(`[gmcp] received ${reason}, shutting down`);
 
-      // 2. Terminate active subprocesses, web_debug sessions, and MCP sessions.
+      // 2. Suspend watchdog (aborts any in-flight probe/restart immediately and awaits settlement).
+      await withTimeout(watchdog.suspend(), 1_500, "watchdog");
+
+      // 3. Terminate active subprocesses, web_debug sessions, and MCP sessions.
+      //    tailscaleController.stop() serializes behind any cancelled in-flight start() via withLock().
       await Promise.all([
         withTimeout(tailscaleController.stop({ skipStatus: true }), 2_000, "tailscale"),
         withTimeout(killActiveCommands(), 2_000, "commands"),
@@ -661,6 +738,14 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     process.on("SIGTERM", () => requestShutdown("SIGTERM", 0));
     process.on("uncaughtException", (err) => fatalShutdown("uncaughtException", err));
     process.on("unhandledRejection", (reason) => fatalShutdown("unhandledRejection", reason));
+    if (env.GMCP_SUPERVISED === "1") {
+      process.on("message", onSupervisorIpc);
+      try {
+        process.send?.({ type: "gmcp:ready", mode: "normal", port: boundPort });
+      } catch {
+        // ignore
+      }
+    }
   }
 
   return {

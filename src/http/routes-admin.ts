@@ -281,10 +281,15 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         patch.activeRepoId = trimmedRepoId;
       }
 
-      // Stop managed Tailscale Funnel if user overrides or clears publicBaseUrl.
+      // Stop managed Tailscale Funnel (and cancel any scheduled/in-flight watchdog recovery)
+      // if user overrides or clears publicBaseUrl.
       let stoppedManagedTailscale = false;
-      if (patch.publicBaseUrl !== undefined && deps.tailscale?.isRunning()) {
-        const managedUrl = deps.tailscale.getPublicUrl();
+      if (
+        patch.publicBaseUrl !== undefined &&
+        deps.tailscale &&
+        (deps.tailscale.isRunning() || deps.tailscale.isManagedIntentActive())
+      ) {
+        const managedUrl = deps.tailscale.getManagedUrl();
         const norm = (s: string) => {
           try {
             return new URL(s).origin.toLowerCase();
@@ -293,6 +298,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
           }
         };
         if (!patch.publicBaseUrl || (managedUrl && norm(patch.publicBaseUrl) !== norm(managedUrl))) {
+          deps.watchdog?.cancelRecovery();
           await deps.tailscale.stop();
           stoppedManagedTailscale = true;
         }

@@ -68,7 +68,7 @@ describe("TunnelWatchdog", () => {
     expect(healed).toBe(0);
   });
 
-  test("2+ failures on managed Tailscale URL triggers zombie flag and bounded auto-heal with cooldown", async () => {
+  test("2+ failures on managed Tailscale URL triggers zombie flag and continuous capped backoff (never stops at 3)", async () => {
     let clock = 1_000_000;
     let restarts = 0;
     const wd = new TunnelWatchdog({
@@ -77,6 +77,7 @@ describe("TunnelWatchdog", () => {
       getPublicBaseUrl: () => "https://example.ts.net",
       initialDelayMs: 0,
       now: () => clock,
+      random: () => 0.5, // zero jitter offset -> exact 5s, 15s, 30s, 60s, 120s, 300s
       isManagedTailscaleActive: () => true,
       getManagedTailscaleUrl: () => "https://example.ts.net",
       probeFn: async () => ({ configured: true, ok: false, reason: "connection refused" }),
@@ -90,38 +91,43 @@ describe("TunnelWatchdog", () => {
     await wd.probeNow();
     expect(restarts).toBe(0);
 
-    // Failure #2 -> offline, zombieFunnelSuspected=true, heal attempt #1
+    // Failure #2 -> offline, zombieFunnelSuspected=true, heal attempt #1 (5s backoff)
     let st = await wd.probeNow();
     expect(st.state).toBe("offline");
     expect(st.zombieFunnelSuspected).toBe(true);
     expect(st.healAttempts).toBe(1);
+    expect(st.maxHealAttempts).toBeNull();
     expect(restarts).toBe(1);
 
-    // Immediately retry within 30s cooldown -> no second heal yet
-    clock += 10_000;
+    // Before 5s backoff elapses -> no second heal yet
+    clock += 2_000;
     st = await wd.probeNow();
     expect(st.healAttempts).toBe(1);
+    expect(restarts).toBe(1);
 
-    // After 30s cooldown -> heal attempt #2
-    clock += 25_000;
+    // After 5s -> heal attempt #2 (15s backoff)
+    clock += 3_000;
     st = await wd.probeNow();
     expect(st.healAttempts).toBe(2);
+    expect(restarts).toBe(2);
 
-    // Within 60s cooldown -> no third heal yet
-    clock += 30_000;
+    // Before 15s elapses (e.g. 5s post-restart verification probe) -> no early restart
+    clock += 5_000;
     st = await wd.probeNow();
     expect(st.healAttempts).toBe(2);
+    expect(restarts).toBe(2);
 
-    // After 60s cooldown -> heal attempt #3 (max)
-    clock += 35_000;
-    st = await wd.probeNow();
-    expect(st.healAttempts).toBe(3);
-
-    // Even after 120s+ -> capped at max 3 attempts
-    clock += 300_000;
+    // After 15s -> heal attempt #3 (30s backoff)
+    clock += 10_000;
     st = await wd.probeNow();
     expect(st.healAttempts).toBe(3);
     expect(restarts).toBe(3);
+
+    // Continues past 3 attempts (never permanently abandons)
+    clock += 30_000;
+    st = await wd.probeNow();
+    expect(st.healAttempts).toBe(4);
+    expect(restarts).toBe(4);
   });
 
   test("healthy probe, markIdle(), and resetAndProbe() reset state cleanly", async () => {
