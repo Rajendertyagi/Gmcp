@@ -166,9 +166,17 @@ export const restoreJournalSchema = z
 
 export type RestoreJournal = z.infer<typeof restoreJournalSchema>;
 
+const SAFE_ARTIFACT_NAME_RE = /^[^/\\:\0]+$/;
+
 export const resetArtifactEntrySchema = z
   .object({
-    name: z.string().min(1),
+    name: z
+      .string()
+      .min(1)
+      .regex(SAFE_ARTIFACT_NAME_RE, "Reset artifact name must be a single safe filename without path separators.")
+      .refine((n) => n !== "." && n !== ".." && n.toLowerCase() !== RESET_JOURNAL_FILENAME, {
+        message: "Reset artifact name cannot be '.', '..', or 'reset.journal'.",
+      }),
     kind: z.enum(["file", "dir"]),
     sha256: z.string().regex(SHA256_HEX_RE).optional(),
   })
@@ -1605,6 +1613,60 @@ async function snapshotResetArtifacts(dataDir: string): Promise<ResetArtifactEnt
   return entries;
 }
 
+function resolveSafeResetArtifactPaths(
+  dataDir: string,
+  quarantineDir: string,
+  artifactName: string,
+): { livePath: string; qPath: string } {
+  if (
+    !SAFE_ARTIFACT_NAME_RE.test(artifactName) ||
+    artifactName === "." ||
+    artifactName === ".." ||
+    artifactName.toLowerCase() === RESET_JOURNAL_FILENAME ||
+    path.basename(artifactName) !== artifactName
+  ) {
+    throw new BackupRestoreError(
+      "JOURNAL_INVALID",
+      `Unsafe reset artifact name "${artifactName}" in reset.journal.`,
+      { artifact: artifactName },
+    );
+  }
+  const canonicalDataDir = canonicalizePath(dataDir);
+  const canonicalQuarantineDir = canonicalizePath(quarantineDir);
+  const livePath = path.join(dataDir, artifactName);
+  const qPath = path.join(quarantineDir, artifactName);
+  if (!isPathInsideCanonicalDir(livePath, canonicalDataDir)) {
+    throw new BackupRestoreError(
+      "JOURNAL_INVALID",
+      `Reset artifact "${artifactName}" resolves outside dataDir.`,
+      { artifact: artifactName },
+    );
+  }
+  if (!isPathInsideCanonicalDir(qPath, canonicalQuarantineDir)) {
+    throw new BackupRestoreError(
+      "JOURNAL_INVALID",
+      `Reset quarantine target for "${artifactName}" resolves outside quarantineDir.`,
+      { artifact: artifactName },
+    );
+  }
+  return { livePath, qPath };
+}
+
+function assertUniqueResetArtifacts(artifacts: ResetArtifactEntry[]): void {
+  const isWin = process.platform === "win32";
+  const seen = new Set<string>();
+  for (const entry of artifacts) {
+    const key = isWin ? entry.name.toLowerCase() : entry.name;
+    if (seen.has(key)) {
+      throw new BackupRestoreError(
+        "JOURNAL_INVALID",
+        `Duplicate reset artifact entry "${entry.name}" in reset.journal.`,
+      );
+    }
+    seen.add(key);
+  }
+}
+
 async function executeResetRollback(
   dataDir: string,
   journal: ResetJournal,
@@ -1614,6 +1676,10 @@ async function executeResetRollback(
     throw new BackupRestoreError("JOURNAL_INVALID", "Cannot roll back factory reset without artifactsToQuarantine.");
   }
   const artifactsToQuarantine = journal.artifactsToQuarantine;
+  assertUniqueResetArtifacts(artifactsToQuarantine);
+  for (const entry of artifactsToQuarantine) {
+    resolveSafeResetArtifactPaths(dataDir, journal.quarantineDir, entry.name);
+  }
   let current = journal;
   if (current.state !== "reset_rolling_back") {
     current = { ...current, state: "reset_rolling_back" };
@@ -1621,10 +1687,15 @@ async function executeResetRollback(
   }
 
   for (const entry of artifactsToQuarantine) {
-    const livePath = path.join(dataDir, entry.name);
-    const qPath = path.join(current.quarantineDir, entry.name);
+    const { livePath, qPath } = resolveSafeResetArtifactPaths(dataDir, current.quarantineDir, entry.name);
     const liveStat = lstatOrNull(livePath);
     const qStat = lstatOrNull(qPath);
+    if (liveStat?.isSymbolicLink() || qStat?.isSymbolicLink()) {
+      throw new BackupRestoreError(
+        "UNSAFE_ARTIFACT",
+        `Symlink/junction detected for "${entry.name}" during reset rollback.`,
+      );
+    }
 
     if (liveStat !== null && qStat !== null) {
       throw new BackupRestoreError(
@@ -1713,6 +1784,10 @@ async function driveResetJournalFromState(
     if (!journal.artifactsToQuarantine) {
       throw new BackupRestoreError("JOURNAL_INVALID", "Missing artifactsToQuarantine at reset_quarantining.");
     }
+    assertUniqueResetArtifacts(journal.artifactsToQuarantine);
+    for (const entry of journal.artifactsToQuarantine) {
+      resolveSafeResetArtifactPaths(dataDir, journal.quarantineDir, entry.name);
+    }
     const stagingValid =
       (await verifyFileMatchesHash(stagedDbPath, journal.stagedDbSha256, "staged fresh DB")) &&
       (await verifyFileMatchesHash(stagedConfigPath, journal.stagedConfigSha256, "staged fresh config"));
@@ -1723,10 +1798,15 @@ async function driveResetJournalFromState(
 
     await mkdir(journal.quarantineDir, { recursive: true });
     for (const entry of journal.artifactsToQuarantine) {
-      const livePath = path.join(dataDir, entry.name);
-      const qPath = path.join(journal.quarantineDir, entry.name);
+      const { livePath, qPath } = resolveSafeResetArtifactPaths(dataDir, journal.quarantineDir, entry.name);
       const liveStat = lstatOrNull(livePath);
       const qStat = lstatOrNull(qPath);
+      if (liveStat?.isSymbolicLink() || qStat?.isSymbolicLink()) {
+        throw new BackupRestoreError(
+          "UNSAFE_ARTIFACT",
+          `Symlink/junction detected for "${entry.name}" during factory reset quarantine.`,
+        );
+      }
 
       if (liveStat !== null && qStat !== null) {
         throw new BackupRestoreError(
@@ -2180,20 +2260,35 @@ export class MaintenanceController {
     this.state = "recovery";
   }
 
+  private hasUnresolvedJournals(): boolean {
+    return (
+      lstatOrNull(path.join(this.dataDir, RESET_JOURNAL_FILENAME)) !== null ||
+      lstatOrNull(path.join(this.dataDir, RESTORE_JOURNAL_FILENAME)) !== null ||
+      lstatOrNull(path.join(this.dataDir, MIGRATION_JOURNAL_FILENAME)) !== null
+    );
+  }
+
   async openExistingDatabase(): Promise<GmcpDatabase> {
-    await cleanupOrphanVerifyScratchDirs(this.dataDir);
-    if (this.db && !this.db.isClosed) {
-      return this.db;
-    }
-    const opened = GmcpDatabase.open({
-      dataDir: this.dataDir,
-      mode: "existing",
-      lock: this.lock,
+    return this.withMaintenanceMutex(async () => {
+      assertNoBlockingJournals(this.dataDir, "opening live database", [
+        RESET_JOURNAL_FILENAME,
+        RESTORE_JOURNAL_FILENAME,
+        MIGRATION_JOURNAL_FILENAME,
+      ]);
+      await cleanupOrphanVerifyScratchDirs(this.dataDir);
+      if (this.db && !this.db.isClosed) {
+        return this.db;
+      }
+      const opened = GmcpDatabase.open({
+        dataDir: this.dataDir,
+        mode: "existing",
+        lock: this.lock,
+      });
+      this.db = opened;
+      this.state = "idle";
+      await this.onDatabaseReopened?.(opened);
+      return opened;
     });
-    this.db = opened;
-    this.state = "idle";
-    await this.onDatabaseReopened?.(opened);
-    return opened;
   }
 
   /**
@@ -2363,52 +2458,62 @@ export class MaintenanceController {
     });
   }
 
+  private async executeCreateBackupLocked(
+    reason: BackupReason,
+    testHooks?: MaintenanceTestHooks,
+  ): Promise<CreateBackupResult> {
+    const db = this.db;
+    if (!db || db.isClosed) {
+      throw new BackupRestoreError("MAINTENANCE_ACTIVE", "Cannot create backup without an open database.");
+    }
+    const prevState = this.state;
+    this.state = "backup_running";
+    try {
+      const result = await createVerifiedBackup({
+        dataDir: this.dataDir,
+        db,
+        lock: this.lock,
+        reason,
+        dailyRetentionCount: this.dailyRetentionCount,
+        nowMs: this.now(),
+        ...(testHooks ? { testHooks } : {}),
+      });
+      if (reason === "daily") {
+        this.lastDailyBackupMs = this.now();
+      }
+      return result;
+    } finally {
+      this.state = prevState;
+    }
+  }
+
   async createBackup(
     reason: BackupReason = "manual",
     testHooks?: MaintenanceTestHooks,
   ): Promise<CreateBackupResult> {
-    return this.withMaintenanceMutex(async () => {
-      const db = this.db;
-      if (!db || db.isClosed) {
-        throw new BackupRestoreError("MAINTENANCE_ACTIVE", "Cannot create backup without an open database.");
-      }
-      const prevState = this.state;
-      this.state = "backup_running";
-      try {
-        const result = await createVerifiedBackup({
-          dataDir: this.dataDir,
-          db,
-          lock: this.lock,
-          reason,
-          dailyRetentionCount: this.dailyRetentionCount,
-          nowMs: this.now(),
-          ...(testHooks ? { testHooks } : {}),
-        });
-        if (reason === "daily") {
-          this.lastDailyBackupMs = this.now();
-        }
-        return result;
-      } finally {
-        this.state = prevState;
-      }
-    });
+    return this.withMaintenanceMutex(async () => this.executeCreateBackupLocked(reason, testHooks));
   }
 
   async triggerIdleDailyBackupIfEligible(
     testHooks?: MaintenanceTestHooks,
   ): Promise<{ ran: boolean; skippedReason?: string; result?: CreateBackupResult }> {
-    if (this.state !== "idle") {
-      return { ran: false, skippedReason: `state:${this.state}` };
-    }
-    if (this.activeDbOps > 0) {
-      return { ran: false, skippedReason: "active_db_ops" };
-    }
-    const nowMs = this.now();
-    if (this.lastDailyBackupMs > 0 && nowMs - this.lastDailyBackupMs < this.dailyIntervalMs) {
-      return { ran: false, skippedReason: "interval_not_elapsed" };
-    }
-    const result = await this.createBackup("daily", testHooks);
-    return { ran: true, result };
+    return this.withMaintenanceMutex(async () => {
+      if (this.state !== "idle") {
+        return { ran: false, skippedReason: `state:${this.state}` };
+      }
+      if (!this.db || this.db.isClosed) {
+        return { ran: false, skippedReason: "db_closed" };
+      }
+      if (this.activeDbOps > 0) {
+        return { ran: false, skippedReason: "active_db_ops" };
+      }
+      const nowMs = this.now();
+      if (this.lastDailyBackupMs > 0 && nowMs - this.lastDailyBackupMs < this.dailyIntervalMs) {
+        return { ran: false, skippedReason: "interval_not_elapsed" };
+      }
+      const result = await this.executeCreateBackupLocked("daily", testHooks);
+      return { ran: true, result };
+    });
   }
 
   startDailyBackupScheduler(pollIntervalMs = 60_000): void {
@@ -2449,7 +2554,8 @@ export class MaintenanceController {
           ...(options.testHooks ? { testHooks: options.testHooks } : {}),
         });
 
-        const shouldReopen = options.reopenAfterCommit ?? prevState !== "recovery";
+        const journalsRemain = this.hasUnresolvedJournals();
+        const shouldReopen = !journalsRemain && (options.reopenAfterCommit ?? prevState !== "recovery");
         if (shouldReopen) {
           const reopened = GmcpDatabase.open({
             dataDir: this.dataDir,
@@ -2466,12 +2572,21 @@ export class MaintenanceController {
             this.watchdog.resume(true);
           }
         } else {
-          this.state = !this.db || this.db.isClosed ? "recovery" : prevState;
+          if (journalsRemain && this.db && !this.db.isClosed) {
+            this.db.close();
+            this.db = null;
+          }
+          this.state = journalsRemain || !this.db || this.db.isClosed ? "recovery" : prevState;
         }
         return result;
       } catch (err) {
-        // If live DB was closed before error, stay in recovery state; otherwise restore prior state
-        if (!this.db || this.db.isClosed) {
+        // Never resume normal operation if DB is closed OR an unresolved maintenance journal exists
+        const journalsRemain = this.hasUnresolvedJournals();
+        if (journalsRemain && this.db && !this.db.isClosed) {
+          this.db.close();
+          this.db = null;
+        }
+        if (journalsRemain || !this.db || this.db.isClosed) {
           this.state = "recovery";
         } else {
           this.state = prevState;
@@ -2503,7 +2618,8 @@ export class MaintenanceController {
           ...(options?.testHooks ? { testHooks: options.testHooks } : {}),
         });
 
-        const shouldReopen = options?.reopenAfterCommit ?? prevState !== "recovery";
+        const journalsRemain = this.hasUnresolvedJournals();
+        const shouldReopen = !journalsRemain && (options?.reopenAfterCommit ?? prevState !== "recovery");
         if (shouldReopen) {
           const reopened = GmcpDatabase.open({
             dataDir: this.dataDir,
@@ -2520,11 +2636,20 @@ export class MaintenanceController {
             this.watchdog.resume(true);
           }
         } else {
-          this.state = !this.db || this.db.isClosed ? "recovery" : prevState;
+          if (journalsRemain && this.db && !this.db.isClosed) {
+            this.db.close();
+            this.db = null;
+          }
+          this.state = journalsRemain || !this.db || this.db.isClosed ? "recovery" : prevState;
         }
         return result;
       } catch (err) {
-        if (!this.db || this.db.isClosed) {
+        const journalsRemain = this.hasUnresolvedJournals();
+        if (journalsRemain && this.db && !this.db.isClosed) {
+          this.db.close();
+          this.db = null;
+        }
+        if (journalsRemain || !this.db || this.db.isClosed) {
           this.state = "recovery";
         } else {
           this.state = prevState;

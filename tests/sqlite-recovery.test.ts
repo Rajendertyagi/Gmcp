@@ -1572,4 +1572,161 @@ describe("Package 34-D §9 hardening regressions", () => {
       controller.close();
     }
   });
+
+  test("reset.journal rejects path-traversal, nested, and reserved artifact names without touching outside files", async () => {
+    const parentDir = await makeTempDir("gmcp-34d-reset-traversal-");
+    const dataDir = path.join(parentDir, "data");
+    await mkdir(dataDir, { recursive: true });
+    await seedSqliteFixture(dataDir);
+
+    const outsidePath = path.join(parentDir, "outside-secret.txt");
+    await writeFile(outsidePath, "do-not-move", "utf8");
+    const { sha256: outsideSha } = await streamFileSha256(outsidePath);
+
+    const resetId = "01900000-0000-7000-8000-000000000001";
+    const stagingDir = path.join(dataDir, `.reset-staging-${resetId}`);
+    const quarantineDir = path.join(dataDir, "quarantine", `factory-reset-${resetId}`);
+    await mkdir(stagingDir, { recursive: true });
+    await writeFile(path.join(stagingDir, GMCP_DB_FILENAME), "dummy", "utf8");
+    await writeFile(path.join(stagingDir, "config.json"), "{}", "utf8");
+    const { sha256: stagedDbSha } = await streamFileSha256(path.join(stagingDir, GMCP_DB_FILENAME));
+    const { sha256: stagedCfgSha } = await streamFileSha256(path.join(stagingDir, "config.json"));
+
+    const lock = acquireDataDirLock(dataDir);
+    try {
+      for (const badName of ["../outside-secret.txt", "..\\outside-secret.txt", "sub/nested.txt", "..", "reset.journal"]) {
+        const forged = {
+          version: 1,
+          operation: "factory_reset",
+          resetId,
+          state: "reset_quarantining",
+          stagingDir,
+          quarantineDir,
+          stagedDbSha256: stagedDbSha,
+          stagedConfigSha256: stagedCfgSha,
+          artifactsToQuarantine: [{ name: badName, kind: "file", sha256: outsideSha }],
+        };
+        await writeFile(path.join(dataDir, RESET_JOURNAL_FILENAME), JSON.stringify(forged, null, 2), "utf8");
+        await expect(recoverResetJournal({ dataDir, lock })).rejects.toMatchObject({ code: "JOURNAL_INVALID" });
+      }
+      // Outside file MUST remain completely untouched
+      expect(await readFile(outsidePath, "utf8")).toBe("do-not-move");
+    } finally {
+      lock.release();
+    }
+  });
+
+  test("openExistingDatabase and failed restore never reopen or resume idle while an unresolved maintenance journal exists", async () => {
+    const dataDir = await makeTempDir("gmcp-34d-journal-gate-");
+    await seedSqliteFixture(dataDir);
+
+    // 1. openExistingDatabase rejects when any unresolved journal exists
+    const restoreJournalPath = path.join(dataDir, RESTORE_JOURNAL_FILENAME);
+    await writeFile(restoreJournalPath, "{}", "utf8");
+    const gatedController = new MaintenanceController({ dataDir });
+    try {
+      await expect(gatedController.openExistingDatabase()).rejects.toMatchObject({ code: "CONFLICT_JOURNAL" });
+      expect(gatedController.getDatabase()).toBeNull();
+    } finally {
+      gatedController.close();
+    }
+    await rm(restoreJournalPath, { force: true });
+
+    // 2. If restore fails AFTER candidate_verified journal is written (before liveDb closes),
+    // controller must close liveDb, enter "recovery", and NOT resume watchdog
+    const watchdog = new TunnelWatchdog({
+      port: 8788,
+      instanceId: "test-inst-gate",
+      getPublicBaseUrl: () => "",
+      intervalMs: 60_000,
+      initialDelayMs: 60_000,
+    });
+    watchdog.start();
+    const controller = new MaintenanceController({ dataDir, watchdog });
+    try {
+      await controller.openExistingDatabase();
+      const backup = await controller.createBackup("manual");
+
+      await expect(
+        controller.restoreFromBackup({
+          generationId: backup.manifest.generationId,
+          revokeTokens: false,
+          testHooks: {
+            injectIoError: (op) => {
+              if (op === "backup_vacuum") {
+                throw new BackupRestoreError("IO_ERROR", "Simulated safety-backup vacuum failure");
+              }
+            },
+          },
+        }),
+      ).rejects.toMatchObject({ code: "IO_ERROR" });
+
+      expect(existsSync(restoreJournalPath)).toBe(true);
+      expect(controller.getDatabase()).toBeNull();
+      expect(controller.getState()).toBe("recovery");
+      expect(watchdog.isSuspended()).toBe(true);
+    } finally {
+      watchdog.stop();
+      controller.close();
+    }
+  });
+
+  test("migrateLegacyDataDir enforces restore.journal precedence even when migration.journal is present", async () => {
+    const dataDir = await makeTempDir("gmcp-34d-migrate-precedence-");
+    await seedSqliteFixture(dataDir);
+
+    await writeFile(path.join(dataDir, MIGRATION_JOURNAL_FILENAME), "{}", "utf8");
+    await writeFile(path.join(dataDir, RESTORE_JOURNAL_FILENAME), "{}", "utf8");
+
+    await expect(
+      migrateLegacyDataDir({ dataDir, quiesceConfirmed: true }),
+    ).rejects.toThrow(/restore\.journal/i);
+  });
+
+  test("triggerIdleDailyBackupIfEligible checks eligibility atomically inside the mutex (no duplicate daily backups or runs during active DB ops)", async () => {
+    const dataDir = await makeTempDir("gmcp-34d-daily-atomic-");
+    await seedSqliteFixture(dataDir);
+
+    let fakeNow = Date.UTC(2026, 11, 30, 10, 0, 0);
+    const controller = new MaintenanceController({
+      dataDir,
+      dailyIntervalMs: 60_000,
+      now: () => fakeNow,
+    });
+    try {
+      await controller.openExistingDatabase();
+
+      // 1. Three concurrent calls at the exact same instant -> ONLY ONE runs
+      const results = await Promise.all([
+        controller.triggerIdleDailyBackupIfEligible(),
+        controller.triggerIdleDailyBackupIfEligible(),
+        controller.triggerIdleDailyBackupIfEligible(),
+      ]);
+      const ranCount = results.filter((r) => r.ran).length;
+      const skippedCount = results.filter((r) => !r.ran && r.skippedReason === "interval_not_elapsed").length;
+      expect(ranCount).toBe(1);
+      expect(skippedCount).toBe(2);
+
+      // 2. Advance past interval, hold an active DB op, and verify daily backup skips atomically
+      fakeNow += 120_000;
+      let releaseDbOp!: () => void;
+      const dbOpStarted = new Promise<void>((resolve) => {
+        void controller.runDbOperation(async () => {
+          resolve();
+          await new Promise<void>((r) => {
+            releaseDbOp = r;
+          });
+        });
+      });
+      await dbOpStarted;
+      try {
+        const skipped = await controller.triggerIdleDailyBackupIfEligible();
+        expect(skipped).toEqual({ ran: false, skippedReason: "active_db_ops" });
+      } finally {
+        releaseDbOp();
+      }
+    } finally {
+      controller.close();
+    }
+  });
 });
