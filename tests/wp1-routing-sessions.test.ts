@@ -3,11 +3,6 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_CONFIG } from "../src/config.ts";
-import type { AppConfig } from "../src/types.ts";
-import { JsonStore } from "../src/store/json-store.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
-import { AuditLog } from "../src/security/audit.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
 import { createAdminRoutes } from "../src/http/routes-admin.ts";
 import { createAdminGitActionRoutes } from "../src/http/routes-git-actions.ts";
@@ -15,6 +10,7 @@ import { GitService } from "../src/git/service.ts";
 import { GitApprovalQueue } from "../src/git/approvals.ts";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/server";
 import { createRepoMcpServer } from "../src/mcp/server-factory.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 import {
   _testGetSessionMeta,
   _testRegisterDummySession,
@@ -34,6 +30,7 @@ afterEach(async () => {
     activeServer.stop(true);
     activeServer = null;
   }
+  closeAllTestStores();
   for (const dir of cleanupDirs) {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -84,9 +81,10 @@ async function setupServer(opts?: {
   await writeFile(path.join(r3, "marker.txt"), "REPO_3_MARKER", "utf8");
   await writeFile(path.join(rRo, "marker.txt"), "REPO_RO_MARKER", "utf8");
 
-  const config: AppConfig = {
-    ...DEFAULT_CONFIG,
-    port: 8788,
+  const env = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+  const { configStore, oauth, tokens, repos: registry, audit } = env;
+  await configStore.update((cur) => ({
+    ...cur,
     activeRepoId: "repo-1",
     mcpTransportMode: opts?.mcpTransportMode ?? "stateless",
     localAuthMode: opts?.localAuthMode ?? "loopback_open",
@@ -95,14 +93,8 @@ async function setupServer(opts?: {
       ...DEFAULT_CONFIG.limits,
       ...(opts?.maxJsonBodyBytes ? { maxJsonBodyBytes: opts.maxJsonBodyBytes } : {}),
     },
-  };
-  const configStore = new JsonStore<AppConfig>(path.join(dataDir, "config.json"), config);
-  await configStore.replace(config);
-
-  const tokens = new TokenStore(dataDir);
-  await tokens.load();
-  const registry = new RepoRegistryStore(dataDir, tokens);
-  await registry.load();
+  }));
+  const config = env.config;
   await registry.upsertRepo({
     id: "repo-1",
     name: "Repo One",
@@ -158,8 +150,6 @@ async function setupServer(opts?: {
     allowShell: false,
   });
 
-  const auditPath = path.join(dataDir, "audit.jsonl");
-  const audit = new AuditLog(dataDir, () => 1024 * 1024);
   const adminToken = await tokens.getAdminToken();
   const gitService = new GitService();
   const gitApprovals = new GitApprovalQueue();
@@ -215,7 +205,7 @@ async function setupServer(opts?: {
   activeServer = server;
   base = `http://127.0.0.1:${server.port}`;
 
-  return { base, config, configStore, registry, tokens, audit, auditPath, adminToken, dirs: { r1, r2, r3, rRo } };
+  return { base, config, configStore, registry, oauth, tokens, audit, adminToken, dirs: { r1, r2, r3, rRo } };
 }
 
 describe("WP1: Deterministic multi-repo routing, single-pass parsing & stateful session safety", () => {
@@ -551,20 +541,27 @@ describe("WP1: Deterministic multi-repo routing, single-pass parsing & stateful 
   });
 
   test("stateful session binds to refreshTokenId across token refresh, rejects cross-grant reuse, and rotates requestId per call", async () => {
-    const { base, tokens, audit, auditPath } = await setupServer({
+    const { base, oauth, tokens, audit } = await setupServer({
       mcpTransportMode: "stateful",
       localAuthMode: "require_token",
     });
 
+    const clientA = await oauth.createClient(["https://gemini.google.com/callback"], {
+      clientName: "Grant A Client",
+    });
+    const clientB = await oauth.createClient(["https://gemini.google.com/callback"], {
+      clientName: "Grant B Client",
+    });
+
     const grantA = await tokens.issueToken({
-      clientId: "client-a",
+      clientId: clientA.clientId,
       repoId: "repo-1",
       readOnly: false,
       resource: `${base}/mcp/repo-1`,
       scope: "mcp",
     });
     const grantB = await tokens.issueToken({
-      clientId: "client-b",
+      clientId: clientB.clientId,
       repoId: "repo-1",
       readOnly: false,
       resource: `${base}/mcp/repo-1`,
@@ -593,7 +590,7 @@ describe("WP1: Deterministic multi-repo routing, single-pass parsing & stateful 
 
     // Refresh grantA -> new access token, same refreshTokenId -> session STILL works
     const refreshedA = await tokens.refreshAccessToken(grantA.refreshToken, {
-      clientId: "client-a",
+      clientId: clientA.clientId,
       repoId: "repo-1",
       readOnly: false,
       resource: `${base}/mcp/repo-1`,
@@ -637,13 +634,10 @@ describe("WP1: Deterministic multi-repo routing, single-pass parsing & stateful 
     });
     expect(crossGrantRes.status).toBe(404);
 
-    // Verify dynamic per-request requestId in audit log (call1 != call2)
+    // Verify dynamic per-request requestId in SQLite audit log (call1 != call2)
     await audit.flush();
-    const lines = (await Bun.file(auditPath).text())
-      .trim()
-      .split(/\r?\n/)
-      .map((l) => JSON.parse(l) as { tool: string; requestId: string });
-    const readEntries = lines.filter((e) => e.tool === "fs_read_batch");
+    const entries = await audit.query({ limit: 50 });
+    const readEntries = entries.filter((e) => e.tool === "fs_read_batch");
     expect(readEntries.length).toBeGreaterThanOrEqual(2);
     expect(readEntries[0]!.requestId).not.toBe(readEntries[1]!.requestId);
   });

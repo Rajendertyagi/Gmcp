@@ -2,18 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { AuditLog } from "../src/security/audit.ts";
-import { RepoEventBus } from "../src/mcp/events.ts";
-import { SnapshotStore } from "../src/store/snapshots.ts";
-import { SteerStore } from "../src/store/steer.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
 import { appendSteerNotesToResult } from "../src/mcp/server-factory.ts";
 import { createSteerLoadGuard, summarizeSteerNotes } from "../web/src/lib/steer-state.ts";
+import { createSqliteTestEnv, type SqliteTestEnv } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
+const envs: SqliteTestEnv[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
 
 async function makeTempDir(): Promise<string> {
@@ -27,6 +22,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  while (envs.length > 0) envs.pop()?.cleanup();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -35,28 +31,17 @@ afterEach(async () => {
 
 async function setupMcpHarness() {
   const dir = await makeTempDir();
-  const dataDir = path.join(dir, "data");
   const repoADir = path.join(dir, "repo-a");
   const repoBDir = path.join(dir, "repo-b");
-  await mkdir(dataDir, { recursive: true });
   await mkdir(repoADir, { recursive: true });
   await mkdir(repoBDir, { recursive: true });
   await writeFile(path.join(repoADir, "README.md"), "# Repo A\n");
   await writeFile(path.join(repoBDir, "README.md"), "# Repo B\n");
 
-  const { config } = await loadConfig(dataDir, {
-    GMCP_BIND_HOST: "127.0.0.1",
-    GMCP_LOCAL_AUTH_MODE: "loopback_open",
-  });
-  const tokens = new TokenStore(dataDir);
-  await tokens.load();
-  const audit = new AuditLog(dataDir, () => 1_000_000);
-  const events = new RepoEventBus();
-  const snapshots = new SnapshotStore(dataDir);
-  const steer = new SteerStore(dataDir);
-  await steer.load();
-  const repos = new RepoRegistryStore(dataDir, tokens);
-  await repos.load();
+  const env = await createSqliteTestEnv("gmcp-steer-delivery-data-");
+  envs.push(env);
+  await env.configStore.update((c) => ({ ...c, bindHost: "127.0.0.1", localAuthMode: "loopback_open" }));
+  const { config, tokens, audit, events, snapshots, steer, repos } = env;
 
   await repos.upsertRepo({
     id: "repo-a",
@@ -339,9 +324,9 @@ describe("WP2 Steering Delivery, check_notes Contract, Isolation & WebUI Guard",
   });
 
   test("preserves original content and structuredContent (including structuredContent-only results) when appending steering notes", async () => {
-    const dir = await makeTempDir();
-    const steer = new SteerStore(dir);
-    await steer.load();
+    const env = await createSqliteTestEnv("gmcp-steer-struct-");
+    envs.push(env);
+    const { steer } = env;
     const added = await steer.add("repo-a", "Keep structured output intact");
     expect(added.ok).toBe(true);
     const noteId = added.note!.id;

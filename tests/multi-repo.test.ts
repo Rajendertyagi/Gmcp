@@ -2,17 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { OAuthStore, loadOrCreateAuthPin } from "../src/auth/oauth.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { AuditLog } from "../src/security/audit.ts";
 import { handleHealth } from "../src/http/routes-health.ts";
 import { createAdminRoutes } from "../src/http/routes-admin.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
 import { createOAuthRoutes } from "../src/http/routes-oauth.ts";
 import { closeAllSessions } from "../src/mcp/transport.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
 import { checkPublicHealth } from "../src/tunnel/health-check.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -29,6 +25,7 @@ async function stopAll() {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -83,28 +80,13 @@ async function startServer() {
   await writeFile(path.join(repoA, "a.txt"), "alpha only\n");
   await writeFile(path.join(repoB, "b.txt"), "bravo only\n");
 
-  await mkdir(dataDir, { recursive: true });
-  await Bun.write(path.join(dataDir, "config.json"), JSON.stringify({
-    schemaVersion: 1, port: 8788, bindHost: "127.0.0.1", publicBaseUrl: "", adminLocalOnly: true,
-    defaultProfile: "standard", mcpTransportMode: "stateless", limits: {},
-  }, null, 2));
-  await Bun.write(path.join(dataDir, "repos.json"), JSON.stringify({
-    schemaVersion: 1,
-    repos: [
-      { id: "repo-a", name: "Repo A", path: repoA, enabled: true, profile: "standard", allowWrite: false, allowShell: false },
-      { id: "repo-b", name: "Repo B", path: repoB, enabled: true, profile: "standard", allowWrite: false, allowShell: false },
-    ],
-  }, null, 2));
-
-  const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-  const tokenStore = new TokenStore(dataDir); await tokenStore.load();
-  const oauthStore = new OAuthStore(dataDir); await oauthStore.load();
-  await loadOrCreateAuthPin(dataDir);
-  const registry = new RepoRegistryStore(dataDir, tokenStore); await registry.load();
+  const env = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+  const { config, tokens: tokenStore, oauth: oauthStore, repos: registry, audit } = env;
+  await registry.upsertRepo({ id: "repo-a", name: "Repo A", path: repoA, enabled: true, profile: "standard", allowWrite: false, allowShell: false });
+  await registry.upsertRepo({ id: "repo-b", name: "Repo B", path: repoB, enabled: true, profile: "standard", allowWrite: false, allowShell: false });
   const instanceId = Bun.randomUUIDv7();
   const getPublicBaseUrl = () => config.publicBaseUrl;
 
-  const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -124,8 +106,8 @@ async function startServer() {
 describe("Phase 3 multi-repo + admin + tunnel", () => {
   test("repo isolation: repo-a and repo-b only see their own files", async () => {
     const { base, tokenStore } = await startServer();
-    const tokA = await tokenStore.issueToken({ clientId: "test", repoId: "repo-a", readOnly: false, resource: `${base}/mcp/repo-a` });
-    const tokB = await tokenStore.issueToken({ clientId: "test", repoId: "repo-b", readOnly: false, resource: `${base}/mcp/repo-b` });
+    const tokA = await tokenStore.issueToken({ clientId: "manual-api-token", repoId: "repo-a", readOnly: false, resource: `${base}/mcp/repo-a` });
+    const tokB = await tokenStore.issueToken({ clientId: "manual-api-token", repoId: "repo-b", readOnly: false, resource: `${base}/mcp/repo-b` });
 
     const readA = await mcpCall(base, "repo-a", tokA.accessToken, "fs_read_batch", { paths: ["a.txt"] });
     expect(readA.status).toBe(200);
@@ -153,8 +135,8 @@ describe("Phase 3 multi-repo + admin + tunnel", () => {
 
   test("disabling repo-a returns 404 and revokes its tokens while repo-b keeps working", async () => {
     const { base, tokenStore, registry } = await startServer();
-    const tokA = await tokenStore.issueToken({ clientId: "test", repoId: "repo-a", readOnly: false, resource: `${base}/mcp/repo-a` });
-    const tokB = await tokenStore.issueToken({ clientId: "test", repoId: "repo-b", readOnly: false, resource: `${base}/mcp/repo-b` });
+    const tokA = await tokenStore.issueToken({ clientId: "manual-api-token", repoId: "repo-a", readOnly: false, resource: `${base}/mcp/repo-a` });
+    const tokB = await tokenStore.issueToken({ clientId: "manual-api-token", repoId: "repo-b", readOnly: false, resource: `${base}/mcp/repo-b` });
 
     const before = await mcpCall(base, "repo-a", tokA.accessToken, "search_files", { pattern: "*.txt" });
     expect(before.status).toBe(200);
@@ -167,7 +149,7 @@ describe("Phase 3 multi-repo + admin + tunnel", () => {
     // Even a fresh token for disabled repo should be blocked by 404 (repo disabled) once issued? 
     // But we don't issue new token; the requirement states disable revokes tokens and returns 404.
     // Use a fresh token to observe 404 specifically.
-    const freshA = await tokenStore.issueToken({ clientId: "test", repoId: "repo-a", readOnly: false, resource: `${base}/mcp/repo-a` });
+    const freshA = await tokenStore.issueToken({ clientId: "manual-api-token", repoId: null, readOnly: false, resource: null });
     const afterFresh = await mcpCall(base, "repo-a", freshA.accessToken, "search_files", { pattern: "*.txt" });
     expect(afterFresh.status).toBe(404);
 

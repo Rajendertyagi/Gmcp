@@ -8,7 +8,7 @@ import { GitService } from "../src/git/service.ts";
 import { DEFAULT_GIT_POLICY } from "../src/git/types.ts";
 import { createAdminGitActionRoutes } from "../src/http/routes-git-actions.ts";
 import { resolveGitBin } from "../src/ops/binaries.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 import type { AppConfig } from "../src/types.ts";
 
 async function initTempGitRepo(parentDir: string, name = "main-repo"): Promise<string> {
@@ -36,6 +36,7 @@ describe("GitService worktrees", () => {
   });
 
   afterEach(async () => {
+    closeAllTestStores();
     if (tmpRoot) {
       await rm(tmpRoot, { recursive: true, force: true });
     }
@@ -144,13 +145,14 @@ describe("Admin worktree HTTP routes", () => {
   });
 
   afterEach(async () => {
+    closeAllTestStores();
     if (tmpRoot) {
       await rm(tmpRoot, { recursive: true, force: true });
     }
   });
 
   test("GET /worktrees and POST /worktree support add+register, lock/unlock, and remove+unregister", async () => {
-    const repos = new RepoRegistryStore(dataDir);
+    const { repos } = await openTestStoresInDir(dataDir);
     await repos.upsertRepo({
       id: "demo",
       name: "Demo App",
@@ -233,7 +235,7 @@ describe("Admin worktree HTTP routes", () => {
   });
 
   test("rejects registering a prunable worktree with 400", async () => {
-    const repos = new RepoRegistryStore(dataDir);
+    const { repos } = await openTestStoresInDir(dataDir);
     await repos.upsertRepo({
       id: "demo",
       name: "Demo App",

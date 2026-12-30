@@ -2,14 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { OAuthStore } from "../src/auth/oauth.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
 import { handleHealth } from "../src/http/routes-health.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
 import { createOAuthRoutes } from "../src/http/routes-oauth.ts";
 import { closeAllSessions } from "../src/mcp/transport.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -32,47 +29,18 @@ async function startTestServer(opts?: { repoPath?: string; repoEnabled?: boolean
     await writeFile(path.join(repoRoot, "hello.txt"), "hello world\n");
   }
 
-  const repoRegistry = {
-    schemaVersion: 1,
-    repos: [
-      {
-        id: "demo",
-        name: "Demo",
-        path: repoRoot,
-        enabled: opts?.repoEnabled ?? true,
-        profile: "standard",
-        allowWrite: false,
-        allowShell: false,
-      },
-    ],
-  };
-  await Bun.write(path.join(dataDir, "repos.json"), JSON.stringify(repoRegistry, null, 2));
-  await Bun.write(
-    path.join(dataDir, "config.json"),
-    JSON.stringify(
-      {
-        schemaVersion: 1,
-        port: 8788,
-        bindHost: "127.0.0.1",
-        publicBaseUrl: "",
-        adminLocalOnly: true,
-        defaultProfile: "standard",
-        mcpTransportMode: "stateless",
-        localAuthMode: "require_token",
-        limits: {},
-      },
-      null,
-      2,
-    ),
-  );
-
-  const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-  const tokenStore = new TokenStore(dataDir);
-  await tokenStore.load();
-  const oauthStore = new OAuthStore(dataDir);
-  await oauthStore.load();
-  const registry = new RepoRegistryStore(dataDir, tokenStore);
-  await registry.load();
+  const env = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+  await env.configStore.update((cur) => ({ ...cur, localAuthMode: "require_token" }));
+  const { config, tokens: tokenStore, oauth: oauthStore, repos: registry } = env;
+  await registry.upsertRepo({
+    id: "demo",
+    name: "Demo",
+    path: repoRoot,
+    enabled: opts?.repoEnabled ?? true,
+    profile: "standard",
+    allowWrite: false,
+    allowShell: false,
+  });
   const instanceId = Bun.randomUUIDv7();
   const getPublicBaseUrl = () => config.publicBaseUrl;
   const deps = { config, registry, tokens: tokenStore, version: "test", serverName: "gmcp-test", getPublicBaseUrl };
@@ -99,6 +67,7 @@ async function stopAll() {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -166,7 +135,7 @@ describe("MCP routing", () => {
     const { server, tokenStore } = await startTestServer();
     const base = server.url.toString().replace(/\/$/, "");
 
-    const nope = await tokenStore.issueToken({ clientId: "test", repoId: "nope", readOnly: false, resource: `${base}/mcp/nope` });
+    const nope = await tokenStore.issueToken({ clientId: "manual-api-token", repoId: null, readOnly: false, resource: null });
     const unknown = await mcpPost(base, "/mcp/nope", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, nope.accessToken);
     expect(unknown.status).toBe(404);
     expect(unknown.json.error).toContain("Unknown");
@@ -177,15 +146,13 @@ describe("MCP routing", () => {
     await mkdir(dataDir, { recursive: true });
     const repoRoot = path.join(dir, "repo");
     await mkdir(repoRoot, { recursive: true });
-    await Bun.write(path.join(dataDir, "config.json"), JSON.stringify({ schemaVersion: 1, port: 8788, bindHost: "127.0.0.1", publicBaseUrl: "", adminLocalOnly: true, defaultProfile: "standard", mcpTransportMode: "stateless", localAuthMode: "require_token", limits: {} }));
-    await Bun.write(path.join(dataDir, "repos.json"), JSON.stringify({ schemaVersion: 1, repos: [{ id: "dis", name: "Dis", path: repoRoot, enabled: false, profile: "standard", allowWrite: false, allowShell: false }] }));
-    const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const ts = new TokenStore(dataDir); await ts.load();
-    const os = new OAuthStore(dataDir); await os.load();
-    const registry = new RepoRegistryStore(dataDir, ts); await registry.load();
+    const env2 = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+    await env2.configStore.update((cur) => ({ ...cur, localAuthMode: "require_token" }));
+    const { config, tokens: ts, oauth: os, repos: registry } = env2;
+    await registry.upsertRepo({ id: "dis", name: "Dis", path: repoRoot, enabled: false, profile: "standard", allowWrite: false, allowShell: false });
     const server2 = Bun.serve({ hostname: "127.0.0.1", port: 0, routes: { ...createOAuthRoutes({ oauth: os, tokens: ts, repos: registry, dataDir, getPublicBaseUrl: () => config.publicBaseUrl, maxBodyBytes: 2_097_152 }), ...createMcpRoutes({ config, registry, tokens: ts, version: "test", serverName: "gmcp-test", getPublicBaseUrl: () => config.publicBaseUrl }) }, fetch() { return new Response("no", { status: 404 }); } });
     servers.push(server2);
-    const disToken = await ts.issueToken({ clientId: "test", repoId: "dis", readOnly: false, resource: `${server2.url.toString().replace(/\/$/, "")}/mcp/dis` });
+    const disToken = await ts.issueToken({ clientId: "manual-api-token", repoId: null, readOnly: false, resource: null });
     const dis = await mcpPost(server2.url.toString().replace(/\/$/, ""), "/mcp/dis", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, disToken.accessToken);
     expect(dis.status).toBe(404);
   });
@@ -194,7 +161,7 @@ describe("MCP routing", () => {
     const missing = path.join(os.tmpdir(), `gmcp-missing-${Bun.randomUUIDv7()}`);
     const { server, tokenStore } = await startTestServer({ repoPath: missing, createRepo: false });
     const base = server.url.toString().replace(/\/$/, "");
-    const tok = await tokenStore.issueToken({ clientId: "test", repoId: "demo", readOnly: false, resource: `${base}/mcp/demo` });
+    const tok = await tokenStore.issueToken({ clientId: "manual-api-token", repoId: "demo", readOnly: false, resource: `${base}/mcp/demo` });
     const res = await mcpPost(base, "/mcp/demo", { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, tok.accessToken);
     expect(res.status).toBe(503);
     expect(res.json.error).toContain("unavailable");
@@ -205,7 +172,7 @@ describe("MCP routing", () => {
   test("tools/list returns valid JSON schema for read tools (authorized)", async () => {
     const { server, tokenStore } = await startTestServer();
     const base = server.url.toString().replace(/\/$/, "");
-    const tok = await tokenStore.issueToken({ clientId: "test", repoId: "demo", readOnly: false, resource: `${base}/mcp/demo` });
+    const tok = await tokenStore.issueToken({ clientId: "manual-api-token", repoId: "demo", readOnly: false, resource: `${base}/mcp/demo` });
 
     const init = await mcpPost(base, "/mcp/demo", {
       jsonrpc: "2.0",

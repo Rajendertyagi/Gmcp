@@ -1,34 +1,20 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { AuditLog } from "../src/security/audit.ts";
 import { createAdminRoutes } from "../src/http/routes-admin.ts";
 import { createAdminV2Routes } from "../src/http/routes-admin-v2.ts";
-import { RepoEventBus } from "../src/mcp/events.ts";
-import { SnapshotStore } from "../src/store/snapshots.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
 import { parseThemeInput } from "../web/src/lib/theme-override.ts";
+import { createSqliteTestEnv, type SqliteTestEnv } from "./helpers/sqlite-test-env.ts";
 
-const tempDirs: string[] = [];
+const envs: SqliteTestEnv[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
-
-async function makeTempDir(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "gmcp-theme-"));
-  tempDirs.push(dir);
-  return dir;
-}
 
 afterEach(async () => {
   while (servers.length > 0) {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true });
+  while (envs.length > 0) {
+    envs.pop()?.cleanup();
   }
 });
 
@@ -156,19 +142,10 @@ describe("Custom theme API & tweakcn parser", () => {
     expect(out.data.ignoredCount).toBe(2);
   });
 
-  test("GET / POST / DELETE /api/admin/theme enforce auth, persist real tweakcn JSON to data/theme.json, and reset cleanly", async () => {
-    const dir = await makeTempDir();
-    const dataDir = path.join(dir, "data");
-    await mkdir(dataDir, { recursive: true });
-
-    const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
-    const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-    const events = new RepoEventBus();
-    const snapshots = new SnapshotStore(dataDir);
-    const repos = new RepoRegistryStore(dataDir, tokens);
-    await repos.load();
+  test("GET / POST / DELETE /api/admin/theme enforce auth, persist real tweakcn JSON to SQLite (zero theme.json), and reset cleanly", async () => {
+    const env = await createSqliteTestEnv("gmcp-theme-");
+    envs.push(env);
+    const { config, configStore, tokens, audit, events, snapshots, repos, theme, dataDir } = env;
 
     const instanceId = Bun.randomUUIDv7();
     const getPublicBaseUrl = () => config.publicBaseUrl;
@@ -177,7 +154,7 @@ describe("Custom theme API & tweakcn parser", () => {
       port: 0,
       routes: {
         ...createAdminRoutes({ config, configStore, tokens, repos, audit, version: "test", instanceId, dataDir, getPublicBaseUrl }),
-        ...createAdminV2Routes({ config, configStore, repos, tokens, audit, events, snapshots, version: "test", serverName: "gmcp-test", instanceId, dataDir, getPublicBaseUrl }),
+        ...createAdminV2Routes({ config, configStore, repos, tokens, audit, events, snapshots, theme, version: "test", serverName: "gmcp-test", instanceId, dataDir, getPublicBaseUrl }),
       },
       fetch() {
         return Response.json({ ok: false, error: "Not found" }, { status: 404 });
@@ -216,13 +193,11 @@ describe("Custom theme API & tweakcn parser", () => {
     expect(saved.light["--font-sans"]).toBeUndefined();
     expect(saved.ignoredCount).toBeGreaterThanOrEqual(10);
 
-    // Persisted on disk in data/theme.json
-    const disk = JSON.parse(await Bun.file(path.join(dataDir, "theme.json")).text()) as {
-      light: Record<string, string>;
-      dark: Record<string, string>;
-    };
-    expect(disk.light["--background"]).toBe("oklch(0.9578 0.0058 264.5321)");
-    expect(disk.dark["--sidebar"]).toBe("oklch(0.1828 0.0204 284.2039)");
+    // Persisted in SQLite (never writes legacy data/theme.json)
+    expect(await Bun.file(path.join(dataDir, "theme.json")).exists()).toBe(false);
+    const stored = await theme.get();
+    expect(stored.light["--background"]).toBe("oklch(0.9578 0.0058 264.5321)");
+    expect(stored.dark["--sidebar"]).toBe("oklch(0.1828 0.0204 284.2039)");
 
     // GET returns persisted theme
     const getRes = await fetch(`${base}/api/admin/theme`, { headers: { authorization: `Bearer ${adminToken}` } });

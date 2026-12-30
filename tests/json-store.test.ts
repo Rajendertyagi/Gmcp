@@ -1,135 +1,72 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { JsonStore } from "../src/store/json-store.ts";
+import {
+  DEFAULT_BOOTSTRAP_CONFIG,
+  loadBootstrapConfig,
+  saveBootstrapConfig,
+} from "../src/store/bootstrap-config.ts";
+import { createSqliteTestEnv, type SqliteTestEnv } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
+const envs: SqliteTestEnv[] = [];
 
 async function makeTempDir(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "gmcp-json-store-"));
+  const dir = await mkdtemp(path.join(os.tmpdir(), "gmcp-bootstrap-cfg-"));
   tempDirs.push(dir);
   return dir;
 }
 
 afterEach(async () => {
+  while (envs.length > 0) envs.pop()?.cleanup();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
   }
 });
 
-describe("JsonStore", () => {
-  test("concurrent updates do not lose data", async () => {
+describe("Bootstrap config.json & SqliteAppConfigStore", () => {
+  test("saveBootstrapConfig writes config.json and preserves previous version as config.json.bak", async () => {
     const dir = await makeTempDir();
-    const file = path.join(dir, "state.json");
-    const store = new JsonStore<{ count: number }>(file, { count: 0 });
-    await store.load();
+    await saveBootstrapConfig(dir, { ...DEFAULT_BOOTSTRAP_CONFIG, port: 8801 });
+    expect(await Bun.file(path.join(dir, "config.json")).exists()).toBe(true);
+    expect(await Bun.file(path.join(dir, "config.json.bak")).exists()).toBe(false);
 
-    const updates = Array.from({ length: 25 }, () =>
-      store.update((current) => ({ count: current.count + 1 })),
-    );
-    const results = await Promise.all(updates);
+    await saveBootstrapConfig(dir, { ...DEFAULT_BOOTSTRAP_CONFIG, port: 8802 });
+    expect(await Bun.file(path.join(dir, "config.json.bak")).exists()).toBe(true);
 
-    expect(store.get().count).toBe(25);
-    expect(results.map((r) => r.count).sort((a, b) => a - b)).toEqual(
-      Array.from({ length: 25 }, (_, i) => i + 1),
-    );
-
-    const reloaded = new JsonStore<{ count: number }>(file, { count: 0 });
-    await reloaded.load();
-    expect(reloaded.get().count).toBe(25);
+    const loaded = await loadBootstrapConfig(dir);
+    expect(loaded.fileConfig.port).toBe(8802);
+    const bak = (await Bun.file(path.join(dir, "config.json.bak")).json()) as { port: number };
+    expect(bak.port).toBe(8801);
   });
 
-  test("atomic write keeps previous version as .bak and reload reads persisted state", async () => {
+  test("loadBootstrapConfig rejects corrupted primary config.json when no valid backup exists", async () => {
     const dir = await makeTempDir();
-    const file = path.join(dir, "config.json");
-    const store = new JsonStore<{ schemaVersion: number; name: string }>(file, {
-      schemaVersion: 1,
-      name: "default",
-    });
+    await writeFile(path.join(dir, "config.json"), '{"schemaVersion":1,"port":BROKEN', "utf8");
 
-    await store.load();
-    await store.replace({ schemaVersion: 1, name: "first" });
-    expect(await Bun.file(file).exists()).toBe(true);
-    expect(await Bun.file(`${file}.bak`).exists()).toBe(false);
-
-    await store.replace({ schemaVersion: 1, name: "second" });
-    expect(await Bun.file(`${file}.bak`).exists()).toBe(true);
-
-    const current = (await Bun.file(file).json()) as { schemaVersion: number; name: string };
-    const backup = (await Bun.file(`${file}.bak`).json()) as { schemaVersion: number; name: string };
-    expect(current.name).toBe("second");
-    expect(backup.name).toBe("first");
-
-    const reloaded = new JsonStore<{ schemaVersion: number; name: string }>(file, {
-      schemaVersion: 1,
-      name: "default",
-    });
-    await reloaded.load();
-    expect(reloaded.get()).toEqual({ schemaVersion: 1, name: "second" });
+    await expect(loadBootstrapConfig(dir)).rejects.toThrow();
   });
 
-  test("load returns default when file is missing", async () => {
-    const dir = await makeTempDir();
-    const file = path.join(dir, "missing.json");
-    const store = new JsonStore<{ ok: boolean }>(file, { ok: true });
-    const value = await store.load();
-    expect(value).toEqual({ ok: true });
-    expect(store.get()).toEqual({ ok: true });
-  });
+  test("SqliteAppConfigStore separates runtime SQLite settings from bootstrap config.json", async () => {
+    const env = await createSqliteTestEnv("gmcp-cfg-split-");
+    envs.push(env);
 
-  test("load recovers from .bak when primary JSON is corrupted and preserves .corrupt.* with no .tmp left behind", async () => {
-    const dir = await makeTempDir();
-    const file = path.join(dir, "state.json");
-    const store = new JsonStore<{ schemaVersion: number; name: string }>(file, {
-      schemaVersion: 1,
-      name: "default",
-    });
+    // Fresh install writes minimal bootstrap config.json without .bak
+    expect(await Bun.file(path.join(env.dataDir, "config.json")).exists()).toBe(true);
+    expect(await Bun.file(path.join(env.dataDir, "config.json.bak")).exists()).toBe(false);
 
-    await store.load();
-    await store.replace({ schemaVersion: 1, name: "v1" });
-    await store.replace({ schemaVersion: 1, name: "v2" });
-    // Corrupt primary file (truncated invalid JSON)
-    await Bun.write(file, '{"schemaVersion":1,"name":"BROK');
+    // Updating a runtime field writes to SQLite settings and does NOT rewrite bootstrap config.json
+    await env.configStore.update((cur) => ({ ...cur, defaultProfile: "power" }));
+    expect(env.config.defaultProfile).toBe("power");
+    expect(await Bun.file(path.join(env.dataDir, "config.json.bak")).exists()).toBe(false);
 
-    const recovered = new JsonStore<{ schemaVersion: number; name: string }>(file, {
-      schemaVersion: 1,
-      name: "default",
-    });
-    const loaded = await recovered.load();
-    expect(loaded).toEqual({ schemaVersion: 1, name: "v1" });
-    expect(recovered.get()).toEqual({ schemaVersion: 1, name: "v1" });
-
-    // Primary restored on disk
-    const onDisk = (await Bun.file(file).json()) as { schemaVersion: number; name: string };
-    expect(onDisk).toEqual({ schemaVersion: 1, name: "v1" });
-
-    // Corrupt file preserved and no .tmp files left behind
-    const entries = await readdir(dir);
-    expect(entries.some((e) => e.startsWith("state.json.corrupt."))).toBe(true);
-    expect(entries.some((e) => e.endsWith(".tmp"))).toBe(false);
-  });
-
-  test("update requires immutable return to persist and treats exact snapshot return as no-op", async () => {
-    const dir = await makeTempDir();
-    const file = path.join(dir, "immutable.json");
-    const store = new JsonStore<{ value: number }>(file, { value: 1 });
-    await store.load();
-    await store.update((cur) => ({ value: cur.value + 1 }));
-    expect(store.get()).toEqual({ value: 2 });
-
-    // Mutating the supplied snapshot and returning the same reference is treated as a no-op
-    // and must NOT mutate cache or disk.
-    const sameRefResult = await store.update((cur) => {
-      cur.value = 999;
-      return cur;
-    });
-    expect(sameRefResult).toEqual({ value: 2 });
-    expect(store.get()).toEqual({ value: 2 });
-
-    const reloaded = new JsonStore<{ value: number }>(file, { value: 1 });
-    await reloaded.load();
-    expect(reloaded.get()).toEqual({ value: 2 });
+    // Updating a bootstrap field rewrites config.json and preserves previous version as .bak
+    await env.configStore.update((cur) => ({ ...cur, port: 8899 }));
+    expect(env.config.port).toBe(8899);
+    expect(await Bun.file(path.join(env.dataDir, "config.json.bak")).exists()).toBe(true);
+    const loaded = await loadBootstrapConfig(env.dataDir);
+    expect(loaded.fileConfig.port).toBe(8899);
   });
 });

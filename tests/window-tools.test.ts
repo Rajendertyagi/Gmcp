@@ -2,13 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { AuditLog } from "../src/security/audit.ts";
-import { RepoEventBus } from "../src/mcp/events.ts";
-import { SnapshotStore } from "../src/store/snapshots.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -24,6 +19,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -38,14 +34,10 @@ describe("Exact window targeting (list_windows + window_screenshot)", () => {
     await mkdir(dataDir, { recursive: true });
     await mkdir(repoDir, { recursive: true });
 
-    const { config } = await loadConfig(dataDir, {
+    const { config, tokens, repos, audit, events, snapshots } = await openTestStoresInDir(dataDir, {
       GMCP_BIND_HOST: "127.0.0.1",
       GMCP_LOCAL_AUTH_MODE: "loopback_open",
     });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
-    const repos = new RepoRegistryStore(dataDir, tokens);
-    await repos.load();
     await repos.upsertRepo({
       id: "demo",
       name: "Demo",
@@ -67,9 +59,9 @@ describe("Exact window targeting (list_windows + window_screenshot)", () => {
           version: "0.1.0",
           serverName: "gmcp",
           getPublicBaseUrl: () => "",
-          audit: new AuditLog(dataDir, () => 1_000_000),
-          events: new RepoEventBus(),
-          snapshots: new SnapshotStore(dataDir),
+          audit,
+          events,
+          snapshots,
         }),
       },
     });

@@ -1,6 +1,5 @@
 import {
   isAllowedRedirectUri,
-  loadOrCreateAuthPin,
   parseResourceBinding,
   pkceS256Matches,
   resourceUrlForRepo,
@@ -179,7 +178,7 @@ ${params.errorMessage ? `<div class="err" role="alert">${escapeHtml(params.error
   <input type="hidden" name="code_challenge_method" value="${escapeHtml(params.codeChallengeMethod)}">
   <label for="pin">Local approval PIN or 2-minute pairing code</label>
   <input id="pin" type="password" name="auth_pin" autocomplete="off" required placeholder="Paste 2-minute pairing code (123-456) or static PIN">
-  <div class="muted">Generate a 2-minute pairing code in <b>Clients &amp; Auth</b>, or use the static PIN in <code>data/auth_pin.txt</code>. Never share it.</div>
+  <div class="muted">Generate a 2-minute pairing code in <b>Clients &amp; Auth</b>, or use your static PIN from <b>Clients &amp; Auth</b>. Never share it.</div>
   <button type="submit">Approve</button>
 </form>
 </html>`;
@@ -334,7 +333,7 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
       );
     }
 
-    const expectedPin = await loadOrCreateAuthPin(deps.dataDir);
+    const expectedPin = await deps.oauth.loadOrCreateAuthPin();
     const pinOk = secretEquals(pin, expectedPin) || deps.oauth.consumePairingCode(pin);
     if (!pinOk) {
       recent.push(Date.now());

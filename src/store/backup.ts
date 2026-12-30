@@ -2257,6 +2257,7 @@ export class MaintenanceController {
   private readonly sseClosers = new Set<() => void>();
   private dailyTimer: ReturnType<typeof setInterval> | null = null;
   private lastDailyBackupMs = 0;
+  private lastVacuumDurationMs: number | null = null;
   private closed = false;
 
   constructor(options: MaintenanceControllerOptions) {
@@ -2297,6 +2298,26 @@ export class MaintenanceController {
 
   setRecoveryMode(): void {
     this.state = "recovery";
+  }
+
+  getMaintenanceStatus(): {
+    state: MaintenanceState;
+    activeDbOps: number;
+    sseStreamCount: number;
+    lastDailyBackupMs: number;
+    lastVacuumDurationMs: number | null;
+    hasUnresolvedJournals: boolean;
+    dbOpen: boolean;
+  } {
+    return {
+      state: this.state,
+      activeDbOps: this.activeDbOps,
+      sseStreamCount: this.sseClosers.size,
+      lastDailyBackupMs: this.lastDailyBackupMs,
+      lastVacuumDurationMs: this.lastVacuumDurationMs,
+      hasUnresolvedJournals: this.hasUnresolvedJournals(),
+      dbOpen: Boolean(this.db && !this.db.isClosed),
+    };
   }
 
   private hasUnresolvedJournals(): boolean {
@@ -2756,6 +2777,70 @@ export class MaintenanceController {
         lock: this.lock,
         ...(testHooks ? { testHooks } : {}),
       });
+    });
+  }
+
+  async runVacuum(): Promise<{ durationMs: number }> {
+    return this.withMaintenanceMutex(async () => {
+      if (this.state === "recovery") {
+        throw new BackupRestoreError("MAINTENANCE_ACTIVE", "Cannot vacuum while in Safe Recovery Mode.");
+      }
+      assertNoBlockingJournals(this.dataDir, "vacuum", [
+        RESET_JOURNAL_FILENAME,
+        RESTORE_JOURNAL_FILENAME,
+        MIGRATION_JOURNAL_FILENAME,
+      ]);
+      const db = this.db;
+      if (!db || db.isClosed) {
+        throw new BackupRestoreError("MAINTENANCE_ACTIVE", "Database handle is closed.");
+      }
+      const started = performance.now();
+      db.raw.exec("VACUUM");
+      const durationMs = Math.round((performance.now() - started) * 100) / 100;
+      this.lastVacuumDurationMs = durationMs;
+      return { durationMs };
+    });
+  }
+
+  /**
+   * Graceful shutdown drain: stops intake and background schedulers, closes passive SSE
+   * streams, suspends watchdog and tunnel, drains active DB operations, checkpoints and
+   * closes SQLite, and releases the exclusive data-directory lock.
+   */
+  async drainAndClose(): Promise<void> {
+    if (this.closed) return;
+    await this.withMaintenanceMutex(async () => {
+      if (this.closed) return;
+      this.closed = true;
+      this.state = "maintenance_draining";
+      this.stopDailyBackupScheduler();
+      this.terminatePassiveSseStreams();
+      if (this.watchdog) {
+        try {
+          await this.watchdog.suspend();
+        } catch {
+          // Best-effort suspend on shutdown
+        }
+      }
+      if (this.stopTunnel) {
+        try {
+          await this.stopTunnel();
+        } catch {
+          // Best-effort tunnel stop on shutdown
+        }
+      }
+      await this.waitForDbOpsDrain();
+      if (this.db && !this.db.isClosed) {
+        try {
+          this.db.close();
+        } catch {
+          // Best-effort close on shutdown
+        }
+      }
+      this.db = null;
+      if (this.ownsLock && this.lock.held) {
+        this.lock.release();
+      }
     });
   }
 

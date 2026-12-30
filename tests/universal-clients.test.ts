@@ -3,15 +3,12 @@ import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { OAuthStore, isAllowedRedirectUri, loadOrCreateAuthPin } from "../src/auth/oauth.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { AuditLog } from "../src/security/audit.ts";
+import { isAllowedRedirectUri } from "../src/auth/oauth.ts";
 import { createAdminRoutes } from "../src/http/routes-admin.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
 import { createOAuthRoutes } from "../src/http/routes-oauth.ts";
 import { closeAllSessions } from "../src/mcp/transport.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -28,6 +25,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -41,15 +39,7 @@ async function startServer() {
   await mkdir(dataDir, { recursive: true });
   await mkdir(repoDir, { recursive: true });
 
-  const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-  const tokens = new TokenStore(dataDir);
-  await tokens.load();
-  const oauth = new OAuthStore(dataDir);
-  await oauth.load();
-  await loadOrCreateAuthPin(dataDir);
-  const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-  const repos = new RepoRegistryStore(dataDir, tokens);
-  await repos.load();
+  const { config, configStore, tokens, oauth, audit, repos } = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
   await repos.upsertRepo({
     id: "demo",
     name: "Demo",

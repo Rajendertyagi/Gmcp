@@ -7,7 +7,7 @@ import { validateGitRange, validateGitRef } from "../mcp/tools/git.ts";
 import { sha256Hex } from "../mcp/tools/shared.ts";
 
 import type { AppConfig } from "../types.ts";
-import type { JsonStore } from "../store/json-store.ts";
+import type { AppConfigStore } from "../config.ts";
 import type { AuditLog } from "../security/audit.ts";
 import { GitService } from "../git/service.ts";
 import { parseNumstatMap, sanitizeRepoRelPath } from "../git/validators.ts";
@@ -17,7 +17,7 @@ import { createAdminGitActionRoutes } from "./routes-git-actions.ts";
 export interface AdminGitRouteDeps {
   repos: RepoRegistryStore;
   config?: AppConfig;
-  configStore?: JsonStore<AppConfig>;
+  configStore?: AppConfigStore;
   audit?: AuditLog;
   gitService?: GitService;
   gitApprovals?: GitApprovalQueue;
@@ -647,10 +647,10 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
 
   const actionRoutes = deps.config
     ? createAdminGitActionRoutes({
-        repos: deps.repos,
-        config: deps.config,
-        ...(deps.configStore ? { configStore: deps.configStore } : {}),
-        ...(deps.audit ? { audit: deps.audit } : {}),
+        get repos() { return deps.repos; },
+        get config() { return deps.config!; },
+        ...(deps.configStore ? { get configStore() { return deps.configStore; } } : {}),
+        ...(deps.audit ? { get audit() { return deps.audit; } } : {}),
         gitService: deps.gitService ?? new GitService(),
         gitApprovals: deps.gitApprovals ?? new GitApprovalQueue(),
         guard,

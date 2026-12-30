@@ -2,9 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { AuditLog } from "../src/security/audit.ts";
 import { maybeCompressResponse, withMcpDiagnostics } from "../src/http/routes-mcp.ts";
 import { buildShellArgv } from "../src/mcp/tools/proc.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 
@@ -15,6 +15,7 @@ async function makeTempDir(): Promise<string> {
 }
 
 afterEach(async () => {
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -22,16 +23,18 @@ afterEach(async () => {
 });
 
 describe("Pass 1: Performance, gzip & diagnostics", () => {
-  test("AuditLog caches dir/size, rotates at maxBytes, and flushes cleanly", async () => {
+  test("AuditLog persists entries in SQLite and flushes cleanly without writing audit.jsonl", async () => {
     const dir = await makeTempDir();
-    const audit = new AuditLog(dir, () => 200);
+    const { audit } = await openTestStoresInDir(dir);
     await audit.append({ ts: new Date().toISOString(), requestId: "1", event: "tool_call", tool: "a", ok: true });
     await audit.append({ ts: new Date().toISOString(), requestId: "2", event: "tool_call", tool: "b", ok: true, summary: "x".repeat(250) });
     await audit.append({ ts: new Date().toISOString(), requestId: "3", event: "tool_call", tool: "c", ok: true });
     await audit.flush();
 
-    expect(await Bun.file(audit.path).exists()).toBe(true);
-    expect(await Bun.file(path.join(dir, "audit.1.jsonl")).exists()).toBe(true);
+    const tailText = await audit.tail(65_536);
+    const rows = tailText.trim().split("\n").filter(Boolean);
+    expect(rows.length).toBe(3);
+    expect(await Bun.file(path.join(dir, "audit.jsonl")).exists()).toBe(false);
   });
 
   test("maybeCompressResponse gzips large JSON, skips small JSON, and skips SSE", async () => {

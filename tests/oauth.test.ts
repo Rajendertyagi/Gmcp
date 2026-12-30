@@ -3,14 +3,12 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { loadConfig } from "../src/config.ts";
-import { OAuthStore, isAllowedRedirectUri, loadOrCreateAuthPin } from "../src/auth/oauth.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
+import { isAllowedRedirectUri } from "../src/auth/oauth.ts";
 import { handleHealth } from "../src/http/routes-health.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
 import { createOAuthRoutes } from "../src/http/routes-oauth.ts";
 import { closeAllSessions } from "../src/mcp/transport.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -27,6 +25,7 @@ async function stopAll() {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -72,24 +71,11 @@ async function startServer() {
   await writeFile(path.join(repoRoot, "hello.txt"), "hello from demo\n");
   await writeFile(path.join(otherRoot, "other.txt"), "hello from other\n");
 
-  await mkdir(dataDir, { recursive: true });
-  await Bun.write(path.join(dataDir, "config.json"), JSON.stringify({
-    schemaVersion: 1, port: 8788, bindHost: "127.0.0.1", publicBaseUrl: "", adminLocalOnly: true,
-    defaultProfile: "standard", mcpTransportMode: "stateless", localAuthMode: "require_token", limits: {},
-  }, null, 2));
-  await Bun.write(path.join(dataDir, "repos.json"), JSON.stringify({
-    schemaVersion: 1,
-    repos: [
-      { id: "demo", name: "Demo", path: repoRoot, enabled: true, profile: "standard", allowWrite: false, allowShell: false },
-      { id: "other", name: "Other", path: otherRoot, enabled: true, profile: "standard", allowWrite: false, allowShell: false },
-    ],
-  }, null, 2));
-
-  const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-  const tokenStore = new TokenStore(dataDir); await tokenStore.load();
-  const oauthStore = new OAuthStore(dataDir); await oauthStore.load();
-  await loadOrCreateAuthPin(dataDir);
-  const registry = new RepoRegistryStore(dataDir, tokenStore); await registry.load();
+  const env = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+  await env.configStore.update((cur) => ({ ...cur, localAuthMode: "require_token" }));
+  const { config, tokens: tokenStore, oauth: oauthStore, repos: registry, db } = env;
+  await registry.upsertRepo({ id: "demo", name: "Demo", path: repoRoot, enabled: true, profile: "standard", allowWrite: false, allowShell: false });
+  await registry.upsertRepo({ id: "other", name: "Other", path: otherRoot, enabled: true, profile: "standard", allowWrite: false, allowShell: false });
   const instanceId = Bun.randomUUIDv7();
   const getPublicBaseUrl = () => config.publicBaseUrl;
 
@@ -105,7 +91,7 @@ async function startServer() {
   });
   servers.push(server);
   const base = server.url.toString().replace(/\/$/, "");
-  return { server, base, dataDir, tokenStore, oauthStore, registry, config };
+  return { server, base, dataDir, db, tokenStore, oauthStore, registry, config };
 }
 
 describe("OAuth", () => {
@@ -144,9 +130,10 @@ describe("OAuth", () => {
   });
 
   test("full DCR -> authorize (PIN) -> token (PKCE S256) -> MCP bearer access; rejects wrong repo/missing/expired", async () => {
-    const { base, dataDir, oauthStore, tokenStore } = await startServer();
-    const pin = (await Bun.file(path.join(dataDir, "auth_pin.txt")).text()).trim();
+    const { base, dataDir, db, oauthStore, tokenStore } = await startServer();
+    const pin = await oauthStore.loadOrCreateAuthPin();
     expect(pin.startsWith("gmcp-pin-")).toBe(true);
+    expect(await Bun.file(path.join(dataDir, "auth_pin.txt")).exists()).toBe(false);
 
     // DCR
     const regRes = await fetch(`${base}/oauth/register`, {
@@ -268,12 +255,15 @@ describe("OAuth", () => {
     expect(missing.status).toBe(401);
     expect(missing.headers.get("www-authenticate") ?? "").toContain("resource_metadata=");
 
-    // Verify tokens.json on disk never stores raw at_ or rt_ token strings!
-    const rawTokensFile = await Bun.file(path.join(dataDir, "tokens.json")).text();
-    expect(rawTokensFile).not.toContain(tokenJson.access_token);
-    expect(rawTokensFile).not.toContain(tokenJson.refresh_token);
-    expect(rawTokensFile).not.toContain("\"at_");
-    expect(rawTokensFile).not.toContain("\"rt_");
+    // Verify tokens.json is not written and SQLite never stores raw at_ or rt_ token strings!
+    expect(await Bun.file(path.join(dataDir, "tokens.json")).exists()).toBe(false);
+    const accessRows = db.raw.query("SELECT token_hash, record_json FROM oauth_access_tokens").all();
+    const refreshRows = db.raw.query("SELECT token_hash, record_json FROM oauth_refresh_tokens").all();
+    const serializedRows = JSON.stringify({ accessRows, refreshRows });
+    expect(serializedRows).not.toContain(tokenJson.access_token);
+    expect(serializedRows).not.toContain(tokenJson.refresh_token);
+    expect(serializedRows).not.toContain("\"at_");
+    expect(serializedRows).not.toContain("\"rt_");
 
     // Non-rotating refresh token (Google Gemini Persistent Linking):
     // consecutive refreshes return the exact same refresh_token and stay valid.
@@ -327,28 +317,6 @@ describe("OAuth", () => {
     });
     expect(revokedAccess.status).toBe(401);
 
-    // Legacy plaintext migration on load(): raw at_/rt_ keys get hashed in place.
-    const legacyAccess = "at_legacy_plain_123";
-    const legacyRefresh = "rt_legacy_plain_456";
-    const migDir = await makeTempDir();
-    await Bun.write(path.join(migDir, "tokens.json"), JSON.stringify({
-      schemaVersion: 1,
-      adminToken: "gmcp_admin_mig",
-      accessTokens: {
-        [legacyAccess]: { clientId: "c1", repoId: "demo", readOnly: false, resource: null, expiresAt: Date.now() + 60_000, refreshTokenId: legacyRefresh },
-      },
-      refreshTokens: {
-        [legacyRefresh]: { clientId: "c1", repoId: "demo", readOnly: false, resource: null, expiresAt: Date.now() + 60_000 },
-      },
-    }));
-    const migStore = new TokenStore(migDir);
-    await migStore.load();
-    const migratedText = await Bun.file(path.join(migDir, "tokens.json")).text();
-    expect(migratedText).not.toContain(legacyAccess);
-    expect(migratedText).not.toContain(legacyRefresh);
-    expect((await migStore.validateAccessToken(legacyAccess, { repoId: "demo", readOnlyRoute: false })).ok).toBe(true);
-    expect(await migStore.getRefreshToken(legacyRefresh)).not.toBeNull();
-
     // Expired code rejected
     const pkce2 = makePkce();
     const authUrl2 = new URL(`${base}/oauth/authorize`);
@@ -401,8 +369,8 @@ describe("OAuth", () => {
   });
 
   test("public PKCE client (token_endpoint_auth_method: none) works without client_secret and invalid PIN re-renders + rate-limits", async () => {
-    const { base, dataDir } = await startServer();
-    const pin = await loadOrCreateAuthPin(dataDir);
+    const { base, oauthStore } = await startServer();
+    const pin = await oauthStore.loadOrCreateAuthPin();
 
     // Register public PKCE client with client_name
     const regRes = await fetch(`${base}/oauth/register`, {

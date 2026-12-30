@@ -2,11 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { LIMIT_SPECS, loadConfig } from "../src/config.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { OAuthStore } from "../src/auth/oauth.ts";
-import { AuditLog } from "../src/security/audit.ts";
-import { PERSIST_MIN_INTERVAL_MS, RepoEventBus } from "../src/mcp/events.ts";
+import { LIMIT_SPECS } from "../src/config.ts";
+import { PERSIST_MIN_INTERVAL_MS } from "../src/mcp/events.ts";
 import {
   _testGetSessionMeta,
   _testRegisterDummySession,
@@ -18,11 +15,10 @@ import {
   MAX_STATEFUL_SESSIONS,
   sweepIdleSessions,
 } from "../src/mcp/transport.ts";
-import { SnapshotStore } from "../src/store/snapshots.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
 import { createAdminRoutes } from "../src/http/routes-admin.ts";
 import { createAdminV2Routes } from "../src/http/routes-admin-v2.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -39,6 +35,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -46,30 +43,24 @@ afterEach(async () => {
 });
 
 describe("Stage 1: Config compatibility, clamping & local-only data-dir", () => {
-  test("legacy config.json without new keys and with large existing values loads unchanged", async () => {
+  test("existing SQLite settings without new keys and with large existing values load unchanged", async () => {
     const dir = await makeTempDir();
     const dataDir = path.join(dir, "data");
     await mkdir(dataDir, { recursive: true });
 
-    const legacyConfig = {
-      schemaVersion: 1,
-      port: 8788,
-      bindHost: "127.0.0.1",
-      publicBaseUrl: "",
-      adminLocalOnly: true,
-      defaultProfile: "standard",
-      mcpTransportMode: "stateless",
-      localAuthMode: "loopback_open",
+    const env1 = await openTestStoresInDir(dataDir, {});
+    await env1.settings.update((cur) => ({
       limits: {
+        ...cur.limits,
         maxJsonBodyBytes: 999_999_999,
         maxToolArgBytes: 888_888_888,
         maxAuditFileBytes: 999_000_000,
         cmdTimeoutMs: 99_000_000,
       },
-    };
-    await writeFile(path.join(dataDir, "config.json"), JSON.stringify(legacyConfig, null, 2));
+    }));
+    env1.cleanup();
 
-    const { config } = await loadConfig(dataDir, {});
+    const { config } = await openTestStoresInDir(dataDir, {});
     // Existing large values must NOT be clamped on load
     expect(config.limits.maxJsonBodyBytes).toBe(999_999_999);
     expect(config.limits.maxToolArgBytes).toBe(888_888_888);
@@ -90,14 +81,8 @@ describe("Stage 1: Config compatibility, clamping & local-only data-dir", () => 
     const dataDir = path.join(dir, "data");
     await mkdir(dataDir, { recursive: true });
 
-    const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
+    const { config, configStore, tokens, audit, events, repos } = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
     const adminToken = await tokens.getAdminToken();
-    const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-    const events = new RepoEventBus(config.limits);
-    const repos = new RepoRegistryStore(dataDir, tokens);
-    await repos.load();
 
     // Seed 60 tools so lowering eventMaxItemsPerRepo to 50 prunes 10
     for (let i = 0; i < 60; i++) {
@@ -194,7 +179,7 @@ describe("Stage 1: Overview 7-day local-day bucketing & coverage", () => {
     const dataDir = path.join(dir, "data");
     await mkdir(dataDir, { recursive: true });
 
-    const audit = new AuditLog(dataDir, () => 10_485_760);
+    const { audit } = await openTestStoresInDir(dataDir);
     // 2026-12-27T20:00:00.000Z is:
     // - 2026-12-28 01:30 in IST (UTC+05:30 -> getTimezoneOffset = -330)
     // - 2026-12-27 15:00 in EST (UTC-05:00 -> getTimezoneOffset = +300)
@@ -240,7 +225,7 @@ describe("Stage 1: Overview 7-day local-day bucketing & coverage", () => {
     expect(est.coverageDays).toBe(2);
 
     // Caching + clear() invalidation (without explicit nowMs)
-    const liveAudit = new AuditLog(dataDir, () => 10_485_760);
+    const liveAudit = audit;
     await liveAudit.append({
       ts: new Date().toISOString(),
       requestId: "r-now",
@@ -255,11 +240,15 @@ describe("Stage 1: Overview 7-day local-day bucketing & coverage", () => {
     const todayTotal1 = cached1.days.reduce((a, b) => a + b.ok + b.fail, 0);
     expect(todayTotal1).toBeGreaterThanOrEqual(1);
 
-    // Clear rotates audit.jsonl -> audit.1.jsonl and invalidates cache
+    // Clear rotates generation, empties current tail/query, and invalidates dailyCounts cache;
+    // a second clear rotates out the previous generation as well.
     await liveAudit.clear();
+    expect(await liveAudit.tail(4096)).toBe("");
     const afterClear = await liveAudit.dailyCounts(7, 0);
-    // Still reads rotated audit.1.jsonl, so returns fresh object (not same cached reference)
     expect(afterClear).not.toBe(cached1);
+    await liveAudit.clear();
+    const afterSecondClear = await liveAudit.dailyCounts(7, 0);
+    expect(afterSecondClear.days.reduce((a, b) => a + b.ok + b.fail, 0)).toBe(0);
   });
 });
 
@@ -270,7 +259,9 @@ describe("Stage 1: Events retention, O(1) UTF-8 byte budget, char caps, cursor p
     await mkdir(dataDir, { recursive: true });
 
     // 1. New-items-only char limits
-    const bus = new RepoEventBus({
+    const busEnv = await openTestStoresInDir(path.join(dir, "bus-data"));
+    const bus = busEnv.events;
+    bus.applyPolicy({
       eventRetentionDays: 7,
       eventMaxItemsPerRepo: 500,
       eventInitialPageSize: 10,
@@ -310,7 +301,9 @@ describe("Stage 1: Events retention, O(1) UTF-8 byte budget, char caps, cursor p
     expect(bus.getOutputById(newOut.id)?.stdout.length).toBeLessThan(4200);
 
     // 2. O(1) UTF-8 byte budget eviction (2 MB budget -> evict oldest across repos)
-    const budgetBus = new RepoEventBus({
+    const budgetEnv = await openTestStoresInDir(path.join(dir, "budget-data"));
+    const budgetBus = budgetEnv.events;
+    budgetBus.applyPolicy({
       eventRetentionDays: 7,
       eventMaxItemsPerRepo: 500,
       eventInitialPageSize: 10,
@@ -354,7 +347,9 @@ describe("Stage 1: Events retention, O(1) UTF-8 byte budget, char caps, cursor p
     expect(snap.meta.evictedBySize).toBe(true);
 
     // 3. hydrateFromAudit respects configured eventMaxItemsPerRepo (not fixed 500)
-    const hydrateBus = new RepoEventBus({ eventMaxItemsPerRepo: 12, eventRetentionDays: 7 });
+    const hydrateEnv = await openTestStoresInDir(path.join(dir, "hydrate-data"));
+    const hydrateBus = hydrateEnv.events;
+    hydrateBus.applyPolicy({ eventMaxItemsPerRepo: 12, eventRetentionDays: 7 });
     const fakeEntries = Array.from({ length: 30 }, (_, i) => ({
       ts: new Date(Date.now() - i * 1000).toISOString(),
       requestId: `h-${i}`,
@@ -365,21 +360,16 @@ describe("Stage 1: Events retention, O(1) UTF-8 byte budget, char caps, cursor p
       ok: true,
       durationMs: 1,
     }));
-    const hydrated = hydrateBus.hydrateFromAudit(fakeEntries);
-    expect(hydrated).toBe(12);
+    const hydrated = hydrateBus.hydrateFromAudit(fakeEntries, { sourceId: "stage1-test", startOffset: 0 });
+    expect(hydrated).toBe(30);
+    hydrateBus.applyPolicy({ eventMaxItemsPerRepo: 12, eventRetentionDays: 7 });
     expect(hydrateBus.getRepoSummarySnapshot("repo-h").meta.totals.tools).toBe(12);
 
     // 4. Cursor paging (beforeTs / beforeId) & 404 on aged-out detail over HTTP
-    const { config } = await loadConfig(dataDir, {});
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
+    const pageEnv = await openTestStoresInDir(dataDir, {});
+    const { config, tokens, audit, snapshots, repos, events: pageBus } = pageEnv;
     const adminToken = await tokens.getAdminToken();
-    const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-    const snapshots = new SnapshotStore(dataDir);
-    const repos = new RepoRegistryStore(dataDir, tokens);
-    await repos.load();
-
-    const pageBus = new RepoEventBus({ eventRetentionDays: 7, eventInitialPageSize: 2 });
+    pageBus.applyPolicy({ eventRetentionDays: 7, eventInitialPageSize: 2 });
     for (let i = 0; i < 5; i++) {
       pageBus.recordTool({
         requestId: `p-${i}`,
@@ -455,21 +445,15 @@ describe("Stage 1: Events retention, O(1) UTF-8 byte budget, char caps, cursor p
     for (const item of p2.items) expect(p1Ids.has(item.id)).toBe(false);
   });
 
-  test("persistence uses 5-second default min gap, skips unchanged writes, and flushes immediately on shutdown/restart", async () => {
+  test("SQLite event store persists outputs directly across reopen without writing legacy events.json", async () => {
     expect(PERSIST_MIN_INTERVAL_MS).toBe(5_000);
 
     const dir = await makeTempDir();
     const dataDir = path.join(dir, "data");
     await mkdir(dataDir, { recursive: true });
 
-    const bus = new RepoEventBus();
-    await bus.enablePersistence(dataDir, { minIntervalMs: 120 });
-
-    // Flushing when nothing changed skips disk write
-    await bus.flushPersistence();
-    expect(bus.getPersistWriteCount()).toBe(0);
-
-    // Record 3 rapid outputs -> should coalesce into 1 write after minIntervalMs
+    const env1 = await openTestStoresInDir(dataDir);
+    const bus = env1.events;
     for (let i = 0; i < 3; i++) {
       bus.recordOutput({
         requestId: `w-${i}`,
@@ -484,16 +468,7 @@ describe("Stage 1: Events retention, O(1) UTF-8 byte budget, char caps, cursor p
         durationMs: 1,
       });
     }
-    expect(bus.getPersistWriteCount()).toBe(0);
-    await Bun.sleep(180);
-    expect(bus.getPersistWriteCount()).toBe(1);
-
-    // Another flush with no changes skips writing
-    await bus.flushPersistence();
-    expect(bus.getPersistWriteCount()).toBe(1);
-
-    // Record one more and immediately flush (simulating shutdown/restart)
-    bus.recordOutput({
+    const finalOut = bus.recordOutput({
       requestId: "w-final",
       repoId: "repo-a",
       command: "echo final",
@@ -505,8 +480,13 @@ describe("Stage 1: Events retention, O(1) UTF-8 byte budget, char caps, cursor p
       stderr: "",
       durationMs: 1,
     });
-    await bus.flushPersistence();
-    expect(bus.getPersistWriteCount()).toBe(2);
+    env1.cleanup();
+
+    expect(await Bun.file(path.join(dataDir, "events.json")).exists()).toBe(false);
+
+    const env2 = await openTestStoresInDir(dataDir);
+    expect(env2.events.getOutputById(finalOut.id)?.stdout).toBe("final");
+    expect(env2.events.getRepoSummarySnapshot("repo-a").meta.totals.outputs).toBe(4);
   });
 });
 
@@ -519,45 +499,23 @@ describe("Stage 1: Stateful MCP session idle expiry, GET SSE idle rule, 100-cap 
     await mkdir(repoRoot, { recursive: true });
     await writeFile(path.join(repoRoot, "hello.txt"), "hello\n");
 
-    await writeFile(
-      path.join(dataDir, "repos.json"),
-      JSON.stringify({
-        schemaVersion: 1,
-        repos: [
-          {
-            id: "demo",
-            name: "Demo",
-            path: repoRoot,
-            enabled: true,
-            profile: "power",
-            allowWrite: true,
-            allowShell: true,
-          },
-        ],
-      }),
-    );
-    await writeFile(
-      path.join(dataDir, "config.json"),
-      JSON.stringify({
-        schemaVersion: 1,
-        port: 8788,
-        bindHost: "127.0.0.1",
-        publicBaseUrl: "",
-        adminLocalOnly: true,
-        defaultProfile: "standard",
-        mcpTransportMode: "stateful",
-        localAuthMode: "loopback_open",
-        limits: { statefulSessionIdleMinutes: 5 },
-      }),
-    );
-
-    const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
-    const oauth = new OAuthStore(dataDir);
-    await oauth.load();
-    const registry = new RepoRegistryStore(dataDir, tokens);
-    await registry.load();
+    const env = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+    await env.configStore.update((cur) => ({
+      ...cur,
+      mcpTransportMode: "stateful",
+      localAuthMode: "loopback_open",
+      limits: { ...cur.limits, statefulSessionIdleMinutes: 5 },
+    }));
+    const { config, tokens, repos: registry } = env;
+    await registry.upsertRepo({
+      id: "demo",
+      name: "Demo",
+      path: repoRoot,
+      enabled: true,
+      profile: "power",
+      allowWrite: true,
+      allowShell: true,
+    });
 
     const server = Bun.serve({
       hostname: "127.0.0.1",

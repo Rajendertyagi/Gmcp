@@ -2,14 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { OAuthStore, loadOrCreateAuthPin } from "../src/auth/oauth.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { AuditLog } from "../src/security/audit.ts";
 import { handleHealth } from "../src/http/routes-health.ts";
 import { createAdminRoutes, guardAdminPageRequest } from "../src/http/routes-admin.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
 import adminHtml from "../web/dist/index.html" with { type: "text" };
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -25,6 +21,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -36,15 +33,8 @@ async function startControlServer() {
   const dataDir = path.join(dir, "data");
   await mkdir(dataDir, { recursive: true });
 
-  const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-  const tokenStore = new TokenStore(dataDir);
-  await tokenStore.load();
-  const oauthStore = new OAuthStore(dataDir);
-  await oauthStore.load();
-  await loadOrCreateAuthPin(dataDir);
-  const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-  const registry = new RepoRegistryStore(dataDir, tokenStore);
-  await registry.load();
+  const env = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+  const { config, configStore, tokens: tokenStore, oauth: oauthStore, audit, repos: registry } = env;
   const instanceId = Bun.randomUUIDv7();
 
   const server = Bun.serve({
@@ -77,12 +67,12 @@ async function startControlServer() {
   servers.push(server);
   const base = server.url.toString().replace(/\/$/, "");
   const adminToken = await tokenStore.getAdminToken();
-  return { base, dataDir, config, tokenStore, oauthStore, audit, adminToken };
+  return { base, dataDir, config, tokenStore, oauthStore, registry, audit, adminToken, settings: env.settings };
 }
 
 describe("Phase 6 full Web UI control panel", () => {
   test("POST /api/admin/config applies live settings and sets restartRequired on port change", async () => {
-    const { base, adminToken, config, dataDir } = await startControlServer();
+    const { base, adminToken, config, dataDir, settings } = await startControlServer();
     const headers = {
       "content-type": "application/json",
       authorization: `Bearer ${adminToken}`,
@@ -122,10 +112,10 @@ describe("Phase 6 full Web UI control panel", () => {
 
     const persisted = (await Bun.file(path.join(dataDir, "config.json")).json()) as {
       port: number;
-      publicBaseUrl: string;
     };
     expect(persisted.port).toBe(9999);
-    expect(persisted.publicBaseUrl).toBe("https://example.test");
+    const savedSettings = await settings.load();
+    expect(savedSettings.publicBaseUrl).toBe("https://example.test");
 
     const badUrl = await fetch(`${base}/api/admin/config`, {
       method: "POST",
@@ -136,12 +126,21 @@ describe("Phase 6 full Web UI control panel", () => {
   });
 
   test("GET /api/admin/oauth never leaks secrets or raw tokens; revoke & remove work", async () => {
-    const { base, adminToken, oauthStore, tokenStore } = await startControlServer();
+    const { base, dataDir, adminToken, oauthStore, tokenStore, registry } = await startControlServer();
     const headers = {
       "content-type": "application/json",
       authorization: `Bearer ${adminToken}`,
     };
 
+    await registry.upsertRepo({
+      id: "repo-1",
+      name: "Repo 1",
+      path: dataDir,
+      enabled: true,
+      profile: "standard",
+      allowWrite: false,
+      allowShell: false,
+    });
     const client = await oauthStore.createClient(["https://gemini.google.com/callback"]);
     const issued = await tokenStore.issueToken({
       clientId: client.clientId,
@@ -213,13 +212,14 @@ describe("Phase 6 full Web UI control panel", () => {
     expect(newRes.status).toBe(200);
   });
 
-  test("first run persists tokens.json and oauth.json to disk", async () => {
+  test("first run persists SQLite database and bootstrap config.json without legacy JSON stores", async () => {
     const { dataDir } = await startControlServer();
-    expect(await Bun.file(path.join(dataDir, "tokens.json")).exists()).toBe(true);
-    expect(await Bun.file(path.join(dataDir, "oauth.json")).exists()).toBe(true);
+    expect(await Bun.file(path.join(dataDir, "gmcp.sqlite")).exists()).toBe(true);
     expect(await Bun.file(path.join(dataDir, "config.json")).exists()).toBe(true);
-    expect(await Bun.file(path.join(dataDir, "repos.json")).exists()).toBe(true);
-    expect(await Bun.file(path.join(dataDir, "auth_pin.txt")).exists()).toBe(true);
+    expect(await Bun.file(path.join(dataDir, "tokens.json")).exists()).toBe(false);
+    expect(await Bun.file(path.join(dataDir, "oauth.json")).exists()).toBe(false);
+    expect(await Bun.file(path.join(dataDir, "repos.json")).exists()).toBe(false);
+    expect(await Bun.file(path.join(dataDir, "auth_pin.txt")).exists()).toBe(false);
   });
 
   test("GET /admin serves bundled shadcn SPA shell", async () => {

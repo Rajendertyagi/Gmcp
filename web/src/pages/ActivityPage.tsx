@@ -815,7 +815,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
       <ConfirmDialog
         open={clearOpen}
         title="Rotate & clear audit log?"
-        description="Current audit.jsonl will be rotated to audit.1.jsonl and a fresh empty audit.jsonl will be created."
+        description="Current audit generation will be rotated in SQLite and a fresh audit generation will be started."
         confirmLabel="Clear log"
         destructive
         onClose={() => setClearOpen(false)}

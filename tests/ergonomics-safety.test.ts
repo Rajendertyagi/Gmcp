@@ -2,11 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
 import { checkBlockedCommand } from "../src/security/command-guard.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -22,6 +20,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -53,11 +52,8 @@ describe("Pass 2: Ergonomics & safety upgrades", () => {
     const original = "const alpha = 1;\nexport function greet(name: string) {\n  return 'hello ' + name;\n}\n";
     await writeFile(filePath, original);
 
-    const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
-    const registry = new RepoRegistryStore(dataDir, tokens);
-    await registry.load();
+    const env = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+    const { config, tokens, repos: registry } = env;
     await registry.upsertRepo({
       id: "demo",
       name: "Demo",
@@ -116,11 +112,8 @@ describe("Pass 2: Ergonomics & safety upgrades", () => {
     await mkdir(dataDir, { recursive: true });
     await mkdir(repoDir, { recursive: true });
 
-    const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
-    const registry = new RepoRegistryStore(dataDir, tokens);
-    await registry.load();
+    const env = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+    const { config, tokens, repos: registry } = env;
     await registry.upsertRepo({
       id: "demo",
       name: "Demo",

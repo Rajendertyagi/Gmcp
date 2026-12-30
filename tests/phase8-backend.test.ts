@@ -2,12 +2,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { OAuthStore, loadOrCreateAuthPin } from "../src/auth/oauth.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { AuditLog } from "../src/security/audit.ts";
-import { RepoEventBus } from "../src/mcp/events.ts";
-import { SnapshotStore } from "../src/store/snapshots.ts";
 import { checkOAuthDiscovery } from "../src/tunnel/health-check.ts";
 import {
   mapBackendState,
@@ -18,7 +12,7 @@ import {
 import { createAdminRoutes } from "../src/http/routes-admin.ts";
 import { createAdminV2Routes } from "../src/http/routes-admin-v2.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -34,6 +28,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -49,17 +44,7 @@ async function startServer() {
   await Bun.write(path.join(repoDir, "package.json"), "{}");
   await Bun.write(path.join(repoDir, "note.txt"), "hello v1\n");
 
-  const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-  const tokens = new TokenStore(dataDir);
-  await tokens.load();
-  const oauth = new OAuthStore(dataDir);
-  await oauth.load();
-  await loadOrCreateAuthPin(dataDir);
-  const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-  const events = new RepoEventBus();
-  const snapshots = new SnapshotStore(dataDir);
-  const repos = new RepoRegistryStore(dataDir, tokens);
-  await repos.load();
+  const { config, configStore, tokens, oauth, audit, events, snapshots, repos } = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
   await repos.upsertRepo({
     id: "myrepo",
     name: "MyRepo",
@@ -303,7 +288,7 @@ describe("Phase 8 backend foundations", () => {
   test("edit creates snapshot + diff event, 1-click revert restores file, and activity filters work", async () => {
     const { base, repoDir, adminToken, events, tokens } = await startServer();
     const ah = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
-    const tok = (await tokens.issueToken({ clientId: "t", repoId: "myrepo", readOnly: false, resource: null })).accessToken;
+    const tok = (await tokens.issueToken({ clientId: "manual-api-token", repoId: "myrepo", readOnly: false, resource: null })).accessToken;
 
     const editRes = await fetch(`${base}/mcp/myrepo`, {
       method: "POST",
@@ -343,7 +328,7 @@ describe("Phase 8 backend foundations", () => {
   test("pause-writes clamps tools without revoking token; doctor, export, test, and pairing code work", async () => {
     const { base, adminToken, tokens, oauth } = await startServer();
     const ah = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
-    const tok = (await tokens.issueToken({ clientId: "t", repoId: "myrepo", readOnly: false, resource: null })).accessToken;
+    const tok = (await tokens.issueToken({ clientId: "manual-api-token", repoId: "myrepo", readOnly: false, resource: null })).accessToken;
 
     const pause = await fetch(`${base}/api/admin/repos/myrepo/pause-writes`, {
       method: "POST",

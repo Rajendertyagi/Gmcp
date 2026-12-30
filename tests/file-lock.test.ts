@@ -2,15 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { OAuthStore, loadOrCreateAuthPin } from "../src/auth/oauth.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { loadConfig } from "../src/config.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
 import { withFileLock } from "../src/mcp/tools/fs.ts";
 import { closeAllSessions } from "../src/mcp/transport.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
-import { AuditLog } from "../src/security/audit.ts";
-import { SnapshotStore } from "../src/store/snapshots.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -21,6 +16,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -93,22 +89,17 @@ describe("Per-file edit serialization", () => {
     await mkdir(dataDir, { recursive: true });
     await writeFile(path.join(repoRoot, "log.txt"), "start\n");
 
-    await Bun.write(path.join(dataDir, "config.json"), JSON.stringify({
-      schemaVersion: 1, port: 8788, bindHost: "127.0.0.1", publicBaseUrl: "", adminLocalOnly: true,
-      defaultProfile: "standard", mcpTransportMode: "stateless",
-    }, null, 2));
-    await Bun.write(path.join(dataDir, "repos.json"), JSON.stringify({
-      schemaVersion: 1,
-      repos: [{ id: "demo", name: "Demo", path: repoRoot, enabled: true, profile: "standard", allowWrite: true, allowShell: false }],
-    }, null, 2));
-
-    const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokenStore = new TokenStore(dataDir); await tokenStore.load();
-    const oauthStore = new OAuthStore(dataDir); await oauthStore.load();
-    await loadOrCreateAuthPin(dataDir);
-    const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-    const registry = new RepoRegistryStore(dataDir, tokenStore); await registry.load();
-    const snapshots = new SnapshotStore(dataDir);
+    const env = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+    const { config, tokens: tokenStore, audit, repos: registry, snapshots } = env;
+    await registry.upsertRepo({
+      id: "demo",
+      name: "Demo",
+      path: repoRoot,
+      enabled: true,
+      profile: "standard",
+      allowWrite: true,
+      allowShell: false,
+    });
 
     const server = Bun.serve({
       hostname: "127.0.0.1",
@@ -120,7 +111,7 @@ describe("Per-file edit serialization", () => {
     });
     servers.push(server);
     const base = server.url.toString().replace(/\/$/, "");
-    const token = await tokenStore.issueToken({ clientId: "test", repoId: "demo", readOnly: false, resource: `${base}/mcp/demo` });
+    const token = await tokenStore.issueToken({ clientId: "manual-api-token", repoId: "demo", readOnly: false, resource: `${base}/mcp/demo` });
 
     const lines = ["one", "two", "three", "four", "five", "six"];
     const responses = await Promise.all(lines.map((line) =>

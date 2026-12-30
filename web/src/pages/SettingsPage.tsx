@@ -10,6 +10,11 @@ import {
   Power,
   RotateCcw,
   FolderOpen,
+  Database,
+  HardDrive,
+  RefreshCw,
+  ShieldAlert,
+  Sparkles,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -24,7 +29,9 @@ import {
   type LimitGroup,
   type LimitSpec,
   type PrunedCounts,
+  type StorageStatusResponse,
 } from "@/lib/api";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -98,6 +105,15 @@ export function SettingsPage({
   const [doctorChecks, setDoctorChecks] = useState<DoctorCheck[] | null>(null);
   const [doctorBusy, setDoctorBusy] = useState(false);
 
+  const [storageStatus, setStorageStatus] = useState<StorageStatusResponse | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [storageBusy, setStorageBusy] = useState<string | null>(null);
+  const [restoreGenId, setRestoreGenId] = useState("");
+  const [restoreRevokeTokens, setRestoreRevokeTokens] = useState(true);
+  const [restoreConfirmText, setRestoreConfirmText] = useState("");
+  const [configRestoreConfirmText, setConfigRestoreConfirmText] = useState("");
+  const [factoryResetConfirmText, setFactoryResetConfirmText] = useState("");
+
   const limitSpecs = useMemo<LimitSpec[]>(() => state?.limitSpecs ?? [], [state?.limitSpecs]);
 
   const specsByGroup = useMemo(() => {
@@ -109,10 +125,23 @@ export function SettingsPage({
     return map;
   }, [limitSpecs]);
 
+  const refreshStorageStatus = async () => {
+    setStorageLoading(true);
+    try {
+      const res = await api<StorageStatusResponse>("/api/admin/storage/status");
+      setStorageStatus(res);
+    } catch {
+      // Storage status endpoint may be unavailable during maintenance
+    } finally {
+      setStorageLoading(false);
+    }
+  };
+
   useEffect(() => {
     void api<{ autostart: AutostartStatus }>("/api/admin/autostart")
       .then((r) => setAutostart(r.autostart))
       .catch(() => {});
+    void refreshStorageStatus();
   }, []);
 
   useEffect(() => {
@@ -251,7 +280,8 @@ export function SettingsPage({
   const commitSave = async () => {
     setSaving(true);
     try {
-      const currentLimits = state?.config.limits;
+      const cur = state?.config;
+      const currentLimits = cur?.limits;
       const modifiedLimits: Record<string, number> = {};
       for (const [k, raw] of Object.entries(limits)) {
         const trimmed = raw.trim();
@@ -261,24 +291,41 @@ export function SettingsPage({
         if (Number.isInteger(n)) modifiedLimits[k] = n;
       }
 
+      const nextRedirectHosts = redirectHosts.split(",").map((s) => s.trim()).filter(Boolean);
+      const nextCorsOrigins = corsOrigins.split(",").map((s) => s.trim()).filter(Boolean);
+      const patch: Record<string, unknown> = {};
+
+      if (!cur || publicBaseUrl.trim() !== cur.publicBaseUrl) patch.publicBaseUrl = publicBaseUrl.trim();
+      if (!cur || bindHost.trim() !== cur.bindHost) patch.bindHost = bindHost.trim();
+      if (!cur || Number(port) !== cur.port) patch.port = Number(port);
+      if (!cur || defaultProfile !== cur.defaultProfile) patch.defaultProfile = defaultProfile;
+      if (!cur || transportMode !== cur.mcpTransportMode) patch.mcpTransportMode = transportMode;
+      if (!cur || localAuthMode !== (cur.localAuthMode ?? "loopback_open")) patch.localAuthMode = localAuthMode;
+      if (!cur || allowEditsWithoutBackup !== Boolean(cur.allowEditsWithoutBackup)) {
+        patch.allowEditsWithoutBackup = allowEditsWithoutBackup;
+      }
+      if (!cur || JSON.stringify(nextRedirectHosts) !== JSON.stringify(cur.allowedRedirectHosts)) {
+        patch.allowedRedirectHosts = nextRedirectHosts;
+      }
+      if (!cur || JSON.stringify(nextCorsOrigins) !== JSON.stringify(cur.allowedCorsOrigins)) {
+        patch.allowedCorsOrigins = nextCorsOrigins;
+      }
+      if (Object.keys(modifiedLimits).length > 0) {
+        patch.limits = modifiedLimits;
+      }
+
+      if (Object.keys(patch).length === 0) {
+        toast.info("No changes to save");
+        return;
+      }
+
       const res = await api<{
         restartRequired: boolean;
         clamped?: ClampedLimitInfo[];
         pruned?: PrunedCounts;
       }>("/api/admin/config", {
         method: "POST",
-        body: JSON.stringify({
-          publicBaseUrl: publicBaseUrl.trim(),
-          bindHost: bindHost.trim(),
-          port: Number(port),
-          defaultProfile,
-          mcpTransportMode: transportMode,
-          localAuthMode,
-          allowEditsWithoutBackup,
-          allowedRedirectHosts: redirectHosts.split(",").map((s) => s.trim()).filter(Boolean),
-          allowedCorsOrigins: corsOrigins.split(",").map((s) => s.trim()).filter(Boolean),
-          ...(Object.keys(modifiedLimits).length > 0 ? { limits: modifiedLimits } : {}),
-        }),
+        body: JSON.stringify(patch),
       });
 
       const notes: string[] = [];
@@ -299,8 +346,8 @@ export function SettingsPage({
       }
 
       const baseMsg = res.restartRequired
-        ? "Saved (restart required for port/bindHost)"
-        : "Settings saved & applied live";
+        ? "Bootstrap settings saved to config.json (restart required for port/bindHost)"
+        : "Runtime settings saved to SQLite & applied live";
       toast.success(notes.length > 0 ? `${baseMsg}. ${notes.join("; ")}.` : baseMsg);
       onSaved(res.restartRequired);
     } catch (err) {
@@ -360,6 +407,118 @@ export function SettingsPage({
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Export failed");
     }
+  };
+  const createStorageBackup = async () => {
+    setStorageBusy("backup");
+    try {
+      const res = await api<{ ok: boolean; backup: { generationId: string } }>("/api/admin/storage/backups/create", {
+        method: "POST",
+      });
+      toast.success(`Backup created: ${res.backup.generationId}`);
+      await refreshStorageStatus();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Backup failed");
+    } finally {
+      setStorageBusy(null);
+    }
+  };
+
+  const runStorageVacuum = async () => {
+    setStorageBusy("vacuum");
+    try {
+      const res = await api<{ ok: boolean; durationMs: number }>("/api/admin/storage/vacuum", {
+        method: "POST",
+      });
+      toast.success(`SQLite VACUUM completed in ${res.durationMs} ms`);
+      await refreshStorageStatus();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "VACUUM failed");
+    } finally {
+      setStorageBusy(null);
+    }
+  };
+
+  const runBackupRestore = async () => {
+    if (!restoreGenId) {
+      toast.error("Select a backup generation first.");
+      return;
+    }
+    if (restoreConfirmText.trim() !== "RESTORE") {
+      toast.error("Type RESTORE to confirm.");
+      return;
+    }
+    setStorageBusy("restore");
+    try {
+      await api("/api/admin/storage/restore", {
+        method: "POST",
+        body: JSON.stringify({
+          kind: "backup",
+          generationId: restoreGenId,
+          revokeTokens: restoreRevokeTokens,
+          confirm: "RESTORE",
+        }),
+      });
+      toast.success(`Restored backup ${restoreGenId}. Reloading state...`);
+      setRestoreConfirmText("");
+      await refreshStorageStatus();
+      onSaved(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Restore failed");
+    } finally {
+      setStorageBusy(null);
+    }
+  };
+
+  const runConfigBackupRestore = async () => {
+    if (configRestoreConfirmText.trim() !== "RESTORE_CONFIG") {
+      toast.error("Type RESTORE_CONFIG to confirm.");
+      return;
+    }
+    setStorageBusy("config_restore");
+    try {
+      await api("/api/admin/storage/restore", {
+        method: "POST",
+        body: JSON.stringify({
+          kind: "config_backup",
+          confirm: "RESTORE_CONFIG",
+        }),
+      });
+      toast.success("Bootstrap config.json restored from backup (restart recommended if port/bindHost changed).");
+      setConfigRestoreConfirmText("");
+      await refreshStorageStatus();
+      onSaved(true);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Config restore failed");
+    } finally {
+      setStorageBusy(null);
+    }
+  };
+
+  const runFactoryReset = async () => {
+    if (factoryResetConfirmText.trim() !== "FACTORY_RESET") {
+      toast.error("Type FACTORY_RESET to confirm.");
+      return;
+    }
+    setStorageBusy("reset");
+    try {
+      await api("/api/admin/storage/reset", {
+        method: "POST",
+        body: JSON.stringify({ confirm: "FACTORY_RESET" }),
+      });
+      toast.success("Factory reset completed. Reloading...");
+      setFactoryResetConfirmText("");
+      window.location.reload();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Factory reset failed");
+    } finally {
+      setStorageBusy(null);
+    }
+  };
+
+  const formatBytes = (bytes: number): string => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   };
 
   const effectiveRetention = Number(limits.eventRetentionDays) || state?.config.limits.eventRetentionDays || 7;
@@ -644,6 +803,213 @@ export function SettingsPage({
       </form>
 
       <GitPolicyEditor mode="global" />
+
+      <Card>
+        <CardHeader className="flex-row items-start justify-between gap-3 flex-wrap">
+          <div>
+            <CardTitle className="flex items-center gap-2">
+              <Database className="h-4 w-4 text-primary" />
+              Storage, Backups &amp; Recovery
+            </CardTitle>
+            <CardDescription>
+              SQLite persistence (<code>gmcp.sqlite</code>) with verified snapshot backups, maintenance telemetry, and crash-safe restore/reset.
+            </CardDescription>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={storageLoading || storageBusy !== null}
+              onClick={() => void refreshStorageStatus()}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${storageLoading ? "animate-spin" : ""}`} />
+              Refresh
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={storageBusy !== null}
+              onClick={() => void runStorageVacuum()}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              {storageBusy === "vacuum" ? "Optimizing..." : "Optimize (VACUUM)"}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={storageBusy !== null}
+              onClick={() => void createStorageBackup()}
+            >
+              <HardDrive className="h-3.5 w-3.5" />
+              {storageBusy === "backup" ? "Backing up..." : "Create backup"}
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4 text-xs">
+          {storageStatus ? (
+            <>
+              <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="rounded-md border border-border bg-background p-3 space-y-1">
+                  <div className="text-muted-foreground">Backend &amp; Schema</div>
+                  <div className="font-mono font-medium flex items-center gap-2">
+                    <span>SQLite v{storageStatus.schemaVersion}</span>
+                    <Badge variant={storageStatus.maintenance.state === "idle" ? "success" : "warning"}>
+                      {storageStatus.maintenance.state}
+                    </Badge>
+                  </div>
+                </div>
+                <div className="rounded-md border border-border bg-background p-3 space-y-1">
+                  <div className="text-muted-foreground">Database / WAL Size</div>
+                  <div className="font-mono font-medium">
+                    {formatBytes(storageStatus.dbBytes)} / {formatBytes(storageStatus.walBytes)}
+                  </div>
+                </div>
+                <div className="rounded-md border border-border bg-background p-3 space-y-1">
+                  <div className="text-muted-foreground">Live Telemetry</div>
+                  <div className="font-mono">
+                    {storageStatus.maintenance.activeDbOps} DB ops · {storageStatus.maintenance.sseStreamCount} SSE
+                  </div>
+                </div>
+                <div className="rounded-md border border-border bg-background p-3 space-y-1">
+                  <div className="text-muted-foreground">Last Daily Backup</div>
+                  <div className="font-mono truncate">
+                    {storageStatus.maintenance.lastDailyBackupMs > 0
+                      ? new Date(storageStatus.maintenance.lastDailyBackupMs).toLocaleString()
+                      : "None yet"}
+                  </div>
+                </div>
+              </div>
+
+              {storageStatus.maintenance.hasUnresolvedJournals ? (
+                <div className="rounded-md border border-warning/50 bg-warning/10 px-3 py-2 flex items-center gap-2 text-warning">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>Unresolved maintenance journal detected. Review backups or restart into Safe Recovery Mode.</span>
+                </div>
+              ) : null}
+
+              <div className="space-y-2">
+                <div className="font-medium">Verified Backups ({storageStatus.backups.length})</div>
+                {storageStatus.backups.length === 0 ? (
+                  <div className="rounded-md border border-border bg-muted/30 px-3 py-2 text-muted-foreground">
+                    No verified backup generations yet. Click <strong>Create backup</strong> to snapshot SQLite and bootstrap config.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {storageStatus.backups.map((b) => (
+                      <div
+                        key={b.generationId}
+                        className="flex items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-2 flex-wrap"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="font-mono font-medium flex items-center gap-2">
+                            <span>{b.generationId}</span>
+                            <Badge variant={b.verified ? "success" : "destructive"}>
+                              {b.verified ? b.reason : "unverified"}
+                            </Badge>
+                          </div>
+                          <div className="text-muted-foreground">
+                            {new Date(b.createdAtIso).toLocaleString()} · {formatBytes(b.dbBytes)} · schema v{b.schemaVersion}
+                          </div>
+                        </div>
+                        <Button
+                          type="button"
+                          variant={restoreGenId === b.generationId ? "default" : "outline"}
+                          size="sm"
+                          disabled={!b.verified || storageBusy !== null}
+                          onClick={() => setRestoreGenId(b.generationId)}
+                        >
+                          Select for restore
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="grid md:grid-cols-2 gap-3 pt-2 border-t border-border">
+                <div className="rounded-md border border-border bg-background p-3 space-y-2.5">
+                  <div className="font-medium">Restore Selected Backup</div>
+                  <div className="text-muted-foreground">
+                    Target:{" "}
+                    <code className="font-mono text-foreground">{restoreGenId || "(select a backup above)"}</code>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">Revoke all OAuth/API tokens on restore</span>
+                    <Switch
+                      checked={restoreRevokeTokens}
+                      onChange={setRestoreRevokeTokens}
+                      label={restoreRevokeTokens ? "Revoke" : "Keep"}
+                      ariaLabel="Revoke tokens on restore"
+                    />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      value={restoreConfirmText}
+                      onChange={(e) => setRestoreConfirmText(e.target.value)}
+                      placeholder="Type RESTORE to confirm"
+                      className="font-mono text-xs h-8"
+                    />
+                    <Button
+                      type="button"
+                      variant="destructive"
+                      size="sm"
+                      disabled={!restoreGenId || restoreConfirmText.trim() !== "RESTORE" || storageBusy !== null}
+                      onClick={() => void runBackupRestore()}
+                    >
+                      {storageBusy === "restore" ? "Restoring..." : "Restore"}
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="rounded-md border border-border bg-background p-3 space-y-2.5">
+                  <div className="font-medium flex items-center gap-1.5">
+                    <ShieldAlert className="h-3.5 w-3.5 text-destructive" />
+                    Recovery &amp; Factory Reset
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      value={configRestoreConfirmText}
+                      onChange={(e) => setConfigRestoreConfirmText(e.target.value)}
+                      placeholder="Type RESTORE_CONFIG"
+                      className="font-mono text-xs h-8"
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={configRestoreConfirmText.trim() !== "RESTORE_CONFIG" || storageBusy !== null}
+                      onClick={() => void runConfigBackupRestore()}
+                    >
+                      Restore config.json
+                    </Button>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      value={factoryResetConfirmText}
+                      onChange={(e) => setFactoryResetConfirmText(e.target.value)}
+                      placeholder="Type FACTORY_RESET"
+                      className="font-mono text-xs h-8"
+                    />
+                    <Button
+                      type="button"
+                      variant="destructive"
+                      size="sm"
+                      disabled={factoryResetConfirmText.trim() !== "FACTORY_RESET" || storageBusy !== null}
+                      onClick={() => void runFactoryReset()}
+                    >
+                      {storageBusy === "reset" ? "Resetting..." : "Factory Reset"}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="text-muted-foreground">Loading storage status...</div>
+          )}
+        </CardContent>
+      </Card>
 
       <Card>
         <CardHeader>

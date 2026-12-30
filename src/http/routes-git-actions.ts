@@ -1,7 +1,7 @@
 import path from "node:path";
 import { z } from "zod";
 import type { AppConfig, RepoEntry } from "../types.ts";
-import type { JsonStore } from "../store/json-store.ts";
+import type { AppConfigStore } from "../config.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
 import type { AuditLog } from "../security/audit.ts";
 import { GitService } from "../git/service.ts";
@@ -14,7 +14,7 @@ import { normalizeFsPath } from "../git/validators.ts";
 export interface AdminGitActionsDeps {
   repos: RepoRegistryStore;
   config: AppConfig;
-  configStore?: JsonStore<AppConfig>;
+  configStore?: AppConfigStore;
   audit?: AuditLog;
   gitService: GitService;
   gitApprovals: GitApprovalQueue;

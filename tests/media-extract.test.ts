@@ -3,11 +3,9 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { convert } from "@p10node/convert";
-import { loadConfig } from "../src/config.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
 import { extractCsv, extractOffice, extractPdf } from "../src/util/media-extract.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const TINY_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
@@ -53,6 +51,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -116,11 +115,7 @@ describe("Batch 4C read_media_file extractors", () => {
     await writeFile(path.join(repoDir, "pic.png"), TINY_PNG);
     await writeFile(path.join(repoDir, "unknown.xyz"), "hello");
 
-    const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
-    const registry = new RepoRegistryStore(dataDir, tokens);
-    await registry.load();
+    const { config, tokens, repos: registry } = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
     await registry.upsertRepo({
       id: "demo",
       name: "Demo",

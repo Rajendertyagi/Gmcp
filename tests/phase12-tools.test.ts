@@ -3,13 +3,8 @@ import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { AuditLog } from "../src/security/audit.ts";
-import { RepoEventBus } from "../src/mcp/events.ts";
-import { SnapshotStore } from "../src/store/snapshots.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -25,6 +20,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -60,14 +56,7 @@ async function startServer() {
   await Bun.write(path.join(repoDir, "node_modules", "pkg", "index.js"), "ignored");
   await Bun.write(path.join(repoDir, "src", "main.ts"), "foo bar foo\n");
 
-  const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-  const tokens = new TokenStore(dataDir);
-  await tokens.load();
-  const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-  const events = new RepoEventBus();
-  const snapshots = new SnapshotStore(dataDir);
-  const repos = new RepoRegistryStore(dataDir, tokens);
-  await repos.load();
+  const { config, tokens, audit, events, snapshots, repos } = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
   await repos.upsertRepo({
     id: "demo",
     name: "Demo",
@@ -100,8 +89,8 @@ async function startServer() {
   });
   servers.push(server);
   const base = server.url.toString().replace(/\/$/, "");
-  const tok = (await tokens.issueToken({ clientId: "t", repoId: "demo", readOnly: false, resource: null })).accessToken;
-  const tokRo = (await tokens.issueToken({ clientId: "t", repoId: "demo", readOnly: true, resource: null })).accessToken;
+  const tok = (await tokens.issueToken({ clientId: "manual-api-token", repoId: "demo", readOnly: false, resource: null })).accessToken;
+  const tokRo = (await tokens.issueToken({ clientId: "manual-api-token", repoId: "demo", readOnly: true, resource: null })).accessToken;
 
   const call = async (route: string, token: string, name: string, args: Record<string, unknown> = {}) => {
     const r = await fetch(`${base}${route}`, {

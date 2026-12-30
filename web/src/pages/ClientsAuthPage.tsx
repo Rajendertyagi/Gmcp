@@ -299,7 +299,7 @@ export function ClientsAuthPage({ state, tunnel }: { state: AdminState | null; t
         <Card>
           <CardHeader>
             <CardTitle>Static Approval PIN</CardTitle>
-            <CardDescription className="truncate font-mono text-xs">{pinPath || "data/auth_pin.txt"}</CardDescription>
+            <CardDescription className="truncate font-mono text-xs">{pinPath || "SQLite secrets store (gmcp.sqlite)"}</CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
             <div className="flex items-center justify-between rounded-md border border-border bg-background px-3 py-2">
@@ -501,7 +501,7 @@ export function ClientsAuthPage({ state, tunnel }: { state: AdminState | null; t
       <ConfirmDialog
         open={rotatePinOpen}
         title="Rotate static approval PIN?"
-        description="Existing OAuth tokens keep working, but the previous PIN in data/auth_pin.txt will stop working immediately."
+        description="Existing OAuth tokens keep working, but the previous static approval PIN will stop working immediately."
         confirmLabel="Rotate"
         destructive
         onClose={() => setRotatePinOpen(false)}

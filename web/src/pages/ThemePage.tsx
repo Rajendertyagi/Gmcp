@@ -148,7 +148,7 @@ export function ThemePage() {
             Theme
           </h1>
           <p className="text-xs text-muted-foreground mt-0.5">
-            Paste tweakcn JSON or <code>:root</code> / <code>.dark</code> CSS. Saved to <code>data/theme.json</code> and applied live with no restart.
+            Paste tweakcn JSON or <code>:root</code> / <code>.dark</code> CSS. Saved to SQLite (<code>gmcp.sqlite</code>) and applied live with no restart.
           </p>
         </div>
         <div className="flex items-center gap-2">

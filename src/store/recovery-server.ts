@@ -191,38 +191,156 @@ function buildRecoveryAdminHtml(): string {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>GMcp Safe Recovery Mode</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; color: #111; background: #fafafa; }
-    h1 { font-size: 1.4rem; margin-bottom: 0.5rem; }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 780px; margin: 2rem auto; padding: 0 1rem; color: #111; background: #fafafa; }
+    h1 { font-size: 1.4rem; margin-bottom: 0.4rem; }
+    h2 { font-size: 1.05rem; margin: 0 0 0.5rem 0; }
     .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
-    label { display: block; font-weight: 600; margin-bottom: 0.35rem; }
-    input[type="password"], input[type="text"] { width: 100%; box-sizing: border-box; padding: 0.5rem; font-family: monospace; }
-    button { margin-top: 0.5rem; padding: 0.5rem 0.9rem; cursor: pointer; }
-    pre { background: #f3f3f3; padding: 0.75rem; border-radius: 6px; overflow: auto; font-size: 0.85rem; }
+    label { display: block; font-weight: 600; margin: 0.4rem 0 0.25rem 0; font-size: 0.9rem; }
+    input[type="password"], input[type="text"], select { width: 100%; box-sizing: border-box; padding: 0.5rem; font-family: monospace; border: 1px solid #ccc; border-radius: 4px; }
+    .row { display: flex; gap: 0.5rem; align-items: center; margin-top: 0.5rem; flex-wrap: wrap; }
+    button { padding: 0.45rem 0.9rem; cursor: pointer; border: 1px solid #999; border-radius: 4px; background: #f5f5f5; font-weight: 600; }
+    button.danger { border-color: #b91c1c; color: #b91c1c; background: #fef2f2; }
+    pre { background: #f3f3f3; padding: 0.75rem; border-radius: 6px; overflow: auto; font-size: 0.82rem; max-height: 320px; }
+    .hint { color: #555; font-size: 0.85rem; margin: 0.25rem 0 0.5rem 0; }
   </style>
 </head>
 <body>
   <h1>GMcp Safe Recovery Mode</h1>
-  <p>Enter the local recovery token printed in your GMcp console to inspect storage status or run recovery actions.</p>
+  <p class="hint">Public MCP, OAuth, and tunnel services are disabled. Enter the local recovery token printed in your GMcp console to inspect storage status or run recovery actions.</p>
+
   <div class="card">
     <label for="token">Recovery Token</label>
     <input id="token" type="password" autocomplete="off" placeholder="Paste recovery token from console" />
-    <button id="btn-status" type="button">Load Status</button>
+    <div class="row">
+      <button id="btn-status" type="button">Load Status &amp; Backups</button>
+    </div>
   </div>
+
   <div class="card">
+    <h2>1. Restore Verified Backup</h2>
+    <label for="backup-select">Backup Generation</label>
+    <select id="backup-select"><option value="">-- Load status first --</option></select>
+    <div class="row">
+      <input id="revoke-tokens" type="checkbox" checked />
+      <label for="revoke-tokens" style="display:inline;margin:0;font-weight:400;">Revoke all active OAuth &amp; manual API tokens on restore</label>
+    </div>
+    <label for="confirm-restore">Type <code>RESTORE</code> to confirm</label>
+    <input id="confirm-restore" type="text" autocomplete="off" placeholder="RESTORE" />
+    <div class="row">
+      <button id="btn-restore-backup" type="button">Restore Backup</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>2. Recover Bootstrap Config Only</h2>
+    <p class="hint">Restores <code>config.json</code> from validated <code>config.json.bak</code> when no unresolved maintenance journal exists.</p>
+    <label for="confirm-config">Type <code>RESTORE_CONFIG</code> to confirm</label>
+    <input id="confirm-config" type="text" autocomplete="off" placeholder="RESTORE_CONFIG" />
+    <div class="row">
+      <button id="btn-restore-config" type="button">Restore config.json from .bak</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>3. Factory Reset (Quarantines Existing Data)</h2>
+    <p class="hint">Moves existing database and config artifacts into <code>data/quarantine/</code> and initializes a fresh empty SQLite database.</p>
+    <label for="confirm-reset">Type <code>FACTORY_RESET</code> to confirm</label>
+    <input id="confirm-reset" type="text" autocomplete="off" placeholder="FACTORY_RESET" />
+    <div class="row">
+      <button id="btn-factory-reset" class="danger" type="button">Execute Factory Reset</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>4. Restart GMcp</h2>
+    <label for="confirm-restart">Type <code>RESTART</code> to confirm</label>
+    <input id="confirm-restart" type="text" autocomplete="off" placeholder="RESTART" />
+    <div class="row">
+      <button id="btn-restart" type="button">Restart Server</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Output</h2>
     <pre id="output">Waiting for recovery token...</pre>
   </div>
+
   <script>
     const out = document.getElementById("output");
     const tokenEl = document.getElementById("token");
-    document.getElementById("btn-status").addEventListener("click", async () => {
+    const backupSelect = document.getElementById("backup-select");
+
+    function getToken() {
       const token = tokenEl.value.trim();
-      if (!token) { out.textContent = "Enter the recovery token from the local console first."; return; }
+      if (!token) {
+        out.textContent = "Enter the recovery token from the local console first.";
+        return null;
+      }
+      return token;
+    }
+
+    async function apiCall(path, method, body) {
+      const token = getToken();
+      if (!token) return null;
       try {
-        const res = await fetch("/api/recovery/status", { headers: { "X-GMCP-Recovery-Token": token } });
-        out.textContent = JSON.stringify(await res.json(), null, 2);
+        const res = await fetch(path, {
+          method,
+          headers: {
+            "X-GMCP-Recovery-Token": token,
+            ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        });
+        const data = await res.json();
+        out.textContent = JSON.stringify({ status: res.status, ...data }, null, 2);
+        return data;
       } catch (err) {
         out.textContent = String(err);
+        return null;
       }
+    }
+
+    document.getElementById("btn-status").addEventListener("click", async () => {
+      const data = await apiCall("/api/recovery/status", "GET");
+      if (data && Array.isArray(data.backups)) {
+        backupSelect.innerHTML = "";
+        if (data.backups.length === 0) {
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "-- No verified backups found --";
+          backupSelect.appendChild(opt);
+        } else {
+          for (const b of data.backups) {
+            const opt = document.createElement("option");
+            opt.value = b.generationId;
+            opt.textContent = b.generationId + " (" + b.reason + ", " + b.createdAtIso + ")";
+            backupSelect.appendChild(opt);
+          }
+        }
+      }
+    });
+
+    document.getElementById("btn-restore-backup").addEventListener("click", async () => {
+      const generationId = backupSelect.value;
+      const confirm = document.getElementById("confirm-restore").value.trim();
+      const revokeTokens = document.getElementById("revoke-tokens").checked;
+      if (!generationId) { out.textContent = "Select a verified backup generation first."; return; }
+      await apiCall("/api/recovery/restore", "POST", { kind: "backup", generationId, revokeTokens, confirm });
+    });
+
+    document.getElementById("btn-restore-config").addEventListener("click", async () => {
+      const confirm = document.getElementById("confirm-config").value.trim();
+      await apiCall("/api/recovery/restore", "POST", { kind: "config_backup", confirm });
+    });
+
+    document.getElementById("btn-factory-reset").addEventListener("click", async () => {
+      const confirm = document.getElementById("confirm-reset").value.trim();
+      await apiCall("/api/recovery/reset", "POST", { confirm });
+    });
+
+    document.getElementById("btn-restart").addEventListener("click", async () => {
+      const confirm = document.getElementById("confirm-restart").value.trim();
+      await apiCall("/api/recovery/restart", "POST", { confirm });
     });
   </script>
 </body>

@@ -2,18 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { OAuthStore, loadOrCreateAuthPin } from "../src/auth/oauth.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { AuditLog } from "../src/security/audit.ts";
 import { handleHealth } from "../src/http/routes-health.ts";
 import { createAdminRoutes, guardAdminPageRequest } from "../src/http/routes-admin.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
 import { createOAuthRoutes } from "../src/http/routes-oauth.ts";
 import { closeAllSessions } from "../src/mcp/transport.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
-import { SnapshotStore } from "../src/store/snapshots.ts";
 import adminHtml from "../web/dist/index.html" with { type: "text" };
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -30,6 +25,7 @@ async function stopAll() {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -59,22 +55,21 @@ async function startServer() {
   await mkdir(dataDir, { recursive: true });
   await writeFile(path.join(repoRoot, "hello.txt"), "hello PLACEHOLDER world\n");
 
-  await Bun.write(path.join(dataDir, "config.json"), JSON.stringify({
-    schemaVersion: 1, port: 8788, bindHost: "127.0.0.1", publicBaseUrl: "", adminLocalOnly: true,
-    defaultProfile: "standard", mcpTransportMode: "stateless", limits: { maxLogTailBytes: 131072 },
-  }, null, 2));
-  await Bun.write(path.join(dataDir, "repos.json"), JSON.stringify({
-    schemaVersion: 1,
-    repos: [{ id: "demo", name: "Demo", path: repoRoot, enabled: true, profile: "standard", allowWrite: true, allowShell: false }],
-  }, null, 2));
-
-  const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-  const tokenStore = new TokenStore(dataDir); await tokenStore.load();
-  const oauthStore = new OAuthStore(dataDir); await oauthStore.load();
-  await loadOrCreateAuthPin(dataDir);
-  const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-  const registry = new RepoRegistryStore(dataDir, tokenStore); await registry.load();
-  const snapshots = new SnapshotStore(dataDir);
+  const env = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+  await env.configStore.update((c) => ({
+    ...c,
+    limits: { ...c.limits, maxLogTailBytes: 131072 },
+  }));
+  const { config, tokens: tokenStore, oauth: oauthStore, audit, repos: registry, snapshots } = env;
+  await registry.upsertRepo({
+    id: "demo",
+    name: "Demo",
+    path: repoRoot,
+    enabled: true,
+    profile: "standard",
+    allowWrite: true,
+    allowShell: false,
+  });
   const instanceId = Bun.randomUUIDv7();
   const getPublicBaseUrl = () => config.publicBaseUrl;
 
@@ -152,7 +147,7 @@ describe("Phase 5 admin UI + logs", () => {
 
   test("fs_edit_file preserves literal $& / $1 / $$ in replacement text", async () => {
     const { base, repoRoot, tokenStore } = await startServer();
-    const token = await tokenStore.issueToken({ clientId: "test", repoId: "demo", readOnly: false, resource: `${base}/mcp/demo` });
+    const token = await tokenStore.issueToken({ clientId: "manual-api-token", repoId: "demo", readOnly: false, resource: `${base}/mcp/demo` });
 
     const res = await fetch(`${base}/mcp/demo`, {
       method: "POST",

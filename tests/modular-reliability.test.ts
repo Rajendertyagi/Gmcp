@@ -6,16 +6,12 @@ import { evaluateRestartBudget, waitForRestartDelay } from "../src/ops/restart-p
 import { getCrashLogPath, logCrashCause } from "../src/ops/supervisor.ts";
 import { withFileLocks } from "../src/store/file-lock.ts";
 import { ensureBackupBeforeMutate } from "../src/store/file-guard.ts";
-import { SnapshotStore } from "../src/store/snapshots.ts";
 
 import { mkdirSync } from "node:fs";
-import { loadConfig } from "../src/config.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { AuditLog } from "../src/security/audit.ts";
 import { createAdminRoutes } from "../src/http/routes-admin.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
 import { getManagedProcess, killAllManagedProcesses, listManagedProcesses, spawnManagedProcess, stopManagedProcess } from "../src/mcp/tools/proc.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -32,6 +28,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     rmSync(dir, { recursive: true, force: true });
@@ -112,7 +109,7 @@ describe("file-guard ensureBackupBeforeMutate", () => {
     expect(allowed.warning).toBeTruthy();
 
     const dir = makeTempDir();
-    const store = new SnapshotStore(dir);
+    const { snapshots: store } = await openTestStoresInDir(dir);
     const saved = await ensureBackupBeforeMutate({
       snapshots: store,
       repoId: "repo1",
@@ -154,12 +151,7 @@ describe("end-to-end reliability regressions", () => {
     const dir = makeTempDir();
     const dataDir = path.join(dir, "data");
     mkdirSync(dataDir, { recursive: true });
-    const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
-    const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-    const repos = new RepoRegistryStore(dataDir, tokens);
-    await repos.load();
+    const { config, configStore, tokens, audit, repos } = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
 
     const server = Bun.serve({
       hostname: "127.0.0.1",
@@ -220,13 +212,7 @@ describe("end-to-end reliability regressions", () => {
     mkdirSync(repoDir, { recursive: true });
     writeFileSync(path.join(repoDir, "log.txt"), "start:", "utf8");
 
-    const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
-    const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-    const snapshots = new SnapshotStore(dataDir);
-    const repos = new RepoRegistryStore(dataDir, tokens);
-    await repos.load();
+    const { config, tokens, audit, snapshots, repos } = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
     await repos.upsertRepo({
       id: "demo",
       name: "Demo",
@@ -429,14 +415,8 @@ describe("end-to-end reliability regressions", () => {
     const zipPath = path.join(repoDir, "archive.zip");
     await Bun.Archive.write(zipPath, { "bin4.dat": new Uint8Array([0, 1, 2, 3]) }, { format: "zip" });
 
-    const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+    const { config, tokens, audit, snapshots, repos } = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
     config.allowEditsWithoutBackup = true;
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
-    const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-    const snapshots = new SnapshotStore(dataDir);
-    const repos = new RepoRegistryStore(dataDir, tokens);
-    await repos.load();
     await repos.upsertRepo({
       id: "demo",
       name: "Demo",

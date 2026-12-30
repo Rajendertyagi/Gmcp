@@ -1,0 +1,293 @@
+import {
+  appConfigSchema,
+  applyEnvOverrides,
+  DEFAULT_ALLOWED_REDIRECT_HOSTS,
+  DEFAULT_CONFIG,
+  type AppConfigStore,
+} from "../config.ts";
+import type { AppConfig } from "../types.ts";
+import { BackupRestoreError, type MaintenanceController } from "./backup.ts";
+import {
+  BOOTSTRAP_CONFIG_SCHEMA_VERSION,
+  DEFAULT_BOOTSTRAP_CONFIG,
+  hasChangedBootstrapFields,
+  loadBootstrapConfig,
+  type BootstrapConfig,
+} from "./bootstrap-config.ts";
+import type { GmcpDatabase } from "./database.ts";
+import {
+  RUNTIME_SETTINGS_KEYS,
+  SqliteAuditLog,
+  SqliteEventBus,
+  SqliteGoalsStore,
+  SqliteOAuthStore,
+  SqliteRepoRegistryStore,
+  SqliteSecretsStore,
+  SqliteSettingsStore,
+  SqliteSnapshotStore,
+  SqliteSteerStore,
+  SqliteThemeStore,
+  SqliteTokenStore,
+  type RuntimeSettings,
+} from "./sqlite/index.ts";
+
+export interface RuntimeStores {
+  readonly db: GmcpDatabase;
+  readonly settings: SqliteSettingsStore;
+  readonly secrets: SqliteSecretsStore;
+  readonly tokens: SqliteTokenStore;
+  readonly oauth: SqliteOAuthStore;
+  readonly repos: SqliteRepoRegistryStore;
+  readonly audit: SqliteAuditLog;
+  readonly events: SqliteEventBus;
+  readonly snapshots: SqliteSnapshotStore;
+  readonly goals: SqliteGoalsStore;
+  readonly steer: SqliteSteerStore;
+  readonly theme: SqliteThemeStore;
+}
+
+function extractRuntimeSettings(config: AppConfig): RuntimeSettings {
+  const out: Partial<RuntimeSettings> = {};
+  for (const key of RUNTIME_SETTINGS_KEYS) {
+    (out as Record<string, unknown>)[key] = config[key];
+  }
+  return out as RuntimeSettings;
+}
+
+function ensureDefaultRedirectHosts(config: AppConfig): { next: AppConfig; changed: boolean } {
+  const existing = new Set(config.allowedRedirectHosts.map((h) => h.trim().toLowerCase()));
+  const missing = DEFAULT_ALLOWED_REDIRECT_HOSTS.filter((h) => !existing.has(h.toLowerCase()));
+  if (missing.length === 0) return { next: config, changed: false };
+  return {
+    next: { ...config, allowedRedirectHosts: [...config.allowedRedirectHosts, ...missing] },
+    changed: true,
+  };
+}
+
+/**
+ * Authoritative configuration store backed by:
+ * - Minimal bootstrap `data/config.json` (+ `.bak`) for `bindHost` and `port` only
+ * - SQLite `settings` table for all runtime configuration
+ * - Environment overrides applied in memory only
+ */
+export class SqliteAppConfigStore implements AppConfigStore {
+  private readonly dataDir: string;
+  private readonly env: Record<string, string | undefined>;
+  private readonly getMaintenance: () => MaintenanceController;
+  private readonly getStores: () => RuntimeStores;
+
+  /**
+   * Mutable live config object shared by reference across routes and tools so
+   * database reopens/restores update every consumer without stale references.
+   */
+  readonly current: AppConfig = structuredClone(DEFAULT_CONFIG);
+  private persistedBootstrap: BootstrapConfig = { ...DEFAULT_BOOTSTRAP_CONFIG };
+  private persistedRuntime: RuntimeSettings = extractRuntimeSettings(DEFAULT_CONFIG);
+  private bootstrapRecoveredFromBackup = false;
+
+  constructor(options: {
+    dataDir: string;
+    env: Record<string, string | undefined>;
+    getMaintenance: () => MaintenanceController;
+    getStores: () => RuntimeStores;
+  }) {
+    this.dataDir = options.dataDir;
+    this.env = options.env;
+    this.getMaintenance = options.getMaintenance;
+    this.getStores = options.getStores;
+  }
+
+  getBootstrapRecoveredFromBackup(): boolean {
+    return this.bootstrapRecoveredFromBackup;
+  }
+
+  getPersistedBootstrap(): BootstrapConfig {
+    return { ...this.persistedBootstrap };
+  }
+
+  get(): AppConfig {
+    return this.current;
+  }
+
+  async syncFromStorage(stores: RuntimeStores): Promise<AppConfig> {
+    const boot = await loadBootstrapConfig(this.dataDir, this.env);
+    this.persistedBootstrap = { ...boot.fileConfig };
+    this.bootstrapRecoveredFromBackup = boot.recoveredFromBackup;
+
+    const runtimeLoaded = await stores.settings.load();
+    const mergedRaw = appConfigSchema.parse({
+      ...DEFAULT_CONFIG,
+      ...runtimeLoaded,
+      schemaVersion: 1,
+      bindHost: boot.fileConfig.bindHost,
+      port: boot.fileConfig.port,
+    });
+    const { next: merged, changed } = ensureDefaultRedirectHosts(mergedRaw);
+    if (changed) {
+      await stores.settings.update(() => ({ allowedRedirectHosts: merged.allowedRedirectHosts }));
+    }
+
+    this.persistedRuntime = extractRuntimeSettings(merged);
+    const effective = applyEnvOverrides(merged, this.env);
+    Object.assign(this.current, effective);
+    return this.current;
+  }
+
+  async update(updater: (current: AppConfig) => AppConfig): Promise<AppConfig> {
+    const maintenance = this.getMaintenance();
+    // Compute against the authoritative persisted state (not env-overridden bindHost/port)
+    const persistedBase: AppConfig = appConfigSchema.parse({
+      ...DEFAULT_CONFIG,
+      ...this.persistedRuntime,
+      schemaVersion: 1,
+      bindHost: this.persistedBootstrap.bindHost,
+      port: this.persistedBootstrap.port,
+    });
+
+    const candidate = appConfigSchema.parse(updater(structuredClone(persistedBase)));
+    const bootstrapChanged = hasChangedBootstrapFields(this.persistedBootstrap, candidate);
+    const nextBootstrap: BootstrapConfig = {
+      schemaVersion: BOOTSTRAP_CONFIG_SCHEMA_VERSION,
+      bindHost: candidate.bindHost.trim(),
+      port: candidate.port,
+    };
+    const nextRuntime = extractRuntimeSettings(candidate);
+
+    // 1. Write minimal bootstrap config ONLY if bindHost or port actually changed.
+    if (bootstrapChanged) {
+      await maintenance.saveBootstrapConfig(nextBootstrap);
+      this.persistedBootstrap = nextBootstrap;
+    }
+
+    // 2. Write changed runtime settings atomically to SQLite under maintenance gating.
+    await maintenance.runDbOperation(async () => {
+      const stores = this.getStores();
+      const changedRuntimePatch: Partial<RuntimeSettings> = {};
+      let hasRuntimeChanges = false;
+      for (const key of RUNTIME_SETTINGS_KEYS) {
+        if (JSON.stringify(this.persistedRuntime[key]) !== JSON.stringify(nextRuntime[key])) {
+          (changedRuntimePatch as Record<string, unknown>)[key] = nextRuntime[key];
+          hasRuntimeChanges = true;
+        }
+      }
+      if (hasRuntimeChanges) {
+        await stores.settings.update(() => changedRuntimePatch);
+      }
+    });
+
+    this.persistedRuntime = nextRuntime;
+    const effective = applyEnvOverrides(
+      appConfigSchema.parse({
+        ...DEFAULT_CONFIG,
+        ...this.persistedRuntime,
+        schemaVersion: 1,
+        bindHost: this.persistedBootstrap.bindHost,
+        port: this.persistedBootstrap.port,
+      }),
+      this.env,
+    );
+    Object.assign(this.current, effective);
+    return this.current;
+  }
+}
+
+/**
+ * Single authoritative runtime container for all SQLite-backed stores.
+ * Rebuilt atomically on every database open, restore, or factory reset so
+ * no HTTP route, MCP tool, or background callback ever holds a stale DB handle.
+ */
+export class GmcpRuntime {
+  readonly dataDir: string;
+  readonly env: Record<string, string | undefined>;
+  readonly configStore: SqliteAppConfigStore;
+  private maintenanceRef: MaintenanceController | null = null;
+  private activeStores: RuntimeStores | null = null;
+
+  constructor(options: {
+    dataDir: string;
+    env?: Record<string, string | undefined>;
+  }) {
+    this.dataDir = options.dataDir;
+    this.env = options.env ?? process.env;
+    this.configStore = new SqliteAppConfigStore({
+      dataDir: this.dataDir,
+      env: this.env,
+      getMaintenance: () => this.maintenance,
+      getStores: () => this.stores,
+    });
+  }
+
+  attachMaintenance(controller: MaintenanceController): void {
+    this.maintenanceRef = controller;
+  }
+
+  get maintenance(): MaintenanceController {
+    if (!this.maintenanceRef) {
+      throw new BackupRestoreError("MAINTENANCE_ACTIVE", "MaintenanceController is not attached.");
+    }
+    return this.maintenanceRef;
+  }
+
+  get config(): AppConfig {
+    return this.configStore.current;
+  }
+
+  get isReady(): boolean {
+    return Boolean(this.activeStores && !this.activeStores.db.isClosed);
+  }
+
+  get stores(): RuntimeStores {
+    if (!this.activeStores || this.activeStores.db.isClosed) {
+      throw new BackupRestoreError("MAINTENANCE_ACTIVE", "Database runtime stores are unavailable.");
+    }
+    return this.activeStores;
+  }
+
+  /**
+   * Rebuilds every SQLite-backed store against `nextDb`, ensures required secrets exist,
+   * reloads bootstrap + runtime config, and swaps the active bundle atomically.
+   */
+  async rebuildStores(nextDb: GmcpDatabase): Promise<RuntimeStores> {
+    const settings = new SqliteSettingsStore(nextDb);
+    const secrets = new SqliteSecretsStore(nextDb);
+    const tokens = new SqliteTokenStore(nextDb);
+    const oauth = new SqliteOAuthStore(nextDb);
+    const repos = new SqliteRepoRegistryStore(nextDb);
+    const audit = new SqliteAuditLog(nextDb, () => this.config.limits.maxAuditFileBytes);
+    const events = new SqliteEventBus(nextDb, this.config.limits);
+    const snapshots = new SqliteSnapshotStore(nextDb);
+    const goals = new SqliteGoalsStore(nextDb);
+    const steer = new SqliteSteerStore(nextDb);
+    const theme = new SqliteThemeStore(nextDb);
+
+    // Ensure admin token, auth PIN, and store readiness gates complete before publishing activeStores.
+    await secrets.loadOrCreateAdminToken();
+    await secrets.loadOrCreateAuthPin();
+    await goals.load();
+    await steer.load();
+
+    const bundle: RuntimeStores = {
+      db: nextDb,
+      settings,
+      secrets,
+      tokens,
+      oauth,
+      repos,
+      audit,
+      events,
+      snapshots,
+      goals,
+      steer,
+      theme,
+    };
+
+    await this.configStore.syncFromStorage(bundle);
+    events.applyPolicy(this.config.limits);
+    this.activeStores = bundle;
+    return bundle;
+  }
+
+  clearStores(): void {
+    this.activeStores = null;
+  }
+}

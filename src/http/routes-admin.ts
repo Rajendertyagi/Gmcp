@@ -1,11 +1,11 @@
 import path from "node:path";
 import { z } from "zod";
 import type { AppConfig } from "../types.ts";
-import type { JsonStore } from "../store/json-store.ts";
-import { appConfigSchema, clampLimitsPatch, LIMIT_SPECS, limitsPatchSchema } from "../config.ts";
-import { loadOrCreateAuthPin, rotateAuthPin, type OAuthStore } from "../auth/oauth.ts";
+import { appConfigSchema, clampLimitsPatch, LIMIT_SPECS, limitsPatchSchema, type AppConfigStore } from "../config.ts";
+import type { OAuthStore } from "../auth/oauth.ts";
 import type { TokenStore } from "../auth/tokens.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
+import { GMCP_DB_FILENAME } from "../store/schema.ts";
 import type { AuditLog } from "../security/audit.ts";
 import type { RepoEventBus } from "../mcp/events.ts";
 import { openFolderInExplorer } from "../mcp/tools/panel.ts";
@@ -18,7 +18,7 @@ import { isDirectLoopback } from "./loopback.ts";
 
 export interface AdminRouteDeps {
   config: AppConfig;
-  configStore?: JsonStore<AppConfig>;
+  configStore?: AppConfigStore;
   oauth?: OAuthStore;
   tokens: TokenStore;
   repos: RepoRegistryStore;
@@ -385,7 +385,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     const tokens = await deps.tokens.listSummaries();
     return json({
       ok: true,
-      authPinPath: path.join(deps.dataDir, "auth_pin.txt"),
+      authPinPath: path.join(deps.dataDir, GMCP_DB_FILENAME),
       clients,
       tokens,
     });
@@ -413,8 +413,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
       return json({ ok: false, error: "Invalid request", issues: parsed.error.issues }, 400);
     }
 
-    const removed = await deps.oauth.removeClient(parsed.data.clientId);
-    const revokedTokens = await deps.tokens.revokeByClient(parsed.data.clientId);
+    const { removed, revokedTokens } = await deps.oauth.removeClientWithRevocationCount(parsed.data.clientId);
     return json({ ok: true, removed, revokedTokens });
   };
 
@@ -498,15 +497,21 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
   const pinReveal = async (req: Request): Promise<Response> => {
     const denied = await guardAdmin(req, deps);
     if (denied) return denied;
-    const pin = await loadOrCreateAuthPin(deps.dataDir);
-    return json({ ok: true, pin, path: path.join(deps.dataDir, "auth_pin.txt") });
+    if (!deps.oauth) {
+      return json({ ok: false, error: "OAuth store not available" }, 501);
+    }
+    const pin = await deps.oauth.loadOrCreateAuthPin();
+    return json({ ok: true, pin, path: path.join(deps.dataDir, GMCP_DB_FILENAME) });
   };
 
   const pinRotate = async (req: Request): Promise<Response> => {
     const denied = await guardAdmin(req, deps);
     if (denied) return denied;
-    const pin = await rotateAuthPin(deps.dataDir);
-    return json({ ok: true, pin, path: path.join(deps.dataDir, "auth_pin.txt") });
+    if (!deps.oauth) {
+      return json({ ok: false, error: "OAuth store not available" }, 501);
+    }
+    const pin = await deps.oauth.rotateAuthPin();
+    return json({ ok: true, pin, path: path.join(deps.dataDir, GMCP_DB_FILENAME) });
   };
 
   const adminTokenRotate = async (req: Request): Promise<Response> => {

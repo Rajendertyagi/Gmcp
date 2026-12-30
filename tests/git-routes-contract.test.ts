@@ -7,8 +7,8 @@ import { GitService } from "../src/git/service.ts";
 import { GitApprovalQueue } from "../src/git/approvals.ts";
 import { DEFAULT_GIT_POLICY } from "../src/git/types.ts";
 import { appConfigSchema } from "../src/config.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
+import type { RepoRegistryStore } from "../src/repos/registry.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 async function runGitCmd(cwd: string, args: string[]): Promise<void> {
   const proc = Bun.spawn(["git", ...args], {
@@ -55,10 +55,8 @@ describe("Admin Git Actions HTTP Contract", () => {
     await runGitCmd(repoDir, ["add", "README.md"]);
     await runGitCmd(repoDir, ["commit", "-m", "init"]);
 
-    const tokenStore = new TokenStore(dataDir);
-    await tokenStore.load();
-    repos = new RepoRegistryStore(dataDir, tokenStore);
-    await repos.load();
+    const env = await openTestStoresInDir(dataDir);
+    repos = env.repos;
     await repos.upsertRepo({
       id: "demo",
       name: "Demo Repo",
@@ -82,6 +80,7 @@ describe("Admin Git Actions HTTP Contract", () => {
 
   afterAll(async () => {
     gitApprovals.dispose();
+    closeAllTestStores();
     if (tmpRoot) await rm(tmpRoot, { recursive: true, force: true });
   });
 

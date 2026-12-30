@@ -174,6 +174,8 @@ export interface MigrateLegacyOptions {
   healthProbeFn?: (url: string, timeoutMs: number) => Promise<boolean>;
   nowMs?: number;
   testHooks?: MigrationFaultHook;
+  /** Optional already-held exclusive data-dir lock (caller retains ownership). */
+  existingLock?: DataDirLock;
 }
 
 export interface MigrationReport {
@@ -4014,7 +4016,11 @@ export async function recoverMigrationJournal(options: MigrateLegacyOptions): Pr
 export async function migrateLegacyDataDir(options: MigrateLegacyOptions): Promise<MigrationReport> {
   await verifyLegacyServerQuiesced(options);
 
-  const lock = acquireDataDirLock(options.dataDir);
+  const ownsLock = !options.existingLock;
+  const lock = options.existingLock ?? acquireDataDirLock(options.dataDir);
+  if (!lock.held) {
+    throw new LegacyMigrationError("LOCK_HELD", `Provided data-dir lock for ${options.dataDir} is not held.`);
+  }
   try {
     const resetJournalPath = path.join(options.dataDir, RESET_JOURNAL_FILENAME);
     if (lstatOrNull(resetJournalPath) !== null) {
@@ -4193,6 +4199,6 @@ export async function migrateLegacyDataDir(options: MigrateLegacyOptions): Promi
 
     return await drivePublicationJournal(options.dataDir, initialJournal, false, options.testHooks);
   } finally {
-    lock.release();
+    if (ownsLock) lock.release();
   }
 }

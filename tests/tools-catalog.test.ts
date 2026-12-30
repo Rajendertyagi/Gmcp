@@ -2,15 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { AuditLog } from "../src/security/audit.ts";
 import { createAdminRoutes } from "../src/http/routes-admin.ts";
 import { createAdminV2Routes } from "../src/http/routes-admin-v2.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
-import { RepoEventBus } from "../src/mcp/events.ts";
-import { SnapshotStore } from "../src/store/snapshots.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -26,6 +21,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -40,14 +36,7 @@ describe("MCP tools catalog API", () => {
     await mkdir(dataDir, { recursive: true });
     await mkdir(repoDir, { recursive: true });
 
-    const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
-    const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-    const events = new RepoEventBus();
-    const snapshots = new SnapshotStore(dataDir);
-    const repos = new RepoRegistryStore(dataDir, tokens);
-    await repos.load();
+    const { config, configStore, settings, tokens, audit, events, snapshots, repos } = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
     await repos.upsertRepo({
       id: "std",
       name: "Standard",
@@ -164,14 +153,7 @@ describe("MCP tools catalog API", () => {
     await mkdir(dataDir, { recursive: true });
     await mkdir(repoDir, { recursive: true });
 
-    const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
-    const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-    const events = new RepoEventBus();
-    const snapshots = new SnapshotStore(dataDir);
-    const repos = new RepoRegistryStore(dataDir, tokens);
-    await repos.load();
+    const { config, configStore, settings, tokens, audit, events, snapshots, repos } = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
     await repos.upsertRepo({
       id: "demo",
       name: "Demo",
@@ -259,8 +241,8 @@ describe("MCP tools catalog API", () => {
     expect(hideData.ok).toBe(true);
     expect(hideData.disabledTools).toEqual(["repo_info"]);
 
-    // Persisted in config.json
-    const persisted = await configStore.load();
+    // Persisted in SQLite settings
+    const persisted = await settings.load();
     expect(persisted.disabledTools).toEqual(["repo_info"]);
 
     // Hidden tool stays visible in admin catalog with enabled: false
@@ -371,7 +353,7 @@ describe("MCP tools catalog API", () => {
     for (const r of toggleResponses) {
       expect(r.status).toBe(200);
     }
-    const afterBurst = await configStore.load();
+    const afterBurst = await settings.load();
     expect(afterBurst.disabledTools).toEqual([...toDisable].sort());
   });
 });

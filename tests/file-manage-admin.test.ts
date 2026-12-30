@@ -2,13 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { AuditLog } from "../src/security/audit.ts";
-import { RepoEventBus } from "../src/mcp/events.ts";
-import { SnapshotStore } from "../src/store/snapshots.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
 import { createAdminV2Routes } from "../src/http/routes-admin-v2.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 import {
   checkDirectoryCopyLimit,
   findUniqueDuplicatePath,
@@ -26,15 +21,9 @@ async function makeFixture() {
   await mkdir(dataDir, { recursive: true });
   await mkdir(repoDir, { recursive: true });
 
-  const { config } = await loadConfig(dataDir, {});
-  const tokens = new TokenStore(dataDir);
-  await tokens.load();
+  const env = await openTestStoresInDir(dataDir, {});
+  const { config, tokens, audit, events, snapshots, repos } = env;
   const adminToken = await tokens.getAdminToken();
-  const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-  const events = new RepoEventBus();
-  const snapshots = new SnapshotStore(dataDir);
-  const repos = new RepoRegistryStore(dataDir, tokens);
-  await repos.load();
   await repos.upsertRepo({
     id: "demo",
     name: "Demo",
@@ -86,6 +75,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });

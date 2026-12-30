@@ -418,3 +418,41 @@ export interface RepoToolsResponse {
   roCount: number;
   tools: RepoToolItem[];
 }
+
+export interface StorageBackupItem {
+  generationId: string;
+  createdAtIso: string;
+  reason: "daily" | "manual" | "pre-migration" | "pre-restore";
+  dbBytes: number;
+  schemaVersion: number;
+  verified: boolean;
+}
+
+export interface StorageMaintenanceTelemetry {
+  state: "idle" | "backup_running" | "maintenance_draining" | "restoring" | "recovery";
+  activeDbOps: number;
+  sseStreamCount: number;
+  lastDailyBackupMs: number;
+  lastVacuumDurationMs: number | null;
+  hasUnresolvedJournals: boolean;
+  dbOpen: boolean;
+}
+
+export interface StorageStatusResponse {
+  ok: boolean;
+  backend: "sqlite";
+  dbPath: string;
+  schemaVersion: number;
+  dbBytes: number;
+  walBytes: number;
+  maintenance: StorageMaintenanceTelemetry;
+  journals: {
+    migrationJournalPresent: boolean;
+    restoreJournalPresent: boolean;
+    restoreJournalState: string | null;
+    resetJournalPresent: boolean;
+    resetJournalState: string | null;
+  };
+  backups: StorageBackupItem[];
+  backupsError?: string;
+}

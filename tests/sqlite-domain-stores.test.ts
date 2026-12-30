@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { OAuthStore } from "../src/auth/oauth.ts";
 import { TokenStore } from "../src/auth/tokens.ts";
-import { DEFAULT_ALLOWED_REDIRECT_HOSTS, loadConfig } from "../src/config.ts";
+import { DEFAULT_ALLOWED_REDIRECT_HOSTS } from "../src/config.ts";
 import { RepoEventBus } from "../src/mcp/events.ts";
 import { RepoRegistryStore } from "../src/repos/registry.ts";
 import { AuditLog } from "../src/security/audit.ts";
@@ -84,7 +84,9 @@ describe("Package 34-B: SQLite Settings & Secrets parity", () => {
     const secrets = new SqliteSecretsStore(db);
 
     const loadedRuntime = await settings.load();
-    const { config: jsonConfig } = await loadConfig(jsonDir, {});
+    const refDb = openFreshDb(jsonDir);
+    const refSettings = new SqliteSettingsStore(refDb);
+    const jsonConfig = await refSettings.load();
 
     for (const key of RUNTIME_SETTINGS_KEYS) {
       expect(loadedRuntime[key]).toEqual(jsonConfig[key]);
@@ -168,9 +170,10 @@ describe("Package 34-B: SQLite Registry & Auth atomic transactions + parity", ()
       },
     });
 
-    const jsonTokens = new TokenStore(jsonDir);
+    const refDb = openFreshDb(jsonDir);
+    const jsonTokens = new TokenStore(refDb);
     await jsonTokens.load();
-    const jsonReg = new RepoRegistryStore(jsonDir, jsonTokens);
+    const jsonReg = new RepoRegistryStore(refDb);
     await jsonReg.load();
 
     const entryA: RepoEntry = {
@@ -282,8 +285,9 @@ describe("Package 34-B: SQLite Registry & Auth atomic transactions + parity", ()
     const sqlTokens = new SqliteTokenStore(db);
     await sqlTokens.load();
 
-    const jsonOAuth = new OAuthStore(jsonDir);
-    const jsonTokens = new TokenStore(jsonDir);
+    const refDb = openFreshDb(jsonDir);
+    const jsonOAuth = new OAuthStore(refDb);
+    const jsonTokens = new TokenStore(refDb);
     await jsonOAuth.load();
     await jsonTokens.load();
 
@@ -394,7 +398,8 @@ describe("Package 34-B: SQLite GoalsStore parity & concurrency", () => {
     const jsonDir = makeTempDir("gmcp-34b-goals-json-");
     const db = openFreshDb(sqlDir);
     const sqlGoals = new SqliteGoalsStore(db);
-    const jsonGoals = new GoalsStore(jsonDir);
+    const refDb = openFreshDb(jsonDir);
+    const jsonGoals = new GoalsStore(refDb);
     await sqlGoals.load();
     await jsonGoals.load();
 
@@ -483,7 +488,8 @@ describe("Package 34-B: SQLite SteerStore WP2 state machine, overflow & failure 
         if (throwOnNotify) throw new Error("sse_boom");
       },
     });
-    const jsonSteer = new SteerStore(jsonDir);
+    const refDb = openFreshDb(jsonDir);
+    const jsonSteer = new SteerStore(refDb);
 
     // Must throw before load()
     await expect(sqlSteer.list("r1")).rejects.toThrow("SteerStore is not loaded");
@@ -581,7 +587,8 @@ describe("Package 34-B: SQLite SnapshotStore lossless text, empty vs absent BLOB
     const db = openFreshDb(sqlDir);
 
     const sqlSnap = new SqliteSnapshotStore(db);
-    const jsonSnap = new SnapshotStore(jsonDir);
+    const refDb = openFreshDb(jsonDir);
+    const jsonSnap = new SnapshotStore(refDb);
 
     // 1. Lossless UTF-8 text with BOM + CRLF + Unicode
     const complexText = "\uFEFFline1\r\n日本語 🚀\r\nline3\r\n";
@@ -731,7 +738,9 @@ describe("Package 34-B: SQLite EventBus & AuditLog parity, pagination, retention
       eventInitialPageSize: 10,
       eventTotalByteBudgetMb: 2,
     });
-    const memBus = new RepoEventBus({
+    const memDir = makeTempDir("gmcp-34b-events-ref-");
+    const refDb = openFreshDb(memDir);
+    const memBus = new RepoEventBus(refDb, {
       eventRetentionDays: 7,
       eventMaxItemsPerRepo: 50,
       eventInitialPageSize: 10,
@@ -870,7 +879,8 @@ describe("Package 34-B: SQLite EventBus & AuditLog parity, pagination, retention
 
     const maxBytes = 350; // small threshold to exercise automatic rotation
     const sqlAudit = new SqliteAuditLog(db, () => maxBytes);
-    const jsonAudit = new AuditLog(jsonDir, () => maxBytes);
+    const refDb = openFreshDb(jsonDir);
+    const jsonAudit = new AuditLog(refDb, () => maxBytes);
 
     const nowMs = Date.now();
     const t0 = new Date(nowMs - 2000).toISOString();
@@ -1332,8 +1342,10 @@ describe("Package 34-B: Independent Audit Corrections (Findings #1-#9)", () => {
 
       // Legacy ordering (reverse append order / seq DESC even with skewed timestamps) + filtered byte-budget parity
       const sqlAudit2 = new SqliteAuditLog(db, () => 1_000_000);
-      const jsonAudit2 = new AuditLog(jsonDir, () => 1_000_000);
+      const refDb2 = openFreshDb(makeTempDir("gmcp-34b-audit-ref-"));
+      const jsonAudit2 = new AuditLog(refDb2, () => 1_000_000);
       await sqlAudit2.clear();
+      await jsonAudit2.clear();
 
       const skewedEntries = [
         // Older seq, later timestamp (clock skew) for repo r1

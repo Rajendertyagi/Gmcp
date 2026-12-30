@@ -2,12 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
 import { compressImage } from "../src/util/win-media.ts";
 import { findNewestDownloadImage } from "../src/mcp/tools/media.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 // 1x1 red PNG
 const TINY_PNG = Buffer.from(
@@ -29,6 +27,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -69,11 +68,7 @@ describe("Batch 4A media tools", () => {
     await mkdir(dataDir, { recursive: true });
     await mkdir(repoDir, { recursive: true });
 
-    const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
-    const registry = new RepoRegistryStore(dataDir, tokens);
-    await registry.load();
+    const { config, tokens, repos: registry } = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
     await registry.upsertRepo({
       id: "demo",
       name: "Demo",
@@ -181,11 +176,7 @@ describe("Batch 4A media tools", () => {
     await writeFile(path.join(repoDir, "img3.webp"), webpBytes);
     await writeFile(path.join(repoDir, "img4.png"), TINY_PNG);
 
-    const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
-    const registry = new RepoRegistryStore(dataDir, tokens);
-    await registry.load();
+    const { config, tokens, repos: registry } = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
     await registry.upsertRepo({
       id: "demo",
       name: "Demo",

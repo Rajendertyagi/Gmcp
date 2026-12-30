@@ -1,9 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { GitApprovalQueue } from "../src/git/approvals.ts";
 import type { GitService } from "../src/git/service.ts";
 import type { GitRepoStatus } from "../src/git/types.ts";
 import { createAdminMonitorRoutes } from "../src/http/routes-monitor.ts";
-import { RepoEventBus } from "../src/mcp/events.ts";
 import {
   evaluateHealthTier,
   evaluateMetricTier,
@@ -13,6 +12,12 @@ import {
 import type { RepoRegistryStore } from "../src/repos/registry.ts";
 import type { AuditLog } from "../src/security/audit.ts";
 import type { ManagedProcess } from "../src/mcp/tools/proc.ts";
+import { createSqliteTestEnv, type SqliteTestEnv } from "./helpers/sqlite-test-env.ts";
+
+const envs: SqliteTestEnv[] = [];
+afterEach(() => {
+  while (envs.length > 0) envs.pop()?.cleanup();
+});
 
 function makeFakeRepos(
   list: Array<{
@@ -93,7 +98,9 @@ describe("MonitorTelemetryService", () => {
     ];
     let sampleIdx = 0;
 
-    const events = new RepoEventBus();
+    const env = await createSqliteTestEnv("gmcp-mon-");
+    envs.push(env);
+    const events = env.events;
     const callId = events.startCall({ repoId: "r1", tool: "fs_read_batch", summary: "reading" });
     const approvals = new GitApprovalQueue();
     const pendingPromise = approvals.requestApproval({
@@ -172,7 +179,9 @@ describe("MonitorTelemetryService", () => {
       fetch: async () => ({ ok: true, summary: "Fetched origin" }),
     } as unknown as GitService;
 
-    const events = new RepoEventBus();
+    const env = await createSqliteTestEnv("gmcp-mon-");
+    envs.push(env);
+    const events = env.events;
     const monitor = new MonitorTelemetryService({
       repos: makeFakeRepos([{ id: "gmcp", name: "GMcp", path: "/tmp/gmcp" }]),
       events,
@@ -223,10 +232,12 @@ describe("createAdminMonitorRoutes HTTP contracts", () => {
       },
     } as unknown as GitService;
 
+    const env = await createSqliteTestEnv("gmcp-mon-");
+    envs.push(env);
     let allow = false;
     const routes = createAdminMonitorRoutes({
       repos: makeFakeRepos([{ id: "gmcp", name: "GMcp", path: "/tmp/gmcp" }]),
-      events: new RepoEventBus(),
+      events: env.events,
       audit: fakeAudit,
       gitService: fakeGit,
       guard: async () => (allow ? null : Response.json({ ok: false, error: "Unauthorized" }, { status: 401 })),

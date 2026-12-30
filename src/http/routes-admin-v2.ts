@@ -2,8 +2,17 @@ import { mkdir, readdir, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { AppConfig } from "../types.ts";
-import type { JsonStore } from "../store/json-store.ts";
-import { JsonStore as JsonStoreClass } from "../store/json-store.ts";
+import type { AppConfigStore } from "../config.ts";
+import {
+  BackupRestoreError,
+  inspectStartupJournals,
+  listVerifiedBackups,
+  lstatOrNull,
+  type MaintenanceController,
+} from "../store/backup.ts";
+import { inspectDataDirArtifacts } from "../store/database.ts";
+import { CURRENT_SCHEMA_VERSION, GMCP_DB_FILENAME } from "../store/schema.ts";
+import { EMPTY_THEME, type SqliteThemeStore, type StoredTheme } from "../store/sqlite/theme.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
 import { checkRepoAvailability, toRepoContext } from "../repos/registry.ts";
 import type { TokenStore } from "../auth/tokens.ts";
@@ -52,7 +61,7 @@ type BunServer = {
 
 export interface AdminV2Deps {
   config: AppConfig;
-  configStore?: JsonStore<AppConfig>;
+  configStore?: AppConfigStore;
   repos: RepoRegistryStore;
   tokens: TokenStore;
   oauth?: OAuthStore;
@@ -61,6 +70,8 @@ export interface AdminV2Deps {
   snapshots: SnapshotStore;
   goals?: GoalsStore;
   steer?: SteerStore;
+  theme?: SqliteThemeStore;
+  maintenance?: MaintenanceController;
   watchdog?: TunnelWatchdog;
   tailscale?: TailscaleFunnelController;
   version: string;
@@ -784,6 +795,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
 
     const encoder = new TextEncoder();
     let unsubscribe: (() => void) | undefined;
+    let unregisterSse: (() => void) | undefined;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
     let cleaned = false;
@@ -800,6 +812,8 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       cleaned = true;
       req.signal.removeEventListener("abort", onAbort);
       deps.shutdownSignal?.removeEventListener("abort", onAbort);
+      unregisterSse?.();
+      unregisterSse = undefined;
       unsubscribe?.();
       unsubscribe = undefined;
       if (heartbeat) {
@@ -817,6 +831,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
         }
         req.signal.addEventListener("abort", onAbort, { once: true });
         deps.shutdownSignal?.addEventListener("abort", onAbort, { once: true });
+        unregisterSse = deps.maintenance?.registerSseStream(onAbort);
         const send = (payload: unknown) => {
           if (cleaned) return;
           try {
@@ -1795,14 +1810,6 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
   const ALLOWED_THEME_VAR_SET = new Set<string>(ALLOWED_THEME_VARS);
   const UNSAFE_THEME_VALUE_RE = /[;{}<>\r\n]|url\s*\(|@import|expression\s*\(/i;
 
-  type StoredTheme = {
-    light: Record<string, string>;
-    dark: Record<string, string>;
-    updatedAt: string | null;
-  };
-  const EMPTY_THEME: StoredTheme = { light: {}, dark: {}, updatedAt: null };
-  const themeStore = new JsonStoreClass<StoredTheme>(path.join(deps.dataDir, "theme.json"), EMPTY_THEME);
-
   const filterThemeMap = (input: unknown, target: Record<string, string>, counts: { ignored: number }) => {
     if (!input || typeof input !== "object" || Array.isArray(input)) return;
     for (const [rawKey, rawVal] of Object.entries(input as Record<string, unknown>)) {
@@ -1824,13 +1831,16 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
   const themeGet = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
-    const saved = await themeStore.load();
+    const saved = deps.theme ? await deps.theme.load() : EMPTY_THEME;
     return json({ ok: true, light: saved.light ?? {}, dark: saved.dark ?? {}, updatedAt: saved.updatedAt ?? null });
   };
 
   const themePost = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
+    if (!deps.theme) {
+      return json({ ok: false, error: "Theme store not available" }, 501);
+    }
     let body: unknown;
     try {
       body = await req.json();
@@ -1858,15 +1868,223 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       dark,
       updatedAt: new Date().toISOString(),
     };
-    await themeStore.replace(next);
+    await deps.theme.replace(next);
     return json({ ok: true, ...next, ignoredCount: counts.ignored });
   };
 
   const themeDelete = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
-    await themeStore.replace({ light: {}, dark: {}, updatedAt: null });
+    if (!deps.theme) {
+      return json({ ok: false, error: "Theme store not available" }, 501);
+    }
+    await deps.theme.replace({ light: {}, dark: {}, updatedAt: null });
     return json({ ok: true, light: {}, dark: {}, updatedAt: null });
+  };
+
+  const mapStorageError = (err: unknown): { status: number; code: string; error: string } => {
+    if (err instanceof BackupRestoreError) {
+      switch (err.code) {
+        case "CONFLICT_JOURNAL":
+        case "JOURNAL_INVALID":
+        case "MAINTENANCE_ACTIVE":
+        case "LOCK_ERROR":
+        case "DRAIN_TIMEOUT":
+          return { status: 409, code: err.code, error: err.message };
+        case "INVALID_BACKUP":
+        case "INTEGRITY_FAILED":
+        case "UNSAFE_ARTIFACT":
+        case "CONFIG_INVALID":
+          return { status: 422, code: err.code, error: err.message };
+        default:
+          return { status: 500, code: err.code, error: err.message };
+      }
+    }
+    return {
+      status: 500,
+      code: "INTERNAL_ERROR",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  };
+
+  const storageRestoreSchema = z.discriminatedUnion("kind", [
+    z
+      .object({
+        kind: z.literal("backup"),
+        generationId: z.string().min(1),
+        revokeTokens: z.boolean().default(true),
+        confirm: z.literal("RESTORE"),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal("config_backup"),
+        confirm: z.literal("RESTORE_CONFIG"),
+      })
+      .strict(),
+  ]);
+
+  const storageResetSchema = z
+    .object({
+      confirm: z.literal("FACTORY_RESET"),
+    })
+    .strict();
+
+  const storageStatus = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    const maintenance = deps.maintenance;
+    const dbPath = path.join(deps.dataDir, GMCP_DB_FILENAME);
+    const walPath = `${dbPath}-wal`;
+    const dbStat = lstatOrNull(dbPath);
+    const walStat = lstatOrNull(walPath);
+    const journals = await inspectStartupJournals(deps.dataDir);
+    const artifacts = inspectDataDirArtifacts(deps.dataDir);
+    const telemetry = maintenance?.getMaintenanceStatus() ?? {
+      state: "idle" as const,
+      activeDbOps: 0,
+      sseStreamCount: 0,
+      lastDailyBackupMs: 0,
+      lastVacuumDurationMs: null,
+      hasUnresolvedJournals: false,
+      dbOpen: true,
+    };
+
+    let backups: Awaited<ReturnType<typeof listVerifiedBackups>> = [];
+    let backupsError: string | null = null;
+    if (maintenance) {
+      try {
+        backups = await listVerifiedBackups(deps.dataDir, maintenance.getLock());
+      } catch (err) {
+        backupsError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    return json({
+      ok: true,
+      backend: "sqlite",
+      dbPath,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      dbBytes: dbStat?.isFile() ? dbStat.size : 0,
+      walBytes: walStat?.isFile() ? walStat.size : 0,
+      maintenance: telemetry,
+      journals: {
+        migrationJournalPresent: journals.migrationJournalPresent,
+        restoreJournalPresent: journals.restoreJournalPresent,
+        restoreJournalState: journals.restoreJournalState,
+        resetJournalPresent: journals.resetJournalPresent,
+        resetJournalState: journals.resetJournalState,
+      },
+      artifacts,
+      backups: backups.map((b) => ({
+        generationId: b.generationId,
+        createdAtIso: b.createdAtIso,
+        reason: b.reason,
+        dbBytes: b.dbBytes,
+        schemaVersion: b.schemaVersion,
+        verified: b.verified,
+      })),
+      ...(backupsError ? { backupsError } : {}),
+    });
+  };
+
+  const storageBackupCreate = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    if (!deps.maintenance) {
+      return json({ ok: false, error: "Maintenance controller not available" }, 501);
+    }
+    try {
+      const result = await deps.maintenance.createBackup("manual");
+      return json({
+        ok: true,
+        backup: {
+          generationId: result.manifest.generationId,
+          createdAtIso: result.manifest.createdAtIso,
+          reason: result.manifest.reason,
+          dbBytes: result.manifest.dbBytes,
+          schemaVersion: result.manifest.schemaVersion,
+          verified: true,
+        },
+        prunedGenerations: result.prunedGenerations,
+      });
+    } catch (err) {
+      const mapped = mapStorageError(err);
+      return json({ ok: false, code: mapped.code, error: mapped.error }, mapped.status);
+    }
+  };
+
+  const storageRestore = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    if (!deps.maintenance) {
+      return json({ ok: false, error: "Maintenance controller not available" }, 501);
+    }
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return json({ ok: false, code: "INVALID_JSON", error: "Invalid JSON body" }, 400);
+    }
+    const parsed = storageRestoreSchema.safeParse(body);
+    if (!parsed.success) {
+      return json({ ok: false, code: "INVALID_PAYLOAD", error: "Invalid restore request", issues: parsed.error.issues }, 400);
+    }
+    try {
+      if (parsed.data.kind === "backup") {
+        const result = await deps.maintenance.restoreFromBackup({
+          generationId: parsed.data.generationId,
+          revokeTokens: parsed.data.revokeTokens,
+          reopenAfterCommit: true,
+        });
+        return json({ ok: true, kind: "backup", result });
+      }
+      const result = await deps.maintenance.recoverConfigFromBackup();
+      return json({ ok: true, kind: "config_backup", result });
+    } catch (err) {
+      const mapped = mapStorageError(err);
+      return json({ ok: false, code: mapped.code, error: mapped.error }, mapped.status);
+    }
+  };
+
+  const storageReset = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    if (!deps.maintenance) {
+      return json({ ok: false, error: "Maintenance controller not available" }, 501);
+    }
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return json({ ok: false, code: "INVALID_JSON", error: "Invalid JSON body" }, 400);
+    }
+    const parsed = storageResetSchema.safeParse(body);
+    if (!parsed.success) {
+      return json({ ok: false, code: "INVALID_PAYLOAD", error: "Type FACTORY_RESET to confirm.", issues: parsed.error.issues }, 400);
+    }
+    try {
+      const result = await deps.maintenance.factoryReset({ reopenAfterCommit: true });
+      return json({ ok: true, result });
+    } catch (err) {
+      const mapped = mapStorageError(err);
+      return json({ ok: false, code: mapped.code, error: mapped.error }, mapped.status);
+    }
+  };
+
+  const storageVacuum = async (req: Request): Promise<Response> => {
+    const denied = await guard(req);
+    if (denied) return denied;
+    if (!deps.maintenance) {
+      return json({ ok: false, error: "Maintenance controller not available" }, 501);
+    }
+    try {
+      const result = await deps.maintenance.runVacuum();
+      return json({ ok: true, ...result });
+    } catch (err) {
+      const mapped = mapStorageError(err);
+      return json({ ok: false, code: mapped.code, error: mapped.error }, mapped.status);
+    }
   };
 
   return {
@@ -1876,6 +2094,11 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     "/api/admin/events/page": { GET: eventsPage },
     "/api/admin/events/detail": { GET: globalEventDetail },
     "/api/admin/theme": { GET: themeGet, POST: themePost, DELETE: themeDelete },
+    "/api/admin/storage/status": { GET: storageStatus },
+    "/api/admin/storage/backups/create": { POST: storageBackupCreate },
+    "/api/admin/storage/restore": { POST: storageRestore },
+    "/api/admin/storage/reset": { POST: storageReset },
+    "/api/admin/storage/vacuum": { POST: storageVacuum },
     "/api/admin/tools": { GET: globalTools },
     "/api/admin/tools/toggle": { POST: toggleTool },
     "/api/admin/fs/browse": { GET: fsBrowse },
@@ -1884,18 +2107,18 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     "/api/admin/repos/:repoId/files/manage": { POST: repoFilesManage },
     "/api/admin/repos/:repoId/file": { GET: repoFilePreview, POST: repoFileSave },
     ...createAdminGitRoutes({
-      repos: deps.repos,
-      config: deps.config,
-      ...(deps.configStore ? { configStore: deps.configStore } : {}),
-      audit: deps.audit,
+      get repos() { return deps.repos; },
+      get config() { return deps.config; },
+      ...(deps.configStore ? { get configStore() { return deps.configStore; } } : {}),
+      get audit() { return deps.audit; },
       ...(deps.gitService ? { gitService: deps.gitService } : {}),
       ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),
       guard,
     }),
     ...createAdminMonitorRoutes({
-      repos: deps.repos,
-      events: deps.events,
-      audit: deps.audit,
+      get repos() { return deps.repos; },
+      get events() { return deps.events; },
+      get audit() { return deps.audit; },
       ...(deps.gitService ? { gitService: deps.gitService } : {}),
       ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),
       guard,

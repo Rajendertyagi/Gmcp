@@ -1,0 +1,637 @@
+import { resolveDataDir } from "./config.ts";
+import { handleHealth } from "./http/routes-health.ts";
+import { createAdminRoutes, guardAdminPageRequest } from "./http/routes-admin.ts";
+import { createAdminV2Routes } from "./http/routes-admin-v2.ts";
+import { createMcpRoutes } from "./http/routes-mcp.ts";
+import { createOAuthRoutes } from "./http/routes-oauth.ts";
+import { closeAllSessions } from "./mcp/transport.ts";
+import { killActiveCommands } from "./mcp/tools/cmd.ts";
+import { closeWebDebugSession } from "./util/cdp-client.ts";
+import { serveBrandIconPng, serveBrandIconSvg } from "./util/brand-icon.ts";
+import { logCrashCause } from "./ops/supervisor.ts";
+import { TailscaleFunnelController } from "./tunnel/tailscale.ts";
+import { TunnelWatchdog } from "./tunnel/watchdog.ts";
+import { GitService } from "./git/service.ts";
+import { GitApprovalQueue } from "./git/approvals.ts";
+import {
+  BackupRestoreError,
+  inspectStartupJournals,
+  MaintenanceController,
+  recoverPendingMaintenanceJournals,
+} from "./store/backup.ts";
+import {
+  DEFAULT_BOOTSTRAP_CONFIG,
+  saveBootstrapConfig,
+} from "./store/bootstrap-config.ts";
+import {
+  acquireDataDirLock,
+  DataDirLockError,
+  GmcpDatabase,
+  inspectDataDirArtifacts,
+  type DataDirLock,
+} from "./store/database.ts";
+import { migrateLegacyDataDir } from "./store/migrate-legacy.ts";
+import { startRecoveryServer, type RecoveryServerHandle } from "./store/recovery-server.ts";
+import { GmcpRuntime } from "./store/runtime.ts";
+import adminHtml from "../web/dist/index.html" with { type: "text" };
+
+export const VERSION = "0.1.0";
+export const SERVER_NAME = "gmcp";
+export const HTTP_IDLE_TIMEOUT_SEC = 120;
+
+export interface StartGmcpServerOptions {
+  dataDir?: string;
+  env?: Record<string, string | undefined>;
+  /** Explicit owner approval for legacy JSON -> SQLite migration. */
+  approveMigration?: boolean;
+  /** Disable opening browser on single-instance detection (used by tests). */
+  disableBrowserOpen?: boolean;
+  /** Disable process signal handlers (used by in-process integration tests). */
+  registerSignalHandlers?: boolean;
+  /** Disable background daily backup timer and tunnel watchdog (used by tests). */
+  disableBackgroundServices?: boolean;
+  /** Optional port override (including 0 for ephemeral test port). */
+  portOverride?: number;
+  /** Optional logger callback. */
+  logger?: (message: string) => void;
+  /** Optional exit callback for recovery/shutdown paths. */
+  onExit?: (exitCode: number) => void;
+}
+
+export interface GmcpServerHandle {
+  mode: "normal" | "recovery";
+  dataDir: string;
+  instanceId: string;
+  url: string;
+  port: number;
+  maintenance: MaintenanceController;
+  runtime?: GmcpRuntime;
+  recovery?: RecoveryServerHandle;
+  stop: (reason?: string) => Promise<void>;
+}
+
+async function checkAlreadyRunning(bindHost: string, port: number): Promise<boolean> {
+  const probeHost = bindHost === "0.0.0.0" || bindHost === "::" ? "127.0.0.1" : bindHost;
+  const host = probeHost.includes(":") && !probeHost.startsWith("[") ? `[${probeHost}]` : probeHost;
+  try {
+    const res = await fetch(`http://${host}:${port}/health`, {
+      signal: AbortSignal.timeout(1200),
+    });
+    if (!res.ok) return false;
+    const data = (await res.json()) as { ok?: boolean; name?: string };
+    return data.ok === true && data.name === SERVER_NAME;
+  } catch {
+    return false;
+  }
+}
+
+function openBrowser(url: string): void {
+  if (process.platform !== "win32") return;
+  try {
+    const proc = Bun.spawn(["cmd", "/c", "start", "", url], {
+      stdout: "ignore",
+      stderr: "ignore",
+      stdin: "ignore",
+      windowsHide: true,
+    });
+    proc.unref();
+  } catch {
+    // ignore
+  }
+}
+
+function withMaintenanceGate<TArgs extends unknown[]>(
+  maintenance: MaintenanceController,
+  handler: (...args: TArgs) => Promise<Response> | Response,
+): (...args: TArgs) => Promise<Response> {
+  return async (...args: TArgs): Promise<Response> => {
+    try {
+      return await maintenance.runDbOperation(() => handler(...args));
+    } catch (err) {
+      if (err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE") {
+        return Response.json(
+          { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
+          { status: 503, headers: { "Retry-After": "5" } },
+        );
+      }
+      throw err;
+    }
+  };
+}
+
+type RouteHandler = (req: Request, server: Bun.Server<undefined>) => Promise<Response> | Response;
+type RouteMapEntry = RouteHandler | Partial<Record<"GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS", RouteHandler>>;
+
+function gateRouteMap(
+  maintenance: MaintenanceController,
+  routes: Record<string, RouteMapEntry>,
+  excludePaths: ReadonlySet<string> = new Set(),
+): Record<string, RouteMapEntry> {
+  const out: Record<string, RouteMapEntry> = {};
+  for (const [routePath, entry] of Object.entries(routes)) {
+    if (excludePaths.has(routePath)) {
+      out[routePath] = entry;
+      continue;
+    }
+    if (typeof entry === "function") {
+      out[routePath] = withMaintenanceGate(maintenance, entry);
+      continue;
+    }
+    const wrappedObj: Partial<Record<"GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS", RouteHandler>> = {};
+    for (const [method, fn] of Object.entries(entry)) {
+      if (!fn) continue;
+      wrappedObj[method as keyof typeof wrappedObj] =
+        method === "OPTIONS" ? fn : withMaintenanceGate(maintenance, fn);
+    }
+    out[routePath] = wrappedObj;
+  }
+  return out;
+}
+
+const UNGATED_ADMIN_PATHS = new Set<string>([
+  // Maintenance endpoints acquire the maintenance mutex directly (must never self-deadlock on activeDbOps).
+  "/api/admin/storage/status",
+  "/api/admin/storage/backups/create",
+  "/api/admin/storage/restore",
+  "/api/admin/storage/reset",
+  "/api/admin/storage/vacuum",
+  // Passive SSE streams register via maintenance.registerSseStream() so they close immediately on drain.
+  "/api/admin/events",
+  "/api/admin/repos/:repoId/events",
+  // Shutdown / restart endpoints must remain reachable during drain.
+  "/api/admin/server/restart",
+  "/api/admin/server/stop",
+]);
+
+function formatErrorCode(err: unknown): { code: string; message: string } {
+  if (err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string") {
+    return {
+      code: (err as { code: string }).code,
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+  return {
+    code: "STARTUP_STORAGE_ERROR",
+    message: err instanceof Error ? err.message : String(err),
+  };
+}
+
+export async function startGmcpServer(options: StartGmcpServerOptions = {}): Promise<GmcpServerHandle | null> {
+  const env = options.env ?? process.env;
+  const logger = options.logger ?? ((msg: string) => console.log(msg));
+  const dataDir = options.dataDir ?? resolveDataDir(env);
+  const approveMigration = Boolean(options.approveMigration || env.GMCP_APPROVE_MIGRATION === "1");
+  const instanceId = Bun.randomUUIDv7();
+
+  // 1. Acquire exclusive data-directory ownership BEFORE any persistent mutation.
+  let lock: DataDirLock;
+  try {
+    lock = acquireDataDirLock(dataDir);
+  } catch (err) {
+    if (err instanceof DataDirLockError && !options.disableBrowserOpen) {
+      const envPort = env.GMCP_PORT ? Number(env.GMCP_PORT) : DEFAULT_BOOTSTRAP_CONFIG.port;
+      const envHost = env.GMCP_BIND_HOST?.trim() || DEFAULT_BOOTSTRAP_CONFIG.bindHost;
+      if (Number.isInteger(envPort) && envPort >= 1 && envPort <= 65535 && (await checkAlreadyRunning(envHost, envPort))) {
+        const probeHost = envHost === "0.0.0.0" || envHost === "::" ? "127.0.0.1" : envHost;
+        const host = probeHost.includes(":") && !probeHost.startsWith("[") ? `[${probeHost}]` : probeHost;
+        const adminUrl = `http://${host}:${envPort}/admin`;
+        logger(`[gmcp] already running at ${adminUrl} — opening admin UI`);
+        openBrowser(adminUrl);
+        return null;
+      }
+    }
+    throw err;
+  }
+
+  const runtime = new GmcpRuntime({ dataDir, env });
+  const tailscale = new TailscaleFunnelController({
+    defaultHttpsPort: runtime.config.tailscaleHttpsPort,
+  });
+
+  const getPublicBaseUrl = () => runtime.config.publicBaseUrl;
+  const watchdog = new TunnelWatchdog({
+    port: runtime.config.port,
+    instanceId,
+    getPublicBaseUrl,
+    intervalMs: 60_000,
+    probeTimeoutMs: 4_000,
+    initialDelayMs: 3_000,
+    allowAutoHeal: true,
+    isManagedTailscaleActive: () => tailscale.isManagedIntentActive(),
+    getManagedTailscaleUrl: () => tailscale.getManagedUrl(),
+    restartManagedTailscaleFn: async () => {
+      const res = await tailscale.start(runtime.config.port, runtime.config.tailscaleHttpsPort);
+      if (res.ok && res.publicUrl) {
+        await runtime.configStore.update((c) => ({ ...c, publicBaseUrl: res.publicUrl! }));
+        return { ok: true };
+      }
+      return { ok: false, ...(res.error ? { error: res.error } : {}) };
+    },
+  });
+
+  const maintenance = new MaintenanceController({
+    dataDir,
+    lock,
+    watchdog,
+    stopTunnel: async () => {
+      await tailscale.stop({ skipStatus: true });
+    },
+    invalidateSessions: async () => {
+      await closeAllSessions();
+    },
+    onDatabaseReopened: async (db) => {
+      await runtime.rebuildStores(db);
+    },
+  });
+  runtime.attachMaintenance(maintenance);
+
+  const enterRecoveryMode = (failureCode: string, reason: string): GmcpServerHandle => {
+    logger(`[gmcp] entering Safe Recovery Mode (${failureCode}): ${reason}`);
+    const recovery = startRecoveryServer({
+      dataDir,
+      controller: maintenance,
+      failureCode,
+      reason,
+      ...(options.portOverride !== undefined ? { port: options.portOverride } : {}),
+      env,
+      logger,
+      ...(options.onExit ? { onExit: options.onExit } : {}),
+    });
+
+    let stopped = false;
+    const stop = async (): Promise<void> => {
+      if (stopped) return;
+      stopped = true;
+      await recovery.stop(true);
+      await maintenance.drainAndClose();
+      if (lock.held) lock.release();
+    };
+
+    if (options.registerSignalHandlers) {
+      process.on("SIGINT", () => {
+        void stop().finally(() => (options.onExit ?? ((c) => process.exit(c)))(0));
+      });
+      process.on("SIGTERM", () => {
+        void stop().finally(() => (options.onExit ?? ((c) => process.exit(c)))(0));
+      });
+    }
+
+    return {
+      mode: "recovery",
+      dataDir,
+      instanceId,
+      url: recovery.url,
+      port: recovery.port,
+      maintenance,
+      recovery,
+      stop,
+    };
+  };
+
+  // 2. Resolve startup maintenance journals (reset > restore > migration) before normal init.
+  try {
+    const journalStatus = await inspectStartupJournals(dataDir);
+    if (journalStatus.precedenceAction === "recover_reset" || journalStatus.precedenceAction === "recover_restore") {
+      await recoverPendingMaintenanceJournals({ dataDir, lock });
+    } else if (journalStatus.precedenceAction === "recover_migration") {
+      if (!approveMigration) {
+        return enterRecoveryMode(
+          "LEGACY_MIGRATION_PENDING",
+          "An interrupted legacy migration journal exists. Re-run with --migrate-legacy (or GMCP_APPROVE_MIGRATION=1) to complete migration, or restore from a backup.",
+        );
+      }
+      await migrateLegacyDataDir({ dataDir, quiesceConfirmed: true, existingLock: lock });
+    }
+  } catch (err) {
+    const { code, message } = formatErrorCode(err);
+    return enterRecoveryMode(code, message);
+  }
+
+  // 3. Resolve installation state: fresh install vs legacy migration vs existing SQLite DB.
+  try {
+    const artifacts = inspectDataDirArtifacts(dataDir);
+    if (artifacts.isFreshInstall) {
+      const freshDb = GmcpDatabase.open({ dataDir, mode: "create_fresh", lock });
+      freshDb.close();
+      await saveBootstrapConfig(dataDir, DEFAULT_BOOTSTRAP_CONFIG);
+    } else if (!artifacts.hasSqliteDb && artifacts.hasLegacyStores) {
+      if (!approveMigration) {
+        return enterRecoveryMode(
+          "LEGACY_MIGRATION_APPROVAL_REQUIRED",
+          "Legacy JSON data files detected without gmcp.sqlite. Explicit owner approval is required before migrating production data: restart with --migrate-legacy or set GMCP_APPROVE_MIGRATION=1.",
+        );
+      }
+      await migrateLegacyDataDir({ dataDir, quiesceConfirmed: true, existingLock: lock });
+    } else if (!artifacts.hasSqliteDb) {
+      return enterRecoveryMode(
+        "MISSING_DATABASE",
+        `Existing GMcp data directory is missing gmcp.sqlite (found: ${artifacts.foundArtifacts.join(", ")}). Refusing to silently recreate an empty database.`,
+      );
+    }
+  } catch (err) {
+    const { code, message } = formatErrorCode(err);
+    return enterRecoveryMode(code, message);
+  }
+
+  // 4. Open the single authoritative SQLite database and initialize all runtime stores
+  //    BEFORE exposing normal routes or starting background/tunnel services.
+  try {
+    await maintenance.openExistingDatabase();
+  } catch (err) {
+    const { code, message } = formatErrorCode(err);
+    return enterRecoveryMode(code, message);
+  }
+
+  const gitService = new GitService();
+  const gitApprovals = new GitApprovalQueue();
+  const shutdownAbort = new AbortController();
+
+  let triggerShutdown: (reason: string, exitCode?: number) => void = () => {};
+
+  // Live-getter route dependencies: EVERY handler reads runtime.stores.* dynamically so
+  // database restores and factory resets NEVER leave stale store references anywhere.
+  const oauthRoutes = gateRouteMap(
+    maintenance,
+    createOAuthRoutes({
+      get oauth() { return runtime.stores.oauth; },
+      get tokens() { return runtime.stores.tokens; },
+      get repos() { return runtime.stores.repos; },
+      dataDir,
+      getPublicBaseUrl,
+      getAllowedRedirectHosts: () => runtime.config.allowedRedirectHosts,
+      get maxBodyBytes() { return runtime.config.limits.maxJsonBodyBytes; },
+    }) as Record<string, RouteMapEntry>,
+  );
+
+  const mcpRoutes = createMcpRoutes({
+    config: runtime.config,
+    get registry() { return runtime.stores.repos; },
+    get tokens() { return runtime.stores.tokens; },
+    version: VERSION,
+    serverName: SERVER_NAME,
+    getPublicBaseUrl,
+    get audit() { return runtime.stores.audit; },
+    get events() { return runtime.stores.events; },
+    get snapshots() { return runtime.stores.snapshots; },
+    get goals() { return runtime.stores.goals; },
+    get steer() { return runtime.stores.steer; },
+    gitService,
+    gitApprovals,
+    maintenance,
+  });
+
+  const adminRoutes = gateRouteMap(
+    maintenance,
+    createAdminRoutes({
+      config: runtime.config,
+      configStore: runtime.configStore,
+      get oauth() { return runtime.stores.oauth; },
+      get tokens() { return runtime.stores.tokens; },
+      get repos() { return runtime.stores.repos; },
+      get audit() { return runtime.stores.audit; },
+      get events() { return runtime.stores.events; },
+      watchdog,
+      tailscale,
+      version: VERSION,
+      instanceId,
+      dataDir,
+      getPublicBaseUrl,
+    }) as Record<string, RouteMapEntry>,
+    UNGATED_ADMIN_PATHS,
+  );
+
+  const adminV2Routes = gateRouteMap(
+    maintenance,
+    createAdminV2Routes({
+      config: runtime.config,
+      configStore: runtime.configStore,
+      get repos() { return runtime.stores.repos; },
+      get tokens() { return runtime.stores.tokens; },
+      get oauth() { return runtime.stores.oauth; },
+      get audit() { return runtime.stores.audit; },
+      get events() { return runtime.stores.events; },
+      get snapshots() { return runtime.stores.snapshots; },
+      get goals() { return runtime.stores.goals; },
+      get steer() { return runtime.stores.steer; },
+      get theme() { return runtime.stores.theme; },
+      maintenance,
+      watchdog,
+      tailscale,
+      version: VERSION,
+      serverName: SERVER_NAME,
+      instanceId,
+      dataDir,
+      getPublicBaseUrl,
+      shutdownSignal: shutdownAbort.signal,
+      requestShutdown: (reason, exitCode = 0) => triggerShutdown(reason, exitCode),
+      gitService,
+      gitApprovals,
+    }) as Record<string, RouteMapEntry>,
+    UNGATED_ADMIN_PATHS,
+  );
+
+  const serveAdminPage = async (req: Request): Promise<Response> => {
+    const denied = guardAdminPageRequest(req);
+    if (denied) return denied;
+    try {
+      const adminToken = await maintenance.runDbOperation(() => runtime.stores.tokens.getAdminToken());
+      const safeToken = Bun.escapeHTML(adminToken);
+      const page = adminHtml.replace(
+        "<!--GMCP_ADMIN_BOOTSTRAP-->",
+        `<meta name="gmcp-admin-token" content="${safeToken}">`,
+      );
+      return new Response(page, {
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "x-frame-options": "DENY",
+        },
+      });
+    } catch (err) {
+      if (err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE") {
+        return new Response("Server is undergoing storage maintenance. Reload in a moment.", {
+          status: 503,
+          headers: { "Retry-After": "5", "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      throw err;
+    }
+  };
+
+  const listenPort = options.portOverride !== undefined ? options.portOverride : runtime.config.port;
+  const server = Bun.serve({
+    hostname: runtime.config.bindHost,
+    port: listenPort,
+    idleTimeout: HTTP_IDLE_TIMEOUT_SEC,
+    routes: {
+      "/health": () => handleHealth({ version: VERSION, instanceId }),
+      "/icon.svg": serveBrandIconSvg,
+      "/icon.png": serveBrandIconPng,
+      "/favicon.ico": serveBrandIconPng,
+      "/admin": serveAdminPage,
+      "/admin/*": serveAdminPage,
+      ...(oauthRoutes as Record<string, never>),
+      ...(mcpRoutes as unknown as Record<string, never>),
+      ...(adminRoutes as Record<string, never>),
+      ...(adminV2Routes as Record<string, never>),
+    },
+    fetch() {
+      return Response.json({ ok: false, error: "Not found" }, { status: 404 });
+    },
+    error(error) {
+      console.error("[gmcp] request error", error);
+      return Response.json({ ok: false, error: "Internal server error" }, { status: 500 });
+    },
+  });
+
+  const boundPort = server.port ?? listenPort;
+  const serverUrl = `http://${runtime.config.bindHost}:${boundPort}`;
+  logger(`[gmcp] listening on ${serverUrl}/ (instanceId=${instanceId}, dataDir=${dataDir}, storage=sqlite)`);
+
+  // 5. Start background services ONLY AFTER HTTP server & all SQLite stores are live.
+  if (!options.disableBackgroundServices) {
+    watchdog.start();
+    maintenance.startDailyBackupScheduler();
+
+    if (runtime.config.autoStartTailscaleFunnel) {
+      void (async () => {
+        try {
+          logger(`[gmcp] auto-starting Tailscale Funnel on HTTPS port ${runtime.config.tailscaleHttpsPort}...`);
+          const res = await tailscale.start(boundPort, runtime.config.tailscaleHttpsPort);
+          if (res.ok && res.publicUrl) {
+            await runtime.configStore.update((c) => ({ ...c, publicBaseUrl: res.publicUrl! }));
+            logger(`[gmcp] Tailscale Funnel active at ${res.publicUrl}`);
+            void watchdog.resetAndProbe();
+          } else {
+            console.warn(`[gmcp] Tailscale Funnel auto-start failed: ${res.error ?? res.code ?? "unknown"}`);
+          }
+        } catch (err) {
+          console.warn("[gmcp] Tailscale Funnel auto-start error", err);
+        }
+      })();
+    }
+  }
+
+  const withTimeout = <T>(promise: Promise<T>, ms: number, label: string): Promise<void> =>
+    new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        console.warn(`[gmcp] shutdown step "${label}" timed out after ${ms}ms`);
+        finish();
+      }, ms);
+      timer.unref();
+      promise.then(
+        () => finish(),
+        (err) => {
+          console.warn(`[gmcp] shutdown step "${label}" error`, err);
+          finish();
+        },
+      );
+    });
+
+  let stopping = false;
+  let stopPromise: Promise<void> | null = null;
+  let exitCodeOnForce = 130;
+
+  const stop = async (reason = "stop"): Promise<void> => {
+    if (stopPromise) return stopPromise;
+    stopping = true;
+    stopPromise = (async () => {
+      // 1. Stop background intake/watchdogs/approvals and close idle connections.
+      watchdog.stop();
+      gitApprovals.dispose();
+      shutdownAbort.abort();
+      try {
+        server.closeIdleConnections();
+      } catch {
+        // ignore
+      }
+      logger(`[gmcp] received ${reason}, shutting down`);
+
+      // 2. Terminate active subprocesses, web_debug sessions, and MCP sessions.
+      await Promise.all([
+        withTimeout(tailscale.stop({ skipStatus: true }), 2_000, "tailscale"),
+        withTimeout(killActiveCommands(), 2_000, "commands"),
+        withTimeout(closeWebDebugSession(), 2_000, "web_debug"),
+        withTimeout(closeAllSessions(), 1_500, "mcp_sessions"),
+      ]);
+
+      // 3. Drain active DB operations, close SQLite with WAL checkpoint, and release lock.
+      await withTimeout(maintenance.drainAndClose(), 3_000, "sqlite_drain_close");
+      runtime.clearStores();
+      if (lock.held) {
+        lock.release();
+      }
+
+      // 4. Stop HTTP server last so any final in-flight responses finish cleanly.
+      await withTimeout(server.stop(true), 1_000, "http_server");
+    })();
+    return stopPromise;
+  };
+
+  const requestShutdown = (reason: string, exitCode = 0) => {
+    if (stopping) {
+      if (reason === "SIGINT") {
+        console.warn("[gmcp] second SIGINT received, forcing immediate exit");
+        (options.onExit ?? ((c) => process.exit(c)))(exitCodeOnForce);
+      }
+      return;
+    }
+    exitCodeOnForce = exitCode || 130;
+    const hardTimer = setTimeout(() => {
+      console.warn(`[gmcp] shutdown deadline reached (5000ms), forcing exit(${exitCode})`);
+      try {
+        maintenance.close();
+        if (lock.held) lock.release();
+        void server.stop(true);
+      } catch {
+        // ignore
+      }
+      (options.onExit ?? ((c) => process.exit(c)))(exitCode);
+    }, 5_000);
+    hardTimer.unref();
+
+    void stop(reason).finally(() => {
+      clearTimeout(hardTimer);
+      (options.onExit ?? ((c) => process.exit(c)))(exitCode);
+    });
+  };
+  triggerShutdown = requestShutdown;
+
+  if (options.registerSignalHandlers) {
+    const fatalShutdown = (label: string, err: unknown) => {
+      const errText = err instanceof Error ? err.stack ?? err.message : String(err);
+      logCrashCause(dataDir, {
+        source: label,
+        action: "fatal_shutdown",
+        exitCode: 1,
+        error: errText,
+      });
+      console.error(`[gmcp] ${label}`, err);
+      requestShutdown(label, 1);
+    };
+
+    process.on("SIGINT", () => requestShutdown("SIGINT", 0));
+    process.on("SIGTERM", () => requestShutdown("SIGTERM", 0));
+    process.on("uncaughtException", (err) => fatalShutdown("uncaughtException", err));
+    process.on("unhandledRejection", (reason) => fatalShutdown("unhandledRejection", reason));
+  }
+
+  return {
+    mode: "normal",
+    dataDir,
+    instanceId,
+    url: serverUrl,
+    port: boundPort,
+    maintenance,
+    runtime,
+    stop,
+  };
+}

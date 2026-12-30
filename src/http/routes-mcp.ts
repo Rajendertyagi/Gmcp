@@ -19,6 +19,7 @@ import { isDirectLoopback } from "./loopback.ts";
 import { mergeGitPolicy } from "../git/policy.ts";
 import type { GitService } from "../git/service.ts";
 import type { GitApprovalQueue } from "../git/approvals.ts";
+import { BackupRestoreError, type MaintenanceController } from "../store/backup.ts";
 
 type BunServer = {
   timeout(req: Request, seconds: number): void;
@@ -38,6 +39,7 @@ export interface McpRouteDeps {
   steer?: SteerStore;
   gitService?: GitService;
   gitApprovals?: GitApprovalQueue;
+  maintenance?: MaintenanceController;
 }
 
 function jsonError(
@@ -673,14 +675,37 @@ async function handleUniversalMcpRequest(
 }
 
 export function createMcpRoutes(deps: McpRouteDeps) {
+  const wrap = (
+    fn: (req: Request, server: BunServer) => Promise<Response>,
+  ) => async (req: Request, server: BunServer): Promise<Response> => {
+    if (req.method === "OPTIONS" || !deps.maintenance) {
+      return fn(req, server);
+    }
+    try {
+      return await deps.maintenance.runDbOperation(() => fn(req, server));
+    } catch (err) {
+      if (err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE") {
+        const origin = req.headers.get("origin");
+        return withCors(
+          Response.json(
+            { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
+            { status: 503, headers: { "Retry-After": "5" } },
+          ),
+          origin,
+        );
+      }
+      throw err;
+    }
+  };
+
   return {
-    "/mcp": (req: Request, server: BunServer) =>
-      handleUniversalMcpRequest(req, server, deps, false),
-    "/mcp/ro": (req: Request, server: BunServer) =>
-      handleUniversalMcpRequest(req, server, deps, true),
-    "/mcp/:repoId": (req: Request, server: BunServer) =>
-      handleRepoMcpRequest(req, server, deps, false),
-    "/mcp/:repoId/ro": (req: Request, server: BunServer) =>
-      handleRepoMcpRequest(req, server, deps, true),
+    "/mcp": wrap((req: Request, server: BunServer) =>
+      handleUniversalMcpRequest(req, server, deps, false)),
+    "/mcp/ro": wrap((req: Request, server: BunServer) =>
+      handleUniversalMcpRequest(req, server, deps, true)),
+    "/mcp/:repoId": wrap((req: Request, server: BunServer) =>
+      handleRepoMcpRequest(req, server, deps, false)),
+    "/mcp/:repoId/ro": wrap((req: Request, server: BunServer) =>
+      handleRepoMcpRequest(req, server, deps, true)),
   };
 }

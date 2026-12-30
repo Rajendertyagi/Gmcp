@@ -2,13 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { AuditLog } from "../src/security/audit.ts";
-import { RepoEventBus } from "../src/mcp/events.ts";
-import { SnapshotStore } from "../src/store/snapshots.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
 import { createAdminV2Routes } from "../src/http/routes-admin-v2.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 import { runOneShotCommand } from "../src/mcp/tools/proc.ts";
 import { resolveGitBin } from "../src/ops/binaries.ts";
 
@@ -26,6 +21,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -57,12 +53,9 @@ describe("Pass 3: Read-only Git admin endpoints", () => {
     await runOneShotCommand({ cmd: [gitBin, "add", "b.txt"], cwd: gitRepo, timeoutMs: 5_000 });
     await writeFile(path.join(gitRepo, "new.txt"), "hello world\n");
 
-    const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
+    const env = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+    const { config, configStore, tokens, repos, audit, events, snapshots } = env;
     const adminToken = await tokens.getAdminToken();
-    const repos = new RepoRegistryStore(dataDir, tokens);
-    await repos.load();
     await repos.upsertRepo({ id: "gitr", name: "GitR", path: gitRepo, enabled: true, profile: "power", allowWrite: true, allowShell: true });
     await repos.upsertRepo({ id: "plain", name: "Plain", path: plainRepo, enabled: true, profile: "standard", allowWrite: true, allowShell: false });
 
@@ -75,9 +68,9 @@ describe("Pass 3: Read-only Git admin endpoints", () => {
           configStore,
           repos,
           tokens,
-          audit: new AuditLog(dataDir, () => config.limits.maxAuditFileBytes),
-          events: new RepoEventBus(),
-          snapshots: new SnapshotStore(dataDir),
+          audit,
+          events,
+          snapshots,
           version: "test",
           serverName: "gmcp",
           instanceId: Bun.randomUUIDv7(),
@@ -156,12 +149,9 @@ describe("Pass 3: Read-only Git admin endpoints", () => {
     await writeFile(path.join(rwRepo, "hello.ts"), "export const x = 1;\n");
     await writeFile(path.join(roRepo, "note.txt"), "readonly\n");
 
-    const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
+    const env = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+    const { config, configStore, tokens, repos, audit, events, snapshots } = env;
     const adminToken = await tokens.getAdminToken();
-    const repos = new RepoRegistryStore(dataDir, tokens);
-    await repos.load();
     await repos.upsertRepo({ id: "rw", name: "RW", path: rwRepo, enabled: true, profile: "power", allowWrite: true, allowShell: false });
     await repos.upsertRepo({ id: "ro", name: "RO", path: roRepo, enabled: true, profile: "readonly", allowWrite: false, allowShell: false });
 
@@ -174,9 +164,9 @@ describe("Pass 3: Read-only Git admin endpoints", () => {
           configStore,
           repos,
           tokens,
-          audit: new AuditLog(dataDir, () => config.limits.maxAuditFileBytes),
-          events: new RepoEventBus(),
-          snapshots: new SnapshotStore(dataDir),
+          audit,
+          events,
+          snapshots,
           version: "test",
           serverName: "gmcp",
           instanceId: Bun.randomUUIDv7(),
@@ -261,12 +251,9 @@ describe("Pass 3: Read-only Git admin endpoints", () => {
     await runOneShotCommand({ cmd: [gitBin, "add", "."], cwd: gitRepo, timeoutMs: 5_000 });
     await runOneShotCommand({ cmd: [gitBin, "commit", "-m", "second commit"], cwd: gitRepo, timeoutMs: 5_000 });
 
-    const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
+    const env = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+    const { config, configStore, tokens, repos, audit, events, snapshots } = env;
     const adminToken = await tokens.getAdminToken();
-    const repos = new RepoRegistryStore(dataDir, tokens);
-    await repos.load();
     await repos.upsertRepo({ id: "gitr", name: "GitR", path: gitRepo, enabled: true, profile: "power", allowWrite: true, allowShell: true });
     await repos.upsertRepo({ id: "plain", name: "Plain", path: plainRepo, enabled: true, profile: "standard", allowWrite: true, allowShell: false });
 
@@ -279,9 +266,9 @@ describe("Pass 3: Read-only Git admin endpoints", () => {
           configStore,
           repos,
           tokens,
-          audit: new AuditLog(dataDir, () => config.limits.maxAuditFileBytes),
-          events: new RepoEventBus(),
-          snapshots: new SnapshotStore(dataDir),
+          audit,
+          events,
+          snapshots,
           version: "test",
           serverName: "gmcp",
           instanceId: Bun.randomUUIDv7(),
@@ -395,12 +382,9 @@ describe("Pass 3: Read-only Git admin endpoints", () => {
     await writeFile(path.join(gitRepo, "c.txt"), "untracked-c\n");
     await writeFile(path.join(gitRepo, "bin.dat"), new Uint8Array([0, 1, 2, 3]));
 
-    const { config, store: configStore } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dataDir);
-    await tokens.load();
+    const env = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+    const { config, configStore, tokens, repos, audit, events, snapshots } = env;
     const adminToken = await tokens.getAdminToken();
-    const repos = new RepoRegistryStore(dataDir, tokens);
-    await repos.load();
     await repos.upsertRepo({ id: "gitr", name: "GitR", path: gitRepo, enabled: true, profile: "power", allowWrite: true, allowShell: true });
 
     const server = Bun.serve({
@@ -412,9 +396,9 @@ describe("Pass 3: Read-only Git admin endpoints", () => {
           configStore,
           repos,
           tokens,
-          audit: new AuditLog(dataDir, () => config.limits.maxAuditFileBytes),
-          events: new RepoEventBus(),
-          snapshots: new SnapshotStore(dataDir),
+          audit,
+          events,
+          snapshots,
           version: "test",
           serverName: "gmcp",
           instanceId: Bun.randomUUIDv7(),

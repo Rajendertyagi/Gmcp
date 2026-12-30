@@ -2,15 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { OAuthStore } from "../src/auth/oauth.ts";
-import { AuditLog } from "../src/security/audit.ts";
-import { RepoEventBus } from "../src/mcp/events.ts";
-import { SnapshotStore } from "../src/store/snapshots.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
 import { createAdminV2Routes } from "../src/http/routes-admin-v2.ts";
 import { createOAuthRoutes } from "../src/http/routes-oauth.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 import {
   buildSearchPath,
   resetBinaryCacheForTest,
@@ -33,6 +27,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -67,16 +62,9 @@ describe("Subset 5: binary discovery & doctor", () => {
 
   test("GET /api/admin/doctor includes Tool binaries and OAuth discovery checks", async () => {
     const dir = await makeTempDir();
-    const { config, store: configStore } = await loadConfig(dir, { GMCP_BIND_HOST: "127.0.0.1" });
-    const tokens = new TokenStore(dir);
-    await tokens.load();
+    const env = await openTestStoresInDir(dir, { GMCP_BIND_HOST: "127.0.0.1" });
+    const { config, configStore, tokens, oauth, repos, audit, events, snapshots } = env;
     const adminToken = await tokens.getAdminToken();
-    const oauth = new OAuthStore(dir);
-    await oauth.load();
-    const repos = new RepoRegistryStore(dir, tokens);
-    await repos.load();
-    const audit = new AuditLog(dir, () => config.limits.maxAuditFileBytes);
-    const events = new RepoEventBus();
     const instanceId = Bun.randomUUIDv7();
 
     let publicBaseUrl = "";
@@ -97,7 +85,7 @@ describe("Subset 5: binary discovery & doctor", () => {
       oauth,
       audit,
       events,
-      snapshots: new SnapshotStore(dir),
+      snapshots,
       version: "test",
       serverName: "gmcp",
       instanceId,

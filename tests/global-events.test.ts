@@ -1,33 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { AuditLog } from "../src/security/audit.ts";
-import { RepoEventBus, type GlobalLiveMessage } from "../src/mcp/events.ts";
-import { SnapshotStore } from "../src/store/snapshots.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
+import type { GlobalLiveMessage } from "../src/mcp/events.ts";
 import { createAdminV2Routes } from "../src/http/routes-admin-v2.ts";
+import { createSqliteTestEnv, type SqliteTestEnv } from "./helpers/sqlite-test-env.ts";
 
-const tempDirs: string[] = [];
+const envs: SqliteTestEnv[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
 
 async function makeFixture(shutdownSignal?: AbortSignal) {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "gmcp-global-events-"));
-  tempDirs.push(dir);
-  const dataDir = path.join(dir, "data");
-  await mkdir(dataDir, { recursive: true });
-
-  const { config } = await loadConfig(dataDir, {});
-  const tokens = new TokenStore(dataDir);
-  await tokens.load();
+  const env = await createSqliteTestEnv("gmcp-global-events-");
+  envs.push(env);
+  const { config, tokens, audit, events, snapshots, repos, dataDir } = env;
   const adminToken = await tokens.getAdminToken();
-  const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-  const events = new RepoEventBus();
-  const snapshots = new SnapshotStore(dataDir);
-  const repos = new RepoRegistryStore(dataDir, tokens);
-  await repos.load();
 
   const routes = createAdminV2Routes({
     config,
@@ -56,15 +39,14 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true });
-  }
+  while (envs.length > 0) envs.pop()?.cleanup();
 });
 
 describe("Global activity events (all repos)", () => {
-  test("summarizes outputs/diffs, enforces snapshot caps, isolates failing listeners, and unsubscribes cleanly", () => {
-    const bus = new RepoEventBus();
+  test("summarizes outputs/diffs, enforces snapshot caps, isolates failing listeners, and unsubscribes cleanly", async () => {
+    const env = await createSqliteTestEnv("gmcp-global-bus-");
+    envs.push(env);
+    const bus = env.events;
     const received: GlobalLiveMessage[] = [];
 
     // Failing listener must never break other listeners or tool calls

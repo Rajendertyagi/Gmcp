@@ -2,14 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { loadConfig } from "../src/config.ts";
-import { TokenStore } from "../src/auth/tokens.ts";
-import { AuditLog } from "../src/security/audit.ts";
 import { createMcpRoutes } from "../src/http/routes-mcp.ts";
-import { RepoEventBus } from "../src/mcp/events.ts";
 import { TailBuffer, buildShellArgv, killAllManagedProcesses } from "../src/mcp/tools/proc.ts";
-import { SnapshotStore } from "../src/store/snapshots.ts";
-import { RepoRegistryStore } from "../src/repos/registry.ts";
+import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
@@ -26,6 +21,7 @@ afterEach(async () => {
     const s = servers.pop();
     if (s) await s.stop(true);
   }
+  closeAllTestStores();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -88,14 +84,8 @@ async function startEnv() {
   await writeFile(path.join(repoDir, "index.html"), "<h1>Hello</h1>");
   await writeFile(path.join(repoDir, "evil.exe"), "MZ");
 
-  const { config } = await loadConfig(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
-  const tokens = new TokenStore(dataDir);
-  await tokens.load();
-  const audit = new AuditLog(dataDir, () => config.limits.maxAuditFileBytes);
-  const events = new RepoEventBus();
-  const snapshots = new SnapshotStore(dataDir);
-  const repos = new RepoRegistryStore(dataDir, tokens);
-  await repos.load();
+  const env = await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+  const { config, tokens, audit, events, snapshots, repos } = env;
   await repos.upsertRepo({
     id: "demo",
     name: "Demo",

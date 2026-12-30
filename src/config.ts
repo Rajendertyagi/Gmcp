@@ -1,7 +1,6 @@
 import path from "node:path";
 import { z } from "zod";
 import type { AppConfig, AppLimits } from "./types.ts";
-import { JsonStore } from "./store/json-store.ts";
 import { DEFAULT_BLOCKED_COMMAND_PATTERNS } from "./security/command-guard.ts";
 import { gitPolicySchema } from "./git/types.ts";
 
@@ -229,7 +228,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     min: 65_536,
     max: 536_870_912,
     applies: "live",
-    description: "Size in bytes at which audit.jsonl rotates to audit.1.jsonl.",
+    description: "Logical size threshold in bytes for audit log generation rotation.",
   },
 ] as const;
 
@@ -386,30 +385,7 @@ export function applyEnvOverrides(config: AppConfig, env: Record<string, string 
   return appConfigSchema.parse({ ...config, ...readEnvOverrides(env) });
 }
 
-export async function loadConfig(
-  dataDir: string,
-  env: Record<string, string | undefined> = process.env,
-): Promise<{ config: AppConfig; store: JsonStore<AppConfig> }> {
-  const configPath = path.join(dataDir, "config.json");
-  const exists = await Bun.file(configPath).exists();
-  const store = new JsonStore<AppConfig>(configPath, DEFAULT_CONFIG);
-  const loaded = await store.load();
-
-  // Normalize/persist defaults using file content only (never env overrides).
-  const parsed = parseConfigFile(loaded);
-  const existingHosts = new Set(parsed.allowedRedirectHosts.map((h) => h.trim().toLowerCase()));
-  const missingDefaults = DEFAULT_ALLOWED_REDIRECT_HOSTS.filter(
-    (h) => !existingHosts.has(h.toLowerCase()),
-  );
-  const fileConfig: AppConfig =
-    missingDefaults.length > 0
-      ? { ...parsed, allowedRedirectHosts: [...parsed.allowedRedirectHosts, ...missingDefaults] }
-      : parsed;
-  if (!exists || JSON.stringify(loaded) !== JSON.stringify(fileConfig)) {
-    await store.replace(fileConfig);
-  }
-
-  // Apply env overrides in memory only.
-  const config = applyEnvOverrides(fileConfig, env);
-  return { config, store };
+export interface AppConfigStore {
+  get(): AppConfig;
+  update(updater: (current: AppConfig) => AppConfig): Promise<AppConfig>;
 }
