@@ -3,12 +3,16 @@ import { dlopen, FFIType } from "bun:ffi";
 import {
   closeSync,
   constants as fsConstants,
+  copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readdirSync,
+  realpathSync,
   rmSync,
 } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   assertSupportedSqliteVersion,
@@ -142,8 +146,20 @@ export class DataDirLockError extends Error {
 
 export interface DataDirLock extends Disposable {
   readonly lockPath: string;
+  readonly canonicalDataDir: string;
   readonly held: boolean;
   release(): void;
+}
+
+function canonicalizeDataDir(dataDir: string): string {
+  const resolved = path.resolve(dataDir);
+  let canonical = resolved;
+  try {
+    canonical = realpathSync.native(resolved);
+  } catch {
+    // Directory may not exist yet; fall back to path.resolve
+  }
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 }
 
 // Windows kernel32.dll constants (live-verified on Windows 11 Bun 1.5.0)
@@ -237,6 +253,7 @@ function getPosixFlockLib() {
  */
 export function acquireDataDirLock(dataDir: string): DataDirLock {
   mkdirSync(dataDir, { recursive: true });
+  const canonicalDataDir = canonicalizeDataDir(dataDir);
   const lockPath = path.join(dataDir, GMCP_LOCK_FILENAME);
 
   if (process.platform === "win32") {
@@ -279,6 +296,7 @@ export function acquireDataDirLock(dataDir: string): DataDirLock {
     };
     return {
       lockPath,
+      canonicalDataDir,
       get held() {
         return !released;
       },
@@ -319,6 +337,7 @@ export function acquireDataDirLock(dataDir: string): DataDirLock {
   };
   return {
     lockPath,
+    canonicalDataDir,
     get held() {
       return !released;
     },
@@ -331,6 +350,7 @@ export interface OpenDatabaseOptions {
   dataDir: string;
   mode: "existing" | "create_fresh" | "create_staging";
   dbPath?: string;
+  lock?: DataDirLock;
   busyTimeoutMs?: number;
   registerMemoryPressure?: boolean;
 }
@@ -361,12 +381,39 @@ export function isSqliteBusyError(err: unknown): boolean {
   return code.startsWith("SQLITE_BUSY") || msg.includes("SQLITE_BUSY") || msg.includes("database is locked");
 }
 
-function cleanupPartialDbFiles(dbPath: string): void {
-  for (const candidate of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
+function cleanupCreatedFiles(files: readonly string[]): void {
+  for (const candidate of files) {
     try {
       rmSync(candidate, { force: true });
     } catch {
-      // best-effort cleanup on failed fresh/staging creation
+      // best-effort cleanup of files created by the current failed operation
+    }
+  }
+}
+
+/**
+ * Verifies a crashed WAL/journal database inside an isolated scratch copy before
+ * ever opening the live database in read-write mode. Guarantees zero mutation of
+ * unknown, foreign, or unsupported databases.
+ */
+function validateWalRecoveryInScratchCopy(dbPath: string): DatabaseIdentity {
+  const scratchDir = mkdtempSync(path.join(os.tmpdir(), "gmcp-wal-verify-"));
+  const scratchDbPath = path.join(scratchDir, GMCP_DB_FILENAME);
+  try {
+    copyFileSync(dbPath, scratchDbPath);
+    for (const suffix of ["-wal", "-shm", "-journal"] as const) {
+      const srcSidecar = `${dbPath}${suffix}`;
+      if (existsSync(srcSidecar)) {
+        copyFileSync(srcSidecar, `${scratchDbPath}${suffix}`);
+      }
+    }
+    using scratchDb = new Database(scratchDbPath, { create: false, strict: true });
+    return validateDatabaseConnection(scratchDb, { fullIntegrity: false });
+  } finally {
+    try {
+      rmSync(scratchDir, { recursive: true, force: true });
+    } catch {
+      // best-effort scratch cleanup
     }
   }
 }
@@ -451,6 +498,8 @@ export class GmcpDatabase implements Disposable {
 
   private closed = false;
   private memoryPressureHandler: (() => void) | null = null;
+  private readonly lock: DataDirLock;
+  private readonly ownsLock: boolean;
   private readonly runImmediateTx: { immediate: <T>(fn: () => T) => T };
 
   private constructor(
@@ -458,12 +507,16 @@ export class GmcpDatabase implements Disposable {
     raw: Database,
     identity: DatabaseIdentity,
     pragmas: EffectivePragmas,
+    lock: DataDirLock,
+    ownsLock: boolean,
     registerMemoryPressure: boolean,
   ) {
     this.dbPath = dbPath;
     this.raw = raw;
     this.identity = identity;
     this.pragmas = pragmas;
+    this.lock = lock;
+    this.ownsLock = ownsLock;
     this.runImmediateTx = raw.transaction(<T>(fn: () => T): T => {
       const result = fn();
       if (result && typeof (result as { then?: unknown }).then === "function") {
@@ -489,102 +542,158 @@ export class GmcpDatabase implements Disposable {
   }
 
   static open(options: OpenDatabaseOptions): GmcpDatabase {
-    const dbPath = options.dbPath ?? path.join(options.dataDir, GMCP_DB_FILENAME);
     const busyTimeoutMs = Math.max(50, Math.trunc(options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS));
     const registerMemoryPressure = options.registerMemoryPressure ?? true;
 
-    if (options.mode === "existing") {
-      // Section 5 precedence: validate header + identity, version, and tables readonly
-      // BEFORE opening read-write or applying any persistent PRAGMA.
-      // If a crashed WAL database triggers SQLITE_READONLY_RECOVERY (264) after the
-      // 100-byte header already confirmed user_version === 1, open read-write solely to
-      // allow SQLite WAL crash recovery, then validate identity BEFORE applying PRAGMAs.
-      let identity: DatabaseIdentity | null = null;
-      try {
-        identity = validateExistingDatabaseReadonly(dbPath);
-      } catch (err) {
-        if (!(err instanceof DatabaseValidationError) || err.code !== "READONLY_RECOVERY_REQUIRED") {
+    // Enforce exclusive OS data-directory lock ownership throughout the DB lifecycle.
+    let lock: DataDirLock;
+    let ownsLock: boolean;
+    if (options.lock) {
+      if (!options.lock.held) {
+        throw new DataDirLockError(
+          "LOCK_FAILED",
+          options.lock.lockPath,
+          "Provided data-directory lock is not held.",
+        );
+      }
+      const expectedCanonicalDir = canonicalizeDataDir(options.dataDir);
+      if (options.lock.canonicalDataDir !== expectedCanonicalDir) {
+        throw new DataDirLockError(
+          "LOCK_FAILED",
+          options.lock.lockPath,
+          `Provided data-directory lock belongs to ${options.lock.canonicalDataDir}, not ${expectedCanonicalDir}.`,
+        );
+      }
+      lock = options.lock;
+      ownsLock = false;
+    } else {
+      lock = acquireDataDirLock(options.dataDir);
+      ownsLock = true;
+    }
+
+    try {
+      const dbPath = options.dbPath ?? path.join(options.dataDir, GMCP_DB_FILENAME);
+
+      if (options.mode === "existing") {
+        // Section 5 precedence: validate header + identity, version, columns, constraints,
+        // and indexes readonly BEFORE opening read-write or applying any persistent PRAGMA.
+        // If a crashed WAL database triggers SQLITE_READONLY_RECOVERY (264), recover and
+        // validate inside an isolated scratch copy FIRST so the live file is never mutated
+        // unless identity and schema are verified.
+        let identity: DatabaseIdentity;
+        try {
+          identity = validateExistingDatabaseReadonly(dbPath);
+        } catch (err) {
+          if (err instanceof DatabaseValidationError && err.code === "READONLY_RECOVERY_REQUIRED") {
+            identity = validateWalRecoveryInScratchCopy(dbPath);
+          } else {
+            throw err;
+          }
+        }
+
+        const raw = new Database(dbPath, { create: false, strict: true });
+        try {
+          const pragmas = configureConnectionPragmas(raw, busyTimeoutMs);
+          return new GmcpDatabase(dbPath, raw, identity, pragmas, lock, ownsLock, registerMemoryPressure);
+        } catch (err) {
+          try {
+            raw.close(true);
+          } catch {
+            // ignore close error on failed open
+          }
           throw err;
         }
       }
 
-      const raw = new Database(dbPath, { create: false, strict: true });
+      if (options.mode === "create_fresh") {
+        if (options.dbPath !== undefined) {
+          throw new DatabaseValidationError(
+            "IDENTITY_MISMATCH",
+            "mode 'create_fresh' cannot target a custom dbPath; use mode 'create_staging' for staging databases.",
+          );
+        }
+        const inspection = inspectDataDirArtifacts(options.dataDir);
+        if (!inspection.isFreshInstall) {
+          throw new DatabaseValidationError(
+            "IDENTITY_MISMATCH",
+            `Refusing fresh database initialization in non-empty dataDir (${inspection.foundArtifacts.join(", ")}).`,
+          );
+        }
+      } else {
+        // create_staging: require an explicit staging path distinct from live gmcp.sqlite
+        if (!options.dbPath) {
+          throw new DatabaseValidationError(
+            "IDENTITY_MISMATCH",
+            "mode 'create_staging' requires an explicit dbPath distinct from the live database.",
+          );
+        }
+        const livePath = path.resolve(options.dataDir, GMCP_DB_FILENAME);
+        const stagingPath = path.resolve(dbPath);
+        const sameAsLive =
+          process.platform === "win32"
+            ? livePath.toLowerCase() === stagingPath.toLowerCase()
+            : livePath === stagingPath;
+        if (sameAsLive) {
+          throw new DatabaseValidationError(
+            "IDENTITY_MISMATCH",
+            `Refusing to use live database path ${livePath} for create_staging.`,
+          );
+        }
+      }
+
+      // Guard against any pre-existing target DB or sidecar files before creation
+      const candidateFiles = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`] as const;
+      const preExisting = candidateFiles.find((p) => existsSync(p));
+      if (preExisting) {
+        throw new DatabaseValidationError(
+          "IDENTITY_MISMATCH",
+          `Refusing to overwrite existing database artifact at ${preExisting}.`,
+        );
+      }
+
+      // Atomically reserve dbPath with O_CREAT | O_EXCL so we only ever own and clean up
+      // files created by this exact operation (prevents TOCTOU overwrite/deletion).
+      mkdirSync(path.dirname(dbPath), { recursive: true });
+      let reservedFd: number;
       try {
-        if (!identity) {
-          identity = validateDatabaseConnection(raw, { fullIntegrity: false });
-        }
-        const pragmas = configureConnectionPragmas(raw, busyTimeoutMs);
-        return new GmcpDatabase(dbPath, raw, identity, pragmas, registerMemoryPressure);
+        reservedFd = openSync(dbPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_RDWR, 0o600);
       } catch (err) {
-        try {
-          raw.close(true);
-        } catch {
-          // ignore close error on failed open
+        throw new DatabaseValidationError(
+          "IDENTITY_MISMATCH",
+          `Refusing to overwrite existing database at ${dbPath}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      closeSync(reservedFd);
+
+      const createdByThisOp: string[] = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`];
+      let raw: Database | null = null;
+      try {
+        raw = new Database(dbPath, { create: false, strict: true });
+        // Configure connection pragmas BEFORE running Schema v1 DDL transaction (Section 4).
+        const pragmas = configureConnectionPragmas(raw, busyTimeoutMs);
+        const identity = initializeSchemaV1(raw);
+        // Checkpoint Schema v1 + application_id + user_version=1 into the main DB file
+        // immediately so the 100-byte header reflects schema v1 even if a crash occurs before close.
+        {
+          using ckpt = raw.prepare("PRAGMA wal_checkpoint(PASSIVE)");
+          ckpt.get();
         }
+        return new GmcpDatabase(dbPath, raw, identity, pragmas, lock, ownsLock, registerMemoryPressure);
+      } catch (err) {
+        if (raw) {
+          try {
+            raw.close(true);
+          } catch {
+            // ignore close error on failed create
+          }
+        }
+        cleanupCreatedFiles(createdByThisOp);
         throw err;
       }
-    }
-
-    if (options.mode === "create_fresh") {
-      const inspection = inspectDataDirArtifacts(options.dataDir);
-      if (!inspection.isFreshInstall) {
-        throw new DatabaseValidationError(
-          "IDENTITY_MISMATCH",
-          `Refusing fresh database initialization in non-empty dataDir (${inspection.foundArtifacts.join(", ")}).`,
-        );
-      }
-    } else {
-      // create_staging: require an explicit staging path distinct from live gmcp.sqlite
-      // and never overwrite an existing staging DB or stale sidecar files.
-      if (!options.dbPath) {
-        throw new DatabaseValidationError(
-          "IDENTITY_MISMATCH",
-          "mode 'create_staging' requires an explicit dbPath distinct from the live database.",
-        );
-      }
-      const livePath = path.resolve(options.dataDir, GMCP_DB_FILENAME);
-      const stagingPath = path.resolve(dbPath);
-      const sameAsLive =
-        process.platform === "win32"
-          ? livePath.toLowerCase() === stagingPath.toLowerCase()
-          : livePath === stagingPath;
-      if (sameAsLive) {
-        throw new DatabaseValidationError(
-          "IDENTITY_MISMATCH",
-          `Refusing to use live database path ${livePath} for create_staging.`,
-        );
-      }
-      const existingStagingArtifact = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`].find((p) =>
-        existsSync(p),
-      );
-      if (existingStagingArtifact) {
-        throw new DatabaseValidationError(
-          "IDENTITY_MISMATCH",
-          `Refusing to overwrite existing staging database artifact at ${existingStagingArtifact}.`,
-        );
-      }
-    }
-
-    mkdirSync(path.dirname(dbPath), { recursive: true });
-    const raw = new Database(dbPath, { create: true, strict: true });
-    try {
-      // Configure connection pragmas BEFORE running Schema v1 DDL transaction (Section 4).
-      const pragmas = configureConnectionPragmas(raw, busyTimeoutMs);
-      const identity = initializeSchemaV1(raw);
-      // Checkpoint Schema v1 + user_version=1 into the main DB file immediately so
-      // the on-disk 100-byte header reflects schema v1 even if a crash occurs before close.
-      {
-        using ckpt = raw.prepare("PRAGMA wal_checkpoint(PASSIVE)");
-        ckpt.get();
-      }
-      return new GmcpDatabase(dbPath, raw, identity, pragmas, registerMemoryPressure);
     } catch (err) {
-      try {
-        raw.close(true);
-      } catch {
-        // ignore close error on failed create
+      if (ownsLock) {
+        lock.release();
       }
-      cleanupPartialDbFiles(dbPath);
       throw err;
     }
   }
@@ -599,6 +708,19 @@ export class GmcpDatabase implements Disposable {
    */
   immediate<T>(fn: () => T): T {
     this.assertOpen();
+    if (typeof fn !== "function") {
+      throw new TypeError("SQLite IMMEDIATE transaction callback must be a synchronous function.");
+    }
+    const fnTag = Object.prototype.toString.call(fn);
+    if (
+      fnTag === "[object AsyncFunction]" ||
+      fnTag === "[object AsyncGeneratorFunction]" ||
+      fnTag === "[object GeneratorFunction]"
+    ) {
+      throw new TypeError(
+        "SQLite IMMEDIATE transaction callbacks must be strictly synchronous (async/generator functions are rejected before execution).",
+      );
+    }
     return this.runImmediateTx.immediate(fn);
   }
 
@@ -663,11 +785,17 @@ export class GmcpDatabase implements Disposable {
       this.memoryPressureHandler = null;
     }
     try {
-      this.raw.exec("PRAGMA optimize;");
-    } catch {
-      // Best-effort query-planner optimize on shutdown
+      try {
+        this.raw.exec("PRAGMA optimize;");
+      } catch {
+        // Best-effort query-planner optimize on shutdown
+      }
+      this.raw.close(true);
+    } finally {
+      if (this.ownsLock) {
+        this.lock.release();
+      }
     }
-    this.raw.close(true);
   }
 
   [Symbol.dispose](): void {
@@ -677,6 +805,13 @@ export class GmcpDatabase implements Disposable {
   private assertOpen(): void {
     if (this.closed) {
       throw new Error("GmcpDatabase is already closed.");
+    }
+    if (!this.lock.held) {
+      throw new DataDirLockError(
+        "LOCK_FAILED",
+        this.lock.lockPath,
+        "Data-directory lock was released while GmcpDatabase is still open.",
+      );
     }
   }
 }

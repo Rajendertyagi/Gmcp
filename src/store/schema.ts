@@ -3,6 +3,8 @@ import { closeSync, existsSync, openSync, readSync } from "node:fs";
 
 export const GMCP_DB_FILENAME = "gmcp.sqlite";
 export const GMCP_APP_ID = "gmcp";
+/** SQLite PRAGMA application_id (ASCII "GMCP" = 0x474d4350, header bytes 68..71). */
+export const GMCP_SQLITE_APPLICATION_ID = 0x474d4350;
 export const CURRENT_SCHEMA_VERSION = 1;
 export const MIN_SQLITE_VERSION = [3, 51, 3] as const;
 
@@ -23,6 +25,76 @@ export const REQUIRED_TABLES = [
   "theme",
   "migration_manifest",
 ] as const;
+
+export type RequiredTableName = (typeof REQUIRED_TABLES)[number];
+
+export const REQUIRED_TABLE_COLUMNS: Record<RequiredTableName, readonly string[]> = {
+  app_meta: ["key", "value"],
+  settings: ["key", "value_json"],
+  app_secrets: ["key", "value", "updated_ms"],
+  repositories: ["id", "sort_order", "record_json"],
+  oauth_clients: ["client_id", "created_ms", "authorized_ms", "record_json"],
+  oauth_refresh_tokens: ["token_hash", "client_id", "repo_id", "read_only", "expires_ms", "record_json"],
+  oauth_access_tokens: ["token_hash", "refresh_token_id", "client_id", "repo_id", "read_only", "expires_ms", "record_json"],
+  goals: ["repo_id", "id", "seq", "status", "updated_ms", "record_json"],
+  steer_notes: ["repo_id", "id", "seq", "text", "status", "created_at", "created_ms", "last_shown_at", "shown_count", "last_shown_via", "acked_at"],
+  events: ["kind", "id", "repo_id", "ts_ms", "summary_json", "payload_json", "byte_size"],
+  audit_meta: ["singleton", "current_generation"],
+  audit_events: ["seq", "generation", "repo_id", "ts_ms", "tool", "ok", "record_json", "byte_size"],
+  snapshots: ["repo_id", "id", "rel_path", "existed", "created_ms", "metadata_json", "content"],
+  theme: ["singleton", "record_json"],
+  migration_manifest: ["source_path", "sha256", "byte_size", "record_count"],
+};
+
+export const REQUIRED_INDEXES: ReadonlyArray<{
+  name: string;
+  table: RequiredTableName;
+  columns: readonly string[];
+}> = [
+  { name: "repositories_sort", table: "repositories", columns: ["sort_order", "id"] },
+  { name: "oauth_refresh_client", table: "oauth_refresh_tokens", columns: ["client_id"] },
+  { name: "oauth_refresh_repo", table: "oauth_refresh_tokens", columns: ["repo_id"] },
+  { name: "oauth_refresh_expires", table: "oauth_refresh_tokens", columns: ["expires_ms"] },
+  { name: "oauth_access_refresh", table: "oauth_access_tokens", columns: ["refresh_token_id"] },
+  { name: "oauth_access_client", table: "oauth_access_tokens", columns: ["client_id"] },
+  { name: "oauth_access_repo", table: "oauth_access_tokens", columns: ["repo_id"] },
+  { name: "oauth_access_expires", table: "oauth_access_tokens", columns: ["expires_ms"] },
+  { name: "goals_repo_seq", table: "goals", columns: ["repo_id", "seq"] },
+  { name: "goals_repo_status_seq", table: "goals", columns: ["repo_id", "status", "seq"] },
+  { name: "steer_repo_status", table: "steer_notes", columns: ["repo_id", "status", "seq", "id"] },
+  { name: "steer_repo_seq", table: "steer_notes", columns: ["repo_id", "seq"] },
+  { name: "events_repo_kind_time", table: "events", columns: ["repo_id", "kind", "ts_ms", "id"] },
+  { name: "events_kind_time", table: "events", columns: ["kind", "ts_ms", "id"] },
+  { name: "events_retention", table: "events", columns: ["ts_ms", "id", "kind"] },
+  { name: "audit_generation_time", table: "audit_events", columns: ["generation", "ts_ms", "seq"] },
+  { name: "audit_repo_time", table: "audit_events", columns: ["repo_id", "generation", "ts_ms", "seq"] },
+  { name: "snapshots_repo_time", table: "snapshots", columns: ["repo_id", "created_ms", "id"] },
+  { name: "snapshots_repo_path_time", table: "snapshots", columns: ["repo_id", "rel_path", "created_ms", "id"] },
+];
+
+const REQUIRED_TABLE_CONSTRAINTS: Partial<Record<RequiredTableName, readonly RegExp[]>> = {
+  settings: [/json_valid\s*\(\s*value_json\s*\)/i],
+  app_secrets: [/key\s+in\s*\(\s*'admin_token'\s*,\s*'auth_pin'\s*\)/i],
+  repositories: [/json_valid\s*\(\s*record_json\s*\)/i],
+  oauth_clients: [/json_valid\s*\(\s*record_json\s*\)/i],
+  oauth_refresh_tokens: [/json_valid\s*\(\s*record_json\s*\)/i],
+  oauth_access_tokens: [/json_valid\s*\(\s*record_json\s*\)/i],
+  goals: [/status\s+in\s*\(\s*'open'\s*,\s*'completed'\s*\)/i, /json_valid\s*\(\s*record_json\s*\)/i],
+  steer_notes: [/status\s+in\s*\(\s*'pending'\s*,\s*'shown'\s*,\s*'acked'\s*\)/i],
+  events: [
+    /kind\s+in\s*\(\s*'tool'\s*,\s*'output'\s*,\s*'diff'\s*\)/i,
+    /json_valid\s*\(\s*summary_json\s*\)/i,
+    /json_valid\s*\(\s*payload_json\s*\)/i,
+  ],
+  audit_meta: [/singleton\s*=\s*1/i],
+  audit_events: [/json_valid\s*\(\s*record_json\s*\)/i],
+  snapshots: [
+    /json_valid\s*\(\s*metadata_json\s*\)/i,
+    /existed\s*=\s*0\s+and\s+content\s+is\s+null/i,
+    /existed\s*=\s*1\s+and\s+content\s+is\s+not\s+null/i,
+  ],
+  theme: [/singleton\s*=\s*1/i, /json_valid\s*\(\s*record_json\s*\)/i],
+};
 
 export const SCHEMA_V1_DDL = `
 CREATE TABLE app_meta (
@@ -240,7 +312,11 @@ const SQLITE_HEADER_MAGIC = "SQLite format 3\0";
  * Rejects non-SQLite/corrupt headers, future user_version (> 1), and foreign/uninitialized
  * user_version (!== 1) before any read-only or WAL-recovery open occurs.
  */
-export function readSqliteHeaderInfo(dbPath: string): { userVersion: number; isWalHeader: boolean } {
+export function readSqliteHeaderInfo(dbPath: string): {
+  userVersion: number;
+  applicationId: number;
+  isWalHeader: boolean;
+} {
   const header = Buffer.alloc(100);
   let fd: number;
   try {
@@ -268,12 +344,19 @@ export function readSqliteHeaderInfo(dbPath: string): { userVersion: number; isW
   }
 
   const userVersion = header.readUInt32BE(60);
+  const applicationId = header.readUInt32BE(68);
   const isWalHeader = header[18] === 2 && header[19] === 2;
   const hasUncheckpointedWal = isWalHeader && existsSync(`${dbPath}-wal`);
   if (userVersion > CURRENT_SCHEMA_VERSION) {
     throw new DatabaseValidationError(
       "UNSUPPORTED_VERSION",
       `Database user_version ${userVersion} is newer than supported schema v${CURRENT_SCHEMA_VERSION}.`,
+    );
+  }
+  if (applicationId !== GMCP_SQLITE_APPLICATION_ID && !(applicationId === 0 && userVersion === 0 && hasUncheckpointedWal)) {
+    throw new DatabaseValidationError(
+      "IDENTITY_MISMATCH",
+      `Database application_id is 0x${applicationId.toString(16)} (expected 0x${GMCP_SQLITE_APPLICATION_ID.toString(16)}); refusing to mutate foreign database.`,
     );
   }
   if (userVersion !== CURRENT_SCHEMA_VERSION && !hasUncheckpointedWal) {
@@ -283,7 +366,7 @@ export function readSqliteHeaderInfo(dbPath: string): { userVersion: number; isW
     );
   }
 
-  return { userVersion, isWalHeader };
+  return { userVersion, applicationId, isWalHeader };
 }
 
 export function isSqliteReadonlyRecoveryError(err: unknown, dbPath?: string): boolean {
@@ -347,6 +430,18 @@ export function validateDatabaseConnection(
     );
   }
 
+  let applicationId: number;
+  {
+    using appIdStmt = db.prepare<{ application_id: number }, []>("PRAGMA application_id");
+    applicationId = appIdStmt.get()?.application_id ?? 0;
+  }
+  if (applicationId !== GMCP_SQLITE_APPLICATION_ID) {
+    throw new DatabaseValidationError(
+      "IDENTITY_MISMATCH",
+      `Database application_id is 0x${applicationId.toString(16)} (expected 0x${GMCP_SQLITE_APPLICATION_ID.toString(16)}).`,
+    );
+  }
+
   let userVersion: number;
   {
     using uvStmt = db.prepare<{ user_version: number }, []>("PRAGMA user_version");
@@ -365,18 +460,93 @@ export function validateDatabaseConnection(
     );
   }
 
-  let tableRows: Array<{ name: string }>;
+  let tableRows: Array<{ name: string; sql: string | null }>;
   {
-    using tblStmt = db.prepare<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'");
+    using tblStmt = db.prepare<{ name: string; sql: string | null }, []>(
+      "SELECT name, sql FROM sqlite_master WHERE type = 'table'",
+    );
     tableRows = tblStmt.all();
   }
-  const existingTables = new Set(tableRows.map((r) => r.name));
-  const missingTables = REQUIRED_TABLES.filter((t) => !existingTables.has(t));
+  const tableSqlByName = new Map(tableRows.map((r) => [r.name, r.sql ?? ""]));
+  const missingTables = REQUIRED_TABLES.filter((t) => !tableSqlByName.has(t));
   if (missingTables.length > 0) {
     throw new DatabaseValidationError(
       "SCHEMA_INCOMPLETE",
       `Database is missing required tables: ${missingTables.join(", ")}`,
     );
+  }
+
+  // Validate STRICT mode on every required table via PRAGMA table_list
+  let tableListRows: Array<{ name: string; strict: number }>;
+  {
+    using tlStmt = db.prepare<{ name: string; strict: number }, []>("PRAGMA table_list");
+    tableListRows = tlStmt.all();
+  }
+  const strictByTable = new Map(tableListRows.map((r) => [r.name, r.strict]));
+  for (const table of REQUIRED_TABLES) {
+    if (strictByTable.get(table) !== 1) {
+      throw new DatabaseValidationError(
+        "SCHEMA_INCOMPLETE",
+        `Required table "${table}" is missing STRICT table constraint.`,
+      );
+    }
+
+    // Validate required columns via PRAGMA table_info
+    using colStmt = db.prepare<{ name: string }, []>(`PRAGMA table_info("${table}")`);
+    const existingCols = new Set(colStmt.all().map((c) => c.name));
+    const missingCols = REQUIRED_TABLE_COLUMNS[table].filter((col) => !existingCols.has(col));
+    if (missingCols.length > 0) {
+      throw new DatabaseValidationError(
+        "SCHEMA_INCOMPLETE",
+        `Required table "${table}" is missing columns: ${missingCols.join(", ")}`,
+      );
+    }
+
+    // Validate required CHECK constraints in table DDL
+    const constraintPatterns = REQUIRED_TABLE_CONSTRAINTS[table];
+    if (constraintPatterns) {
+      const ddl = tableSqlByName.get(table) ?? "";
+      for (const pattern of constraintPatterns) {
+        if (!pattern.test(ddl)) {
+          throw new DatabaseValidationError(
+            "SCHEMA_INCOMPLETE",
+            `Required table "${table}" is missing required CHECK constraint (${pattern.source}).`,
+          );
+        }
+      }
+    }
+  }
+
+  // Validate required indexes and their exact indexed column order
+  let indexRows: Array<{ name: string; tbl_name: string }>;
+  {
+    using idxMasterStmt = db.prepare<{ name: string; tbl_name: string }, []>(
+      "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'",
+    );
+    indexRows = idxMasterStmt.all();
+  }
+  const indexTableByName = new Map(indexRows.map((r) => [r.name, r.tbl_name]));
+  for (const reqIdx of REQUIRED_INDEXES) {
+    if (indexTableByName.get(reqIdx.name) !== reqIdx.table) {
+      throw new DatabaseValidationError(
+        "SCHEMA_INCOMPLETE",
+        `Database is missing required index "${reqIdx.name}" on table "${reqIdx.table}".`,
+      );
+    }
+    using idxInfoStmt = db.prepare<{ seqno: number; name: string | null }, []>(`PRAGMA index_info("${reqIdx.name}")`);
+    const actualCols = idxInfoStmt
+      .all()
+      .sort((a, b) => a.seqno - b.seqno)
+      .map((r) => r.name ?? "");
+    const columnsMatch =
+      actualCols.length === reqIdx.columns.length &&
+      reqIdx.columns.every((col, idx) => actualCols[idx] === col);
+    if (!columnsMatch) {
+      throw new DatabaseValidationError(
+        "SCHEMA_INCOMPLETE",
+        `Index "${reqIdx.name}" has columns (${actualCols.join(", ")}); expected (${reqIdx.columns.join(", ")}).`,
+      );
+    }
   }
 
   let metaRows: Array<{ key: string; value: string }>;
@@ -450,7 +620,13 @@ export function validateDatabaseConnection(
  * header confirms schema v1 but WAL crash recovery requires a write handle.
  */
 export function validateExistingDatabaseReadonly(dbPath: string): DatabaseIdentity {
-  readSqliteHeaderInfo(dbPath);
+  const header = readSqliteHeaderInfo(dbPath);
+  if (header.isWalHeader && existsSync(`${dbPath}-wal`) && !existsSync(`${dbPath}-shm`)) {
+    throw new DatabaseValidationError(
+      "READONLY_RECOVERY_REQUIRED",
+      `Uncheckpointed WAL without -shm requires isolated scratch-copy recovery before validating ${dbPath}.`,
+    );
+  }
 
   let checkDb: Database;
   try {
@@ -488,6 +664,7 @@ export function initializeSchemaV1(db: Database, nowMs = Date.now()): DatabaseId
     insertMeta.run("db_instance_id", dbInstanceId);
     using insertAuditMeta = db.prepare("INSERT INTO audit_meta (singleton, current_generation) VALUES (1, 0)");
     insertAuditMeta.run();
+    db.exec(`PRAGMA application_id = ${GMCP_SQLITE_APPLICATION_ID};`);
     db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
   });
   initTx.immediate();

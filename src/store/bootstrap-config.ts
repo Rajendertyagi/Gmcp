@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -193,30 +193,66 @@ export async function loadBootstrapConfig(
   );
 }
 
+const bootstrapSaveQueues = new Map<string, Promise<unknown>>();
+
+function canonicalizeBootstrapKey(dataDir: string): string {
+  const resolved = path.resolve(dataDir);
+  let canonical = resolved;
+  try {
+    canonical = realpathSync.native(resolved);
+  } catch {
+    // Directory may not exist yet; fall back to path.resolve
+  }
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+}
+
 /**
- * Atomically saves minimal bootstrap `data/config.json`:
- * validates input, refreshes validated `.bak` from current valid primary without
- * removing primary first, then atomically replaces primary via `atomicWriteFile`.
+ * Atomically and serially saves minimal bootstrap `data/config.json`:
+ * validates input, serializes concurrent saves per canonical `dataDir`, refreshes
+ * validated `.bak` from current valid primary (propagating `.bak` write failures
+ * without touching primary), then atomically replaces primary via `atomicWriteFile`.
  */
 export async function saveBootstrapConfig(dataDir: string, next: BootstrapConfig): Promise<BootstrapConfig> {
   const validated = bootstrapConfigSchema.parse(next);
-  const primaryPath = path.join(dataDir, "config.json");
-  const backupPath = path.join(dataDir, "config.json.bak");
+  const queueKey = canonicalizeBootstrapKey(dataDir);
+  const prev = bootstrapSaveQueues.get(queueKey) ?? Promise.resolve();
 
-  if (existsSync(primaryPath)) {
-    try {
-      const currentRaw = await readFile(primaryPath, "utf8");
-      const parsed = parseBootstrapJson(currentRaw);
-      if (parsed.ok) {
-        await atomicWriteFile(backupPath, `${JSON.stringify(parsed.value, null, 2)}\n`);
+  const task = prev
+    .catch(() => {})
+    .then(async () => {
+      const primaryPath = path.join(dataDir, "config.json");
+      const backupPath = path.join(dataDir, "config.json.bak");
+
+      let validExisting: BootstrapConfig | null = null;
+      if (existsSync(primaryPath)) {
+        try {
+          const currentRaw = await readFile(primaryPath, "utf8");
+          const parsed = parseBootstrapJson(currentRaw);
+          if (parsed.ok) {
+            validExisting = parsed.value;
+          }
+        } catch {
+          // Never overwrite a valid .bak with unreadable/corrupt primary bytes
+        }
       }
-    } catch {
-      // Never overwrite a valid .bak with unreadable/corrupt primary bytes
+
+      if (validExisting !== null) {
+        // Propagate .bak write failures without replacing primaryPath
+        await atomicWriteFile(backupPath, `${JSON.stringify(validExisting, null, 2)}\n`);
+      }
+
+      await atomicWriteFile(primaryPath, `${JSON.stringify(validated, null, 2)}\n`);
+      return validated;
+    });
+
+  bootstrapSaveQueues.set(queueKey, task);
+  try {
+    return await task;
+  } finally {
+    if (bootstrapSaveQueues.get(queueKey) === task) {
+      bootstrapSaveQueues.delete(queueKey);
     }
   }
-
-  await atomicWriteFile(primaryPath, `${JSON.stringify(validated, null, 2)}\n`);
-  return validated;
 }
 
 /**

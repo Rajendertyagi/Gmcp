@@ -1,13 +1,17 @@
 /**
- * Reproducible Windows SSD SQLite benchmark for GMcp (Section 12).
+ * Reproducible Windows SSD SQLite foundation benchmark for Package 34-A (Section 12).
+ *
+ * Scope: Standalone `bun:sqlite` foundation harness only (NOT final Package 34-E
+ * end-to-end HTTP/MCP/WebUI performance acceptance).
  *
  * Usage:
- *   bun run scripts/bench-storage.ts [--rows=10000] [--runs=3]
+ *   bun run scripts/bench-storage.ts [--rows=10000] [--runs=3] [--mixed-tx=200]
  *
  * Measures cold/warm startup, event append latency (p50/p95/p99), indexed
  * keyset pagination + EXPLAIN QUERY PLAN, mixed steering/goal/snapshot
- * transactions, WAL checkpoint duration, VACUUM INTO pause, and RSS memory
- * under mandatory `journal_mode=WAL` + `synchronous=FULL` + `busy_timeout=500`.
+ * IMMEDIATE transactions (p50/p95/p99), WAL checkpoint duration, VACUUM INTO
+ * pause, and RSS memory under mandatory `journal_mode=WAL` + `synchronous=FULL`
+ * + `busy_timeout=500`.
  */
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
@@ -39,6 +43,7 @@ function fileSizeOrZero(p: string): number {
 
 const totalRows = parseArgInt("rows", 10_000);
 const runs = parseArgInt("runs", 3);
+const mixedTxCount = parseArgInt("mixed-tx", 200);
 const benchRoot = mkdtempSync(path.join(os.tmpdir(), "gmcp-bench-"));
 
 try {
@@ -49,6 +54,7 @@ try {
   let sqliteVersion = "";
   let logicalBytes = 0;
   const insertLatenciesMs: number[] = [];
+  const mixedTxLatenciesMs: number[] = [];
 
   {
     using db = GmcpDatabase.open({ dataDir, mode: "create_fresh" });
@@ -86,10 +92,51 @@ try {
       insertEvent.run("tool", `ev_${String(j).padStart(7, "0")}`, "gmcp", ts, summary, payload, bytes);
       insertLatenciesMs.push(performance.now() - t0);
     }
+
+    // Measure mixed steering + goal + snapshot IMMEDIATE transactions under synchronous=FULL
+    const insertSteer = db.raw.query(
+      "INSERT INTO steer_notes (repo_id, id, seq, text, status, created_at, created_ms, shown_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    const upsertGoal = db.raw.query(
+      "INSERT OR REPLACE INTO goals (repo_id, id, seq, status, updated_ms, record_json) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    const insertSnap = db.raw.query(
+      "INSERT INTO snapshots (repo_id, id, rel_path, existed, created_ms, metadata_json, content) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    );
+    const snapBlob = new TextEncoder().encode("const x = 42;\n".repeat(64));
+    for (let m = 0; m < mixedTxCount; m++) {
+      const ts = baseTs + totalRows * 1000 + m * 100;
+      const iso = new Date(ts).toISOString();
+      const t0 = performance.now();
+      db.immediate(() => {
+        insertSteer.run("gmcp", `st_${m}`, m + 1, `Steer note ${m}`, "pending", iso, ts, 0);
+        upsertGoal.run(
+          "gmcp",
+          `goal_${m % 25}`,
+          m + 1,
+          m % 4 === 0 ? "completed" : "open",
+          ts,
+          JSON.stringify({ id: `goal_${m % 25}`, title: `Goal ${m}`, revision: m + 1 }),
+        );
+        insertSnap.run(
+          "gmcp",
+          `snap_${m}`,
+          `src/file_${m % 20}.ts`,
+          1,
+          ts,
+          JSON.stringify({ size: snapBlob.byteLength }),
+          snapBlob,
+        );
+      });
+      mixedTxLatenciesMs.push(performance.now() - t0);
+      logicalBytes += snapBlob.byteLength;
+    }
+
     db.checkpoint("TRUNCATE");
   }
 
   insertLatenciesMs.sort((a, b) => a - b);
+  mixedTxLatenciesMs.sort((a, b) => a - b);
 
   // 2. Startup + indexed keyset pagination + EXPLAIN QUERY PLAN across runs
   const startupMs: number[] = [];
@@ -140,6 +187,8 @@ try {
   console.log(
     JSON.stringify(
       {
+        benchmarkScope: "package-34a-foundation",
+        note: "Standalone bun:sqlite foundation benchmark; final end-to-end HTTP/MCP/UI acceptance runs in Package 34-E.",
         bunVersion: Bun.version,
         sqliteVersion,
         platform: process.platform,
@@ -151,6 +200,12 @@ try {
           p50: percentile(insertLatenciesMs, 50),
           p95: percentile(insertLatenciesMs, 95),
           p99: percentile(insertLatenciesMs, 99),
+        },
+        mixedSteerGoalSnapshotTxMs: {
+          count: mixedTxLatenciesMs.length,
+          p50: percentile(mixedTxLatenciesMs, 50),
+          p95: percentile(mixedTxLatenciesMs, 95),
+          p99: percentile(mixedTxLatenciesMs, 99),
         },
         indexedPageQueryMs: {
           count: pageQueryMs.length,

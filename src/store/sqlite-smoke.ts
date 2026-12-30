@@ -69,7 +69,7 @@ export async function runSqliteSmoke(explicitTempDir?: string): Promise<SqliteSm
     let dbInstanceId = "";
 
     {
-      using db = GmcpDatabase.open({ dataDir, mode: "create_fresh" });
+      using db = GmcpDatabase.open({ dataDir, mode: "create_fresh", lock });
       sqliteVersion = db.pragmas.sqliteVersion;
       journalMode = db.pragmas.journalMode;
       synchronous = db.pragmas.synchronous;
@@ -133,7 +133,7 @@ export async function runSqliteSmoke(explicitTempDir?: string): Promise<SqliteSm
     // 5. Reopen existing DB (validating identity readonly before persistent PRAGMAs)
     let reopenIdentityVerified = false;
     {
-      using db2 = GmcpDatabase.open({ dataDir, mode: "existing" });
+      using db2 = GmcpDatabase.open({ dataDir, mode: "existing", lock });
       const countRow = db2.raw.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM snapshots").get();
       reopenIdentityVerified =
         db2.identity.dbInstanceId === dbInstanceId && (countRow?.c ?? 0) === 2;
