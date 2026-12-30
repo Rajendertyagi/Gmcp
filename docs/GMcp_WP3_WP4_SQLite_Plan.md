@@ -1,8 +1,8 @@
 # GMcp — Consolidated WP3 + WP4: Native SQLite Foundation (Audited & Verified)
 
-**Status:** Audited & verified against local repository (`E:\GMcp`) and Windows 11 Bun `1.5.0` / SQLite `3.54.1`. Single authoritative specification for WP3 + WP4 (`docs/FOUNDATION_STABILIZATION_PLAN.md` defers to this document for WP3 + WP4). Pending owner sign-off to begin **Package 34-A**; no implementation started.
-**Baseline:** `Rajendertyagi/Gmcp`, branch `feat/git-manager-live-monitor`, frozen WP2 code baseline `2b9c5fc950f1ecffe0384f860b6db9a6f1018698` (Windows CI `#52596710661` green, `218/218` tests), plan baseline `aeb8021f8203edc40022b0456a97e79328f8c16a`.
-**Scope:** Replace persistent JSON/JSONL/text application stores and activity history with native `bun:sqlite`; retain minimal bootstrap `config.json`. Supersedes original WP3/WP4 storage choices. WP1/WP2 behavior remains binding. WP5–WP7 remain frozen.
+**Status:** Authoritative WP3 + WP4 specification (`docs/FOUNDATION_STABILIZATION_PLAN.md` defers to this document). **Package 34-A** (`43ea560`) and **Package 34-B** (`e22192d`, Windows CI `#52680211455` green, `263/263` tests) are complete and independently audited. **Package 34-C** specification updated below with binding plan-audit requirements; stopped for independent plan sign-off before 34-C implementation.
+**Baseline:** `Rajendertyagi/Gmcp`, branch `feat/git-manager-live-monitor`, frozen WP2 baseline `2b9c5fc950f1ecffe0384f860b6db9a6f1018698`, Package 34-A approved baseline `43ea5604fa9b03d0f32c27ecf0bff4d72bda4035`, Package 34-B approved baseline `e22192d929065f3f0b3e3fec0c0f0f39530d5ef5`.
+**Scope:** Replace persistent JSON/JSONL/text application stores and activity history with native `bun:sqlite`; retain minimal bootstrap `config.json` (+ `config.json.bak`). Supersedes original WP3/WP4 storage choices. WP1/WP2 behavior remains binding. WP5–WP7 remain frozen.
 
 ---
 
@@ -309,13 +309,110 @@ CREATE TABLE migration_manifest (
 
 ---
 
-## 8. Migration and cutover
+## 8. Migration and cutover (Package 34-C binding specification)
 
-1. **Quiesce & archive:** Explicitly stop **both** the legacy supervisor (`src/ops/supervisor.ts`) and its worker (`gmcp.exe` / `src/index.ts`), verify the process tree has exited and no legacy writer/tunnel remains active, then acquire `data/.gmcp.lock`. Inventory all app-owned files (`config.json`, `repos.json`, `tokens.json`, `oauth.json`, `auth_pin.txt`, `goals.json`, `steer.json`, `theme.json`, all `.bak` files, `audit.jsonl`, `audit.1.jsonl`, `events_history.json`, `snapshots/<repoId>/*.json`). Copy originals to immutable `data/migration-archive/` and verify SHA-256 hashes. Never run first rehearsal on live production data.
-2. **Strict validation:** Validate primary and `.bak` independently against domain schemas. Prefer valid primary; report any `.bak` recovery. Unknown versions, malformed rows, duplicate IDs, ambiguous auth state, or corrupt required files stop migration — never silently skip, fabricate, or reset. Legacy v1 `steer.json` migration follows WP2 strict validation exactly. Missing optional files (e.g., absent `steer.json` or `audit.1.jsonl`) are explicitly recorded as absent, not corrupt.
-3. **Staged import & parity check:** Build staging DB on the same volume. Import all authoritative records in bounded batches preserving original IDs, order (`goals.seq`), revisions, token hashes, `admin_token`, `auth_pin`, snapshot bytes/absent flags, audit generation/line order, and event payloads. Record `migration_manifest`. Verify counts per repo/kind/status, canonical record hashes, snapshot byte hashes, token lookup parity, event page/detail parity, `PRAGMA integrity_check`, and `PRAGMA foreign_key_check`.
-4. **Crash-safe publication journal:** Prepare minimal bootstrap `config.json` staging file. Checkpoint (`TRUNCATE`) and close staging DB, verify it opens cleanly on an independent connection. Publish DB and `config.json` under a durable maintenance journal (`prepared` → `db_published` → `config_published` → `committed`). On startup, any incomplete journal must either finish verified publication or restore originals before normal service. Never infer a fresh install merely because `gmcp.sqlite` is missing when `migration-archive/` or legacy files exist.
-5. **Cutover & rollback boundary:** After cutover, SQLite is sole authority — never auto-reimport if DB is missing/corrupt. Remove legacy JSON runtime readers/writers; keep `migration-archive/` read-only until final acceptance. Rollback before new writes: stop server, preserve failed DB, restore archived originals with previous executable. After new writes, automatic downgrade is forbidden; require explicit owner decision and export/reconciliation.
+All Package 34-C offline migration work builds strictly on approved Package 34-A (`src/store/database.ts`, `src/store/schema.ts`, `src/store/bootstrap-config.ts`, `src/store/fs-durable.ts`) and Package 34-B (`src/store/sqlite/consistency.ts`, `src/store/sqlite/*`) baselines at `e22192d`. No new dependencies, no production JSON cutover (production stays on JSON until 34-E), and no legacy store loader invocation during migration.
+
+### 8.1 Quiesce verification & single-writer lock
+1. **Legacy process shutdown verification (mandatory):** Legacy GMcp (`src/index.ts:31–73`) only probes `http://<host>:<port>/health` and does **not** honor `data/.gmcp.lock`. Before touching `data/`, the migrator MUST verify that no legacy GMcp supervisor (`src/ops/supervisor.ts`) or worker (`gmcp.exe` / `src/index.ts`) is active:
+   - Probe `http://<bindHost>:<port>/health` (derived from read-only inspection of `config.json` / `config.json.bak` or default `127.0.0.1:8788`, plus any explicit caller-supplied port/host). If any GMcp health endpoint responds, **abort immediately**.
+   - Require explicit caller quiesce confirmation (and, when invoked interactively/CLI, verify no running legacy process holds open handles to `data/`).
+2. **Acquire exclusive lock:** Acquire `data/.gmcp.lock` via 34-A `acquireDataDirLock(dataDir)` **before** archiving, staging, verifying, or publishing. Hold the lock for the entire migration/recovery run and release only after all database handles are closed.
+3. **Pre-existing target & unknown-artifact guard:**
+   - Unless resuming a verified incomplete `data/migration.journal`, **abort** if any of `data/gmcp.sqlite`, `data/gmcp.sqlite-wal`, `data/gmcp.sqlite-shm`, `data/gmcp.sqlite-journal`, `data/restore.journal`, or an existing `data/migration-archive/` already exists. Never overwrite unknown artifacts or infer a fresh install when any installation artifact is present.
+
+### 8.2 File inventory & immutable SHA-256 archive (`data/migration-archive/`)
+1. **Strict required vs. optional inventory (verified against `src/store/database.ts:33–65` & legacy stores):**
+
+| Legacy path | Class | Validation rule |
+| --- | --- | --- |
+| `config.json` (+ `.bak`) | **Required** | Primary or `.bak` must exist and validate as legacy `AppConfig` v1 (`schemaVersion === 1`, valid `bindHost`, `port`, and all 15 runtime fields). Never silently generate defaults. |
+| `repos.json` (+ `.bak`) | **Required** | Primary or `.bak` must exist and validate as `RepoRegistry` v1 (`schemaVersion === 1`, `repoEntrySchema` per item, duplicate `repo.id` rejected). |
+| `tokens.json` (+ `.bak`) | **Required** | Primary or `.bak` must exist and validate as `TokenStoreData` v1 (`schemaVersion === 1`, non-empty `adminToken`, strict `accessTokens`/`refreshTokens` entry validation). Never fabricate `adminToken`. |
+| `oauth.json` (+ `.bak`) | **Required** | Primary or `.bak` must exist and validate as `OAuthStoreData` v1 (`schemaVersion === 1`, strict `OAuthClient` validation, duplicate `clientId` rejected). |
+| `auth_pin.txt` | **Required** | Must exist and contain a non-empty trimmed UTF-8 string. Never generate a new PIN if missing or empty. |
+| `goals.json` (+ `.bak`) | **Optional** | Absent → recorded as `absent`. Present → `schemaVersion === 1`, `goal.repoId === containingRepoKey`, strict field validation, duplicate `(repoId, id)` rejected. |
+| `steer.json` (+ `.bak`) | **Optional** | Absent → recorded as `absent` (confirmed absent on live `data/`). Present → strict WP2 v1→v2 validation (`delivered` → `shown`, never `acked`, overflow `> 20` preserved) or v2 validation; `note.repoId === containingRepoKey`; duplicate `(repoId, id)` rejected. |
+| `theme.json` (+ `.bak`) | **Optional** | Absent → recorded as `absent`. Present → strict `StoredTheme` object (`light`, `dark`, `updatedAt`); reject non-object or malformed structure. |
+| `audit.jsonl`, `audit.1.jsonl` | **Optional** | Absent → recorded as `absent`. Present → every non-empty line must parse as a valid `AuditEntry` (`ts` parseable, string `requestId`, string `event`, boolean `ok`); malformed or truncated lines abort migration (zero silent skips). |
+| `events_history.json` (+ `.bak`) | **Optional** | Absent → recorded as `absent`. Present → strict `{ outputs, diffs }` structure; every `OutputEvent`/`DiffEvent` validated (`id`, `repoId === containingRepoKey`, parseable `ts`, required fields); duplicate `(kind, id)` rejected. |
+| `snapshots/<repoId>/*.json` | **Optional** | Absent dir → recorded as `absent`. Present → every repo dir (including removed/orphaned repos such as `gmcptest`) must contain only `<id>.json` snapshot files where `rec.id === filenameStem`, `rec.repoId === dirName`, valid `createdAt`, boolean `existed`, string `originalContent` (`""` when `existed === false`). Stray non-`.json` or `.tmp` files inside `snapshots/` abort migration. |
+
+2. **Immutable archive creation & hash verification:**
+   - Copy every present inventoried file (both primary and `.bak`, plus all `snapshots/<repoId>/*.json`) byte-for-byte into `data/migration-archive/` preserving relative paths.
+   - Write `data/migration-archive/archive-manifest.json` durably (`atomicWriteFile` with fsync) recording `migrationId`, every inventoried path's `required`/`optional` class, `status` (`present` | `absent`), `byteSize`, and `sha256`.
+   - Re-read every archived file and verify its SHA-256 matches both `archive-manifest.json` and the live source file (detecting concurrent modification by an unstopped legacy writer). Abort immediately on any mismatch.
+
+### 8.3 Read-only validation of archived inputs (zero legacy loader calls)
+- **Prohibition on legacy loaders:** Migration MUST parse and validate **exclusively read-only from `data/migration-archive/`**. Never call `JsonStore`, `loadConfig()`, `RepoRegistryStore.load()`, `TokenStore.load()`, `OAuthStore.load()`, `loadOrCreateAuthPin()`, `GoalsStore.load()`, `SteerStore.load()`, `SnapshotStore`, `RepoEventBus.enablePersistence()`, or `AuditLog` — those loaders mutate disk, silently repair/discard invalid rows, apply retention/eviction, or synthesize new secrets/defaults.
+- **Primary vs. `.bak` selection:** Validate primary and `.bak` independently from the archive. Prefer valid primary; if primary is invalid and `.bak` is valid, record an explicit `recoveredFromBak` warning entry in the migration report and manifest; if both are invalid (or primary is invalid with no `.bak`), **abort** with an actionable error.
+- **Credential & token relationship preservation:**
+  - Preserve exact `adminToken` and `auth_pin` values verbatim.
+  - Preserve both already-hashed (64-hex SHA-256) and legacy unhashed (`at_`/`rt_`) token map keys in `tokens.json` by normalizing unhashed keys and `refreshTokenId` references via the exact existing SHA-256 rule (`createHash("sha256").update(raw, "utf8").digest("hex")`). Reject any collision where two distinct legacy keys map to the same `token_hash` with differing payloads.
+  - Preserve all token fields (`clientId`, `repoId` including `null` for universal tokens, `readOnly`, `resource`, `expiresAt`, `refreshTokenId`), including expired tokens present in `tokens.json` (zero expiry pruning during import).
+  - Preserve non-rotating refresh-token grant identity and every `oauth_access_tokens.refresh_token_id` relationship.
+
+### 8.4 Direct staging SQL import (zero runtime retention, pruning, or secret generation)
+1. **Staging database creation:** Open a unique staging DB on the same volume (e.g., `data/.migration-staging-<migrationId>/gmcp.sqlite.staging`) using 34-A `GmcpDatabase.open({ dataDir, dbPath, mode: "create_staging", lock })`.
+2. **Direct SQL table population:** Insert validated archived records directly into staging SQLite tables in bounded synchronous `.immediate()` transactions:
+   - `settings` (15 non-bootstrap `AppConfig` fields, preserving `DEFAULT_ALLOWED_REDIRECT_HOSTS` merge semantics on load without altering raw migrated values beyond validated schema fields).
+   - `app_secrets` (`admin_token`, `auth_pin` with exact preserved values).
+   - `repositories` (preserving exact array `sort_order` and full validated `record_json`).
+   - `oauth_clients`, `oauth_refresh_tokens`, `oauth_access_tokens` (preserving exact hashes, `refresh_token_id`, `client_id`, `repo_id`, `read_only`, `expires_ms`, and `record_json`).
+   - `goals` (preserving exact per-repo `seq`, `id`, `revision`, `status`, timestamps, and `record_json`; no 500-item truncation).
+   - `steer_notes` (preserving exact per-repo `seq`, WP2 `pending`/`shown`/`acked` status, `shown_count`, timestamps, and any overflow `> 20` or `> 50`; zero pruning).
+   - `snapshots` (encoding `originalContent` losslessly as UTF-8 `BLOB` when `existed = 1` and `NULL` when `existed = 0`, preserving `originalSha256`, `bytes`, `created_ms`, and orphaned removed-repo snapshots; zero 50-per-repo pruning).
+   - `theme` (singleton row if `theme.json` present).
+   - `audit_meta` & `audit_events`: import `audit.1.jsonl` (when present) as generation `0` and `audit.jsonl` as generation `1` (or generation `0` when `audit.1.jsonl` is absent), preserving exact line order (`seq`), `ts_ms`, `repo_id`, `tool`, `ok`, `record_json`, and UTF-8 `byte_size`; set `audit_meta.current_generation` accordingly; zero rotation or pruning.
+   - `events`: import all `events_history.json` `outputs` and `diffs` preserving original `id`, `repo_id`, `ts_ms`, `summary_json`, `payload_json`, and UTF-8 `byte_size` (zero retention, zero per-repo cap, zero byte-budget eviction). Import eligible historical audit-derived tool events (`tool` and `repoId` present) **once** with deterministic stable IDs (`audit:gen<g>:line<n>`) so retries are idempotent and produce zero duplicates.
+   - `migration_manifest`: insert one row per archived source file (`source_path`, `sha256`, `byte_size`, `record_count`).
+3. **Never call runtime mutators** (`SqliteEventBus.record*`, `SqliteSnapshotStore.save`, `SqliteAuditLog.append`, `SqliteTokenStore.ensureAdminToken`, `SqliteOAuthStore.ensureAuthPin`) during import.
+
+### 8.5 Three-tier parity verification (raw SQL, indexed consistency, and isolated runtime DTOs)
+Before checkpointing or publishing, verify staging DB in three separate tiers:
+1. **Tier 1 — Raw SQL parity (no runtime queries that prune or filter expired rows):**
+   - Query every staging SQL table directly (`SELECT ...`) and assert 100% exact equality against validated archived source records: exact counts per table, per `repo_id`, per `kind`, per `status`, per `generation`; canonical JSON SHA-256 hashes per domain/record; snapshot `BLOB` byte-length and SHA-256 hashes (`NULL` vs `Uint8Array`); exact `admin_token` and `auth_pin` SHA-256 equality (never logging secret plaintext); exact raw `events` count/byte/hash parity (including expired rows); exact `audit_events` generation + `seq` ordering and `audit_meta.current_generation`.
+2. **Tier 2 — Indexed-column & SQLite structural integrity:**
+   - Run 34-B `validateStoreRecordConsistency(stagingDb)` (verifies every indexed column matches its JSON payload and every snapshot `BLOB` matches `metadata_json.originalSha256`).
+   - Run `PRAGMA integrity_check` (`"ok"`) and `PRAGMA foreign_key_check` (`[]`).
+3. **Tier 3 — Isolated runtime DTO parity:**
+   - Verify 34-B runtime store readers (`SqliteSettingsStore`, `SqliteRepoRegistryStore`, `SqliteTokenStore` lookup/validation/summaries, `SqliteOAuthStore`, `SqliteGoalsStore` list/offset cursors, `SqliteSteerStore` list/counts, `SqliteSnapshotStore` `get()`/`list()`, `SqliteThemeStore`, `SqliteAuditLog` `query()`/`tail()`/`dailyCounts()`, and `SqliteEventBus` summary/page/detail for non-expired events) return exact DTO parity with legacy expectations.
+   - Run Tier 3 `SqliteEventBus` read checks against a scratch copy (or strictly non-mutating snapshot) so opportunistic `pruneExpiredIfNeeded()` cleanup never mutates the verified staging DB prior to publication.
+
+### 8.6 Verified WAL checkpoint, dual bootstrap config & crash-safe publication journal
+1. **Verified WAL checkpoint & close (SQLite WAL safety):**
+   - Execute `const ckpt = stagingDb.checkpoint("TRUNCATE")` and **assert** `ckpt.busy === 0 && ckpt.log === ckpt.checkpointed` (bounded retry if busy; **abort migration** if checkpoint cannot complete — never separate a database file from an uncheckpointed WAL).
+   - Close `stagingDb.close()` (`close(true)` with `SQLITE_FCNTL_PERSIST_WAL = 0`), verify staging `-wal` and `-shm` sidecars are absent (fail if non-empty `-wal` remains), validate the closed staging DB on an independent read-only connection (`validateExistingDatabaseReadonly(stagingDbPath)`), and compute `stagingDbSha256`.
+2. **Prepare BOTH minimal bootstrap config files:**
+   - Stage both `config.json.staging` and `config.json.bak.staging` containing the identical validated minimal bootstrap JSON (`{"schemaVersion": 1, "bindHost": ..., "port": ...}`), fsynced, with recorded `bootstrapConfigSha256`.
+   - Publishing **both** `config.json` and `config.json.bak` is mandatory because 34-A `loadBootstrapConfig()` (`src/store/bootstrap-config.ts`) enforces `bootstrapConfigSchema.strict()`; leaving the legacy full-schema `config.json.bak` on disk would cause `CORRUPT_BOTH` if primary `config.json` were ever damaged.
+3. **Publication journal (`data/migration.journal`) state machine & deterministic crash recovery:**
+   - Every journal update uses durable atomic write + fsync (`atomicWriteFile`) and records `migrationId`, `state`, `archiveManifestSha256`, `stagingDir`, `stagingDbPath`, `stagingDbSha256`, `stagingConfigPath`, `stagingConfigBakPath`, `bootstrapConfigSha256`, and `bootstrapConfigJson`.
+   - **State transitions:**
+     1. `staging_verified` (written after Tier 1–3 parity, verified `TRUNCATE` checkpoint + close, and staging config `.json`/`.bak` fsync; no live target touched yet).
+     2. Publish `gmcp.sqlite` (atomic rename of verified staging DB to `data/gmcp.sqlite`, verify live SHA-256 === `stagingDbSha256`) → write journal `db_published`.
+     3. Publish `config.json.bak` (atomic replacement of `data/config.json.bak` from `config.json.bak.staging`, verify live SHA-256 === `bootstrapConfigSha256`) → write journal `config_bak_published`.
+     4. Publish `config.json` (atomic replacement of `data/config.json` from `config.json.staging`, verify live SHA-256 === `bootstrapConfigSha256`) → write journal `config_published`.
+     5. Finalize: verify `data/gmcp.sqlite` (`validateExistingDatabaseReadonly` + hash), `data/config.json` (`loadBootstrapConfig` + hash), and `data/config.json.bak` (hash); remove staging dir; write `committed` and remove `data/migration.journal`. `data/migration-archive/` remains immutable.
+   - **Deterministic, idempotent crash recovery between every file publication and journal update:**
+     - Recovery acquires `data/.gmcp.lock`, validates `migration.journal` and `data/migration-archive/archive-manifest.json` SHA-256 integrity, and reconciles journal `state` against actual on-disk file hashes:
+       - **`staging_verified`:** If `data/gmcp.sqlite` is absent and staging DB matches `stagingDbSha256`, roll forward to step 2 (or abort cleanly if staging DB is missing). If `data/gmcp.sqlite` already exists and matches `stagingDbSha256` (process killed between DB rename and `db_published` journal write), advance journal to `db_published` and continue forward. If `data/gmcp.sqlite` exists with an **unrecognized SHA-256**, abort without overwriting.
+       - **`db_published`:** Verify `data/gmcp.sqlite` matches `stagingDbSha256`. If `data/config.json.bak` already matches `bootstrapConfigSha256` (killed between `.bak` publish and journal write), advance to `config_bak_published`; otherwise publish `data/config.json.bak` from staging (or verified `bootstrapConfigJson` in journal if staging file was already moved) and advance.
+       - **`config_bak_published`:** Verify `data/gmcp.sqlite` and `data/config.json.bak` hashes. If `data/config.json` already matches `bootstrapConfigSha256` (killed between `config.json` publish and journal write), advance to `config_published`; otherwise publish `data/config.json` from staging (or verified `bootstrapConfigJson`) and advance.
+       - **`config_published`:** Verify all three live targets (`gmcp.sqlite`, `config.json.bak`, `config.json`), remove staging dir if present, and clean up `data/migration.journal`.
+     - **Idempotency & repeated recovery:** Re-running recovery after an interruption at any point — including a second crash during recovery — converges deterministically to the same verified `committed` state without mutating `data/migration-archive/` or overwriting unknown artifacts.
+
+### 8.7 Cutover & rollback boundary (Package 34-E)
+- After 34-E cutover, SQLite is sole authority — never auto-reimport if `gmcp.sqlite` is missing or corrupt. Remove legacy JSON runtime readers/writers; keep `data/migration-archive/` read-only until final acceptance.
+- Rollback before new writes: stop server, preserve failed DB, restore archived originals (`config.json`, `config.json.bak`, and all legacy stores) with the previous executable. After new writes, automatic downgrade is forbidden; require explicit owner decision and export/reconciliation.
+
+### 8.8 Package 34-C mandatory test matrix (`tests/sqlite-migration.test.ts`)
+- **Quiesce & lock refusal:** rejects migration when a legacy `/health` endpoint responds or `.gmcp.lock` is held.
+- **Inventory & validation:** rejects missing required files (`config.json`, `repos.json`, `tokens.json`, `oauth.json`, `auth_pin.txt`), recovers from valid `.bak` with explicit report, rejects dual-corrupt files, records absent optional files (`steer.json`, `audit.1.jsonl`), migrates orphaned `gmcptest` snapshots, rejects stray files in `snapshots/`, duplicate IDs, mismatched `repoId`, and malformed `audit.jsonl` lines.
+- **Auth & history preservation:** preserves `adminToken`, `auth_pin`, hashed and legacy unhashed `at_`/`rt_` keys, `refreshTokenId` bindings, expired tokens, steering overflow `> 20` and `> 50`, snapshot empty vs absent BLOB/NULL, audit generation order, and idempotent audit-derived tool events (`audit:gen<g>:line<n>`).
+- **Three-tier parity:** raw SQL count/hash parity (with zero retention/pruning), `validateStoreRecordConsistency()`, and isolated runtime DTO parity.
+- **Checkpoint verification:** aborts DB publication if `PRAGMA wal_checkpoint(TRUNCATE)` reports `busy !== 0` or `log !== checkpointed`.
+- **Process termination & repeated recovery matrix:** inject process termination / faults at **every** publication boundary (during staging import; after `staging_verified` before DB rename; between DB rename and `db_published`; after `db_published` before `config.json.bak` publish; between `config.json.bak` publish and `config_bak_published`; after `config_bak_published` before `config.json` publish; between `config.json` publish and `config_published`; after `config_published` before journal cleanup; repeated crash mid-recovery; and unknown artifact refusal at `gmcp.sqlite` or `migration-archive/`).
 
 ---
 
@@ -387,7 +484,7 @@ No new dependencies or lockfile changes.
 | --- | --- | --- |
 | **34-A** | `database.ts`, `data/.gmcp.lock`, `schema.ts` (`STRICT`), bootstrap `config.json` contract, `bench-storage.ts` | Bun `1.5.0` / SQLite `3.54.1` proof, Windows compiled exe smoke, schema & lock tests, CI green |
 | **34-B** | SQL implementations for `registry`, `tokens`, `oauth`/`app_secrets`, `goals`, `steer`, `snapshots`, `theme`, `events`, `audit` | Full behavior parity, transactional concurrency tests, no production cutover yet, CI green |
-| **34-C** | `migrate-legacy.ts` offline importer, SHA-256 archive, parity validator, publication journal | Complete fixture inventory (including missing `steer.json`, orphaned `gmcptest` snapshots, `auth_pin.txt`), interruption matrix, CI green |
+| **34-C** | `migrate-legacy.ts` offline importer, SHA-256 archive, 3-tier parity validator, verified `TRUNCATE` checkpoint, dual `config.json`/`.bak` publication journal & idempotent crash recovery | Complete fixture inventory (required/optional, missing `steer.json`, orphaned `gmcptest` snapshots, `auth_pin.txt`, legacy unhashed tokens), zero legacy loader calls, full publication-boundary termination + repeated-recovery matrix, CI green |
 | **34-D** | `backup.ts` (`VACUUM INTO`), restore journal + token-revocation choice, Safe Recovery Mode, minimal WebUI updates | Restore rehearsal, fault injection, loopback-only recovery gate, CI green |
 | **34-E** | Startup integration, remove legacy runtime JSON/JSONL/text writers, final cutover rehearsal & combined WP1–WP4 live acceptance | Full Windows CI, performance & 4h soak gates, live multi-chat Gemini acceptance, independent audit |
 
@@ -413,9 +510,9 @@ Benchmark sanitized 15.9 MB-class real history + synthetic 10k/100k rows on the 
 
 - **G1 Inventory:** Every persistent file/caller mapped; zero orphan writers; pinned Bun `1.5.0` / SQLite `3.54.1` and baseline SHA recorded.
 - **G2 Schema:** Fresh init & versioned checks; validate `app_meta` identity/init marker before any mutation; `user_version > 1` or mismatched identity rejected without mutation; `STRICT`, `CHECK`, `integrity_check`, and `foreign_key_check` pass; `audit_meta.current_generation` persists across clear + restart.
-- **G3 Migration:** Exact record counts and canonical hashes per domain/repo, snapshot UTF-8 text losslessness, audit order, one-time idempotent import of audit-derived tool events with stable IDs (zero duplicates on retry), `admin_token`/`auth_pin` + OAuth lookup/expiry/revocation parity; zero silent drops (including steering overflow and removed-repo history).
+- **G3 Migration:** Read-only validation of verified immutable `migration-archive/` (zero legacy loader calls, zero silent defaults/pruning); exact raw SQL record counts and canonical hashes per domain/repo/kind/status/generation, `validateStoreRecordConsistency()`, isolated runtime DTO parity, snapshot UTF-8 text losslessness & BLOB SHA-256, audit generation/line order, one-time idempotent import of audit-derived tool events with stable IDs (zero duplicates on retry), `admin_token`/`auth_pin` + hashed/unhashed OAuth token lookup/expiry/refresh-grant parity; verified `TRUNCATE` checkpoint (`busy === 0 && log === checkpointed`) before DB publication; dual minimal `config.json` + `config.json.bak` publication.
 - **G4 Atomicity:** Concurrent goal edits, steering add/show/ack, token refresh/revoke, atomic OAuth client deletion + token revocation, registry updates; zero lost updates, cross-repo leakage, premature SSE, or async tx callbacks.
-- **G5 Crash & lock matrix:** Process kill before/during/after commit, import, checkpoint, config publication, backup, and restore; race-safe OS-released lock contention tests across competing processes and maintenance ops on the same `GMCP_DATA_DIR` (different ports, crash release without stale-PID unlink); fault injection (disk full, access denied, sharing violation, `SQLITE_BUSY`, malformed source, corrupt/missing DB, unsupported schema). Note: process-kill tests do not prove physical power-loss durability.
+- **G5 Crash & lock matrix:** Legacy `/health` quiesce check + race-safe OS-released `.gmcp.lock` contention across competing processes and maintenance ops on the same `GMCP_DATA_DIR` (different ports, crash release without stale-PID unlink); process termination at **every** publication boundary (`staging_verified` ↔ DB rename ↔ `db_published` ↔ `config.json.bak` ↔ `config_bak_published` ↔ `config.json` ↔ `config_published` ↔ `committed`) including repeated recovery attempts and unknown-artifact refusal; process kill before/during/after commit, backup, and restore; fault injection (disk full, access denied, sharing violation, `SQLITE_BUSY`, malformed source, corrupt/missing DB, unsupported schema). Note: process-kill tests do not prove physical power-loss durability.
 - **G6 WP1/WP2 combined live acceptance:** Single rebuild/restart after 34-E audit — two simultaneous Gemini chats targeting different repos through one GMcp instance while repeatedly switching WebUI active repo; verify routing, steering repeat-until-`ackIds`, and persistence across restart; test recovery only in an isolated temp `GMCP_DATA_DIR`.
 - **G7 Events & audit:** Equal timestamps, cursor boundaries, global/repo pages, deleted rows, summary/detail isolation, retention, logical audit rotation, reconnect SSE, and failed telemetry isolation.
 - **G8 Snapshots:** Empty vs absent file (`BLOB` vs `NULL`), BOM/CRLF text parity, exact revert, failed snapshot blocks edit, repo removal never deletes user files.
