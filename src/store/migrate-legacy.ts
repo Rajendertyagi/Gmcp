@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, lstatSync, statSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -53,7 +53,9 @@ export const MIGRATION_JOURNAL_FILENAME = "migration.journal";
 export const RESTORE_JOURNAL_FILENAME = "restore.journal";
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const MIGRATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_SNAPSHOT_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
+const RUNTIME_SNAPSHOT_LIST_CAP = 50;
 const VALID_AUTH_METHODS = new Set<TokenEndpointAuthMethod>([
   "none",
   "client_secret_post",
@@ -204,6 +206,32 @@ async function sha256File(filePath: string): Promise<string> {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Exact SQLite BINARY collation comparator (bytewise UTF-8 memcmp).
+ * Avoids localeCompare divergences on hyphens, underscores, case, and Unicode.
+ */
+function compareSqliteBinary(a: string, b: string): number {
+  if (a === b) return 0;
+  return Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
+interface DerivedStagingPaths {
+  stagingDir: string;
+  stagingDbPath: string;
+  stagingConfigPath: string;
+  stagingConfigBakPath: string;
+}
+
+function deriveStagingPaths(dataDir: string, migrationId: string): DerivedStagingPaths {
+  const stagingDir = path.join(dataDir, `.migration-staging-${migrationId}`);
+  return {
+    stagingDir,
+    stagingDbPath: path.join(stagingDir, "gmcp.sqlite.staging"),
+    stagingConfigPath: path.join(stagingDir, "config.json.staging"),
+    stagingConfigBakPath: path.join(stagingDir, "config.json.bak.staging"),
+  };
 }
 
 function parseStrictTimestampMs(value: unknown, label: string): { iso: string; ms: number } {
@@ -396,7 +424,7 @@ async function scanSnapshotFilesStrict(dataDir: string): Promise<{ dirPresent: b
   }
 
   const repoDirs = (await readdir(snapshotsRoot, { withFileTypes: true })).sort((a, b) =>
-    a.name.localeCompare(b.name),
+    compareSqliteBinary(a.name, b.name),
   );
   const relPaths: string[] = [];
 
@@ -409,7 +437,7 @@ async function scanSnapshotFilesStrict(dataDir: string): Promise<{ dirPresent: b
     }
     const repoDirPath = path.join(snapshotsRoot, dirent.name);
     const files = (await readdir(repoDirPath, { withFileTypes: true })).sort((a, b) =>
-      a.name.localeCompare(b.name),
+      compareSqliteBinary(a.name, b.name),
     );
     for (const fileEnt of files) {
       if (!fileEnt.isFile() || !fileEnt.name.endsWith(".json")) {
@@ -551,11 +579,13 @@ async function createAndVerifyImmutableArchive(
 interface ValidatedTokenEntry {
   tokenHash: string;
   record: StoredAccessToken;
+  rawToken?: string;
 }
 
 interface ValidatedRefreshEntry {
   tokenHash: string;
   record: StoredRefreshToken;
+  rawToken?: string;
 }
 
 interface ValidatedAuditRow {
@@ -830,14 +860,34 @@ function validateTokensJson(
     accessMap.set(tokenHash, record);
   }
 
+  const refreshRawMap = new Map<string, string>();
+  for (const [rawKey] of Object.entries(parsed.refreshTokens)) {
+    if (!SHA256_HEX_RE.test(rawKey)) {
+      refreshRawMap.set(normalizeTokenKey(rawKey), rawKey);
+    }
+  }
+  const accessRawMap = new Map<string, string>();
+  for (const [rawKey] of Object.entries(parsed.accessTokens)) {
+    if (!SHA256_HEX_RE.test(rawKey)) {
+      accessRawMap.set(normalizeTokenKey(rawKey), rawKey);
+    }
+  }
+
   return {
-    adminToken: parsed.adminToken.trim(),
+    // Preserve adminToken verbatim (matching legacy TokenStore normalize() which checks trim().length > 0 without trimming).
+    adminToken: parsed.adminToken,
     refreshTokens: [...refreshMap.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([tokenHash, record]) => ({ tokenHash, record })),
+      .sort(([a], [b]) => compareSqliteBinary(a, b))
+      .map(([tokenHash, record]) => {
+        const rawToken = refreshRawMap.get(tokenHash);
+        return rawToken !== undefined ? { tokenHash, record, rawToken } : { tokenHash, record };
+      }),
     accessTokens: [...accessMap.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([tokenHash, record]) => ({ tokenHash, record })),
+      .sort(([a], [b]) => compareSqliteBinary(a, b))
+      .map(([tokenHash, record]) => {
+        const rawToken = accessRawMap.get(tokenHash);
+        return rawToken !== undefined ? { tokenHash, record, rawToken } : { tokenHash, record };
+      }),
   };
 }
 
@@ -933,7 +983,7 @@ function validateOAuthJson(rawText: string, label: string): Array<{ clientId: st
     };
     out.push({ clientId, client });
   }
-  out.sort((a, b) => a.clientId.localeCompare(b.clientId));
+  out.sort((a, b) => compareSqliteBinary(a.clientId, b.clientId));
   return out;
 }
 
@@ -2060,7 +2110,7 @@ function verifyTier1AndTier2Parity(stagingDb: GmcpDatabase, data: ValidatedArchi
     const expectedHash = sha256HexText(
       canonicalJson(
         [...RUNTIME_SETTINGS_KEYS]
-          .sort()
+          .sort(compareSqliteBinary)
           .map((k) => [k, data.config[k]]),
       ),
     );
@@ -2098,72 +2148,143 @@ function verifyTier1AndTier2Parity(stagingDb: GmcpDatabase, data: ValidatedArchi
     assertParity(actualHash === expectedHash, "Tier 1 repositories canonical hash mismatch.");
   }
 
-  // 4. OAuth clients, refresh tokens, access tokens
+  // 4. OAuth clients, refresh tokens, access tokens (including all indexed columns)
   {
     const cRows = stagingDb.raw
-      .query<{ client_id: string; record_json: string }, []>(
-        "SELECT client_id, record_json FROM oauth_clients ORDER BY client_id ASC",
+      .query<{ client_id: string; created_ms: number; authorized_ms: number | null; record_json: string }, []>(
+        "SELECT client_id, created_ms, authorized_ms, record_json FROM oauth_clients ORDER BY client_id ASC",
       )
       .all();
     assertParity(cRows.length === data.oauthClients.length, "Tier 1 oauth_clients count mismatch.");
+    const sortedClients = [...data.oauthClients].sort((a, b) => compareSqliteBinary(a.clientId, b.clientId));
     const expectedClientsHash = sha256HexText(
-      canonicalJson(data.oauthClients.map((c) => [c.clientId, c.client])),
+      canonicalJson(
+        sortedClients.map((c) => [
+          c.clientId,
+          Math.trunc(c.client.createdAt),
+          c.client.authorizedAt !== undefined ? Math.trunc(c.client.authorizedAt) : null,
+          c.client,
+        ]),
+      ),
     );
     const actualClientsHash = sha256HexText(
-      canonicalJson(cRows.map((r) => [r.client_id, JSON.parse(r.record_json)])),
+      canonicalJson(
+        cRows.map((r) => [r.client_id, r.created_ms, r.authorized_ms, JSON.parse(r.record_json)]),
+      ),
     );
     assertParity(actualClientsHash === expectedClientsHash, "Tier 1 oauth_clients canonical hash mismatch.");
 
     const rRows = stagingDb.raw
-      .query<{ token_hash: string; record_json: string }, []>(
-        "SELECT token_hash, record_json FROM oauth_refresh_tokens ORDER BY token_hash ASC",
+      .query<
+        {
+          token_hash: string;
+          client_id: string | null;
+          repo_id: string | null;
+          read_only: number;
+          expires_ms: number;
+          record_json: string;
+        },
+        []
+      >(
+        "SELECT token_hash, client_id, repo_id, read_only, expires_ms, record_json FROM oauth_refresh_tokens ORDER BY token_hash ASC",
       )
       .all();
     assertParity(rRows.length === data.refreshTokens.length, "Tier 1 oauth_refresh_tokens count mismatch.");
+    const sortedRefresh = [...data.refreshTokens].sort((a, b) => compareSqliteBinary(a.tokenHash, b.tokenHash));
     const expectedRefreshHash = sha256HexText(
-      canonicalJson(data.refreshTokens.map((r) => [r.tokenHash, r.record])),
+      canonicalJson(
+        sortedRefresh.map((r) => [
+          r.tokenHash,
+          r.record.clientId ?? null,
+          r.record.repoId ?? null,
+          r.record.readOnly ? 1 : 0,
+          Math.trunc(r.record.expiresAt),
+          r.record,
+        ]),
+      ),
     );
     const actualRefreshHash = sha256HexText(
-      canonicalJson(rRows.map((r) => [r.token_hash, JSON.parse(r.record_json)])),
+      canonicalJson(
+        rRows.map((r) => [
+          r.token_hash,
+          r.client_id,
+          r.repo_id,
+          r.read_only,
+          r.expires_ms,
+          JSON.parse(r.record_json),
+        ]),
+      ),
     );
     assertParity(actualRefreshHash === expectedRefreshHash, "Tier 1 oauth_refresh_tokens canonical hash mismatch.");
 
     const aRows = stagingDb.raw
-      .query<{ token_hash: string; refresh_token_id: string; record_json: string }, []>(
-        "SELECT token_hash, refresh_token_id, record_json FROM oauth_access_tokens ORDER BY token_hash ASC",
+      .query<
+        {
+          token_hash: string;
+          refresh_token_id: string;
+          client_id: string | null;
+          repo_id: string | null;
+          read_only: number;
+          expires_ms: number;
+          record_json: string;
+        },
+        []
+      >(
+        "SELECT token_hash, refresh_token_id, client_id, repo_id, read_only, expires_ms, record_json FROM oauth_access_tokens ORDER BY token_hash ASC",
       )
       .all();
     assertParity(aRows.length === data.accessTokens.length, "Tier 1 oauth_access_tokens count mismatch.");
+    const sortedAccess = [...data.accessTokens].sort((a, b) => compareSqliteBinary(a.tokenHash, b.tokenHash));
     const expectedAccessHash = sha256HexText(
-      canonicalJson(data.accessTokens.map((a) => [a.tokenHash, a.record.refreshTokenId, a.record])),
+      canonicalJson(
+        sortedAccess.map((a) => [
+          a.tokenHash,
+          a.record.refreshTokenId,
+          a.record.clientId ?? null,
+          a.record.repoId ?? null,
+          a.record.readOnly ? 1 : 0,
+          Math.trunc(a.record.expiresAt),
+          a.record,
+        ]),
+      ),
     );
     const actualAccessHash = sha256HexText(
-      canonicalJson(aRows.map((r) => [r.token_hash, r.refresh_token_id, JSON.parse(r.record_json)])),
+      canonicalJson(
+        aRows.map((r) => [
+          r.token_hash,
+          r.refresh_token_id,
+          r.client_id,
+          r.repo_id,
+          r.read_only,
+          r.expires_ms,
+          JSON.parse(r.record_json),
+        ]),
+      ),
     );
     assertParity(actualAccessHash === expectedAccessHash, "Tier 1 oauth_access_tokens canonical hash mismatch.");
   }
 
-  // 5. Goals (order + status + hash)
+  // 5. Goals (order + status + updated_ms + hash)
   {
     const gRows = stagingDb.raw
-      .query<{ repo_id: string; id: string; seq: number; status: string; record_json: string }, []>(
-        "SELECT repo_id, id, seq, status, record_json FROM goals ORDER BY repo_id ASC, seq ASC, id ASC",
+      .query<{ repo_id: string; id: string; seq: number; status: string; updated_ms: number; record_json: string }, []>(
+        "SELECT repo_id, id, seq, status, updated_ms, record_json FROM goals ORDER BY repo_id ASC, seq ASC, id ASC",
       )
       .all();
     assertParity(gRows.length === data.goals.length, "Tier 1 goals count mismatch.");
     const sortedExpected = [...data.goals].sort((a, b) =>
-      a.repoId.localeCompare(b.repoId) || a.seq - b.seq || a.id.localeCompare(b.id),
+      compareSqliteBinary(a.repoId, b.repoId) || a.seq - b.seq || compareSqliteBinary(a.id, b.id),
     );
     const expectedHash = sha256HexText(
-      canonicalJson(sortedExpected.map((g) => [g.repoId, g.id, g.seq, g.item.status, g.item])),
+      canonicalJson(sortedExpected.map((g) => [g.repoId, g.id, g.seq, g.item.status, g.updatedMs, g.item])),
     );
     const actualHash = sha256HexText(
-      canonicalJson(gRows.map((r) => [r.repo_id, r.id, r.seq, r.status, JSON.parse(r.record_json)])),
+      canonicalJson(gRows.map((r) => [r.repo_id, r.id, r.seq, r.status, r.updated_ms, JSON.parse(r.record_json)])),
     );
     assertParity(actualHash === expectedHash, "Tier 1 goals canonical hash mismatch.");
   }
 
-  // 6. Steer notes (order + status + overflow preserved)
+  // 6. Steer notes (order + status + created_ms + overflow preserved)
   {
     const sRows = stagingDb.raw
       .query<{
@@ -2173,17 +2294,18 @@ function verifyTier1AndTier2Parity(stagingDb: GmcpDatabase, data: ValidatedArchi
         text: string;
         status: string;
         created_at: string;
+        created_ms: number;
         last_shown_at: string | null;
         shown_count: number;
         last_shown_via: string | null;
         acked_at: string | null;
       }, []>(
-        "SELECT repo_id, id, seq, text, status, created_at, last_shown_at, shown_count, last_shown_via, acked_at FROM steer_notes ORDER BY repo_id ASC, seq ASC, id ASC",
+        "SELECT repo_id, id, seq, text, status, created_at, created_ms, last_shown_at, shown_count, last_shown_via, acked_at FROM steer_notes ORDER BY repo_id ASC, seq ASC, id ASC",
       )
       .all();
     assertParity(sRows.length === data.steerNotes.length, "Tier 1 steer_notes count mismatch.");
     const sortedExpected = [...data.steerNotes].sort((a, b) =>
-      a.repoId.localeCompare(b.repoId) || a.seq - b.seq || a.id.localeCompare(b.id),
+      compareSqliteBinary(a.repoId, b.repoId) || a.seq - b.seq || compareSqliteBinary(a.id, b.id),
     );
     const expectedHash = sha256HexText(
       canonicalJson(
@@ -2194,6 +2316,7 @@ function verifyTier1AndTier2Parity(stagingDb: GmcpDatabase, data: ValidatedArchi
           s.note.text,
           s.note.status,
           s.note.createdAt,
+          s.createdMs,
           s.note.lastShownAt ?? null,
           s.note.shownCount,
           s.note.lastShownVia ?? null,
@@ -2210,6 +2333,7 @@ function verifyTier1AndTier2Parity(stagingDb: GmcpDatabase, data: ValidatedArchi
           r.text,
           r.status,
           r.created_at,
+          r.created_ms,
           r.last_shown_at,
           r.shown_count,
           r.last_shown_via,
@@ -2236,7 +2360,7 @@ function verifyTier1AndTier2Parity(stagingDb: GmcpDatabase, data: ValidatedArchi
     }
   }
 
-  // 8. Audit meta + audit_events
+  // 8. Audit meta + audit_events (including all indexed columns: repo_id, ts_ms, tool, ok)
   {
     const metaRow = stagingDb.raw
       .query<{ current_generation: number }, []>("SELECT current_generation FROM audit_meta WHERE singleton = 1")
@@ -2246,62 +2370,126 @@ function verifyTier1AndTier2Parity(stagingDb: GmcpDatabase, data: ValidatedArchi
       `Tier 1 audit_meta.current_generation mismatch (got ${String(metaRow?.current_generation)}, expected ${data.auditCurrentGeneration}).`,
     );
     const aRows = stagingDb.raw
-      .query<{ seq: number; generation: number; record_json: string; byte_size: number }, []>(
-        "SELECT seq, generation, record_json, byte_size FROM audit_events ORDER BY seq ASC",
+      .query<
+        {
+          seq: number;
+          generation: number;
+          repo_id: string | null;
+          ts_ms: number;
+          tool: string | null;
+          ok: number;
+          record_json: string;
+          byte_size: number;
+        },
+        []
+      >(
+        "SELECT seq, generation, repo_id, ts_ms, tool, ok, record_json, byte_size FROM audit_events ORDER BY seq ASC",
       )
       .all();
     assertParity(aRows.length === data.auditEvents.length, "Tier 1 audit_events count mismatch.");
     const expectedHash = sha256HexText(
-      canonicalJson(data.auditEvents.map((a) => [a.seq, a.generation, a.byteSize, a.entry])),
+      canonicalJson(
+        data.auditEvents.map((a) => [a.seq, a.generation, a.repoId, a.tsMs, a.tool, a.ok, a.byteSize, a.entry]),
+      ),
     );
     const actualHash = sha256HexText(
-      canonicalJson(aRows.map((r) => [r.seq, r.generation, r.byte_size, JSON.parse(r.record_json)])),
+      canonicalJson(
+        aRows.map((r) => [
+          r.seq,
+          r.generation,
+          r.repo_id,
+          r.ts_ms,
+          r.tool,
+          r.ok,
+          r.byte_size,
+          JSON.parse(r.record_json),
+        ]),
+      ),
     );
     assertParity(actualHash === expectedHash, "Tier 1 audit_events canonical hash mismatch.");
   }
 
-  // 9. Events (raw SQL including expired rows — zero pruning)
+  // 9. Events (raw SQL including expired rows + summary_json + ts_ms — zero pruning)
   {
     const eRows = stagingDb.raw
-      .query<{ kind: string; id: string; repo_id: string; ts_ms: number; byte_size: number; payload_json: string }, []>(
-        "SELECT kind, id, repo_id, ts_ms, byte_size, payload_json FROM events ORDER BY kind ASC, id ASC",
+      .query<
+        {
+          kind: string;
+          id: string;
+          repo_id: string;
+          ts_ms: number;
+          byte_size: number;
+          summary_json: string;
+          payload_json: string;
+        },
+        []
+      >(
+        "SELECT kind, id, repo_id, ts_ms, byte_size, summary_json, payload_json FROM events ORDER BY kind ASC, id ASC",
       )
       .all();
     assertParity(eRows.length === data.events.length, "Tier 1 events count mismatch.");
-    const sortedExpected = [...data.events].sort((a, b) => a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id));
+    const sortedExpected = [...data.events].sort(
+      (a, b) => compareSqliteBinary(a.kind, b.kind) || compareSqliteBinary(a.id, b.id),
+    );
     const expectedBytes = sortedExpected.reduce((acc, e) => acc + e.byteSize, 0);
     const actualBytes = eRows.reduce((acc, e) => acc + e.byte_size, 0);
     assertParity(actualBytes === expectedBytes, `Tier 1 events total bytes mismatch (${actualBytes} vs ${expectedBytes}).`);
     const expectedHash = sha256HexText(
-      canonicalJson(sortedExpected.map((e) => [e.kind, e.id, e.repoId, e.tsMs, e.byteSize, JSON.parse(e.payloadJson)])),
+      canonicalJson(
+        sortedExpected.map((e) => [
+          e.kind,
+          e.id,
+          e.repoId,
+          e.tsMs,
+          e.byteSize,
+          JSON.parse(e.summaryJson),
+          JSON.parse(e.payloadJson),
+        ]),
+      ),
     );
     const actualHash = sha256HexText(
-      canonicalJson(eRows.map((r) => [r.kind, r.id, r.repo_id, r.ts_ms, r.byte_size, JSON.parse(r.payload_json)])),
+      canonicalJson(
+        eRows.map((r) => [
+          r.kind,
+          r.id,
+          r.repo_id,
+          r.ts_ms,
+          r.byte_size,
+          JSON.parse(r.summary_json),
+          JSON.parse(r.payload_json),
+        ]),
+      ),
     );
     assertParity(actualHash === expectedHash, "Tier 1 events canonical hash mismatch.");
   }
 
-  // 10. Snapshots (BLOB vs NULL, exact byte length & SHA-256)
+  // 10. Snapshots (all indexed columns + BLOB vs NULL, exact byte length & SHA-256)
   {
     const sRows = stagingDb.raw
       .query<{
         repo_id: string;
         id: string;
+        rel_path: string;
         existed: number;
+        created_ms: number;
         metadata_json: string;
         content: Uint8Array | null;
       }, []>(
-        "SELECT repo_id, id, existed, metadata_json, content FROM snapshots ORDER BY repo_id ASC, id ASC",
+        "SELECT repo_id, id, rel_path, existed, created_ms, metadata_json, content FROM snapshots ORDER BY repo_id ASC, id ASC",
       )
       .all();
     assertParity(sRows.length === data.snapshots.length, "Tier 1 snapshots count mismatch.");
     const sortedExpected = [...data.snapshots].sort((a, b) =>
-      a.repoId.localeCompare(b.repoId) || a.id.localeCompare(b.id),
+      compareSqliteBinary(a.repoId, b.repoId) || compareSqliteBinary(a.id, b.id),
     );
     for (let i = 0; i < sortedExpected.length; i++) {
       const exp = sortedExpected[i]!;
       const act = sRows[i]!;
       assertParity(act.repo_id === exp.repoId && act.id === exp.id, "Tier 1 snapshot key mismatch.");
+      assertParity(
+        act.rel_path === exp.relPath && act.created_ms === exp.createdMs,
+        `Tier 1 snapshot indexed rel_path/created_ms mismatch for ${exp.repoId}/${exp.id}.`,
+      );
       assertParity(act.existed === exp.existed, `Tier 1 snapshot existed mismatch for ${exp.repoId}/${exp.id}.`);
       assertParity(
         canonicalJson(JSON.parse(act.metadata_json)) === canonicalJson(exp.summary),
@@ -2323,24 +2511,100 @@ function verifyTier1AndTier2Parity(stagingDb: GmcpDatabase, data: ValidatedArchi
     }
   }
 
-  // 11. Migration manifest table parity
+  // 11. Migration manifest table parity (full row-by-row path, sha256, byte_size, record_count)
   {
-    const presentArchiveEntries = manifest.entries.filter((e) => e.status === "present");
+    const presentArchiveEntries = manifest.entries
+      .filter((e) => e.status === "present")
+      .sort((a, b) => compareSqliteBinary(a.path, b.path));
     const mRows = stagingDb.raw
-      .query<{ source_path: string; sha256: string; byte_size: number }, []>(
-        "SELECT source_path, sha256, byte_size FROM migration_manifest ORDER BY source_path ASC",
+      .query<{ source_path: string; sha256: string; byte_size: number; record_count: number }, []>(
+        "SELECT source_path, sha256, byte_size, record_count FROM migration_manifest ORDER BY source_path ASC",
       )
       .all();
     assertParity(mRows.length === presentArchiveEntries.length, "Tier 1 migration_manifest count mismatch.");
+    const expectedManifestHash = sha256HexText(
+      canonicalJson(
+        presentArchiveEntries.map((e) => [
+          e.path,
+          e.sha256,
+          e.byteSize,
+          data.manifestRecordCounts.get(e.path) ?? 0,
+        ]),
+      ),
+    );
+    const actualManifestHash = sha256HexText(
+      canonicalJson(mRows.map((r) => [r.source_path, r.sha256, r.byte_size, r.record_count])),
+    );
+    assertParity(actualManifestHash === expectedManifestHash, "Tier 1 migration_manifest record hash mismatch.");
   }
 
-  // Tier 2 — Indexed-column consistency + SQLite structural integrity
+  // Tier 2 — Indexed-column consistency + indexed timestamps + SQLite structural integrity
   const consistency = validateStoreRecordConsistency(stagingDb);
   if (!consistency.ok) {
     throw new LegacyMigrationError(
       "PARITY_FAILED",
       `Tier 2 indexed-column consistency failed: ${consistency.errors.join("; ")}`,
     );
+  }
+  // Verify indexed timestamps & summary consistency on goals, steer_notes, audit_events, and events
+  {
+    for (const row of stagingDb.raw
+      .query<{ repo_id: string; id: string; updated_ms: number; record_json: string }, []>(
+        "SELECT repo_id, id, updated_ms, record_json FROM goals",
+      )
+      .all()) {
+      const parsed = JSON.parse(row.record_json) as GoalItem;
+      const expectedMs = Date.parse(parsed.updatedAt);
+      assertParity(
+        Number.isFinite(expectedMs) && Math.trunc(expectedMs) === row.updated_ms,
+        `Tier 2 goals(${row.repo_id}/${row.id}) updated_ms disagrees with record_json.updatedAt.`,
+      );
+    }
+    for (const row of stagingDb.raw
+      .query<{ repo_id: string; id: string; created_at: string; created_ms: number }, []>(
+        "SELECT repo_id, id, created_at, created_ms FROM steer_notes",
+      )
+      .all()) {
+      const expectedMs = Date.parse(row.created_at);
+      assertParity(
+        Number.isFinite(expectedMs) && Math.trunc(expectedMs) === row.created_ms,
+        `Tier 2 steer_notes(${row.repo_id}/${row.id}) created_ms disagrees with created_at.`,
+      );
+    }
+    for (const row of stagingDb.raw
+      .query<{ seq: number; ts_ms: number; record_json: string }, []>(
+        "SELECT seq, ts_ms, record_json FROM audit_events",
+      )
+      .all()) {
+      const parsed = JSON.parse(row.record_json) as AuditEntry;
+      const expectedMs = Date.parse(parsed.ts);
+      assertParity(
+        Number.isFinite(expectedMs) && Math.trunc(expectedMs) === row.ts_ms,
+        `Tier 2 audit_events(seq=${row.seq}) ts_ms disagrees with record_json.ts.`,
+      );
+    }
+    for (const row of stagingDb.raw
+      .query<{ kind: string; id: string; ts_ms: number; summary_json: string; payload_json: string }, []>(
+        "SELECT kind, id, ts_ms, summary_json, payload_json FROM events",
+      )
+      .all()) {
+      const parsed = JSON.parse(row.payload_json) as { ts?: string };
+      const expectedMs = typeof parsed.ts === "string" ? Date.parse(parsed.ts) : Number.NaN;
+      assertParity(
+        Number.isFinite(expectedMs) && Math.trunc(expectedMs) === row.ts_ms,
+        `Tier 2 events(${row.kind}/${row.id}) ts_ms disagrees with payload_json.ts.`,
+      );
+      const expectedSummary =
+        row.kind === "output"
+          ? summarizeOutputEvent(parsed as OutputEvent)
+          : row.kind === "diff"
+            ? summarizeDiffEvent(parsed as DiffEvent)
+            : parsed;
+      assertParity(
+        canonicalJson(JSON.parse(row.summary_json)) === canonicalJson(expectedSummary),
+        `Tier 2 events(${row.kind}/${row.id}) summary_json disagrees with payload_json.`,
+      );
+    }
   }
   const integrityRow = stagingDb.raw.query<{ integrity_check: string }, []>("PRAGMA integrity_check").get();
   if (integrityRow?.integrity_check !== "ok") {
@@ -2391,9 +2655,19 @@ async function verifyTier3RuntimeParityOnScratchDb(
     assertParity(composed.activeRepoId === data.config.activeRepoId, "Tier 3 activeRepoId mismatch.");
     assertParity(composed.defaultProfile === data.config.defaultProfile, "Tier 3 defaultProfile mismatch.");
 
-    // 2. Secrets
+    // 2. Secrets (including verbatim adminToken validation without trimming)
     const secretsStore = new SqliteSecretsStore(scratchDb);
     assertParity(await secretsStore.validateAdminToken(data.adminToken), "Tier 3 admin token validation failed.");
+    assertParity(
+      !(await secretsStore.validateAdminToken(`${data.adminToken}x`)),
+      "Tier 3 admin token validation accepted mutated token.",
+    );
+    if (data.adminToken !== data.adminToken.trim()) {
+      assertParity(
+        !(await secretsStore.validateAdminToken(data.adminToken.trim())),
+        "Tier 3 admin token validation accepted trimmed variant instead of verbatim token.",
+      );
+    }
     assertParity(
       sha256HexText(secretsStore.getSecret("auth_pin") ?? "") === sha256HexText(data.authPin),
       "Tier 3 auth_pin read mismatch.",
@@ -2404,53 +2678,196 @@ async function verifyTier3RuntimeParityOnScratchDb(
     const loadedRegistry = await repoStore.load();
     const loadedRepos = loadedRegistry.repos;
     assertParity(loadedRepos.length === data.repositories.length, "Tier 3 repo list length mismatch.");
-    for (let i = 0; i < data.repositories.length; i++) {
-      assertParity(loadedRepos[i]!.id === data.repositories[i]!.id, `Tier 3 repo order mismatch at index ${i}.`);
-    }
+    assertParity(
+      canonicalJson(loadedRepos) === canonicalJson(data.repositories),
+      "Tier 3 repositories DTO parity mismatch.",
+    );
 
-    // 4. OAuth clients & Tokens
+    // 4. OAuth clients & Tokens (full DTO parity + live authentication behavior on scratch DB)
     const oauthStore = new SqliteOAuthStore(scratchDb);
     await oauthStore.load();
     const clientSummaries = await oauthStore.listClients();
     assertParity(clientSummaries.length === data.oauthClients.length, "Tier 3 oauth client count mismatch.");
+    const expectedClientSummaries = [...data.oauthClients]
+      .sort((a, b) => Math.trunc(b.client.createdAt) - Math.trunc(a.client.createdAt) || compareSqliteBinary(a.clientId, b.clientId))
+      .map(({ clientId, client }) => ({
+        clientId,
+        redirectUris: [...client.redirectUris],
+        createdAt: client.createdAt,
+        ...(client.authorizedAt !== undefined ? { authorizedAt: client.authorizedAt } : {}),
+        ...(client.clientName ? { clientName: client.clientName } : {}),
+        ...(client.tokenEndpointAuthMethod ? { tokenEndpointAuthMethod: client.tokenEndpointAuthMethod } : {}),
+      }));
+    assertParity(
+      canonicalJson(clientSummaries) === canonicalJson(expectedClientSummaries),
+      "Tier 3 oauth client summary DTO mismatch.",
+    );
+    for (const { clientId, client } of data.oauthClients) {
+      const fetched = await oauthStore.getClient(clientId);
+      assertParity(
+        fetched !== null && canonicalJson(fetched) === canonicalJson(client),
+        `Tier 3 oauth getClient("${clientId}") DTO mismatch.`,
+      );
+    }
 
     const tokenStore = new SqliteTokenStore(scratchDb);
+    // Validate expired raw legacy access tokens BEFORE load() prunes them
+    const preLoadNow = Date.now();
+    for (const entry of data.accessTokens) {
+      if (entry.rawToken && entry.record.expiresAt <= preLoadNow) {
+        const res = await tokenStore.validateAccessToken(entry.rawToken, {
+          repoId: entry.record.repoId,
+          readOnlyRoute: entry.record.readOnly,
+        });
+        assertParity(
+          !res.ok && res.reason === "expired",
+          `Tier 3 expired raw access token (${entry.tokenHash.slice(0, 12)}) did not fail with reason="expired".`,
+        );
+      }
+    }
+
     await tokenStore.load();
     const nowForSummary = Date.now();
     const tokenSummaries = await tokenStore.listSummaries();
-    const expectedActiveTokens =
-      data.refreshTokens.filter((t) => t.record.expiresAt > nowForSummary).length +
-      data.accessTokens.filter((t) => t.record.expiresAt > nowForSummary).length;
+    const expectedActiveAccess = data.accessTokens.filter((t) => t.record.expiresAt > nowForSummary);
+    const expectedActiveRefresh = data.refreshTokens.filter((t) => t.record.expiresAt > nowForSummary);
+    const expectedSummaries = [
+      ...expectedActiveAccess.map((t) => ({
+        id: t.tokenHash.slice(0, 12),
+        kind: "access" as const,
+        clientId: t.record.clientId,
+        repoId: t.record.repoId,
+        readOnly: t.record.readOnly,
+        resource: t.record.resource,
+        expiresAt: t.record.expiresAt,
+      })),
+      ...expectedActiveRefresh.map((t) => ({
+        id: t.tokenHash.slice(0, 12),
+        kind: "refresh" as const,
+        clientId: t.record.clientId,
+        repoId: t.record.repoId,
+        readOnly: t.record.readOnly,
+        resource: t.record.resource,
+        expiresAt: t.record.expiresAt,
+      })),
+    ];
+    const sortTokenSummaries = <T extends { expiresAt: number; kind: string; id: string }>(arr: T[]): T[] =>
+      [...arr].sort(
+        (a, b) => a.expiresAt - b.expiresAt || compareSqliteBinary(a.kind, b.kind) || compareSqliteBinary(a.id, b.id),
+      );
     assertParity(
-      tokenSummaries.length === expectedActiveTokens,
-      `Tier 3 token summary count mismatch (got ${tokenSummaries.length}, expected ${expectedActiveTokens}).`,
+      tokenSummaries.length === expectedSummaries.length &&
+        canonicalJson(sortTokenSummaries(tokenSummaries)) === canonicalJson(sortTokenSummaries(expectedSummaries)),
+      `Tier 3 token summary DTO mismatch (got ${tokenSummaries.length}, expected ${expectedSummaries.length}).`,
     );
 
-    // 5. Goals
+    const tokenData = await tokenStore.getData();
+    const expectedAccessObj: Record<string, StoredAccessToken> = {};
+    for (const t of expectedActiveAccess) expectedAccessObj[t.tokenHash] = t.record;
+    const expectedRefreshObj: Record<string, StoredRefreshToken> = {};
+    for (const t of expectedActiveRefresh) expectedRefreshObj[t.tokenHash] = t.record;
+    assertParity(
+      canonicalJson(tokenData.accessTokens) === canonicalJson(expectedAccessObj) &&
+        canonicalJson(tokenData.refreshTokens) === canonicalJson(expectedRefreshObj),
+      "Tier 3 tokenStore.getData() active token map mismatch.",
+    );
+
+    // Exercise live access-token authentication & binding checks on raw legacy tokens
+    for (const entry of expectedActiveAccess) {
+      if (!entry.rawToken) continue;
+      const validRes = await tokenStore.validateAccessToken(entry.rawToken, {
+        repoId: entry.record.repoId,
+        readOnlyRoute: entry.record.readOnly,
+      });
+      assertParity(
+        validRes.ok && canonicalJson(validRes.record) === canonicalJson(entry.record),
+        `Tier 3 active raw access token (${entry.tokenHash.slice(0, 12)}) failed validateAccessToken().`,
+      );
+      if (entry.record.readOnly) {
+        const writeBlocked = await tokenStore.validateAccessToken(entry.rawToken, {
+          repoId: entry.record.repoId,
+          readOnlyRoute: false,
+        });
+        assertParity(
+          !writeBlocked.ok && writeBlocked.reason === "write_forbidden",
+          `Tier 3 readOnly raw access token (${entry.tokenHash.slice(0, 12)}) was not blocked on writable route.`,
+        );
+      }
+    }
+    // Exercise live refresh-token exchange on scratch DB for active raw refresh tokens with active principals
+    const enabledRepoIds = new Set(data.repositories.filter((r) => r.enabled).map((r) => r.id));
+    const activeClientIds = new Set(data.oauthClients.map((c) => c.clientId));
+    let testedRefreshCount = 0;
+    for (const entry of expectedActiveRefresh) {
+      if (!entry.rawToken || testedRefreshCount >= 2) continue;
+      const clientActive = entry.record.clientId === null || activeClientIds.has(entry.record.clientId);
+      const repoActive = entry.record.repoId === null || enabledRepoIds.has(entry.record.repoId);
+      if (!clientActive || !repoActive) continue;
+      const refreshed = await tokenStore.refreshAccessToken(entry.rawToken, {
+        clientId: entry.record.clientId,
+        ...(entry.record.resource !== null ? { resource: entry.record.resource } : {}),
+      });
+      assertParity(
+        refreshed !== null && refreshed.refreshToken === entry.rawToken && refreshed.accessToken.startsWith("at_"),
+        `Tier 3 active raw refresh token (${entry.tokenHash.slice(0, 12)}) failed refreshAccessToken().`,
+      );
+      testedRefreshCount++;
+    }
+
+    // 5. Goals (full paginated contents per repo)
     const goalsStore = new SqliteGoalsStore(scratchDb);
     await goalsStore.load();
-    const goalsByRepo = new Map<string, number>();
-    for (const g of data.goals) {
-      goalsByRepo.set(g.repoId, (goalsByRepo.get(g.repoId) ?? 0) + 1);
+    const goalsByRepo = new Map<string, GoalItem[]>();
+    for (const g of [...data.goals].sort((a, b) => a.seq - b.seq)) {
+      const arr = goalsByRepo.get(g.repoId) ?? [];
+      arr.push(g.item);
+      goalsByRepo.set(g.repoId, arr);
     }
-    for (const [repoId, expectedCount] of goalsByRepo) {
-      const page = await goalsStore.list(repoId, { limit: 200 });
-      assertParity(page.total === expectedCount, `Tier 3 goals total mismatch for repo "${repoId}".`);
+    for (const [repoId, expectedGoals] of goalsByRepo) {
+      const collected: GoalItem[] = [];
+      let cursor: string | undefined;
+      let pageGuard = 0;
+      while (pageGuard++ < 100) {
+        const page = await goalsStore.list(repoId, { limit: 200, cursor });
+        assertParity(page.total === expectedGoals.length, `Tier 3 goals total mismatch for repo "${repoId}".`);
+        collected.push(...page.goals);
+        if (!page.truncated || !page.nextCursor) break;
+        cursor = page.nextCursor;
+      }
+      assertParity(
+        collected.length === expectedGoals.length && canonicalJson(collected) === canonicalJson(expectedGoals),
+        `Tier 3 goals paginated content parity mismatch for repo "${repoId}".`,
+      );
     }
 
-    // 6. Steer notes
+    // 6. Steer notes (full DTO & counts parity per repo)
     const steerStore = new SqliteSteerStore(scratchDb);
     await steerStore.load();
-    const steerByRepo = new Map<string, number>();
-    for (const s of data.steerNotes) {
-      steerByRepo.set(s.repoId, (steerByRepo.get(s.repoId) ?? 0) + 1);
+    const steerByRepo = new Map<string, SteerNote[]>();
+    for (const s of [...data.steerNotes].sort((a, b) => a.seq - b.seq)) {
+      const arr = steerByRepo.get(s.repoId) ?? [];
+      arr.push(s.note);
+      steerByRepo.set(s.repoId, arr);
     }
-    for (const [repoId, expectedCount] of steerByRepo) {
+    for (const [repoId, expectedNotes] of steerByRepo) {
       const listRes = await steerStore.list(repoId);
-      assertParity(listRes.notes.length === expectedCount, `Tier 3 steer notes count mismatch for repo "${repoId}".`);
+      assertParity(
+        listRes.notes.length === expectedNotes.length && canonicalJson(listRes.notes) === canonicalJson(expectedNotes),
+        `Tier 3 steer notes content parity mismatch for repo "${repoId}".`,
+      );
+      const expPending = expectedNotes.filter((n) => n.status === "pending").length;
+      const expShown = expectedNotes.filter((n) => n.status === "shown").length;
+      const expAcked = expectedNotes.filter((n) => n.status === "acked").length;
+      assertParity(
+        listRes.pendingCount === expPending &&
+          listRes.shownCount === expShown &&
+          listRes.ackedCount === expAcked &&
+          listRes.unackedCount === expPending + expShown,
+        `Tier 3 steer notes counts mismatch for repo "${repoId}".`,
+      );
     }
 
-    // 7. Snapshots
+    // 7. Snapshots (respect runtime list() cap of 50 while verifying ALL unlimited imported snapshots via get())
     const snapshotStore = new SqliteSnapshotStore(scratchDb);
     const snapsByRepo = new Map<string, ValidatedSnapshotRow[]>();
     for (const snap of data.snapshots) {
@@ -2459,8 +2876,18 @@ async function verifyTier3RuntimeParityOnScratchDb(
       snapsByRepo.set(snap.repoId, arr);
     }
     for (const [repoId, expectedSnaps] of snapsByRepo) {
-      const listed = await snapshotStore.list(repoId, { limit: Math.max(100, expectedSnaps.length) });
-      assertParity(listed.length === expectedSnaps.length, `Tier 3 snapshots list count mismatch for "${repoId}".`);
+      const sortedSnaps = [...expectedSnaps].sort(
+        (a, b) => b.createdMs - a.createdMs || compareSqliteBinary(b.id, a.id),
+      );
+      const expectedListedSummaries = sortedSnaps.slice(0, RUNTIME_SNAPSHOT_LIST_CAP).map((s) => s.summary);
+      const listed = await snapshotStore.list(repoId, {
+        limit: Math.max(RUNTIME_SNAPSHOT_LIST_CAP, expectedSnaps.length),
+      });
+      assertParity(
+        listed.length === expectedListedSummaries.length &&
+          canonicalJson(listed) === canonicalJson(expectedListedSummaries),
+        `Tier 3 snapshots list parity mismatch for "${repoId}" (got ${listed.length}, expected ${expectedListedSummaries.length}).`,
+      );
       for (const exp of expectedSnaps) {
         const fetched: SnapshotRecord | null = await snapshotStore.get(repoId, exp.id);
         assertParity(fetched !== null, `Tier 3 snapshot get() returned null for ${repoId}/${exp.id}.`);
@@ -2541,12 +2968,14 @@ async function verifyTier3RuntimeParityOnScratchDb(
       `Tier 3 audit dailyCounts mismatch (got ok=${actualBucketedOk}/fail=${actualBucketedFail}, expected ok=${expectedBucketedOk}/fail=${expectedBucketedFail}).`,
     );
 
-    // 10. EventBus (non-expired summary, page, and detail DTOs on scratch DB)
+    // 10. EventBus (non-expired summary, full paginated contents, and detail DTOs on scratch DB)
     const eventBus = new SqliteEventBus(scratchDb, data.config.limits);
     const cutoffMs = Date.now() - Math.max(1, data.config.limits.eventRetentionDays) * 24 * 60 * 60 * 1000;
-    const nonExpiredTools = data.events.filter((e) => e.kind === "tool" && e.tsMs >= cutoffMs);
-    const nonExpiredOutputs = data.events.filter((e) => e.kind === "output" && e.tsMs >= cutoffMs);
-    const nonExpiredDiffs = data.events.filter((e) => e.kind === "diff" && e.tsMs >= cutoffMs);
+    const sortEventsDesc = (rows: ValidatedEventRow[]): ValidatedEventRow[] =>
+      [...rows].sort((a, b) => b.tsMs - a.tsMs || compareSqliteBinary(b.id, a.id));
+    const nonExpiredTools = sortEventsDesc(data.events.filter((e) => e.kind === "tool" && e.tsMs >= cutoffMs));
+    const nonExpiredOutputs = sortEventsDesc(data.events.filter((e) => e.kind === "output" && e.tsMs >= cutoffMs));
+    const nonExpiredDiffs = sortEventsDesc(data.events.filter((e) => e.kind === "diff" && e.tsMs >= cutoffMs));
     const globalSnap = eventBus.getGlobalSnapshot();
     assertParity(
       globalSnap.meta.totals.tools === nonExpiredTools.length &&
@@ -2554,25 +2983,58 @@ async function verifyTier3RuntimeParityOnScratchDb(
         globalSnap.meta.totals.diffs === nonExpiredDiffs.length,
       `Tier 3 EventBus non-expired totals mismatch (got ${JSON.stringify(globalSnap.meta.totals)}, expected tools=${nonExpiredTools.length}, outputs=${nonExpiredOutputs.length}, diffs=${nonExpiredDiffs.length}).`,
     );
-    const toolPage = eventBus.getPage({ kind: "tool", limit: 200 });
-    const outputPage = eventBus.getPage({ kind: "output", limit: 200 });
-    const diffPage = eventBus.getPage({ kind: "diff", limit: 200 });
     assertParity(
-      toolPage.total === nonExpiredTools.length &&
-        toolPage.items.length === Math.min(200, nonExpiredTools.length) &&
-        outputPage.total === nonExpiredOutputs.length &&
-        outputPage.items.length === Math.min(200, nonExpiredOutputs.length) &&
-        diffPage.total === nonExpiredDiffs.length &&
-        diffPage.items.length === Math.min(200, nonExpiredDiffs.length),
-      "Tier 3 EventBus page parity mismatch.",
+      canonicalJson(globalSnap.tools) ===
+        canonicalJson(nonExpiredTools.slice(0, globalSnap.tools.length).map((e) => JSON.parse(e.summaryJson))) &&
+        canonicalJson(globalSnap.outputs) ===
+          canonicalJson(nonExpiredOutputs.slice(0, globalSnap.outputs.length).map((e) => JSON.parse(e.summaryJson))) &&
+        canonicalJson(globalSnap.diffs) ===
+          canonicalJson(nonExpiredDiffs.slice(0, globalSnap.diffs.length).map((e) => JSON.parse(e.summaryJson))),
+      "Tier 3 EventBus globalSnapshot summary DTO mismatch.",
     );
-    for (const ev of nonExpiredOutputs.slice(0, 3)) {
+
+    const verifyFullEventPagination = (kind: "tool" | "output" | "diff", expectedRows: ValidatedEventRow[]): void => {
+      const collected: unknown[] = [];
+      let beforeTs: string | undefined;
+      let beforeId: string | undefined;
+      let guard = 0;
+      while (guard++ < 500) {
+        const page = eventBus.getPage({
+          kind,
+          limit: 200,
+          ...(beforeTs !== undefined ? { beforeTs } : {}),
+          ...(beforeId !== undefined ? { beforeId } : {}),
+        });
+        assertParity(page.total === expectedRows.length, `Tier 3 EventBus ${kind} page total mismatch.`);
+        collected.push(...page.items);
+        if (!page.hasMore || page.items.length === 0) break;
+        const last = page.items[page.items.length - 1] as { ts: string; id: string };
+        beforeTs = last.ts;
+        beforeId = last.id;
+      }
+      const expectedSummaries = expectedRows.map((e) => JSON.parse(e.summaryJson));
+      assertParity(
+        collected.length === expectedSummaries.length && canonicalJson(collected) === canonicalJson(expectedSummaries),
+        `Tier 3 EventBus ${kind} paginated summary content mismatch.`,
+      );
+    };
+    verifyFullEventPagination("tool", nonExpiredTools);
+    verifyFullEventPagination("output", nonExpiredOutputs);
+    verifyFullEventPagination("diff", nonExpiredDiffs);
+
+    for (const ev of nonExpiredOutputs.slice(0, 5)) {
       const detail = eventBus.getOutputById(ev.id);
-      assertParity(detail !== null && detail.id === ev.id && detail.repoId === ev.repoId, `Tier 3 output detail mismatch for "${ev.id}".`);
+      assertParity(
+        detail !== null && canonicalJson(detail) === canonicalJson(JSON.parse(ev.payloadJson)),
+        `Tier 3 output detail DTO mismatch for "${ev.id}".`,
+      );
     }
-    for (const ev of nonExpiredDiffs.slice(0, 3)) {
+    for (const ev of nonExpiredDiffs.slice(0, 5)) {
       const detail = eventBus.getDiffById(ev.id);
-      assertParity(detail !== null && detail.id === ev.id && detail.repoId === ev.repoId, `Tier 3 diff detail mismatch for "${ev.id}".`);
+      assertParity(
+        detail !== null && canonicalJson(detail) === canonicalJson(JSON.parse(ev.payloadJson)),
+        `Tier 3 diff detail DTO mismatch for "${ev.id}".`,
+      );
     }
     for (const ev of data.events.filter((e) => e.kind === "output" && e.tsMs < cutoffMs).slice(0, 3)) {
       assertParity(eventBus.getOutputById(ev.id) === null, `Tier 3 expired output "${ev.id}" was exposed by detail endpoint.`);
@@ -2737,6 +3199,12 @@ function validateJournalShape(raw: unknown): MigrationJournal {
       throw new LegacyMigrationError("JOURNAL_INVALID", `migration.journal is missing required field "${field}".`);
     }
   }
+  if (!MIGRATION_ID_RE.test(raw.migrationId as string)) {
+    throw new LegacyMigrationError(
+      "JOURNAL_INVALID",
+      `migration.journal migrationId "${String(raw.migrationId)}" is not a valid UUID.`,
+    );
+  }
   for (const hashField of ["archiveManifestSha256", "stagingDbSha256", "bootstrapConfigSha256"] as const) {
     if (!SHA256_HEX_RE.test(raw[hashField] as string)) {
       throw new LegacyMigrationError("JOURNAL_INVALID", `migration.journal field "${hashField}" is not a valid SHA-256 hex digest.`);
@@ -2791,21 +3259,215 @@ function validateJournalShape(raw: unknown): MigrationJournal {
   return raw as unknown as MigrationJournal;
 }
 
-async function verifyArchiveManifestIntegrity(dataDir: string, expectedManifestSha256: string): Promise<void> {
-  const manifestPath = path.join(dataDir, MIGRATION_ARCHIVE_DIRNAME, ARCHIVE_MANIFEST_FILENAME);
+function normalizeForExactPathCompare(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function assertSafeRelativeArchiveEntryPath(relPath: string): void {
+  if (
+    !relPath ||
+    relPath.startsWith("/") ||
+    relPath.startsWith("\\") ||
+    path.isAbsolute(relPath) ||
+    relPath.includes("\0")
+  ) {
+    throw new LegacyMigrationError("ARCHIVE_HASH_MISMATCH", `Invalid archive manifest path "${relPath}".`);
+  }
+  const parts = relPath.split(/[\\/]+/);
+  if (parts.some((p) => p === "" || p === "." || p === "..")) {
+    throw new LegacyMigrationError("ARCHIVE_HASH_MISMATCH", `Unsafe archive manifest path "${relPath}".`);
+  }
+}
+
+async function verifyArchiveManifestIntegrity(dataDir: string, journal: MigrationJournal): Promise<ArchiveManifest> {
+  const canonDataDir = canonicalizePath(dataDir);
+  const archiveDir = path.join(dataDir, MIGRATION_ARCHIVE_DIRNAME);
+  if (!existsSync(archiveDir)) {
+    throw new LegacyMigrationError(
+      "RECOVERY_FAILED",
+      `Migration archive directory missing at ${archiveDir}; cannot safely recover migration.`,
+    );
+  }
+  const archiveDirStat = lstatSync(archiveDir);
+  if (archiveDirStat.isSymbolicLink() || !archiveDirStat.isDirectory()) {
+    throw new LegacyMigrationError(
+      "ARCHIVE_HASH_MISMATCH",
+      `Migration archive at ${archiveDir} is a symlink/junction or non-directory; refusing to recover.`,
+    );
+  }
+  const canonArchiveDir = canonicalizePath(archiveDir);
+  const expectedCanonArchiveDir = path.join(canonDataDir, MIGRATION_ARCHIVE_DIRNAME);
+  if (normalizeForExactPathCompare(canonArchiveDir) !== normalizeForExactPathCompare(expectedCanonArchiveDir)) {
+    throw new LegacyMigrationError(
+      "ARCHIVE_HASH_MISMATCH",
+      "Migration archive directory resolves to an unexpected path alias; refusing to recover.",
+    );
+  }
+
+  const manifestPath = path.join(archiveDir, ARCHIVE_MANIFEST_FILENAME);
   if (!existsSync(manifestPath)) {
     throw new LegacyMigrationError(
       "RECOVERY_FAILED",
       `Archive manifest missing at ${manifestPath}; cannot safely recover migration.`,
     );
   }
-  const actualSha = await sha256File(manifestPath);
-  if (actualSha !== expectedManifestSha256) {
+  const manifestStat = lstatSync(manifestPath);
+  if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+    throw new LegacyMigrationError(
+      "ARCHIVE_HASH_MISMATCH",
+      `Archive manifest at ${manifestPath} is a symlink or non-file; refusing to recover.`,
+    );
+  }
+  const manifestBytes = await readFile(manifestPath);
+  const actualSha = sha256HexBytes(manifestBytes);
+  if (actualSha !== journal.archiveManifestSha256) {
     throw new LegacyMigrationError(
       "ARCHIVE_HASH_MISMATCH",
       "Archive manifest SHA-256 does not match migration.journal; refusing to recover.",
     );
   }
+
+  let parsedManifest: unknown;
+  try {
+    parsedManifest = JSON.parse(manifestBytes.toString("utf8"));
+  } catch (err) {
+    throw new LegacyMigrationError(
+      "ARCHIVE_HASH_MISMATCH",
+      `Archive manifest is not valid JSON (${err instanceof Error ? err.message : String(err)}).`,
+    );
+  }
+  if (
+    !isPlainObject(parsedManifest) ||
+    parsedManifest.schemaVersion !== 1 ||
+    typeof parsedManifest.migrationId !== "string" ||
+    typeof parsedManifest.createdAt !== "string" ||
+    !Array.isArray(parsedManifest.entries)
+  ) {
+    throw new LegacyMigrationError("ARCHIVE_HASH_MISMATCH", "Archive manifest has invalid top-level structure.");
+  }
+  if (parsedManifest.migrationId !== journal.migrationId) {
+    throw new LegacyMigrationError(
+      "JOURNAL_INVALID",
+      `migration.journal migrationId ("${journal.migrationId}") does not match archive-manifest.json migrationId ("${parsedManifest.migrationId}").`,
+    );
+  }
+
+  const entries: ArchiveManifestEntry[] = [];
+  const seenPaths = new Set<string>();
+  const archivePrefix = canonArchiveDir.endsWith(path.sep) ? canonArchiveDir : `${canonArchiveDir}${path.sep}`;
+  const archivePrefixCmp = process.platform === "win32" ? archivePrefix.toLowerCase() : archivePrefix;
+
+  for (const rawEntry of parsedManifest.entries) {
+    if (!isPlainObject(rawEntry)) {
+      throw new LegacyMigrationError("ARCHIVE_HASH_MISMATCH", "Archive manifest contains non-object entry.");
+    }
+    const entryPath = rawEntry.path;
+    const required = rawEntry.required;
+    const status = rawEntry.status;
+    const byteSize = rawEntry.byteSize;
+    const sha256 = rawEntry.sha256;
+    if (
+      typeof entryPath !== "string" ||
+      typeof required !== "boolean" ||
+      (status !== "present" && status !== "absent") ||
+      typeof byteSize !== "number" ||
+      !Number.isInteger(byteSize) ||
+      byteSize < 0 ||
+      (sha256 !== null && (typeof sha256 !== "string" || !SHA256_HEX_RE.test(sha256)))
+    ) {
+      throw new LegacyMigrationError("ARCHIVE_HASH_MISMATCH", "Archive manifest contains malformed entry.");
+    }
+    assertSafeRelativeArchiveEntryPath(entryPath);
+    if (seenPaths.has(entryPath)) {
+      throw new LegacyMigrationError("ARCHIVE_HASH_MISMATCH", `Archive manifest contains duplicate path "${entryPath}".`);
+    }
+    seenPaths.add(entryPath);
+
+    const archivedFilePath = path.join(archiveDir, entryPath);
+    if (status === "present") {
+      if (sha256 === null) {
+        throw new LegacyMigrationError(
+          "ARCHIVE_HASH_MISMATCH",
+          `Archive manifest entry "${entryPath}" is marked present without sha256.`,
+        );
+      }
+      if (!existsSync(archivedFilePath)) {
+        throw new LegacyMigrationError(
+          "ARCHIVE_HASH_MISMATCH",
+          `Archived file "${entryPath}" is missing from migration-archive; refusing to recover.`,
+        );
+      }
+      const st = lstatSync(archivedFilePath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new LegacyMigrationError(
+          "ARCHIVE_HASH_MISMATCH",
+          `Archived file "${entryPath}" is a symlink or non-file; refusing to recover.`,
+        );
+      }
+      const canonEntry = canonicalizePath(archivedFilePath);
+      const canonEntryCmp = process.platform === "win32" ? canonEntry.toLowerCase() : canonEntry;
+      if (!canonEntryCmp.startsWith(archivePrefixCmp)) {
+        throw new LegacyMigrationError(
+          "ARCHIVE_HASH_MISMATCH",
+          `Archived file "${entryPath}" resolves outside migration-archive; refusing to recover.`,
+        );
+      }
+      const fileBytes = await readFile(archivedFilePath);
+      if (fileBytes.byteLength !== byteSize || sha256HexBytes(fileBytes) !== sha256) {
+        throw new LegacyMigrationError(
+          "ARCHIVE_HASH_MISMATCH",
+          `Archived file "${entryPath}" failed SHA-256 / byte-size revalidation during recovery; refusing to proceed.`,
+        );
+      }
+    } else {
+      if (sha256 !== null || byteSize !== 0) {
+        throw new LegacyMigrationError(
+          "ARCHIVE_HASH_MISMATCH",
+          `Archive manifest absent entry "${entryPath}" has non-empty hash or byteSize.`,
+        );
+      }
+      if (existsSync(archivedFilePath)) {
+        throw new LegacyMigrationError(
+          "ARCHIVE_HASH_MISMATCH",
+          `Archive manifest marks "${entryPath}" absent, but an unexpected artifact exists at ${archivedFilePath}.`,
+        );
+      }
+    }
+
+    entries.push({ path: entryPath, required, status, byteSize, sha256 });
+  }
+
+  // Bind journal originalConfigSha256 and originalConfigBakSha256 directly to verified manifest entries
+  const cfgEntry = entries.find((e) => e.path === "config.json");
+  const cfgBakEntry = entries.find((e) => e.path === "config.json.bak");
+  if (!cfgEntry || !cfgBakEntry) {
+    throw new LegacyMigrationError(
+      "ARCHIVE_HASH_MISMATCH",
+      "Archive manifest is missing required config.json / config.json.bak inventory entries.",
+    );
+  }
+  const expectedOrigConfigSha = cfgEntry.status === "present" ? cfgEntry.sha256 : null;
+  const expectedOrigConfigBakSha = cfgBakEntry.status === "present" ? cfgBakEntry.sha256 : null;
+  if (journal.originalConfigSha256 !== expectedOrigConfigSha) {
+    throw new LegacyMigrationError(
+      "JOURNAL_INVALID",
+      "migration.journal originalConfigSha256 disagrees with verified archive-manifest.json.",
+    );
+  }
+  if (journal.originalConfigBakSha256 !== expectedOrigConfigBakSha) {
+    throw new LegacyMigrationError(
+      "JOURNAL_INVALID",
+      "migration.journal originalConfigBakSha256 disagrees with verified archive-manifest.json.",
+    );
+  }
+
+  return {
+    schemaVersion: 1,
+    migrationId: parsedManifest.migrationId,
+    createdAt: parsedManifest.createdAt,
+    entries,
+  };
 }
 
 async function writeJournalState(
@@ -2887,16 +3549,121 @@ async function publishConfigFileFromStagingOrJournal(
   }
 }
 
-function assertPathWithinDataDir(targetPath: string, dataDir: string, label: string): void {
-  const canonDir = canonicalizePath(dataDir);
-  const canonTarget = canonicalizePath(targetPath);
-  const prefix = canonDir.endsWith(path.sep) ? canonDir : `${canonDir}${path.sep}`;
-  if (!canonTarget.startsWith(prefix)) {
+async function assertDerivedStagingPathsAndCleanRecoveryState(
+  dataDir: string,
+  journal: MigrationJournal,
+): Promise<DerivedStagingPaths> {
+  // 1. Reject conflicting recovery journals (e.g. restore.journal or stray *.journal) before modifying anything
+  if (existsSync(dataDir)) {
+    const dirEntries = await readdir(dataDir);
+    const activeJournalCmp =
+      process.platform === "win32" ? MIGRATION_JOURNAL_FILENAME.toLowerCase() : MIGRATION_JOURNAL_FILENAME;
+    for (const name of dirEntries) {
+      const cmp = process.platform === "win32" ? name.toLowerCase() : name;
+      if (cmp.endsWith(".journal") && cmp !== activeJournalCmp) {
+        throw new LegacyMigrationError(
+          "PREEXISTING_ARTIFACT",
+          `Conflicting recovery journal "${name}" exists alongside ${MIGRATION_JOURNAL_FILENAME}; refusing to proceed.`,
+          { artifact: name },
+        );
+      }
+    }
+  }
+
+  // 2. Derive exact staging paths from migrationId and reject any mismatch in journal fields
+  const derived = deriveStagingPaths(dataDir, journal.migrationId);
+  const canonDataDir = canonicalizePath(dataDir);
+  const expectedCanonStagingDir = path.join(canonDataDir, `.migration-staging-${journal.migrationId}`);
+  const expectedCanonByLabel: Record<string, { derivedPath: string; expectedCanon: string; journalValue: string }> = {
+    stagingDir: {
+      derivedPath: derived.stagingDir,
+      expectedCanon: expectedCanonStagingDir,
+      journalValue: journal.stagingDir,
+    },
+    stagingDbPath: {
+      derivedPath: derived.stagingDbPath,
+      expectedCanon: path.join(expectedCanonStagingDir, "gmcp.sqlite.staging"),
+      journalValue: journal.stagingDbPath,
+    },
+    stagingConfigPath: {
+      derivedPath: derived.stagingConfigPath,
+      expectedCanon: path.join(expectedCanonStagingDir, "config.json.staging"),
+      journalValue: journal.stagingConfigPath,
+    },
+    stagingConfigBakPath: {
+      derivedPath: derived.stagingConfigBakPath,
+      expectedCanon: path.join(expectedCanonStagingDir, "config.json.bak.staging"),
+      journalValue: journal.stagingConfigBakPath,
+    },
+  };
+
+  for (const [label, spec] of Object.entries(expectedCanonByLabel)) {
+    const lexicalMatch =
+      normalizeForExactPathCompare(spec.journalValue) === normalizeForExactPathCompare(spec.derivedPath);
+    const canonMatch =
+      normalizeForExactPathCompare(canonicalizePath(spec.journalValue)) ===
+      normalizeForExactPathCompare(spec.expectedCanon);
+    if (!lexicalMatch || !canonMatch) {
+      throw new LegacyMigrationError(
+        "JOURNAL_INVALID",
+        `migration.journal field "${label}" does not match exact derived staging path for migrationId "${journal.migrationId}".`,
+      );
+    }
+  }
+
+  // 3. Reject symlinks, Windows junctions, path aliases, or unexpected staging DB sidecars
+  if (existsSync(derived.stagingDir)) {
+    const st = lstatSync(derived.stagingDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new LegacyMigrationError(
+        "JOURNAL_INVALID",
+        `Staging directory "${derived.stagingDir}" is a symlink/junction or non-directory; refusing to proceed.`,
+      );
+    }
+    const actualCanonStagingDir = canonicalizePath(derived.stagingDir);
+    if (normalizeForExactPathCompare(actualCanonStagingDir) !== normalizeForExactPathCompare(expectedCanonStagingDir)) {
+      throw new LegacyMigrationError(
+        "JOURNAL_INVALID",
+        `Staging directory "${derived.stagingDir}" resolves to an unexpected junction/alias target; refusing to proceed.`,
+      );
+    }
+
+    for (const filePath of [derived.stagingDbPath, derived.stagingConfigPath, derived.stagingConfigBakPath]) {
+      if (existsSync(filePath)) {
+        const fst = lstatSync(filePath);
+        if (fst.isSymbolicLink() || !fst.isFile()) {
+          throw new LegacyMigrationError(
+            "JOURNAL_INVALID",
+            `Staged file "${path.basename(filePath)}" is a symlink or non-file; refusing to proceed.`,
+          );
+        }
+      }
+    }
+
+    // Reject unexpected WAL/SHM/rollback-journal sidecars next to the closed staging DB
+    assertNoLiveDbSidecars(derived.stagingDbPath);
+  }
+
+  return derived;
+}
+
+async function removeDerivedStagingDirSafely(derivedStagingDir: string, dataDir: string, migrationId: string): Promise<void> {
+  if (!existsSync(derivedStagingDir)) return;
+  const st = lstatSync(derivedStagingDir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new LegacyMigrationError(
       "JOURNAL_INVALID",
-      `migration.journal path "${label}" resolves outside dataDir.`,
+      `Refusing to remove staging directory "${derivedStagingDir}" because it is a symlink/junction or non-directory.`,
     );
   }
+  const expectedCanon = path.join(canonicalizePath(dataDir), `.migration-staging-${migrationId}`);
+  if (normalizeForExactPathCompare(canonicalizePath(derivedStagingDir)) !== normalizeForExactPathCompare(expectedCanon)) {
+    throw new LegacyMigrationError(
+      "JOURNAL_INVALID",
+      `Refusing to remove staging directory "${derivedStagingDir}" because its canonical path does not match the derived staging directory.`,
+    );
+  }
+  await rm(derivedStagingDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
 }
 
 function assertNoLiveDbSidecars(liveDbPath: string): void {
@@ -2966,11 +3733,8 @@ async function drivePublicationJournal(
   const liveConfigBakPath = path.join(dataDir, "config.json.bak");
   const liveConfigPath = path.join(dataDir, "config.json");
 
-  await verifyArchiveManifestIntegrity(dataDir, initialJournal.archiveManifestSha256);
-  assertPathWithinDataDir(initialJournal.stagingDir, dataDir, "stagingDir");
-  assertPathWithinDataDir(initialJournal.stagingDbPath, dataDir, "stagingDbPath");
-  assertPathWithinDataDir(initialJournal.stagingConfigPath, dataDir, "stagingConfigPath");
-  assertPathWithinDataDir(initialJournal.stagingConfigBakPath, dataDir, "stagingConfigBakPath");
+  const derived = await assertDerivedStagingPathsAndCleanRecoveryState(dataDir, initialJournal);
+  await verifyArchiveManifestIntegrity(dataDir, initialJournal);
 
   let journal = initialJournal;
 
@@ -2988,13 +3752,14 @@ async function drivePublicationJournal(
       // Process crashed between DB rename and db_published journal write
       journal = await writeJournalState(journalPath, journal, "db_published");
     } else {
-      if (!existsSync(journal.stagingDbPath)) {
+      assertNoLiveDbSidecars(derived.stagingDbPath);
+      if (!existsSync(derived.stagingDbPath)) {
         throw new LegacyMigrationError(
           "RECOVERY_FAILED",
-          `Verified staging DB missing at "${journal.stagingDbPath}"; cannot roll forward.`,
+          `Verified staging DB missing at "${derived.stagingDbPath}"; cannot roll forward.`,
         );
       }
-      const stagedHash = await sha256File(journal.stagingDbPath);
+      const stagedHash = await sha256File(derived.stagingDbPath);
       if (stagedHash !== journal.stagingDbSha256) {
         throw new LegacyMigrationError(
           "RECOVERY_FAILED",
@@ -3004,7 +3769,7 @@ async function drivePublicationJournal(
       if (testHooks?.onBoundary) {
         await testHooks.onBoundary("after_staging_verified_before_db_rename");
       }
-      await withWindowsRetry(() => rename(journal.stagingDbPath, liveDbPath));
+      await withWindowsRetry(() => rename(derived.stagingDbPath, liveDbPath));
       const liveHash = await sha256File(liveDbPath);
       if (liveHash !== journal.stagingDbSha256) {
         throw new LegacyMigrationError("RECOVERY_FAILED", "Live gmcp.sqlite SHA-256 mismatch after rename.");
@@ -3032,7 +3797,7 @@ async function drivePublicationJournal(
       if (testHooks?.onBoundary) {
         await testHooks.onBoundary("after_db_published_before_config_bak_publish");
       }
-      await publishConfigFileFromStagingOrJournal(journal.stagingConfigBakPath, liveConfigBakPath, journal);
+      await publishConfigFileFromStagingOrJournal(derived.stagingConfigBakPath, liveConfigBakPath, journal);
       if (testHooks?.onBoundary) {
         await testHooks.onBoundary("after_config_bak_publish_before_config_bak_published_journal");
       }
@@ -3059,7 +3824,7 @@ async function drivePublicationJournal(
       if (testHooks?.onBoundary) {
         await testHooks.onBoundary("after_config_bak_published_before_config_publish");
       }
-      await publishConfigFileFromStagingOrJournal(journal.stagingConfigPath, liveConfigPath, journal);
+      await publishConfigFileFromStagingOrJournal(derived.stagingConfigPath, liveConfigPath, journal);
       if (testHooks?.onBoundary) {
         await testHooks.onBoundary("after_config_publish_before_config_published_journal");
       }
@@ -3071,9 +3836,7 @@ async function drivePublicationJournal(
   let verifiedBootstrap: BootstrapConfig | null = null;
   if (journal.state === "config_published") {
     verifiedBootstrap = await verifyAllLivePublishedTargets(dataDir, journal);
-    if (existsSync(journal.stagingDir)) {
-      await rm(journal.stagingDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
-    }
+    await removeDerivedStagingDirSafely(derived.stagingDir, dataDir, journal.migrationId);
     if (testHooks?.onBoundary) {
       await testHooks.onBoundary("after_config_published_before_committed_journal");
     }
@@ -3085,9 +3848,7 @@ async function drivePublicationJournal(
     if (!verifiedBootstrap) {
       verifiedBootstrap = await verifyAllLivePublishedTargets(dataDir, journal);
     }
-    if (existsSync(journal.stagingDir)) {
-      await rm(journal.stagingDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
-    }
+    await removeDerivedStagingDirSafely(derived.stagingDir, dataDir, journal.migrationId);
     if (testHooks?.onBoundary) {
       await testHooks.onBoundary("after_committed_journal_before_journal_remove");
     }
@@ -3208,8 +3969,10 @@ export async function migrateLegacyDataDir(options: MigrateLegacyOptions): Promi
     const validated = await validateAllArchivedInputs(archiveDir, manifest);
 
     // 3. Direct staging SQL import (no runtime mutators/retention)
-    const stagingDir = path.join(options.dataDir, `.migration-staging-${migrationId}`);
-    const stagingDbPath = path.join(stagingDir, "gmcp.sqlite.staging");
+    const { stagingDir, stagingDbPath, stagingConfigPath, stagingConfigBakPath } = deriveStagingPaths(
+      options.dataDir,
+      migrationId,
+    );
     await mkdir(stagingDir, { recursive: true });
 
     let stagingDb: GmcpDatabase | null = null;
@@ -3264,8 +4027,6 @@ export async function migrateLegacyDataDir(options: MigrateLegacyOptions): Promi
     // 7. Stage BOTH minimal bootstrap config.json and config.json.bak
     const bootstrapConfigJson = `${JSON.stringify(validated.bootstrapConfig, null, 2)}\n`;
     const bootstrapConfigSha256 = sha256HexText(bootstrapConfigJson);
-    const stagingConfigPath = path.join(stagingDir, "config.json.staging");
-    const stagingConfigBakPath = path.join(stagingDir, "config.json.bak.staging");
     await atomicWriteFile(stagingConfigPath, bootstrapConfigJson);
     await atomicWriteFile(stagingConfigBakPath, bootstrapConfigJson);
 

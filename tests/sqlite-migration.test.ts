@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_CONFIG } from "../src/config.ts";
@@ -1243,5 +1243,451 @@ describe("Package 34-C — Offline Legacy Migration", () => {
     await expect(
       recoverMigrationJournal({ dataDir: dirJournal, quiesceConfirmed: true, healthProbeFn: async () => false }),
     ).rejects.toMatchObject({ code: "JOURNAL_INVALID" });
+  });
+
+  test("regression (P1 #1): rejects forged stagingDir, conflicting restore.journal, staging sidecars, and Windows junction aliases without touching archive", async () => {
+    // 1a. Journal stagingDir pointing at migration-archive must be rejected and archive preserved
+    const dirForged = await makeTempDir();
+    await createLegacyFixture(dirForged, { omitOptional: true });
+    await expect(
+      migrateLegacyDataDir({
+        dataDir: dirForged,
+        quiesceConfirmed: true,
+        healthProbeFn: async () => false,
+        testHooks: {
+          onBoundary(b) {
+            if (b === "after_db_published_before_config_bak_publish") {
+              throw new Error("STOP_FOR_FORGED_STAGING");
+            }
+          },
+        },
+      }),
+    ).rejects.toThrow("STOP_FOR_FORGED_STAGING");
+
+    const forgedJournalPath = path.join(dirForged, MIGRATION_JOURNAL_FILENAME);
+    const forgedJournal = JSON.parse(await readFile(forgedJournalPath, "utf8")) as Record<string, unknown>;
+    const archiveDirForged = path.join(dirForged, MIGRATION_ARCHIVE_DIRNAME);
+    const origManifestText = await readFile(path.join(archiveDirForged, ARCHIVE_MANIFEST_FILENAME), "utf8");
+    forgedJournal.stagingDir = archiveDirForged;
+    forgedJournal.stagingDbPath = path.join(archiveDirForged, "gmcp.sqlite.staging");
+    await writeFile(forgedJournalPath, JSON.stringify(forgedJournal, null, 2), "utf8");
+
+    await expect(
+      recoverMigrationJournal({ dataDir: dirForged, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "JOURNAL_INVALID" });
+    expect(existsSync(path.join(archiveDirForged, ARCHIVE_MANIFEST_FILENAME))).toBe(true);
+    expect(await readFile(path.join(archiveDirForged, ARCHIVE_MANIFEST_FILENAME), "utf8")).toBe(origManifestText);
+
+    // 1b. Conflicting restore.journal present during recovery must be rejected before any mutation
+    const dirConflict = await makeTempDir();
+    await createLegacyFixture(dirConflict, { omitOptional: true });
+    await expect(
+      migrateLegacyDataDir({
+        dataDir: dirConflict,
+        quiesceConfirmed: true,
+        healthProbeFn: async () => false,
+        testHooks: {
+          onBoundary(b) {
+            if (b === "after_db_published_before_config_bak_publish") {
+              throw new Error("STOP_FOR_CONFLICTING_JOURNAL");
+            }
+          },
+        },
+      }),
+    ).rejects.toThrow("STOP_FOR_CONFLICTING_JOURNAL");
+
+    const conflictBakHash = sha256Hex(await readFile(path.join(dirConflict, "config.json.bak")));
+    await writeFile(path.join(dirConflict, "restore.journal"), '{"state":"in_progress"}\n', "utf8");
+    await expect(
+      recoverMigrationJournal({ dataDir: dirConflict, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "PREEXISTING_ARTIFACT" });
+    expect(sha256Hex(await readFile(path.join(dirConflict, "config.json.bak")))).toBe(conflictBakHash);
+
+    // 1c. Unexpected staging DB -wal sidecar inside derived staging dir must be rejected
+    const dirStagingSidecar = await makeTempDir();
+    await createLegacyFixture(dirStagingSidecar, { omitOptional: true });
+    await expect(
+      migrateLegacyDataDir({
+        dataDir: dirStagingSidecar,
+        quiesceConfirmed: true,
+        healthProbeFn: async () => false,
+        testHooks: {
+          onBoundary(b) {
+            if (b === "after_staging_verified_before_db_rename") {
+              throw new Error("STOP_FOR_STAGING_SIDECAR");
+            }
+          },
+        },
+      }),
+    ).rejects.toThrow("STOP_FOR_STAGING_SIDECAR");
+
+    const sidecarJournal = JSON.parse(
+      await readFile(path.join(dirStagingSidecar, MIGRATION_JOURNAL_FILENAME), "utf8"),
+    ) as { migrationId: string };
+    const derivedStagingDir = path.join(dirStagingSidecar, `.migration-staging-${sidecarJournal.migrationId}`);
+    await writeFile(path.join(derivedStagingDir, "gmcp.sqlite.staging-wal"), new Uint8Array([1, 2, 3, 4]));
+    await expect(
+      recoverMigrationJournal({ dataDir: dirStagingSidecar, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "UNKNOWN_ARTIFACT" });
+    expect(existsSync(path.join(dirStagingSidecar, GMCP_DB_FILENAME))).toBe(false);
+
+    // 1d. Junction / symlink replacing derived staging dir pointing to migration-archive must be rejected without deleting archive
+    const dirJunction = await makeTempDir();
+    await createLegacyFixture(dirJunction, { omitOptional: true });
+    await expect(
+      migrateLegacyDataDir({
+        dataDir: dirJunction,
+        quiesceConfirmed: true,
+        healthProbeFn: async () => false,
+        testHooks: {
+          onBoundary(b) {
+            if (b === "after_db_published_before_config_bak_publish") {
+              throw new Error("STOP_FOR_JUNCTION");
+            }
+          },
+        },
+      }),
+    ).rejects.toThrow("STOP_FOR_JUNCTION");
+
+    const junctionJournal = JSON.parse(
+      await readFile(path.join(dirJunction, MIGRATION_JOURNAL_FILENAME), "utf8"),
+    ) as { migrationId: string };
+    const junctionStagingDir = path.join(dirJunction, `.migration-staging-${junctionJournal.migrationId}`);
+    const junctionArchiveDir = path.join(dirJunction, MIGRATION_ARCHIVE_DIRNAME);
+    await rm(junctionStagingDir, { recursive: true, force: true });
+    await symlink(junctionArchiveDir, junctionStagingDir, process.platform === "win32" ? "junction" : "dir");
+
+    await expect(
+      recoverMigrationJournal({ dataDir: dirJunction, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "JOURNAL_INVALID" });
+    expect(existsSync(path.join(junctionArchiveDir, ARCHIVE_MANIFEST_FILENAME))).toBe(true);
+    expect(existsSync(path.join(junctionArchiveDir, "tokens.json"))).toBe(true);
+  });
+
+  test("regression (P1 #2): recovery revalidates every archived file on disk and binds journal identity and config hashes to manifest", async () => {
+    const dir = await makeTempDir();
+    await createLegacyFixture(dir, { omitOptional: true });
+    await expect(
+      migrateLegacyDataDir({
+        dataDir: dir,
+        quiesceConfirmed: true,
+        healthProbeFn: async () => false,
+        testHooks: {
+          onBoundary(b) {
+            if (b === "after_db_published_before_config_bak_publish") {
+              throw new Error("STOP_FOR_ARCHIVE_REVAL");
+            }
+          },
+        },
+      }),
+    ).rejects.toThrow("STOP_FOR_ARCHIVE_REVAL");
+
+    const archiveTokensPath = path.join(dir, MIGRATION_ARCHIVE_DIRNAME, "tokens.json");
+    const origArchiveTokens = await readFile(archiveTokensPath);
+    const origBakHash = sha256Hex(await readFile(path.join(dir, "config.json.bak")));
+
+    // 2a. Tampered archived file with intact archive-manifest.json must fail with ARCHIVE_HASH_MISMATCH
+    await writeFile(archiveTokensPath, '{"tampered":"tokens"}\n', "utf8");
+    await expect(
+      recoverMigrationJournal({ dataDir: dir, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "ARCHIVE_HASH_MISMATCH" });
+    expect(sha256Hex(await readFile(path.join(dir, "config.json.bak")))).toBe(origBakHash);
+
+    // Restore archived tokens.json
+    await writeFile(archiveTokensPath, origArchiveTokens);
+
+    // 2b. Journal originalConfigSha256 mismatch against manifest must fail with JOURNAL_INVALID
+    const jPath = path.join(dir, MIGRATION_JOURNAL_FILENAME);
+    const origJournalRaw = await readFile(jPath, "utf8");
+    const jObj = JSON.parse(origJournalRaw) as Record<string, unknown>;
+    jObj.originalConfigSha256 = "0".repeat(64);
+    await writeFile(jPath, JSON.stringify(jObj, null, 2), "utf8");
+    await expect(
+      recoverMigrationJournal({ dataDir: dir, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "JOURNAL_INVALID" });
+
+    // 2c. Journal migrationId mismatch against manifest.migrationId must fail with JOURNAL_INVALID
+    const jObj2 = JSON.parse(origJournalRaw) as Record<string, unknown>;
+    const fakeId = "11111111-2222-4333-8444-555555555555";
+    jObj2.migrationId = fakeId;
+    jObj2.stagingDir = path.join(dir, `.migration-staging-${fakeId}`);
+    jObj2.stagingDbPath = path.join(dir, `.migration-staging-${fakeId}`, "gmcp.sqlite.staging");
+    await writeFile(jPath, JSON.stringify(jObj2, null, 2), "utf8");
+    await expect(
+      recoverMigrationJournal({ dataDir: dir, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "JOURNAL_INVALID" });
+
+    // Restoring original journal allows clean recovery to complete
+    await writeFile(jPath, origJournalRaw, "utf8");
+    const recovered = await recoverMigrationJournal({
+      dataDir: dir,
+      quiesceConfirmed: true,
+      healthProbeFn: async () => false,
+    });
+    expect(recovered?.recoveredFromJournal).toBe(true);
+    expect(existsSync(jPath)).toBe(false);
+  });
+
+  test("regression (P1 #3): preserves adminToken with leading and trailing whitespace verbatim", async () => {
+    const dir = await makeTempDir();
+    await createLegacyFixture(dir, { omitOptional: true });
+    const spacedAdminToken = "  gmcp_admin_spaced_verbatim_0123456789abcdef  ";
+    const tokensPath = path.join(dir, "tokens.json");
+    const tokensObj = JSON.parse(await readFile(tokensPath, "utf8")) as Record<string, unknown>;
+    tokensObj.adminToken = spacedAdminToken;
+    await writeFile(tokensPath, JSON.stringify(tokensObj, null, 2), "utf8");
+
+    const res = await migrateLegacyDataDir({
+      dataDir: dir,
+      quiesceConfirmed: true,
+      healthProbeFn: async () => false,
+    });
+    expect(res.migrationId.length).toBeGreaterThan(0);
+
+    const db = GmcpDatabase.open({ dataDir: dir, mode: "existing", registerMemoryPressure: false });
+    try {
+      const secrets = new SqliteSecretsStore(db);
+      expect(secrets.getSecret("admin_token")).toBe(spacedAdminToken);
+      expect(await secrets.validateAdminToken(spacedAdminToken)).toBe(true);
+      expect(await secrets.validateAdminToken(spacedAdminToken.trim())).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("regression (P1 #4): SQLite BINARY ordering parity for repo IDs with hyphens and underscores", async () => {
+    const dir = await makeTempDir();
+    await createLegacyFixture(dir, { omitOptional: true });
+    const now = Date.now();
+    const iso = new Date(now - 30_000).toISOString();
+
+    // Update repos.json with 4 repos mixing '-' (ASCII 45) and '_' (ASCII 95)
+    const repoIds = ["repo_beta", "repo-alpha", "repo_alpha", "repo-beta"];
+    await writeFile(
+      path.join(dir, "repos.json"),
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          repos: repoIds.map((id) => ({
+            id,
+            name: `Repo ${id}`,
+            path: path.join(dir, "repos", id),
+            enabled: true,
+            profile: "power",
+            allowWrite: true,
+            allowShell: true,
+          })),
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const goalsRepos: Record<string, unknown[]> = {};
+    const steerRepos: Record<string, unknown[]> = {};
+    const outputsByRepo: Record<string, unknown[]> = {};
+    const diffsByRepo: Record<string, unknown[]> = {};
+
+    for (let i = 0; i < repoIds.length; i++) {
+      const id = repoIds[i]!;
+      goalsRepos[id] = [
+        {
+          id: `goal-${id}`,
+          repoId: id,
+          title: `Goal for ${id}`,
+          note: `detail ${id}`,
+          status: "open",
+          revision: 1,
+          createdAt: iso,
+          updatedAt: iso,
+        },
+      ];
+      steerRepos[id] = [
+        {
+          id: `note-${id}`,
+          repoId: id,
+          text: `Steer for ${id}`,
+          status: "pending",
+          createdAt: iso,
+          shownCount: 0,
+        },
+      ];
+      outputsByRepo[id] = [
+        {
+          id: `out-${id}`,
+          requestId: `req-out-${id}`,
+          repoId: id,
+          command: `echo ${id}`,
+          cwd: ".",
+          exitCode: 0,
+          timedOut: false,
+          overflow: false,
+          stdout: id,
+          stderr: "",
+          durationMs: 5 + i,
+          ts: iso,
+        },
+      ];
+      diffsByRepo[id] = [];
+
+      await mkdir(path.join(dir, "snapshots", id), { recursive: true });
+      await writeFile(
+        path.join(dir, "snapshots", id, `snap_${id}.json`),
+        JSON.stringify({
+          id: `snap_${id}`,
+          repoId: id,
+          relPath: "src/index.ts",
+          existed: true,
+          originalContent: "a",
+          createdAt: iso,
+        }),
+        "utf8",
+      );
+    }
+
+    await writeFile(path.join(dir, "goals.json"), JSON.stringify({ schemaVersion: 1, repos: goalsRepos }, null, 2), "utf8");
+    await writeFile(path.join(dir, "steer.json"), JSON.stringify({ schemaVersion: 2, repos: steerRepos }, null, 2), "utf8");
+    await writeFile(
+      path.join(dir, "events_history.json"),
+      JSON.stringify({ outputs: outputsByRepo, diffs: diffsByRepo }, null, 2),
+      "utf8",
+    );
+
+    const res = await migrateLegacyDataDir({
+      dataDir: dir,
+      quiesceConfirmed: true,
+      healthProbeFn: async () => false,
+    });
+    expect(res.migrationId.length).toBeGreaterThan(0);
+    expect(res.counts.repositories).toBe(4);
+    expect(res.counts.goals).toBe(4);
+    expect(res.counts.steerNotes).toBe(4);
+    expect(res.counts.snapshots).toBe(4);
+    expect(res.counts.events).toBe(4);
+  });
+
+  test("regression (P1 #5 & P2 #6): preserves >50 snapshots per repo, verifies multi-page goals/events (>200), live OAuth/token behavior, and full migration_manifest", async () => {
+    const dir = await makeTempDir();
+    const fixture = await createLegacyFixture(dir);
+    const now = Date.now();
+
+    // 65 snapshots in alpha (exceeds SqliteSnapshotStore.list() cap of 50)
+    await mkdir(path.join(dir, "snapshots", "alpha"), { recursive: true });
+    for (let i = 0; i < 65; i++) {
+      const snapId = `snap_bulk_${String(i).padStart(3, "0")}`;
+      const createdAt = new Date(now - (65 - i) * 1000).toISOString();
+      const orig = `orig-${i}`;
+      await writeFile(
+        path.join(dir, "snapshots", "alpha", `${snapId}.json`),
+        JSON.stringify({
+          id: snapId,
+          repoId: "alpha",
+          relPath: `src/file-${i}.ts`,
+          existed: true,
+          originalContent: orig,
+          createdAt,
+        }),
+        "utf8",
+      );
+    }
+
+    // 210 goals in alpha (forces multi-page pagination > 200)
+    const goals = Array.from({ length: 210 }, (_, i) => {
+      const ts = new Date(now - (210 - i) * 1000).toISOString();
+      const isCompleted = i % 3 === 0;
+      return {
+        id: `goal-bulk-${String(i).padStart(3, "0")}`,
+        repoId: "alpha",
+        title: `Bulk Goal ${i}`,
+        note: `note ${i}`,
+        status: isCompleted ? "completed" : "open",
+        revision: 1,
+        createdAt: ts,
+        updatedAt: ts,
+        ...(isCompleted ? { completedAt: ts } : {}),
+      };
+    });
+    await writeFile(
+      path.join(dir, "goals.json"),
+      JSON.stringify({ schemaVersion: 1, repos: { alpha: goals } }, null, 2),
+      "utf8",
+    );
+
+    // 210 events in events_history.json (forces multi-page pagination > 200)
+    const outputsAlpha = Array.from({ length: 210 }, (_, i) => {
+      const ts = new Date(now - (210 - i) * 1000).toISOString();
+      return {
+        id: `out-bulk-${String(i).padStart(3, "0")}`,
+        requestId: `req-bulk-${i}`,
+        repoId: "alpha",
+        command: `echo ${i}`,
+        cwd: ".",
+        exitCode: 0,
+        timedOut: false,
+        overflow: false,
+        stdout: `output-${i}`,
+        stderr: "",
+        durationMs: 10 + (i % 50),
+        ts,
+      };
+    });
+    await writeFile(
+      path.join(dir, "events_history.json"),
+      JSON.stringify({ outputs: { alpha: outputsAlpha }, diffs: {} }, null, 2),
+      "utf8",
+    );
+
+    const res = await migrateLegacyDataDir({
+      dataDir: dir,
+      quiesceConfirmed: true,
+      healthProbeFn: async () => false,
+    });
+    expect(res.migrationId.length).toBeGreaterThan(0);
+    // 65 bulk + 3 fixture snapshots in alpha + 1 orphan in gmcptest = 69 total
+    expect(res.counts.snapshots).toBe(69);
+    expect(res.counts.goals).toBe(210);
+    // 210 output events + 2 audit-derived tool events from audit.1.jsonl & audit.jsonl
+    expect(res.counts.events).toBe(212);
+
+    const db = GmcpDatabase.open({ dataDir: dir, mode: "existing", registerMemoryPressure: false });
+    try {
+      // Unlimited snapshots preserved in SQLite while list() respects 50-item cap
+      const rawCount = (
+        db.raw.query("SELECT COUNT(*) AS cnt FROM snapshots WHERE repo_id = 'alpha'").get() as { cnt: number }
+      ).cnt;
+      expect(rawCount).toBe(68);
+
+      const snapshotStore = new SqliteSnapshotStore(db);
+      const listed = await snapshotStore.list("alpha", { limit: 100 });
+      expect(listed.length).toBe(50);
+      expect(listed[0]?.id).toBe("snap_bulk_064");
+      // Oldest snapshot beyond the 50-item listing cap is still retrievable via get()
+      const oldest = await snapshotStore.get("alpha", "snap_bulk_000");
+      expect(oldest).not.toBeNull();
+      expect(oldest?.originalContent).toBe("orig-0");
+
+      // Verify migration_manifest populated with exact record counts
+      const manifestRows = db.raw
+        .query("SELECT source_path, record_count FROM migration_manifest ORDER BY source_path ASC")
+        .all() as Array<{ source_path: string; record_count: number }>;
+      const byPath = new Map(manifestRows.map((r) => [r.source_path, r.record_count]));
+      expect(byPath.get("goals.json")).toBe(210);
+      expect(byPath.get("events_history.json")).toBe(210);
+      expect(byPath.get("snapshots/alpha/snap_bulk_000.json")).toBe(1);
+
+      // Verify live legacy token validation and refresh on published DB
+      const tokenStore = new SqliteTokenStore(db);
+      await tokenStore.load();
+      const valRes = await tokenStore.validateAccessToken(fixture.rawLegacyAccessToken, {
+        repoId: null,
+        readOnlyRoute: false,
+      });
+      expect(valRes.ok).toBe(true);
+      const refreshed = await tokenStore.refreshAccessToken(fixture.rawLegacyRefreshToken);
+      expect(refreshed).not.toBeNull();
+    } finally {
+      db.close();
+    }
   });
 });
