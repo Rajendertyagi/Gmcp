@@ -376,9 +376,132 @@ describe("Package 34-A: Bootstrap config & fresh-install artifact detection", ()
   test("hasChangedBootstrapFields treats unchanged bindHost/port as no-op", () => {
     const cur = { bindHost: "127.0.0.1", port: 8788 };
     expect(hasChangedBootstrapFields(cur, { bindHost: "127.0.0.1", port: 8788 })).toBe(false);
+    expect(hasChangedBootstrapFields(cur, { bindHost: " 127.0.0.1 " })).toBe(false);
     expect(hasChangedBootstrapFields(cur, {})).toBe(false);
     expect(hasChangedBootstrapFields(cur, { port: 8789 })).toBe(true);
     expect(hasChangedBootstrapFields(cur, { bindHost: "0.0.0.0" })).toBe(true);
+  });
+
+  test("recovers cleanly after hard SIGKILL leaves uncheckpointed WAL without -shm", async () => {
+    const dataDir = makeTempDir();
+    const dbPath = path.join(dataDir, GMCP_DB_FILENAME);
+    const dbModulePath = path.resolve("src/store/database.ts");
+    const childCode = `
+      import { GmcpDatabase } from ${JSON.stringify(dbModulePath)};
+      const db = GmcpDatabase.open({ dataDir: ${JSON.stringify(dataDir)}, mode: "create_fresh" });
+      db.immediate(() => {
+        db.raw.query("INSERT INTO settings (key, value_json) VALUES (?, ?)").run("beforeCrash", JSON.stringify("ok1"));
+        db.raw.query("INSERT INTO settings (key, value_json) VALUES (?, ?)").run("secondRow", JSON.stringify("ok2"));
+      });
+      console.log("COMMITTED");
+      await Bun.sleep(30000);
+    `;
+    const child = Bun.spawn([process.execPath, "-e", childCode], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    try {
+      const reader = child.stdout.getReader();
+      let buf = "";
+      while (!buf.includes("COMMITTED")) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += new TextDecoder().decode(value);
+      }
+      reader.releaseLock();
+      expect(buf).toContain("COMMITTED");
+
+      // Hard-kill child process so WAL is NOT checkpointed on shutdown
+      child.kill(9);
+      await child.exited;
+
+      // Remove -shm if present to force full SQLite WAL recovery (triggers SQLITE_READONLY_RECOVERY on readonly open)
+      rmSync(`${dbPath}-shm`, { force: true });
+      expect(existsSync(`${dbPath}-wal`)).toBe(true);
+
+      // Reopen existing DB must recover WAL cleanly and preserve both committed rows
+      using recovered = GmcpDatabase.open({ dataDir, mode: "existing" });
+      const rows = recovered.raw
+        .query<{ key: string; value_json: string }, []>("SELECT key, value_json FROM settings ORDER BY key ASC")
+        .all();
+      expect(rows).toEqual([
+        { key: "beforeCrash", value_json: JSON.stringify("ok1") },
+        { key: "secondRow", value_json: JSON.stringify("ok2") },
+      ]);
+    } finally {
+      try {
+        child.kill(9);
+      } catch {
+        // already exited
+      }
+    }
+
+    const postCheck = verifyDatabaseIntegrity(dbPath);
+    expect(postCheck.ok).toBe(true);
+  });
+
+  test("rejects empty initialized_ms in app_meta, detects -journal artifacts, and aborts withBusyRetry on close", async () => {
+    // 1. Empty initialized_ms must not pass Number("") === 0
+    const dirBadMeta = makeTempDir();
+    const dbPath = path.join(dirBadMeta, GMCP_DB_FILENAME);
+    {
+      using db = GmcpDatabase.open({ dataDir: dirBadMeta, mode: "create_fresh" });
+      db.raw.query("UPDATE app_meta SET value = '' WHERE key = 'initialized_ms'").run();
+    }
+    let metaErr: unknown;
+    try {
+      GmcpDatabase.open({ dataDir: dirBadMeta, mode: "existing" });
+    } catch (err) {
+      metaErr = err;
+    }
+    expect(metaErr).toBeInstanceOf(DatabaseValidationError);
+    expect((metaErr as DatabaseValidationError).code).toBe("IDENTITY_MISMATCH");
+
+    // 2. -journal artifact and case-variant artifacts (Windows) disqualify fresh install
+    const dirJournal = makeTempDir();
+    writeFileSync(path.join(dirJournal, `${GMCP_DB_FILENAME}-journal`), "x");
+    const journalInsp = inspectDataDirArtifacts(dirJournal);
+    expect(journalInsp.isFreshInstall).toBe(false);
+    expect(journalInsp.foundArtifacts).toContain(`${GMCP_DB_FILENAME}-journal`);
+
+    if (process.platform === "win32") {
+      const dirCase = makeTempDir();
+      writeFileSync(path.join(dirCase, "CRASH.LOG"), "err\n");
+      const caseInsp = inspectDataDirArtifacts(dirCase);
+      expect(caseInsp.isFreshInstall).toBe(false);
+      expect(caseInsp.foundArtifacts).toContain("CRASH.LOG");
+    }
+
+    // 3. withBusyRetry aborts cleanly if database closes during backoff
+    const dirRetry = makeTempDir();
+    const dbRetry = GmcpDatabase.open({ dataDir: dirRetry, mode: "create_fresh" });
+    let attempts = 0;
+    let retryErr: unknown;
+    try {
+      await dbRetry.withBusyRetry(
+        () => {
+          attempts++;
+          if (attempts === 1) {
+            setTimeout(() => dbRetry.close(), 5);
+            const busy = new Error("SQLITE_BUSY: database is locked") as Error & { code: string };
+            busy.code = "SQLITE_BUSY";
+            throw busy;
+          }
+          return "unreachable";
+        },
+        { maxAttempts: 3, baseDelayMs: 25 },
+      );
+    } catch (err) {
+      retryErr = err;
+    }
+    dbRetry.close();
+    expect(attempts).toBe(1);
+    expect(retryErr).toBeInstanceOf(Error);
+    expect((retryErr as Error).message).toContain("already closed");
+
+    // Ensure original bad-meta DB still exists untouched
+    expect(existsSync(dbPath)).toBe(true);
   });
 
   test("runSqliteSmoke passes end-to-end in an isolated temp directory", async () => {

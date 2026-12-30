@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { closeSync, existsSync, openSync, readSync } from "node:fs";
 
 export const GMCP_DB_FILENAME = "gmcp.sqlite";
 export const GMCP_APP_ID = "gmcp";
@@ -171,6 +172,7 @@ export type DatabaseValidationErrorCode =
   | "UNSUPPORTED_VERSION"
   | "IDENTITY_MISMATCH"
   | "SCHEMA_INCOMPLETE"
+  | "READONLY_RECOVERY_REQUIRED"
   | "CORRUPT";
 
 export class DatabaseValidationError extends Error {
@@ -213,7 +215,8 @@ export function isSqliteVersionSupported(versionStr: string): boolean {
 }
 
 export function readSqliteVersion(db: Database): string {
-  const row = db.query<{ v: string }, []>("SELECT sqlite_version() AS v").get();
+  using stmt = db.prepare<{ v: string }, []>("SELECT sqlite_version() AS v");
+  const row = stmt.get();
   return row?.v ?? "";
 }
 
@@ -228,43 +231,125 @@ export function assertSupportedSqliteVersion(db: Database): string {
   return version;
 }
 
+const SQLITE_HEADER_MAGIC = "SQLite format 3\0";
+
 /**
- * Validates an existing SQLite database on an independent readonly connection
- * BEFORE any read-write open or persistent PRAGMA is applied (Section 5 precedence).
- * Never mutates the database file.
+ * Inspects the 100-byte SQLite file header without opening SQLite or mutating any file.
+ * Rejects non-SQLite/corrupt headers, future user_version (> 1), and foreign/uninitialized
+ * user_version (!== 1) before any read-only or WAL-recovery open occurs.
  */
-export function validateExistingDatabaseReadonly(dbPath: string): DatabaseIdentity {
-  let checkDb: Database;
+export function readSqliteHeaderInfo(dbPath: string): { userVersion: number; isWalHeader: boolean } {
+  const header = Buffer.alloc(100);
+  let fd: number;
   try {
-    checkDb = new Database(dbPath, { readonly: true, create: false, strict: true });
+    fd = openSync(dbPath, "r");
   } catch (err) {
     throw new DatabaseValidationError(
       "CORRUPT",
-      `Failed to open database readonly at ${dbPath}: ${err instanceof Error ? err.message : String(err)}`,
+      `Failed to open database file at ${dbPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  let bytesRead: number;
+  try {
+    bytesRead = readSync(fd, header, 0, 100, 0);
+  } catch (err) {
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `Failed to read SQLite header at ${dbPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    closeSync(fd);
+  }
+
+  if (bytesRead < 100 || header.subarray(0, 16).toString("latin1") !== SQLITE_HEADER_MAGIC) {
+    throw new DatabaseValidationError("CORRUPT", `File at ${dbPath} is not a valid SQLite 3 database.`);
+  }
+
+  const userVersion = header.readUInt32BE(60);
+  const isWalHeader = header[18] === 2 && header[19] === 2;
+  const hasUncheckpointedWal = isWalHeader && existsSync(`${dbPath}-wal`);
+  if (userVersion > CURRENT_SCHEMA_VERSION) {
+    throw new DatabaseValidationError(
+      "UNSUPPORTED_VERSION",
+      `Database user_version ${userVersion} is newer than supported schema v${CURRENT_SCHEMA_VERSION}.`,
+    );
+  }
+  if (userVersion !== CURRENT_SCHEMA_VERSION && !hasUncheckpointedWal) {
+    throw new DatabaseValidationError(
+      "IDENTITY_MISMATCH",
+      `Database user_version is ${userVersion} (expected ${CURRENT_SCHEMA_VERSION}); refusing to mutate uninitialized or foreign database.`,
     );
   }
 
-  using db = checkDb;
+  return { userVersion, isWalHeader };
+}
+
+export function isSqliteReadonlyRecoveryError(err: unknown, dbPath?: string): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+  const errno = "errno" in err ? Number((err as { errno?: unknown }).errno) : Number.NaN;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (
+    errno === 264 ||
+    code === "SQLITE_READONLY_RECOVERY" ||
+    code === "SQLITE_READONLY_CANTINIT" ||
+    code === "SQLITE_READONLY_ROLLBACK" ||
+    msg.includes("SQLITE_READONLY_RECOVERY")
+  ) {
+    return true;
+  }
+  if (
+    dbPath &&
+    (code === "SQLITE_READONLY" || errno === 8 || msg.toLowerCase().includes("readonly database")) &&
+    (existsSync(`${dbPath}-wal`) || existsSync(`${dbPath}-journal`))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Validates an open SQLite connection's integrity, version, required tables, app_meta,
+ * and audit_meta singleton using non-cached prepared statements.
+ */
+export function validateDatabaseConnection(
+  db: Database,
+  options?: { fullIntegrity?: boolean; dbPathForRecoveryCheck?: string },
+): DatabaseIdentity {
   const sqliteVersion = assertSupportedSqliteVersion(db);
+  const checkPragma = options?.fullIntegrity ? "PRAGMA integrity_check" : "PRAGMA quick_check";
+  const checkCol = options?.fullIntegrity ? "integrity_check" : "quick_check";
 
-  let quickCheckRow: { quick_check?: string } | null;
+  let checkRows: Array<Record<string, unknown>>;
   try {
-    quickCheckRow = db.query<{ quick_check?: string }, []>("PRAGMA quick_check").get();
+    using stmt = db.prepare<Record<string, unknown>, []>(checkPragma);
+    checkRows = stmt.all();
   } catch (err) {
+    if (isSqliteReadonlyRecoveryError(err, options?.dbPathForRecoveryCheck)) {
+      throw new DatabaseValidationError(
+        "READONLY_RECOVERY_REQUIRED",
+        `WAL/journal crash recovery is required before validating ${options?.dbPathForRecoveryCheck ?? "database"}.`,
+      );
+    }
     throw new DatabaseValidationError(
       "CORRUPT",
-      `PRAGMA quick_check failed: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  if (quickCheckRow?.quick_check !== "ok") {
-    throw new DatabaseValidationError(
-      "CORRUPT",
-      `Database failed PRAGMA quick_check: ${String(quickCheckRow?.quick_check ?? "unknown")}`,
+      `${checkPragma} failed: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
 
-  const uvRow = db.query<{ user_version: number }, []>("PRAGMA user_version").get();
-  const userVersion = uvRow?.user_version ?? 0;
+  const checkValues = checkRows.map((row) => String(row[checkCol] ?? "unknown"));
+  if (checkValues.length !== 1 || checkValues[0] !== "ok") {
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `Database failed ${checkPragma}: ${checkValues.slice(0, 5).join("; ") || "unknown"}`,
+    );
+  }
+
+  let userVersion: number;
+  {
+    using uvStmt = db.prepare<{ user_version: number }, []>("PRAGMA user_version");
+    userVersion = uvStmt.get()?.user_version ?? 0;
+  }
   if (userVersion > CURRENT_SCHEMA_VERSION) {
     throw new DatabaseValidationError(
       "UNSUPPORTED_VERSION",
@@ -278,9 +363,11 @@ export function validateExistingDatabaseReadonly(dbPath: string): DatabaseIdenti
     );
   }
 
-  const tableRows = db
-    .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'")
-    .all();
+  let tableRows: Array<{ name: string }>;
+  {
+    using tblStmt = db.prepare<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'");
+    tableRows = tblStmt.all();
+  }
   const existingTables = new Set(tableRows.map((r) => r.name));
   const missingTables = REQUIRED_TABLES.filter((t) => !existingTables.has(t));
   if (missingTables.length > 0) {
@@ -290,7 +377,11 @@ export function validateExistingDatabaseReadonly(dbPath: string): DatabaseIdenti
     );
   }
 
-  const metaRows = db.query<{ key: string; value: string }, []>("SELECT key, value FROM app_meta").all();
+  let metaRows: Array<{ key: string; value: string }>;
+  {
+    using metaStmt = db.prepare<{ key: string; value: string }, []>("SELECT key, value FROM app_meta");
+    metaRows = metaStmt.all();
+  }
   const meta = new Map(metaRows.map((r) => [r.key, r.value]));
   const appId = meta.get("app_id");
   const schemaVersionRaw = meta.get("schema_version");
@@ -303,15 +394,17 @@ export function validateExistingDatabaseReadonly(dbPath: string): DatabaseIdenti
       `Database app_meta.app_id mismatch: expected "${GMCP_APP_ID}", got "${appId ?? ""}".`,
     );
   }
-  const schemaVersion = Number(schemaVersionRaw);
+  const schemaVersionTrimmed = typeof schemaVersionRaw === "string" ? schemaVersionRaw.trim() : "";
+  const schemaVersion = schemaVersionTrimmed.length > 0 ? Number(schemaVersionTrimmed) : Number.NaN;
   if (!Number.isInteger(schemaVersion) || schemaVersion !== CURRENT_SCHEMA_VERSION) {
     throw new DatabaseValidationError(
       "IDENTITY_MISMATCH",
       `Database app_meta.schema_version mismatch: expected ${CURRENT_SCHEMA_VERSION}, got "${schemaVersionRaw ?? ""}".`,
     );
   }
-  const initializedMs = Number(initializedMsRaw);
-  if (!Number.isFinite(initializedMs) || initializedMs < 0) {
+  const initializedMsTrimmed = typeof initializedMsRaw === "string" ? initializedMsRaw.trim() : "";
+  const initializedMs = initializedMsTrimmed.length > 0 ? Number(initializedMsTrimmed) : Number.NaN;
+  if (!Number.isInteger(initializedMs) || initializedMs < 0) {
     throw new DatabaseValidationError(
       "IDENTITY_MISMATCH",
       `Database app_meta.initialized_ms is missing or invalid.`,
@@ -324,9 +417,13 @@ export function validateExistingDatabaseReadonly(dbPath: string): DatabaseIdenti
     );
   }
 
-  const auditMetaRow = db
-    .query<{ current_generation: number }, []>("SELECT current_generation FROM audit_meta WHERE singleton = 1")
-    .get();
+  let auditMetaRow: { current_generation: number } | null;
+  {
+    using auditStmt = db.prepare<{ current_generation: number }, []>(
+      "SELECT current_generation FROM audit_meta WHERE singleton = 1",
+    );
+    auditMetaRow = auditStmt.get();
+  }
   if (!auditMetaRow || !Number.isInteger(auditMetaRow.current_generation) || auditMetaRow.current_generation < 0) {
     throw new DatabaseValidationError(
       "SCHEMA_INCOMPLETE",
@@ -345,6 +442,35 @@ export function validateExistingDatabaseReadonly(dbPath: string): DatabaseIdenti
 }
 
 /**
+ * Validates an existing SQLite database on an independent readonly connection
+ * BEFORE any read-write open or persistent PRAGMA is applied (Section 5 precedence).
+ * Never mutates the database file. Throws READONLY_RECOVERY_REQUIRED if the 100-byte
+ * header confirms schema v1 but WAL crash recovery requires a write handle.
+ */
+export function validateExistingDatabaseReadonly(dbPath: string): DatabaseIdentity {
+  readSqliteHeaderInfo(dbPath);
+
+  let checkDb: Database;
+  try {
+    checkDb = new Database(dbPath, { readonly: true, create: false, strict: true });
+  } catch (err) {
+    if (isSqliteReadonlyRecoveryError(err, dbPath)) {
+      throw new DatabaseValidationError(
+        "READONLY_RECOVERY_REQUIRED",
+        `WAL/journal crash recovery is required before validating ${dbPath}.`,
+      );
+    }
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `Failed to open database readonly at ${dbPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  using db = checkDb;
+  return validateDatabaseConnection(db, { fullIntegrity: false, dbPathForRecoveryCheck: dbPath });
+}
+
+/**
  * Initializes Schema v1, identity markers in app_meta, audit_meta singleton,
  * and PRAGMA user_version = 1 inside a single IMMEDIATE transaction.
  */
@@ -353,12 +479,13 @@ export function initializeSchemaV1(db: Database, nowMs = Date.now()): DatabaseId
   const dbInstanceId = Bun.randomUUIDv7();
   const initTx = db.transaction(() => {
     db.exec(SCHEMA_V1_DDL);
-    const insertMeta = db.query("INSERT INTO app_meta (key, value) VALUES (?, ?)");
+    using insertMeta = db.prepare("INSERT INTO app_meta (key, value) VALUES (?, ?)");
     insertMeta.run("app_id", GMCP_APP_ID);
     insertMeta.run("schema_version", String(CURRENT_SCHEMA_VERSION));
     insertMeta.run("initialized_ms", String(Math.trunc(nowMs)));
     insertMeta.run("db_instance_id", dbInstanceId);
-    db.query("INSERT INTO audit_meta (singleton, current_generation) VALUES (1, 0)").run();
+    using insertAuditMeta = db.prepare("INSERT INTO audit_meta (singleton, current_generation) VALUES (1, 0)");
+    insertAuditMeta.run();
     db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
   });
   initTx.immediate();
@@ -374,8 +501,8 @@ export function initializeSchemaV1(db: Database, nowMs = Date.now()): DatabaseId
 }
 
 /**
- * Runs full PRAGMA integrity_check and PRAGMA foreign_key_check on an independent
- * readonly connection (used for backup verification and post-migration checks).
+ * Runs full PRAGMA integrity_check and PRAGMA foreign_key_check on a single
+ * independent readonly connection (used for backup verification and post-migration checks).
  */
 export function verifyDatabaseIntegrity(dbPath: string): {
   ok: boolean;
@@ -383,14 +510,14 @@ export function verifyDatabaseIntegrity(dbPath: string): {
   foreignKeyViolations: number;
   identity: DatabaseIdentity;
 } {
-  const identity = validateExistingDatabaseReadonly(dbPath);
+  readSqliteHeaderInfo(dbPath);
   using db = new Database(dbPath, { readonly: true, create: false, strict: true });
-  const integrityRow = db.query<{ integrity_check?: string }, []>("PRAGMA integrity_check").get();
-  const integrityResult = integrityRow?.integrity_check ?? "unknown";
-  const fkRows = db.query<Record<string, unknown>, []>("PRAGMA foreign_key_check").all();
+  const identity = validateDatabaseConnection(db, { fullIntegrity: true, dbPathForRecoveryCheck: dbPath });
+  using fkStmt = db.prepare<Record<string, unknown>, []>("PRAGMA foreign_key_check");
+  const fkRows = fkStmt.all();
   return {
-    ok: integrityResult === "ok" && fkRows.length === 0,
-    integrityResult,
+    ok: fkRows.length === 0,
+    integrityResult: "ok",
     foreignKeyViolations: fkRows.length,
     identity,
   };

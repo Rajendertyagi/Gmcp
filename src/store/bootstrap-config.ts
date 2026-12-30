@@ -227,7 +227,7 @@ export function hasChangedBootstrapFields(
   current: Pick<BootstrapConfig, "bindHost" | "port">,
   patch: { bindHost?: string | undefined; port?: number | undefined },
 ): boolean {
-  if (patch.bindHost !== undefined && patch.bindHost !== current.bindHost) return true;
+  if (patch.bindHost !== undefined && patch.bindHost.trim() !== current.bindHost.trim()) return true;
   if (patch.port !== undefined && patch.port !== current.port) return true;
   return false;
 }

@@ -1,6 +1,14 @@
 import { constants, Database } from "bun:sqlite";
-import { dlopen, FFIType, ptr } from "bun:ffi";
-import { existsSync, mkdirSync, readdirSync } from "node:fs";
+import { dlopen, FFIType } from "bun:ffi";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  rmSync,
+} from "node:fs";
 import path from "node:path";
 import {
   assertSupportedSqliteVersion,
@@ -8,6 +16,7 @@ import {
   DatabaseValidationError,
   GMCP_DB_FILENAME,
   initializeSchemaV1,
+  validateDatabaseConnection,
   validateExistingDatabaseReadonly,
 } from "./schema.ts";
 
@@ -42,6 +51,7 @@ const INSTALL_ONLY_ARTIFACTS = [
   GMCP_DB_FILENAME,
   `${GMCP_DB_FILENAME}-wal`,
   `${GMCP_DB_FILENAME}-shm`,
+  `${GMCP_DB_FILENAME}-journal`,
   "config.json",
   "config.json.bak",
   "backups",
@@ -73,36 +83,40 @@ export function inspectDataDirArtifacts(dataDir: string): DataDirInspection {
     };
   }
 
-  let entries: string[];
-  try {
-    entries = readdirSync(dataDir);
-  } catch {
-    entries = [];
+  // Never swallow readdirSync errors on an existing dataDir — unreadable
+  // directories must never be mistaken for a fresh installation.
+  const entries = readdirSync(dataDir);
+  const isWin = process.platform === "win32";
+  const entryLookup = new Map<string, string>();
+  for (const name of entries) {
+    entryLookup.set(isWin ? name.toLowerCase() : name, name);
   }
-  const entrySet = new Set(entries);
   const foundArtifacts: string[] = [];
 
   for (const name of INSTALL_ONLY_ARTIFACTS) {
-    if (entrySet.has(name)) foundArtifacts.push(name);
+    const actual = entryLookup.get(isWin ? name.toLowerCase() : name);
+    if (actual) foundArtifacts.push(actual);
   }
 
   let hasLegacyStores = false;
   for (const name of LEGACY_STORE_FILES) {
-    if (entrySet.has(name)) {
-      foundArtifacts.push(name);
+    const actual = entryLookup.get(isWin ? name.toLowerCase() : name);
+    if (actual) {
+      foundArtifacts.push(actual);
       hasLegacyStores = true;
     }
   }
 
   let hasJournals = false;
   for (const name of entries) {
-    if (name.endsWith(".journal") || name === "migration.journal" || name === "restore.journal") {
+    const normalized = isWin ? name.toLowerCase() : name;
+    if (normalized.endsWith(".journal") || normalized === "migration.journal" || normalized === "restore.journal") {
       if (!foundArtifacts.includes(name)) foundArtifacts.push(name);
       hasJournals = true;
     }
   }
 
-  const hasSqliteDb = entrySet.has(GMCP_DB_FILENAME);
+  const hasSqliteDb = entryLookup.has(isWin ? GMCP_DB_FILENAME.toLowerCase() : GMCP_DB_FILENAME);
   return {
     isFreshInstall: foundArtifacts.length === 0,
     hasSqliteDb,
@@ -151,7 +165,7 @@ let winKernel32:
             FFIType.ptr,
             FFIType.u32,
             FFIType.u32,
-            FFIType.ptr,
+            FFIType.u64,
           ];
           returns: FFIType.u64;
         };
@@ -172,7 +186,7 @@ function getWinKernel32() {
           FFIType.ptr,
           FFIType.u32,
           FFIType.u32,
-          FFIType.ptr,
+          FFIType.u64,
         ],
         returns: FFIType.u64,
       },
@@ -183,33 +197,42 @@ function getWinKernel32() {
   return winKernel32;
 }
 
-let posixLibc:
+function toWin32LongPath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  if (resolved.length < 248 || resolved.startsWith("\\\\?\\") || resolved.startsWith("\\\\.\\")) {
+    return resolved;
+  }
+  if (resolved.startsWith("\\\\")) {
+    return `\\\\?\\UNC\\${resolved.slice(2)}`;
+  }
+  return `\\\\?\\${resolved}`;
+}
+
+let posixFlockLib:
   | ReturnType<
       typeof dlopen<{
-        open: { args: [FFIType.ptr, FFIType.i32, FFIType.i32]; returns: FFIType.i32 };
         flock: { args: [FFIType.i32, FFIType.i32]; returns: FFIType.i32 };
-        close: { args: [FFIType.i32]; returns: FFIType.i32 };
       }>
     >
   | null = null;
 
-function getPosixLibc() {
-  if (!posixLibc) {
+function getPosixFlockLib() {
+  if (!posixFlockLib) {
     const libName = process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6";
-    posixLibc = dlopen(libName, {
-      open: { args: [FFIType.ptr, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+    posixFlockLib = dlopen(libName, {
       flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-      close: { args: [FFIType.i32], returns: FFIType.i32 },
     });
   }
-  return posixLibc;
+  return posixFlockLib;
 }
 
 /**
  * Acquires a race-safe, OS-released exclusive lock on `<dataDir>/.gmcp.lock`.
- * - Windows: `kernel32.dll` `CreateFileW` with `dwShareMode = 0` (exclusive);
- *   released automatically by the Windows kernel on `CloseHandle` or process crash.
- * - POSIX: `flock(LOCK_EX | LOCK_NB)`; released automatically by OS on `close` or crash.
+ * - Windows: `kernel32.dll` `CreateFileW` with `dwShareMode = 0` (exclusive) and
+ *   `lpSecurityAttributes = null` (`bInheritHandle = FALSE`); released automatically
+ *   by the Windows kernel on `CloseHandle` or process crash.
+ * - POSIX: `openSync(..., O_RDWR | O_CREAT | O_CLOEXEC)` + `flock(LOCK_EX | LOCK_NB)`;
+ *   released automatically by OS on `closeSync` or crash.
  * Never deletes lock files to detect staleness.
  */
 export function acquireDataDirLock(dataDir: string): DataDirLock {
@@ -218,16 +241,16 @@ export function acquireDataDirLock(dataDir: string): DataDirLock {
 
   if (process.platform === "win32") {
     const k32 = getWinKernel32();
-    const wideBuf = Buffer.from(`${lockPath}\0`, "utf16le");
+    const wideBuf = Buffer.from(`${toWin32LongPath(lockPath)}\0`, "utf16le");
     const handle = BigInt(
       k32.symbols.CreateFileW(
-        ptr(wideBuf),
+        wideBuf,
         WIN_GENERIC_READ | WIN_GENERIC_WRITE,
         0,
         null,
         WIN_OPEN_ALWAYS,
         WIN_FILE_ATTRIBUTE_NORMAL,
-        null,
+        0n,
       ),
     );
     if (handle === WIN_INVALID_HANDLE || handle === 0n) {
@@ -264,18 +287,23 @@ export function acquireDataDirLock(dataDir: string): DataDirLock {
     };
   }
 
-  // POSIX fallback (Linux / macOS)
-  const libc = getPosixLibc();
-  const cPath = Buffer.from(`${lockPath}\0`, "utf8");
-  const O_CREAT_RDWR = process.platform === "darwin" ? 0x0202 : 0x0042;
-  const LOCK_EX_NB = 6; // LOCK_EX (2) | LOCK_NB (4)
-  const fd = libc.symbols.open(ptr(cPath), O_CREAT_RDWR, 0o600);
-  if (fd < 0) {
-    throw new DataDirLockError("LOCK_FAILED", lockPath, `Failed to open lock file ${lockPath}`);
+  // POSIX fallback (Linux / macOS) using Node openSync (avoids variadic open() FFI ABI issues)
+  const libc = getPosixFlockLib();
+  const O_CLOEXEC = process.platform === "darwin" ? 0x1000000 : 0x80000;
+  let fd: number;
+  try {
+    fd = openSync(lockPath, fsConstants.O_RDWR | fsConstants.O_CREAT | O_CLOEXEC, 0o600);
+  } catch (err) {
+    throw new DataDirLockError(
+      "LOCK_FAILED",
+      lockPath,
+      `Failed to open lock file ${lockPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
+  const LOCK_EX_NB = 6; // LOCK_EX (2) | LOCK_NB (4)
   const flockRes = libc.symbols.flock(fd, LOCK_EX_NB);
   if (flockRes !== 0) {
-    libc.symbols.close(fd);
+    closeSync(fd);
     throw new DataDirLockError(
       "LOCK_HELD",
       lockPath,
@@ -287,7 +315,7 @@ export function acquireDataDirLock(dataDir: string): DataDirLock {
   const release = () => {
     if (released) return;
     released = true;
-    libc.symbols.close(fd);
+    closeSync(fd);
   };
   return {
     lockPath,
@@ -333,10 +361,86 @@ export function isSqliteBusyError(err: unknown): boolean {
   return code.startsWith("SQLITE_BUSY") || msg.includes("SQLITE_BUSY") || msg.includes("database is locked");
 }
 
+function cleanupPartialDbFiles(dbPath: string): void {
+  for (const candidate of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
+    try {
+      rmSync(candidate, { force: true });
+    } catch {
+      // best-effort cleanup on failed fresh/staging creation
+    }
+  }
+}
+
+function readPragmaValue<T extends Record<string, unknown>>(db: Database, pragmaSql: string): T | null {
+  using stmt = db.prepare<T, []>(pragmaSql);
+  return stmt.get();
+}
+
+function configureConnectionPragmas(raw: Database, busyTimeoutMs: number): EffectivePragmas {
+  const sqliteVersion = assertSupportedSqliteVersion(raw);
+  raw.exec(`
+    PRAGMA foreign_keys = ON;
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = FULL;
+    PRAGMA busy_timeout = ${busyTimeoutMs};
+    PRAGMA wal_autocheckpoint = ${DEFAULT_WAL_AUTOCHECKPOINT};
+    PRAGMA cache_size = ${DEFAULT_CACHE_SIZE_KIB};
+    PRAGMA temp_store = MEMORY;
+    PRAGMA journal_size_limit = ${DEFAULT_JOURNAL_SIZE_LIMIT_BYTES};
+    PRAGMA mmap_size = 0;
+    PRAGMA optimize = 0x10002;
+  `);
+
+  // Ensure -wal/-shm sidecars are removed cleanly on db.close(true).
+  // SQLITE_OK = 0; SQLITE_NOTFOUND = 12 (VFS does not implement opcode).
+  const fcRc = raw.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+  if (fcRc !== 0 && fcRc !== 12) {
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `Failed to disable persistent WAL via SQLITE_FCNTL_PERSIST_WAL (rc=${fcRc}).`,
+    );
+  }
+
+  const foreignKeys = readPragmaValue<{ foreign_keys: number }>(raw, "PRAGMA foreign_keys")?.foreign_keys ?? 0;
+  const journalMode = (
+    readPragmaValue<{ journal_mode: string }>(raw, "PRAGMA journal_mode")?.journal_mode ?? ""
+  ).toLowerCase();
+  const synchronous = readPragmaValue<{ synchronous: number }>(raw, "PRAGMA synchronous")?.synchronous ?? -1;
+  const busyTimeout = readPragmaValue<{ timeout: number }>(raw, "PRAGMA busy_timeout")?.timeout ?? -1;
+  const walAutocheckpoint =
+    readPragmaValue<{ wal_autocheckpoint: number }>(raw, "PRAGMA wal_autocheckpoint")?.wal_autocheckpoint ?? -1;
+  const cacheSize = readPragmaValue<{ cache_size: number }>(raw, "PRAGMA cache_size")?.cache_size ?? 0;
+  const tempStore = readPragmaValue<{ temp_store: number }>(raw, "PRAGMA temp_store")?.temp_store ?? -1;
+  const journalSizeLimit =
+    readPragmaValue<{ journal_size_limit: number }>(raw, "PRAGMA journal_size_limit")?.journal_size_limit ?? -1;
+  const mmapSize = readPragmaValue<{ mmap_size: number }>(raw, "PRAGMA mmap_size")?.mmap_size ?? -1;
+
+  if (journalMode !== "wal" || synchronous !== 2 || foreignKeys !== 1) {
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `Required SQLite pragmas not active (journal_mode=${journalMode}, synchronous=${synchronous}, foreign_keys=${foreignKeys}).`,
+    );
+  }
+
+  return {
+    sqliteVersion,
+    foreignKeys,
+    journalMode,
+    synchronous,
+    busyTimeout,
+    walAutocheckpoint,
+    cacheSize,
+    tempStore,
+    journalSizeLimit,
+    mmapSize,
+  };
+}
+
 /**
  * Single authoritative SQLite database owner for GMcp.
  * Enforces Section 5 validation precedence (readonly identity check BEFORE
- * applying persistent PRAGMAs), WAL + synchronous=FULL, bounded busy_timeout,
+ * applying persistent PRAGMAs, with safe WAL crash-recovery fallback when the
+ * 100-byte header confirms schema v1), WAL + synchronous=FULL, bounded busy_timeout,
  * memoryPressure cache shedding, and clean db.close(true) shutdown.
  */
 export class GmcpDatabase implements Disposable {
@@ -347,6 +451,7 @@ export class GmcpDatabase implements Disposable {
 
   private closed = false;
   private memoryPressureHandler: (() => void) | null = null;
+  private readonly runImmediateTx: { immediate: <T>(fn: () => T) => T };
 
   private constructor(
     dbPath: string,
@@ -359,6 +464,13 @@ export class GmcpDatabase implements Disposable {
     this.raw = raw;
     this.identity = identity;
     this.pragmas = pragmas;
+    this.runImmediateTx = raw.transaction(<T>(fn: () => T): T => {
+      const result = fn();
+      if (result && typeof (result as { then?: unknown }).then === "function") {
+        throw new TypeError("SQLite IMMEDIATE transaction callbacks must be strictly synchronous.");
+      }
+      return result;
+    }) as unknown as { immediate: <T>(fn: () => T) => T };
 
     if (registerMemoryPressure) {
       this.memoryPressureHandler = () => {
@@ -381,15 +493,39 @@ export class GmcpDatabase implements Disposable {
     const busyTimeoutMs = Math.max(50, Math.trunc(options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS));
     const registerMemoryPressure = options.registerMemoryPressure ?? true;
 
-    let identity: DatabaseIdentity;
-    let raw: Database;
-
     if (options.mode === "existing") {
-      // Section 5 precedence: validate identity, version, and tables readonly
+      // Section 5 precedence: validate header + identity, version, and tables readonly
       // BEFORE opening read-write or applying any persistent PRAGMA.
-      identity = validateExistingDatabaseReadonly(dbPath);
-      raw = new Database(dbPath, { create: false, strict: true });
-    } else if (options.mode === "create_fresh") {
+      // If a crashed WAL database triggers SQLITE_READONLY_RECOVERY (264) after the
+      // 100-byte header already confirmed user_version === 1, open read-write solely to
+      // allow SQLite WAL crash recovery, then validate identity BEFORE applying PRAGMAs.
+      let identity: DatabaseIdentity | null = null;
+      try {
+        identity = validateExistingDatabaseReadonly(dbPath);
+      } catch (err) {
+        if (!(err instanceof DatabaseValidationError) || err.code !== "READONLY_RECOVERY_REQUIRED") {
+          throw err;
+        }
+      }
+
+      const raw = new Database(dbPath, { create: false, strict: true });
+      try {
+        if (!identity) {
+          identity = validateDatabaseConnection(raw, { fullIntegrity: false });
+        }
+        const pragmas = configureConnectionPragmas(raw, busyTimeoutMs);
+        return new GmcpDatabase(dbPath, raw, identity, pragmas, registerMemoryPressure);
+      } catch (err) {
+        try {
+          raw.close(true);
+        } catch {
+          // ignore close error on failed open
+        }
+        throw err;
+      }
+    }
+
+    if (options.mode === "create_fresh") {
       const inspection = inspectDataDirArtifacts(options.dataDir);
       if (!inspection.isFreshInstall) {
         throw new DatabaseValidationError(
@@ -397,95 +533,34 @@ export class GmcpDatabase implements Disposable {
           `Refusing fresh database initialization in non-empty dataDir (${inspection.foundArtifacts.join(", ")}).`,
         );
       }
-      mkdirSync(path.dirname(dbPath), { recursive: true });
-      raw = new Database(dbPath, { create: true, strict: true });
-      try {
-        identity = initializeSchemaV1(raw);
-      } catch (err) {
-        raw.close(true);
-        throw err;
-      }
-    } else {
-      // create_staging: build a brand-new staging database at a unique path
-      if (existsSync(dbPath)) {
-        throw new DatabaseValidationError(
-          "IDENTITY_MISMATCH",
-          `Refusing to overwrite existing staging database at ${dbPath}.`,
-        );
-      }
-      mkdirSync(path.dirname(dbPath), { recursive: true });
-      raw = new Database(dbPath, { create: true, strict: true });
-      try {
-        identity = initializeSchemaV1(raw);
-      } catch (err) {
-        raw.close(true);
-        throw err;
-      }
+    } else if (existsSync(dbPath)) {
+      // create_staging: never overwrite an existing staging database
+      throw new DatabaseValidationError(
+        "IDENTITY_MISMATCH",
+        `Refusing to overwrite existing staging database at ${dbPath}.`,
+      );
     }
 
+    mkdirSync(path.dirname(dbPath), { recursive: true });
+    const raw = new Database(dbPath, { create: true, strict: true });
     try {
-      const sqliteVersion = assertSupportedSqliteVersion(raw);
-      raw.exec(`
-        PRAGMA foreign_keys = ON;
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = FULL;
-        PRAGMA busy_timeout = ${busyTimeoutMs};
-        PRAGMA wal_autocheckpoint = ${DEFAULT_WAL_AUTOCHECKPOINT};
-        PRAGMA cache_size = ${DEFAULT_CACHE_SIZE_KIB};
-        PRAGMA temp_store = MEMORY;
-        PRAGMA journal_size_limit = ${DEFAULT_JOURNAL_SIZE_LIMIT_BYTES};
-        PRAGMA mmap_size = 0;
-        PRAGMA optimize = 0x10002;
-      `);
-
-      // Ensure -wal/-shm sidecars are removed cleanly on db.close(true).
-      raw.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
-
-      const foreignKeys = raw.query<{ foreign_keys: number }, []>("PRAGMA foreign_keys").get()?.foreign_keys ?? 0;
-      const journalMode = (
-        raw.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode ?? ""
-      ).toLowerCase();
-      const synchronous = raw.query<{ synchronous: number }, []>("PRAGMA synchronous").get()?.synchronous ?? -1;
-      const busyTimeout = raw.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()?.timeout ?? -1;
-      const walAutocheckpoint =
-        raw.query<{ wal_autocheckpoint: number }, []>("PRAGMA wal_autocheckpoint").get()?.wal_autocheckpoint ?? -1;
-      const cacheSize = raw.query<{ cache_size: number }, []>("PRAGMA cache_size").get()?.cache_size ?? 0;
-      const tempStore = raw.query<{ temp_store: number }, []>("PRAGMA temp_store").get()?.temp_store ?? -1;
-      const journalSizeLimit =
-        raw.query<{ journal_size_limit: number }, []>("PRAGMA journal_size_limit").get()?.journal_size_limit ?? -1;
-      const mmapSize = raw.query<{ mmap_size: number }, []>("PRAGMA mmap_size").get()?.mmap_size ?? -1;
-
-      if (journalMode !== "wal" || synchronous !== 2 || foreignKeys !== 1) {
-        throw new DatabaseValidationError(
-          "CORRUPT",
-          `Required SQLite pragmas not active (journal_mode=${journalMode}, synchronous=${synchronous}, foreign_keys=${foreignKeys}).`,
-        );
+      // Configure connection pragmas BEFORE running Schema v1 DDL transaction (Section 4).
+      const pragmas = configureConnectionPragmas(raw, busyTimeoutMs);
+      const identity = initializeSchemaV1(raw);
+      // Checkpoint Schema v1 + user_version=1 into the main DB file immediately so
+      // the on-disk 100-byte header reflects schema v1 even if a crash occurs before close.
+      {
+        using ckpt = raw.prepare("PRAGMA wal_checkpoint(PASSIVE)");
+        ckpt.get();
       }
-
-      return new GmcpDatabase(
-        dbPath,
-        raw,
-        identity,
-        {
-          sqliteVersion,
-          foreignKeys,
-          journalMode,
-          synchronous,
-          busyTimeout,
-          walAutocheckpoint,
-          cacheSize,
-          tempStore,
-          journalSizeLimit,
-          mmapSize,
-        },
-        registerMemoryPressure,
-      );
+      return new GmcpDatabase(dbPath, raw, identity, pragmas, registerMemoryPressure);
     } catch (err) {
       try {
         raw.close(true);
       } catch {
-        // ignore close error on failed open
+        // ignore close error on failed create
       }
+      cleanupPartialDbFiles(dbPath);
       throw err;
     }
   }
@@ -500,14 +575,7 @@ export class GmcpDatabase implements Disposable {
    */
   immediate<T>(fn: () => T): T {
     this.assertOpen();
-    const tx = this.raw.transaction(() => {
-      const result = fn();
-      if (result && typeof (result as { then?: unknown }).then === "function") {
-        throw new TypeError("SQLite IMMEDIATE transaction callbacks must be strictly synchronous.");
-      }
-      return result;
-    });
-    return tx.immediate();
+    return this.runImmediateTx.immediate(fn);
   }
 
   /**
@@ -522,6 +590,7 @@ export class GmcpDatabase implements Disposable {
     const baseDelayMs = Math.max(5, opts?.baseDelayMs ?? 25);
     let lastErr: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      this.assertOpen();
       try {
         return fn();
       } catch (err) {
@@ -537,9 +606,8 @@ export class GmcpDatabase implements Disposable {
 
   checkpoint(mode: "PASSIVE" | "TRUNCATE" = "PASSIVE"): CheckpointResult {
     this.assertOpen();
-    const row = this.raw
-      .query<CheckpointResult, []>(`PRAGMA wal_checkpoint(${mode})`)
-      .get();
+    using stmt = this.raw.prepare<CheckpointResult, []>(`PRAGMA wal_checkpoint(${mode})`);
+    const row = stmt.get();
     return {
       busy: row?.busy ?? 0,
       log: row?.log ?? 0,
@@ -556,7 +624,8 @@ export class GmcpDatabase implements Disposable {
       throw new Error(`VACUUM INTO target already exists: ${targetPath}`);
     }
     mkdirSync(path.dirname(targetPath), { recursive: true });
-    this.raw.query("VACUUM INTO ?").run(targetPath);
+    using stmt = this.raw.prepare("VACUUM INTO ?");
+    stmt.run(targetPath);
   }
 
   close(): void {
