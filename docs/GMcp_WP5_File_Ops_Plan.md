@@ -29,6 +29,8 @@ Local source inspection and isolated Bun `1.5.0` runtime verification confirm **
 
 ## 2. Complete Inventory of File Mutation & Snapshot Callers (Requirement 1)
 
+> **Out-of-scope internal writes (verified):** `src/http/routes-admin-v2.ts:1373` (probe file), `src/store/backup.ts`, `src/store/bootstrap-config.ts`, `src/store/migrate-legacy.ts`, and `src/util/win-media.ts:439, 636` (temp media manifests) write GMcp internal/temp files only—never user repository files—and remain outside `file-ops.ts`.
+
 | Surface | Entry Point | Exact Location (`e022e15`) | Current Behavior | WP5 Target |
 |---|---|---|---|---|
 | MCP Read | `fs_read_batch` | `src/mcp/tools/fs.ts:199–357` | `decodeTextFile` (no UTF-16BE, non-fatal UTF-8); hashes `toHashableText()` | Shared `fileOps.readTextFile()` → raw-byte SHA-256, strict decoding, preserved `N:hh` line IDs & cursors |
@@ -41,7 +43,7 @@ Local source inspection and isolated Bun `1.5.0` runtime verification confirm **
 | WebUI List | `GET /api/admin/repos/:repoId/files` | `src/http/routes-admin-v2.ts:346–395` | `Promise.all` over up to 500 `stat()` calls | Shared `mapWithConcurrency(..., 16)` helper in `file-ops.ts` |
 | WebUI Preview | `GET /api/admin/repos/:repoId/file` | `src/http/routes-admin-v2.ts:397–436` | `TextDecoder("utf-8", { fatal: false })`; hashes decoded string | Shared `fileOps.readTextFile()` returning raw-byte `sha256`, `encoding`, `hasBom`, `eol`, `exists: true` |
 | WebUI Save | `POST /api/admin/repos/:repoId/file` | `src/http/routes-admin-v2.ts:695–790` | Optional `expectedSha256`; skips `ctx.readOnly`; writes plain UTF-8 | Shared `fileOps.writeTextFile()` requiring `expectedSha256` (or explicit `force: true` / `expectedExists: false`), enforcing all write policies, preserving encoding/BOM/EOL, returning `409 SHA_CONFLICT` |
-| WebUI Manage | `POST /api/admin/repos/:repoId/files/manage` (`mkdir`, `rename`, `copy`, `delete`, `create_file`) | `src/http/routes-admin-v2.ts:438–693` | Duplicate `withFileLock`/`withFileLocks`, `ensureBackupBeforeMutate`, UTF-8 decoding | Shared `fileOps.manage()` and `fileOps.writeTextFile()` |
+| WebUI Manage | `POST /api/admin/repos/:repoId/files/manage` (`mkdir`, `rename`, `copy`, `delete`, `create_file`) | `src/http/routes-admin-v2.ts:438–693` (incl. `line 538` raw `writeFile(..., { flag: "wx" })`) | Duplicate `withFileLock`/`withFileLocks`, `ensureBackupBeforeMutate`, UTF-8 decoding; raw exclusive `writeFile` on `create_file` | Shared `fileOps.manage()` and `fileOps.writeTextFile({ mode: "create", content: "", expectedExists: false })` |
 | WebUI Revert | `POST /api/admin/repos/:repoId/snapshots/:id/revert` | `src/http/routes-admin-v2.ts:1012–1028` | No policy check, no `expectedCurrentSha256`, no pre-revert backup | Shared `fileOps.revertSnapshot()` enforcing write policy (even with `force`), mandatory current-state guard, pre-revert safety snapshot, `409 SHA_CONFLICT` |
 | WebUI Git Diff | `GET /api/admin/repos/:repoId/git/diff-file` | `src/http/routes-git.ts:371–397` | `TextDecoder("utf-8", { fatal: false })` + `sha256Hex(newText)` | Shared `fileOps.readTextFile()` so `sha256` matches raw bytes |
 | WebUI Clients | `files.ts`, `RepoWorkspacePage.tsx`, `ActivityPage.tsx`, `GitChangesTab.tsx`, `GitConflictBanner.tsx` | `web/src/lib/api/files.ts`, `web/src/pages/*`, `web/src/components/git/*` | Save sends optional `expectedSha256`; revert sends empty POST body; 409 offers reload only | Send mandatory `expectedSha256`/`expectedExists`; revert fetches/passes current hash; 409 dialog offers **Reload**, **Cancel**, or **explicitly confirmed Force Overwrite** (never silent retry) |
@@ -114,10 +116,10 @@ Verified directly on this Windows 11 host using `C:\Users\RTPC\.bun\bin\bun.exe`
 
 ### 5.2 Missing File vs Empty File Semantics (Requirement 7)
 
-| Disk State | `exists` | `bytes` | `sha256` | Snapshot `existed` / `content` |
+| Disk State | `exists` | `bytes` | Conflict-check `sha256` | Snapshot `existed` / `content` / `summary.originalSha256` |
 |---|---|---|---|---|
-| File does not exist (`ENOENT`) | `false` | `0` | `""` (empty string) | `existed = 0`, `content = NULL` |
-| File exists, 0 bytes | `true` | `0` | `"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"` | `existed = 1`, `content = Uint8Array(0)` |
+| File does not exist (`ENOENT`) | `false` | `0` | `""` (empty string) | `existed = 0`, `content = NULL`, `originalSha256 = e3b0c442...` (matches `migrate-legacy.ts:1538` & `consistency.ts`) |
+| File exists, 0 bytes | `true` | `0` | `"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"` | `existed = 1`, `content = Uint8Array(0)`, `originalSha256 = e3b0c442...` |
 
 - **Conflict check rules:**
   - **Exclusive creation vs rename overwrite:** `mode: "create"` (and `expectedExists: false`) always fails on an existing file (`409 SHA_CONFLICT` with `{ currentExists: true, currentSha256 }`). Ordinary `rename` preserves POSIX/Windows overwrite semantics on an existing destination file (taking a pre-overwrite raw-byte safety snapshot first).
@@ -142,12 +144,12 @@ Verified directly on this Windows 11 host using `C:\Users\RTPC\.bun\bin\bun.exe`
   - Forward/back slashes and `..` segments
   - NTFS junctions, directory symlinks, and 8.3 short paths (`PROGRA~1`)
   - Two distinct GMcp repositories whose root paths overlap or point to the same underlying directory (`withFileLock` map is process-global by canonical path, so cross-repo concurrent edits to the same physical file serialize safely without introducing any global filesystem lock).
-- Multi-file operations (`fs_write_batch`, `copy`, `rename`, `zip_extract`) acquire all canonical lock keys in **sorted lexicographical order** via `withFileLocks(paths, fn)` to prevent AB-BA deadlocks.
-- **Directory/subtree lock protection (recursive ops):** Add lightweight path-prefix conflict tracking inside `file-lock.ts` (zero global FS lock): a single-file op holds a shared reader token on its canonical path prefixes while holding its exclusive file lock; recursive `copy`, `rename`, `delete`, `zip_create`, and `zip_extract` acquire exclusive subtree tokens on their canonical source/destination directory prefixes (sorted lexicographically) so concurrent edits to any descendant file are serialized while unrelated directories and repositories run fully in parallel. Windows Recycle Bin behavior for non-permanent `delete` is retained verbatim.
+- Multi-file operations (`fs_write_batch`, `copy`, `rename`, `zip_extract`) acquire all canonical lock keys in **deterministic binary code-unit order** (`a < b ? -1 : a > b ? 1 : 0`, replacing locale-dependent `a.localeCompare(b)` at `src/store/file-lock.ts:45`) via `withFileLocks(paths, fn)` to prevent AB-BA deadlocks.
+- **Directory/subtree lock protection (recursive ops):** Add lightweight path-prefix conflict tracking inside `file-lock.ts` (zero global FS lock): a single-file op holds a shared reader token on its canonical path prefixes while holding its exclusive file lock; recursive `copy`, `rename`, `delete`, `zip_create`, and `zip_extract` acquire exclusive subtree tokens on their canonical source/destination directory prefixes (sorted in binary code-unit order) so concurrent edits to any descendant file are serialized while unrelated directories and repositories run fully in parallel. Windows Recycle Bin behavior for non-permanent `delete` is retained verbatim.
 
 ### 6.2 Unified 8-Step Mutation Transaction & Maintenance Gate
 
-Every file mutation (`writeTextFile`, `writeRawBytes`, `editTextFile`, `manage`, `revertSnapshot`) must run its SQLite/snapshot lifecycle inside `maintenance.runDbOperation(...)` directly—even for MCP tool handlers invoked over stateful SSE streams or after client disconnects (because `routes-mcp.ts:685` only gates the outer HTTP response lifecycle, not detached async callbacks):
+Every file mutation (`writeTextFile`, `writeRawBytes`, `editTextFile`, `manage`, `revertSnapshot`) must be guarded by `maintenance.runDbOperation(...)` at its **outer boundary only** (covering stateful SSE streams and post-disconnect async callbacks that outlive `routes-mcp.ts:685`). Use `AsyncLocalStorage` (or an explicit re-entrant flag) in `runDbOperation()` so nested calls inside an already-active mutation do **not** hit the `maintenance_draining` check and throw `MAINTENANCE_ACTIVE` while the outer refcount stays `>= 1` until `pinned.release()` completes:
 
 1. **Resolve, Policy & Pre-Mutation `verify` Validation:** Resolve canonical path via `resolveRepoPath()`, enforce write policy (`!ctx.readOnly && repo.allowWrite && !repo.pausedWrites`; reject `403` even when `force: true`), and for `fs_edit_file` validate `verify` commands (`allowShell`, `checkBlockedCommand`, arg schema) **before** acquiring locks or mutating disk.
 2. **Acquire Canonical Lock(s):** `withFileLock(canonicalAbs, ...)` (or sorted `withFileLocks` / subtree lock for recursive ops). **Never** re-acquire `withFileLock` inside helpers (`SqliteSnapshotStore`, rollback, or pre-revert snapshot).
@@ -192,7 +194,8 @@ In-process `withFileLock` serializes all concurrent MCP and WebUI operations ins
 | `src/store/sqlite/snapshots.ts` | **Modify** | Store/retrieve raw `Uint8Array` BLOBs directly; preserve `savePinned().release()` deferred pruning; remove internal FS lock/write from `revert()`; decode display-only in `diff()` |
 | `src/store/migrate-legacy.ts` | **Modify** | Update Tier 3 snapshot parity check at lines `2911–2915` from `originalContent` to raw-byte `originalBytes` (`Buffer.compare`) |
 | `src/mcp/tools/shared.ts` | **Modify** | Remove dead helpers (`readTextPreserveBom`, `detectBomAndEol`, `restoreBomAndEol`, `toHashableText`); delegate codec/hash to `file-ops.ts` |
-| `src/mcp/tools/fs.ts` | **Modify** | Route `fs_read_batch`, `fs_write_batch`, `fs_edit_file`, `fs_manage` through `file-ops.ts`; remove `backupExistingIfFile` |
+| `src/mcp/tools/fs.ts` | **Modify** | Route `fs_read_batch`, `fs_write_batch`, `fs_edit_file`, `fs_manage` through `file-ops.ts`; remove `backupExistingIfFile`; decode display-only for patch previews (`lines 561, 1457`), skipping diff on binary/invalid UTF-8 |
+| `src/store/backup.ts` | **Modify** | Make `runDbOperation()` re-entrant for nested mutation calls via `AsyncLocalStorage` (prevents self-block during `maintenance_draining`) |
 | `src/mcp/tools/media.ts` | **Modify** | Route `maybeSaveToRepo` (`line 143`) through `fileOps.writeRawBytes()` |
 | `src/mcp/tools/web-debug.ts` | **Modify** | Route `saveTo` (`line 174`) through `fileOps.writeRawBytes()` |
 | `src/mcp/tools/checkpoint.ts` | **Modify** | Route `diff` and `restore` through `file-ops.ts` with write-policy and conflict enforcement |
