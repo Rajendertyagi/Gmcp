@@ -970,4 +970,159 @@ describe("WP5: Shared File Operations, Raw-Byte Snapshots & Concurrency", () => 
     const restDone = await restoreProm;
     expect(restDone.outcome).toBe("committed");
   });
+
+  test("Self-Audit Follow-up: no-op+verify skips rollback, normalized batchFingerprint coalesces, live HTTP abort drains maintenance, and G10 directory concurrency", async () => {
+    const dir = makeTempDir("gmcp-wp5-followup-");
+    const dataDir = path.join(dir, "data");
+    const repoDir = path.join(dir, "repo");
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+
+    const { config, configStore, tokens, audit, events, snapshots, repos, oauth, maintenance } =
+      await openTestStoresInDir(dataDir, { GMCP_BIND_HOST: "127.0.0.1" });
+    await repos.upsertRepo({
+      id: "demo",
+      name: "Demo",
+      path: repoDir,
+      enabled: true,
+      profile: "standard",
+      allowWrite: true,
+      allowShell: true,
+    });
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      routes: {
+        ...createMcpRoutes({
+          config,
+          registry: repos,
+          tokens,
+          version: "test",
+          serverName: "gmcp-wp5-followup",
+          getPublicBaseUrl: () => "",
+          audit,
+          snapshots,
+          maintenance,
+        }),
+        ...createAdminV2Routes({
+          config,
+          configStore,
+          repos,
+          tokens,
+          oauth,
+          audit,
+          events,
+          snapshots,
+          maintenance,
+          version: "test",
+          serverName: "gmcp-wp5-followup",
+          instanceId: Bun.randomUUIDv7(),
+          dataDir,
+          getPublicBaseUrl: () => "",
+        }),
+      },
+      fetch: () => new Response("not found", { status: 404 }),
+    });
+    servers.push(server);
+    const base = server.url.toString().replace(/\/$/, "");
+    const adminToken = await tokens.getAdminToken();
+    const ah = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
+
+    // 1. No-op fs_edit_file with failing verify must NOT set rolledBack:true or rewrite file
+    const noopPath = path.join(repoDir, "noop-verify.txt");
+    writeFileSync(noopPath, "hello\n", "utf8");
+    const noopVerifyRes = await mcpCall(base, "/mcp/demo", "fs_edit_file", {
+      path: "noop-verify.txt",
+      target: "hello",
+      replacement: "hello",
+      verify: { cmd: ["bun", "-e", "process.exit(1)"] },
+    });
+    expect(noopVerifyRes.isError).toBe(true);
+    const nvJson = noopVerifyRes.json as { rolledBack?: boolean; verify?: { ok?: boolean } };
+    expect(nvJson.verify?.ok).toBe(false);
+    expect(nvJson.rolledBack).toBeUndefined();
+
+    // 2. Normalized batchFingerprint: identical concurrent retries with ./norm.txt and norm.txt coalesce cleanly
+    const [normA, normB] = await Promise.all([
+      mcpCall(base, "/mcp/demo", "fs_write_batch", {
+        operationId: "norm-coalesce-op",
+        files: [{ path: "./norm.txt", mode: "overwrite", content: "same-content" }],
+      }),
+      mcpCall(base, "/mcp/demo", "fs_write_batch", {
+        operationId: "norm-coalesce-op",
+        files: [{ path: "norm.txt", mode: "overwrite", content: "same-content" }],
+      }),
+    ]);
+    expect(normA.isError).toBe(false);
+    expect(normB.isError).toBe(false);
+
+    // 3. G10 directory concurrency: parallel mkdir + create + exclusive create race on WebUI admin routes
+    const dirOps = await Promise.all([
+      fetch(`${base}/api/admin/repos/demo/files/manage`, {
+        method: "POST",
+        headers: ah,
+        body: JSON.stringify({ action: "mkdir", path: "concurrent-dir/sub" }),
+      }),
+      fetch(`${base}/api/admin/repos/demo/files/manage`, {
+        method: "POST",
+        headers: ah,
+        body: JSON.stringify({ action: "create", path: "concurrent-dir/sub/race.txt" }),
+      }),
+      fetch(`${base}/api/admin/repos/demo/files/manage`, {
+        method: "POST",
+        headers: ah,
+        body: JSON.stringify({ action: "create", path: "concurrent-dir/sub/race.txt" }),
+      }),
+    ]);
+    expect(dirOps[0].status).toBe(200);
+    const createStatuses = [dirOps[1].status, dirOps[2].status].sort((a, b) => a - b);
+    expect(createStatuses).toEqual([200, 409]);
+
+    // 4. Live HTTP/SSE disconnect integration test: aborting HTTP POST mid-call does NOT let
+    // maintenance restore run until the in-flight handler lease finishes
+    const backupRes = await maintenance.createBackup("manual");
+    const slowFile = path.join(repoDir, "slow.txt");
+    writeFileSync(slowFile, "v1\n", "utf8");
+    const abortCtrl = new AbortController();
+    const mcpFetch = fetch(`${base}/mcp/demo`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      signal: abortCtrl.signal,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 99,
+        method: "tools/call",
+        params: {
+          name: "fs_edit_file",
+          arguments: {
+            path: "slow.txt",
+            target: "v1",
+            replacement: "v2",
+            verify: { cmd: ["bun", "-e", "setTimeout(() => process.exit(0), 220)"] },
+          },
+        },
+      }),
+    });
+    await Bun.sleep(40);
+    abortCtrl.abort();
+    await mcpFetch.catch(() => null);
+
+    let restoreFinished = false;
+    const restoreProm = maintenance
+      .restoreFromBackup({ generationId: backupRes.manifest.generationId, revokeTokens: false })
+      .then((res) => {
+        restoreFinished = true;
+        return res;
+      });
+    await Bun.sleep(30);
+    // In-flight tool handler is still holding its lease after HTTP client disconnected
+    expect(restoreFinished).toBe(false);
+    const restRes = await restoreProm;
+    expect(restRes.outcome).toBe("committed");
+    expect(maintenance.getActiveDbOps()).toBe(0);
+  });
 });

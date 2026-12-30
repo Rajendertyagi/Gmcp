@@ -500,7 +500,13 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
       try {
         const opKey = operationId ? `${ctx.repoId}:${operationId}` : null;
         const batchFingerprint = opKey
-          ? files.map((f) => `${f.path.replaceAll("\\", "/")}:${writeItemFingerprint(f)}`).join("\n")
+          ? files
+              .map((f) => {
+                const normPath = path.posix.normalize(f.path.replaceAll("\\", "/")).replace(/^\.\/+/, "");
+                const cmpPath = process.platform === "win32" ? normPath.toLowerCase() : normPath;
+                return `${cmpPath}:${writeItemFingerprint(f)}`;
+              })
+              .join("\n")
           : "";
         if (opKey) {
           const inflight = inFlightOps.get(opKey);
@@ -992,7 +998,7 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
                 output: `${baseMsg}${hint}`,
               };
             }
-            if (!verifyResult.ok && rollbackOnFail) {
+            if (!verifyResult.ok && rollbackOnFail && nextLf !== originalLf) {
               const current = await readRawFileState(abs);
               if (!current.exists || current.sha256 !== nextSha256) {
                 rollbackConflict = true;
