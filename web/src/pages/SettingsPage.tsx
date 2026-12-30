@@ -458,10 +458,9 @@ export function SettingsPage({
           confirm: "RESTORE",
         }),
       });
-      toast.success(`Restored backup ${restoreGenId}. Reloading state...`);
+      toast.success(`Restored backup ${restoreGenId}. Reloading...`);
       setRestoreConfirmText("");
-      await refreshStorageStatus();
-      onSaved(false);
+      window.location.reload();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Restore failed");
     } finally {

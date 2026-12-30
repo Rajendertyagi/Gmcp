@@ -477,4 +477,73 @@ describe("Package 34-E: Production SQLite cutover, maintenance lifecycle & recov
     await corruptRec.stop("stop_corrupt");
     handles.pop();
   });
+
+  test("bootstrap config save + vacuum avoid AB-BA deadlock, vacuum drains active DB ops, and SSE returns 503 during maintenance", async () => {
+    const dataDir = await makeTempDir("gmcp-34e-hardening-");
+    const h = await startIsolated(dataDir);
+    expect(h.mode).toBe("normal");
+    const adminToken = await h.runtime!.stores.tokens.getAdminToken();
+    const ah = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
+
+    // 1. Concurrent bootstrap port update + VACUUM completes without AB-BA deadlock
+    const [cfgRes, vacRes] = await Promise.all([
+      fetch(`${h.url}/api/admin/config`, {
+        method: "POST",
+        headers: ah,
+        body: JSON.stringify({ port: 9123, defaultProfile: "readonly" }),
+      }),
+      fetch(`${h.url}/api/admin/storage/vacuum`, { method: "POST", headers: ah }),
+    ]);
+    // Either both succeed or one gets clean 503/409 MAINTENANCE_ACTIVE — never 500 or hang
+    expect([200, 409, 503]).toContain(cfgRes.status);
+    expect([200, 409, 503]).toContain(vacRes.status);
+    if (cfgRes.status !== 200) {
+      const retryCfg = await fetch(`${h.url}/api/admin/config`, {
+        method: "POST",
+        headers: ah,
+        body: JSON.stringify({ port: 9123, defaultProfile: "readonly" }),
+      });
+      expect(retryCfg.status).toBe(200);
+    }
+    const bootCfg = (await Bun.file(path.join(dataDir, "config.json")).json()) as { port: number };
+    expect(bootCfg.port).toBe(9123);
+    expect(await Bun.file(path.join(dataDir, "config.json.bak")).exists()).toBe(true);
+
+    // 2. runVacuum() waits for an active DB op to drain and gates SSE with 503 (never 500)
+    let releaseOp!: () => void;
+    const opStarted = new Promise<void>((resolve) => {
+      void h.maintenance.runDbOperation(async () => {
+        resolve();
+        await new Promise<void>((r) => {
+          releaseOp = r;
+        });
+      });
+    });
+    await opStarted;
+
+    let vacuumDone = false;
+    const vacPromise = h.maintenance.runVacuum().then((res) => {
+      vacuumDone = true;
+      return res;
+    });
+
+    // Wait a tick for runVacuum to enter maintenance_draining while op is still active
+    await Bun.sleep(25);
+    expect(vacuumDone).toBe(false);
+    expect(h.maintenance.getState()).toBe("maintenance_draining");
+
+    // Ungated SSE must return 503 (not 500) while draining
+    const sseRes = await fetch(`${h.url}/api/admin/events`, { headers: ah });
+    expect(sseRes.status).toBe(503);
+
+    // Storage status remains readable with valid admin token during maintenance
+    const statusRes = await fetch(`${h.url}/api/admin/storage/status`, { headers: ah });
+    expect(statusRes.status).toBe(200);
+
+    // Release active DB op -> vacuum finishes and maintenance returns to idle
+    releaseOp();
+    const vacOut = await vacPromise;
+    expect(vacOut.durationMs).toBeGreaterThanOrEqual(0);
+    expect(h.maintenance.getState()).toBe("idle");
+  });
 });

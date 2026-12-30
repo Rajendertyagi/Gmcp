@@ -149,6 +149,9 @@ function gateRouteMap(
 }
 
 const UNGATED_ADMIN_PATHS = new Set<string>([
+  // Config updates manage their own SQLite runDbOperation + bootstrap saveBootstrapConfig ordering
+  // so bootstrap config saves never hold activeDbOps while acquiring maintenanceMutex (prevents AB-BA deadlock).
+  "/api/admin/config",
   // Maintenance endpoints acquire the maintenance mutex directly (must never self-deadlock on activeDbOps).
   "/api/admin/storage/status",
   "/api/admin/storage/backups/create",
@@ -204,37 +207,14 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
   }
 
   const runtime = new GmcpRuntime({ dataDir, env });
-  const tailscale = new TailscaleFunnelController({
-    defaultHttpsPort: runtime.config.tailscaleHttpsPort,
-  });
-
   const getPublicBaseUrl = () => runtime.config.publicBaseUrl;
-  const watchdog = new TunnelWatchdog({
-    port: runtime.config.port,
-    instanceId,
-    getPublicBaseUrl,
-    intervalMs: 60_000,
-    probeTimeoutMs: 4_000,
-    initialDelayMs: 3_000,
-    allowAutoHeal: true,
-    isManagedTailscaleActive: () => tailscale.isManagedIntentActive(),
-    getManagedTailscaleUrl: () => tailscale.getManagedUrl(),
-    restartManagedTailscaleFn: async () => {
-      const res = await tailscale.start(runtime.config.port, runtime.config.tailscaleHttpsPort);
-      if (res.ok && res.publicUrl) {
-        await runtime.configStore.update((c) => ({ ...c, publicBaseUrl: res.publicUrl! }));
-        return { ok: true };
-      }
-      return { ok: false, ...(res.error ? { error: res.error } : {}) };
-    },
-  });
+  let tailscale: TailscaleFunnelController | null = null;
 
   const maintenance = new MaintenanceController({
     dataDir,
     lock,
-    watchdog,
     stopTunnel: async () => {
-      await tailscale.stop({ skipStatus: true });
+      await tailscale?.stop({ skipStatus: true });
     },
     invalidateSessions: async () => {
       await closeAllSessions();
@@ -342,6 +322,35 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     return enterRecoveryMode(code, message);
   }
 
+  const listenPort = options.portOverride !== undefined ? options.portOverride : runtime.config.port;
+  let boundPort = listenPort;
+
+  const tailscaleController = new TailscaleFunnelController({
+    defaultHttpsPort: runtime.config.tailscaleHttpsPort,
+  });
+  tailscale = tailscaleController;
+
+  const watchdog = new TunnelWatchdog({
+    port: listenPort,
+    instanceId,
+    getPublicBaseUrl,
+    intervalMs: 60_000,
+    probeTimeoutMs: 4_000,
+    initialDelayMs: 3_000,
+    allowAutoHeal: true,
+    isManagedTailscaleActive: () => tailscaleController.isManagedIntentActive(),
+    getManagedTailscaleUrl: () => tailscaleController.getManagedUrl(),
+    restartManagedTailscaleFn: async () => {
+      const res = await tailscaleController.start(boundPort, runtime.config.tailscaleHttpsPort);
+      if (res.ok && res.publicUrl) {
+        await runtime.configStore.update((c) => ({ ...c, publicBaseUrl: res.publicUrl! }));
+        return { ok: true };
+      }
+      return { ok: false, ...(res.error ? { error: res.error } : {}) };
+    },
+  });
+  maintenance.attachWatchdog(watchdog);
+
   const gitService = new GitService();
   const gitApprovals = new GitApprovalQueue();
   const shutdownAbort = new AbortController();
@@ -391,7 +400,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       get audit() { return runtime.stores.audit; },
       get events() { return runtime.stores.events; },
       watchdog,
-      tailscale,
+      tailscale: tailscaleController,
       version: VERSION,
       instanceId,
       dataDir,
@@ -416,7 +425,9 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       get theme() { return runtime.stores.theme; },
       maintenance,
       watchdog,
-      tailscale,
+      tailscale: tailscaleController,
+      getListeningPort: () => boundPort,
+      getFallbackAdminToken: () => runtime.getCachedAdminToken(),
       version: VERSION,
       serverName: SERVER_NAME,
       instanceId,
@@ -458,7 +469,6 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     }
   };
 
-  const listenPort = options.portOverride !== undefined ? options.portOverride : runtime.config.port;
   const server = Bun.serve({
     hostname: runtime.config.bindHost,
     port: listenPort,
@@ -484,7 +494,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     },
   });
 
-  const boundPort = server.port ?? listenPort;
+  boundPort = server.port ?? listenPort;
   const serverUrl = `http://${runtime.config.bindHost}:${boundPort}`;
   logger(`[gmcp] listening on ${serverUrl}/ (instanceId=${instanceId}, dataDir=${dataDir}, storage=sqlite)`);
 
@@ -544,20 +554,17 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     if (stopPromise) return stopPromise;
     stopping = true;
     stopPromise = (async () => {
-      // 1. Stop background intake/watchdogs/approvals and close idle connections.
+      // 1. Stop new HTTP intake and DB-gated requests immediately, stop watchdogs/approvals, and close passive SSE streams.
+      maintenance.beginShutdownDrain();
       watchdog.stop();
       gitApprovals.dispose();
       shutdownAbort.abort();
-      try {
-        server.closeIdleConnections();
-      } catch {
-        // ignore
-      }
+      const gracefulHttpStop = server.stop(false).catch(() => {});
       logger(`[gmcp] received ${reason}, shutting down`);
 
       // 2. Terminate active subprocesses, web_debug sessions, and MCP sessions.
       await Promise.all([
-        withTimeout(tailscale.stop({ skipStatus: true }), 2_000, "tailscale"),
+        withTimeout(tailscaleController.stop({ skipStatus: true }), 2_000, "tailscale"),
         withTimeout(killActiveCommands(), 2_000, "commands"),
         withTimeout(closeWebDebugSession(), 2_000, "web_debug"),
         withTimeout(closeAllSessions(), 1_500, "mcp_sessions"),
@@ -570,8 +577,9 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
         lock.release();
       }
 
-      // 4. Stop HTTP server last so any final in-flight responses finish cleanly.
-      await withTimeout(server.stop(true), 1_000, "http_server");
+      // 4. Finish graceful HTTP server stop, falling back to force-closing any lingering sockets.
+      await withTimeout(gracefulHttpStop, 500, "http_server_graceful");
+      await withTimeout(server.stop(true), 500, "http_server");
     })();
     return stopPromise;
   };

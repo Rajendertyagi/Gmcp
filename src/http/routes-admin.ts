@@ -1,5 +1,7 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
+import { BackupRestoreError } from "../store/backup.ts";
 import type { AppConfig } from "../types.ts";
 import { appConfigSchema, clampLimitsPatch, LIMIT_SPECS, limitsPatchSchema, type AppConfigStore } from "../config.ts";
 import type { OAuthStore } from "../auth/oauth.ts";
@@ -68,16 +70,43 @@ export function guardAdminPageRequest(req: Request): Response | null {
   return null;
 }
 
-export async function guardAdminRequest(req: Request, tokens: TokenStore): Promise<Response | null> {
+function constantTimeMatches(provided: string, expected: string): boolean {
+  const a = createHash("sha256").update(provided, "utf8").digest();
+  const b = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(a, b);
+}
+
+export async function guardAdminRequest(
+  req: Request,
+  tokens: TokenStore,
+  options?: { fallbackAdminToken?: (() => string | null) | undefined },
+): Promise<Response | null> {
   if (!isDirectLoopback(req)) {
     return json({ ok: false, error: "Not found" }, 404);
   }
   const token = getBearerToken(req);
-  const ok = await tokens.validateAdminToken(token);
-  if (!ok) {
-    return json({ ok: false, error: "Unauthorized" }, 401);
+  try {
+    const ok = await tokens.validateAdminToken(token);
+    if (!ok) {
+      return json({ ok: false, error: "Unauthorized" }, 401);
+    }
+    return null;
+  } catch (err) {
+    if (err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE") {
+      const fallback = options?.fallbackAdminToken?.();
+      if (fallback) {
+        if (token && constantTimeMatches(token, fallback)) {
+          return null;
+        }
+        return json({ ok: false, error: "Unauthorized" }, 401);
+      }
+      return Response.json(
+        { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
+        { status: 503, headers: { "Retry-After": "5" } },
+      );
+    }
+    throw err;
   }
-  return null;
 }
 
 async function guardAdmin(req: Request, deps: AdminRouteDeps): Promise<Response | null> {
@@ -275,73 +304,83 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
       gitPolicy: { ...deps.config.gitPolicy },
     };
 
-    const saved = await deps.configStore.update((current) => {
-      const merged = {
-        ...current,
-        ...(patch.port !== undefined ? { port: patch.port } : {}),
-        ...(patch.bindHost !== undefined ? { bindHost: patch.bindHost } : {}),
-        ...(patch.publicBaseUrl !== undefined ? { publicBaseUrl: patch.publicBaseUrl } : {}),
-        ...(patch.activeRepoId !== undefined ? { activeRepoId: patch.activeRepoId } : {}),
-        ...(patch.tailscaleHttpsPort !== undefined ? { tailscaleHttpsPort: patch.tailscaleHttpsPort } : {}),
-        ...(patch.autoStartTailscaleFunnel !== undefined
-          ? { autoStartTailscaleFunnel: patch.autoStartTailscaleFunnel }
-          : stoppedManagedTailscale
-            ? { autoStartTailscaleFunnel: false }
+    try {
+      const saved = await deps.configStore.update((current) => {
+        const merged = {
+          ...current,
+          ...(patch.port !== undefined ? { port: patch.port } : {}),
+          ...(patch.bindHost !== undefined ? { bindHost: patch.bindHost } : {}),
+          ...(patch.publicBaseUrl !== undefined ? { publicBaseUrl: patch.publicBaseUrl } : {}),
+          ...(patch.activeRepoId !== undefined ? { activeRepoId: patch.activeRepoId } : {}),
+          ...(patch.tailscaleHttpsPort !== undefined ? { tailscaleHttpsPort: patch.tailscaleHttpsPort } : {}),
+          ...(patch.autoStartTailscaleFunnel !== undefined
+            ? { autoStartTailscaleFunnel: patch.autoStartTailscaleFunnel }
+            : stoppedManagedTailscale
+              ? { autoStartTailscaleFunnel: false }
+              : {}),
+          ...(patch.defaultProfile !== undefined ? { defaultProfile: patch.defaultProfile } : {}),
+          ...(patch.mcpTransportMode !== undefined ? { mcpTransportMode: patch.mcpTransportMode } : {}),
+          ...(patch.localAuthMode !== undefined ? { localAuthMode: patch.localAuthMode } : {}),
+          ...(patch.allowEditsWithoutBackup !== undefined
+            ? { allowEditsWithoutBackup: patch.allowEditsWithoutBackup }
             : {}),
-        ...(patch.defaultProfile !== undefined ? { defaultProfile: patch.defaultProfile } : {}),
-        ...(patch.mcpTransportMode !== undefined ? { mcpTransportMode: patch.mcpTransportMode } : {}),
-        ...(patch.localAuthMode !== undefined ? { localAuthMode: patch.localAuthMode } : {}),
-        ...(patch.allowEditsWithoutBackup !== undefined
-          ? { allowEditsWithoutBackup: patch.allowEditsWithoutBackup }
-          : {}),
-        ...(patch.allowedRedirectHosts !== undefined
-          ? { allowedRedirectHosts: patch.allowedRedirectHosts.map((h) => h.trim().toLowerCase()).filter(Boolean) }
-          : {}),
-        ...(patch.allowedCorsOrigins !== undefined
-          ? { allowedCorsOrigins: patch.allowedCorsOrigins.map((o) => o.trim().replace(/\/+$/, "")).filter(Boolean) }
-          : {}),
-        limits: {
-          ...current.limits,
-          ...clampedResult.limits,
-        },
-      };
-      return appConfigSchema.parse(merged);
-    });
+          ...(patch.allowedRedirectHosts !== undefined
+            ? { allowedRedirectHosts: patch.allowedRedirectHosts.map((h) => h.trim().toLowerCase()).filter(Boolean) }
+            : {}),
+          ...(patch.allowedCorsOrigins !== undefined
+            ? { allowedCorsOrigins: patch.allowedCorsOrigins.map((o) => o.trim().replace(/\/+$/, "")).filter(Boolean) }
+            : {}),
+          limits: {
+            ...current.limits,
+            ...clampedResult.limits,
+          },
+        };
+        return appConfigSchema.parse(merged);
+      });
 
-    // Apply live settings immediately in memory; port/bindHost take effect on restart.
-    const restartRequired = saved.port !== prevPort || saved.bindHost !== prevBindHost;
-    deps.config.publicBaseUrl = saved.publicBaseUrl;
-    deps.config.activeRepoId = saved.activeRepoId;
-    deps.config.tailscaleHttpsPort = saved.tailscaleHttpsPort;
-    deps.config.autoStartTailscaleFunnel = saved.autoStartTailscaleFunnel;
-    deps.config.defaultProfile = saved.defaultProfile;
-    deps.config.mcpTransportMode = saved.mcpTransportMode;
-    deps.config.localAuthMode = saved.localAuthMode;
-    deps.config.allowEditsWithoutBackup = saved.allowEditsWithoutBackup;
-    deps.config.allowedRedirectHosts = [...saved.allowedRedirectHosts];
-    deps.config.allowedCorsOrigins = [...saved.allowedCorsOrigins];
-    deps.config.limits = { ...saved.limits };
-    deps.onConfigUpdated?.(saved);
-    await invalidateSessionsForConfigChange(prevConfigSnapshot, saved);
+      // Apply live settings immediately in memory; port/bindHost take effect on restart.
+      const restartRequired = saved.port !== prevPort || saved.bindHost !== prevBindHost;
+      deps.config.publicBaseUrl = saved.publicBaseUrl;
+      deps.config.activeRepoId = saved.activeRepoId;
+      deps.config.tailscaleHttpsPort = saved.tailscaleHttpsPort;
+      deps.config.autoStartTailscaleFunnel = saved.autoStartTailscaleFunnel;
+      deps.config.defaultProfile = saved.defaultProfile;
+      deps.config.mcpTransportMode = saved.mcpTransportMode;
+      deps.config.localAuthMode = saved.localAuthMode;
+      deps.config.allowEditsWithoutBackup = saved.allowEditsWithoutBackup;
+      deps.config.allowedRedirectHosts = [...saved.allowedRedirectHosts];
+      deps.config.allowedCorsOrigins = [...saved.allowedCorsOrigins];
+      deps.config.limits = { ...saved.limits };
+      deps.onConfigUpdated?.(saved);
+      await invalidateSessionsForConfigChange(prevConfigSnapshot, saved);
 
-    if (patch.publicBaseUrl !== undefined && deps.watchdog) {
-      if (!saved.publicBaseUrl) {
-        deps.watchdog.markIdle();
-      } else {
-        void deps.watchdog.resetAndProbe();
+      if (patch.publicBaseUrl !== undefined && deps.watchdog) {
+        if (!saved.publicBaseUrl) {
+          deps.watchdog.markIdle();
+        } else {
+          void deps.watchdog.resetAndProbe();
+        }
       }
-    }
-    const pruned = deps.events
-      ? deps.events.applyPolicy(saved.limits).pruned
-      : { tools: 0, outputs: 0, diffs: 0 };
+      const pruned = deps.events
+        ? deps.events.applyPolicy(saved.limits).pruned
+        : { tools: 0, outputs: 0, diffs: 0 };
 
-    return json({
-      ok: true,
-      restartRequired,
-      config: redactConfig(saved),
-      clamped: clampedResult.clamped,
-      pruned,
-    });
+      return json({
+        ok: true,
+        restartRequired,
+        config: redactConfig(saved),
+        clamped: clampedResult.clamped,
+        pruned,
+      });
+    } catch (err) {
+      if (err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE") {
+        return Response.json(
+          { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
+          { status: 503, headers: { "Retry-After": "5" } },
+        );
+      }
+      throw err;
+    }
   };
 
   const reposPost = async (req: Request): Promise<Response> => {

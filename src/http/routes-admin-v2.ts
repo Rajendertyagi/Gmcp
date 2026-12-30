@@ -74,6 +74,8 @@ export interface AdminV2Deps {
   maintenance?: MaintenanceController;
   watchdog?: TunnelWatchdog;
   tailscale?: TailscaleFunnelController;
+  getListeningPort?: () => number;
+  getFallbackAdminToken?: () => string | null;
   version: string;
   serverName: string;
   instanceId: string;
@@ -866,6 +868,12 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
   };
 
   const repoEvents = async (req: Request, server: BunServer): Promise<Response> => {
+    if (deps.maintenance && deps.maintenance.getState() !== "idle") {
+      return Response.json(
+        { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
+        { status: 503, headers: { "Retry-After": "5" } },
+      );
+    }
     const denied = await guard(req);
     if (denied) return denied;
     const repoId = param(req, "repoId");
@@ -879,6 +887,12 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
   };
 
   const globalEvents = async (req: Request, server: BunServer): Promise<Response> => {
+    if (deps.maintenance && deps.maintenance.getState() !== "idle") {
+      return Response.json(
+        { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
+        { status: 503, headers: { "Retry-After": "5" } },
+      );
+    }
     const denied = await guard(req);
     if (denied) return denied;
     return createSseResponse(
@@ -1271,7 +1285,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       return json({ ok: false, error: "httpsPort must be 443, 8443, or 10000" }, 400);
     }
     const httpsPort = rawPort as TailscaleHttpsPort;
-    const result = await tsController.start(deps.config.port, httpsPort);
+    const result = await tsController.start(deps.getListeningPort?.() ?? deps.config.port, httpsPort);
     if (result.ok && result.publicUrl && deps.configStore) {
       const saved = await deps.configStore.update((c) => ({
         ...c,
@@ -1931,7 +1945,9 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     .strict();
 
   const storageStatus = async (req: Request): Promise<Response> => {
-    const denied = await guard(req);
+    const denied = await guardAdminRequest(req, deps.tokens, {
+      fallbackAdminToken: deps.getFallbackAdminToken,
+    });
     if (denied) return denied;
     const maintenance = deps.maintenance;
     const dbPath = path.join(deps.dataDir, GMCP_DB_FILENAME);

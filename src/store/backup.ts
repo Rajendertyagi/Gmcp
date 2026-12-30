@@ -2241,7 +2241,7 @@ export class MaintenanceController {
   private readonly lock: DataDirLock;
   private readonly ownsLock: boolean;
   private db: GmcpDatabase | null;
-  private readonly watchdog: TunnelWatchdog | undefined;
+  private watchdog: TunnelWatchdog | undefined;
   private readonly stopTunnel: (() => Promise<void>) | undefined;
   private readonly invalidateSessions: (() => Promise<void> | void) | undefined;
   private readonly onDatabaseReopened: ((db: GmcpDatabase) => Promise<void> | void) | undefined;
@@ -2282,6 +2282,21 @@ export class MaintenanceController {
 
   getLock(): DataDirLock {
     return this.lock;
+  }
+
+  attachWatchdog(watchdog: TunnelWatchdog): void {
+    this.watchdog = watchdog;
+  }
+
+  /**
+   * Immediately halts new DB-gated intake, stops background backup scheduling,
+   * and terminates passive SSE streams at the start of graceful shutdown.
+   */
+  beginShutdownDrain(): void {
+    if (this.closed) return;
+    this.state = "maintenance_draining";
+    this.stopDailyBackupScheduler();
+    this.terminatePassiveSseStreams();
   }
 
   getDatabase(): GmcpDatabase | null {
@@ -2794,11 +2809,26 @@ export class MaintenanceController {
       if (!db || db.isClosed) {
         throw new BackupRestoreError("MAINTENANCE_ACTIVE", "Database handle is closed.");
       }
-      const started = performance.now();
-      db.raw.exec("VACUUM");
-      const durationMs = Math.round((performance.now() - started) * 100) / 100;
-      this.lastVacuumDurationMs = durationMs;
-      return { durationMs };
+      const prevState = this.state;
+      this.state = "maintenance_draining";
+      try {
+        const drained = await this.waitForDbOpsDrain();
+        if (!drained) {
+          throw new BackupRestoreError(
+            "DRAIN_TIMEOUT",
+            `Timed out after ${this.drainTimeoutMs}ms waiting for ${this.activeDbOps} active DB operations to drain before VACUUM.`,
+          );
+        }
+        const started = performance.now();
+        db.raw.exec("VACUUM");
+        const durationMs = Math.round((performance.now() - started) * 100) / 100;
+        this.lastVacuumDurationMs = durationMs;
+        return { durationMs };
+      } finally {
+        if (!this.closed && this.state === "maintenance_draining") {
+          this.state = prevState;
+        }
+      }
     });
   }
 

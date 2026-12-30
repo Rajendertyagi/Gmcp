@@ -153,13 +153,15 @@ export class SqliteAppConfigStore implements AppConfigStore {
     };
     const nextRuntime = extractRuntimeSettings(candidate);
 
-    // 1. Write minimal bootstrap config ONLY if bindHost or port actually changed.
-    if (bootstrapChanged) {
-      await maintenance.saveBootstrapConfig(nextBootstrap);
-      this.persistedBootstrap = nextBootstrap;
+    if (maintenance.getState() !== "idle") {
+      throw new BackupRestoreError(
+        "MAINTENANCE_ACTIVE",
+        `Configuration updates are unavailable while maintenance state is "${maintenance.getState()}".`,
+      );
     }
 
-    // 2. Write changed runtime settings atomically to SQLite under maintenance gating.
+    // 1. Write changed runtime settings atomically to SQLite under maintenance gating first
+    //    so activeDbOps is released BEFORE acquiring maintenanceMutex for bootstrap config.
     await maintenance.runDbOperation(async () => {
       const stores = this.getStores();
       const changedRuntimePatch: Partial<RuntimeSettings> = {};
@@ -174,6 +176,12 @@ export class SqliteAppConfigStore implements AppConfigStore {
         await stores.settings.update(() => changedRuntimePatch);
       }
     });
+
+    // 2. Write minimal bootstrap config ONLY if bindHost or port actually changed.
+    if (bootstrapChanged) {
+      await maintenance.saveBootstrapConfig(nextBootstrap);
+      this.persistedBootstrap = nextBootstrap;
+    }
 
     this.persistedRuntime = nextRuntime;
     const effective = applyEnvOverrides(
@@ -202,6 +210,7 @@ export class GmcpRuntime {
   readonly configStore: SqliteAppConfigStore;
   private maintenanceRef: MaintenanceController | null = null;
   private activeStores: RuntimeStores | null = null;
+  private cachedAdminToken: string | null = null;
 
   constructor(options: {
     dataDir: string;
@@ -230,6 +239,10 @@ export class GmcpRuntime {
 
   get config(): AppConfig {
     return this.configStore.current;
+  }
+
+  getCachedAdminToken(): string | null {
+    return this.cachedAdminToken;
   }
 
   get isReady(): boolean {
@@ -261,7 +274,7 @@ export class GmcpRuntime {
     const theme = new SqliteThemeStore(nextDb);
 
     // Ensure admin token, auth PIN, and store readiness gates complete before publishing activeStores.
-    await secrets.loadOrCreateAdminToken();
+    const adminToken = await secrets.loadOrCreateAdminToken();
     await secrets.loadOrCreateAuthPin();
     await goals.load();
     await steer.load();
@@ -284,10 +297,12 @@ export class GmcpRuntime {
     await this.configStore.syncFromStorage(bundle);
     events.applyPolicy(this.config.limits);
     this.activeStores = bundle;
+    this.cachedAdminToken = adminToken;
     return bundle;
   }
 
   clearStores(): void {
     this.activeStores = null;
+    this.cachedAdminToken = null;
   }
 }
