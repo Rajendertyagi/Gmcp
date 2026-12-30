@@ -15,6 +15,7 @@ import { SnapshotStore } from "../src/store/snapshots.ts";
 import {
   AuthGrantError,
   assertStoreRecordConsistency,
+  MANUAL_API_TOKEN_CLIENT_ID,
   MissingSecretError,
   RUNTIME_SETTINGS_KEYS,
   SqliteAuditLog,
@@ -1789,6 +1790,209 @@ describe("Package 34-B: Independent Audit Corrections (Findings #1-#9)", () => {
       expect(snapCheck.ok).toBe(false);
       expect(snapCheck.errors.some((e) => e.includes("snapshots") && e.includes("bytes"))).toBe(true);
       await expect(snaps.get("r1", snap!.id)).rejects.toThrow("content length mismatch");
+    } finally {
+      db.close();
+    }
+  });
+
+  test("Self-Audit #1: allows manual-api-token sentinel for admin Bearer tokens while enforcing repo state", async () => {
+    const dir = makeTempDir("gmcp-34b-manual-token-");
+    const db = openFreshDb(dir);
+    try {
+      const reg = new SqliteRepoRegistryStore(db);
+      const tokens = new SqliteTokenStore(db);
+      await tokens.load();
+
+      await reg.upsertRepo({
+        id: "r1",
+        name: "Repo One",
+        path: dir,
+        enabled: true,
+        profile: "standard",
+        allowWrite: true,
+        allowShell: false,
+      });
+
+      // Matches POST /api/admin/tokens/create (clientId: "manual-api-token", no oauth_clients row)
+      const issued = await tokens.issueToken({
+        clientId: MANUAL_API_TOKEN_CLIENT_ID,
+        repoId: "r1",
+        readOnly: false,
+        resource: null,
+        accessTtlMs: 365 * 24 * 60 * 60 * 1000,
+      });
+      const validated = await tokens.validateAccessToken(issued.accessToken, { repoId: "r1", readOnlyRoute: false });
+      expect(validated.ok).toBe(true);
+      if (validated.ok) {
+        expect(validated.record.clientId).toBe("manual-api-token");
+      }
+
+      // Unknown non-sentinel clientId must still fail with CLIENT_NOT_FOUND
+      await expect(
+        tokens.issueToken({
+          clientId: "ghost-client",
+          repoId: "r1",
+          readOnly: false,
+          resource: null,
+        }),
+      ).rejects.toThrow(AuthGrantError);
+
+      // Disabling the repo revokes the manual token and blocks re-issuance
+      const disabled = await reg.setRepoEnabled("r1", false);
+      expect(disabled.revokedTokens).toBe(2);
+      expect((await tokens.validateAccessToken(issued.accessToken, { repoId: "r1", readOnlyRoute: false })).ok).toBe(false);
+      await expect(
+        tokens.issueToken({
+          clientId: MANUAL_API_TOKEN_CLIENT_ID,
+          repoId: "r1",
+          readOnly: false,
+          resource: null,
+        }),
+      ).rejects.toThrow(AuthGrantError);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("Self-Audit #2 & #3: suppresses SSE for unpersisted expired events, bounds read-path expiry sweep, and resets evictedBySize", () => {
+    const dir = makeTempDir("gmcp-34b-events-audit-");
+    const db = openFreshDb(dir);
+    try {
+      const bus = new SqliteEventBus(db, {
+        eventRetentionDays: 7,
+        eventMaxItemsPerRepo: 500,
+        eventTotalByteBudgetMb: 1,
+      });
+
+      const repoEvents: unknown[] = [];
+      const globalEvents: unknown[] = [];
+      bus.subscribe("r1", (m) => repoEvents.push(m));
+      bus.subscribeAll((m) => globalEvents.push(m));
+
+      // Recording an already-expired event must neither insert nor emit SSE
+      const oldTs = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+      bus.recordTool({
+        repoId: "r1",
+        requestId: "req-exp-1",
+        tool: "fs_read_batch",
+        summary: "expired event",
+        ok: true,
+        durationMs: 1,
+        ts: oldTs,
+      });
+      expect(repoEvents).toHaveLength(0);
+      expect(globalEvents).toHaveLength(0);
+      expect(db.raw.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM events").get()?.c).toBe(0);
+
+      // Seed 100 expired rows directly; a single read-path sweep must stay bounded to 64 rows
+      const expiredTsMs = Date.now() - 20 * 24 * 60 * 60 * 1000;
+      db.immediate(() => {
+        const ins = db.raw.query(
+          "INSERT INTO events (kind, id, repo_id, ts_ms, summary_json, payload_json, byte_size) VALUES ('tool', ?, 'r1', ?, ?, ?, ?)",
+        );
+        for (let i = 0; i < 100; i++) {
+          const payload = JSON.stringify({
+            id: `exp-${String(i).padStart(4, "0")}`,
+            repoId: "r1",
+            tool: "git_status",
+            summary: `old-${i}`,
+            ok: true,
+            ts: new Date(expiredTsMs + i).toISOString(),
+          });
+          ins.run(`exp-${String(i).padStart(4, "0")}`, expiredTsMs + i, payload, payload, Buffer.byteLength(payload, "utf8"));
+        }
+      });
+
+      bus.getRepoSummarySnapshot("r1");
+      const afterFirstRead = db.raw.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM events").get()?.c ?? 0;
+      expect(afterFirstRead).toBe(36); // 100 - 64 bounded sweep
+
+      bus.getRepoSummarySnapshot("r1");
+      const afterSecondRead = db.raw.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM events").get()?.c ?? 0;
+      expect(afterSecondRead).toBe(0);
+
+      // Verify evictedBySize resets to false once remainingBytes <= budgetBytes on normal insert
+      const bigBus = new SqliteEventBus(db, {
+        eventRetentionDays: 7,
+        eventMaxItemsPerRepo: 500,
+        eventTotalByteBudgetMb: 1,
+        eventMaxOutputChars: 300_000,
+      });
+      const bigStdout = "x".repeat(260_000);
+      for (let i = 0; i < 5; i++) {
+        bigBus.recordOutput({
+          repoId: "r1",
+          requestId: `req-out-${i}`,
+          command: `cmd-${i}`,
+          cwd: ".",
+          exitCode: 0,
+          timedOut: false,
+          overflow: false,
+          durationMs: 5,
+          stdout: bigStdout,
+          stderr: "",
+        });
+      }
+      expect(bigBus.getGlobalSnapshot().meta.evictedBySize).toBe(true);
+      // After eviction completes under 1MB, a small insert that does not evict resets evictedBySize to false
+      bigBus.recordTool({
+        repoId: "r1",
+        requestId: "req-small-1",
+        tool: "git_status",
+        summary: "small",
+        ok: true,
+        durationMs: 1,
+      });
+      expect(bigBus.getGlobalSnapshot().meta.evictedBySize).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("Self-Audit #4: catches tampering in registry setPausedWrites/setGitPolicyOverride, OAuth reads, and goals.repoId", async () => {
+    const dir = makeTempDir("gmcp-34b-consistency-extra-");
+    const db = openFreshDb(dir);
+    try {
+      const reg = new SqliteRepoRegistryStore(db);
+      const oauth = new SqliteOAuthStore(db);
+      const goals = new SqliteGoalsStore(db);
+
+      await reg.upsertRepo({
+        id: "r1",
+        name: "Repo One",
+        path: dir,
+        enabled: true,
+        profile: "standard",
+        allowWrite: true,
+        allowShell: false,
+      });
+      const client = await oauth.createClient(["https://gemini.google.com/callback"], { clientName: "OAuth Check" });
+      await goals.add("r1", { title: "Ship 34-B" });
+
+      // Tamper repositories.record_json.id -> caught by setPausedWrites and setGitPolicyOverride
+      db.raw.query("UPDATE repositories SET record_json = json_set(record_json, '$.id', 'tampered') WHERE id = 'r1'").run();
+      await expect(reg.setPausedWrites("r1", true)).rejects.toThrow("consistency mismatch");
+      await expect(reg.setGitPolicyOverride("r1", { commit: "deny" })).rejects.toThrow("consistency mismatch");
+      db.raw.query("UPDATE repositories SET record_json = json_set(record_json, '$.id', 'r1') WHERE id = 'r1'").run();
+
+      // Tamper oauth_clients.created_ms -> caught by getClient / listClients / getData / markClientAuthorized
+      db.raw.query("UPDATE oauth_clients SET created_ms = 1 WHERE client_id = ?").run(client.clientId);
+      await expect(oauth.getClient(client.clientId)).rejects.toThrow("consistency mismatch");
+      await expect(oauth.listClients()).rejects.toThrow("consistency mismatch");
+      await expect(oauth.getData()).rejects.toThrow("consistency mismatch");
+      await expect(oauth.markClientAuthorized(client.clientId)).rejects.toThrow("consistency mismatch");
+
+      // Restore oauth_clients.created_ms and tamper goals.record_json.repoId -> caught by validator
+      const rawClient = db.raw
+        .query<{ record_json: string }, [string]>("SELECT record_json FROM oauth_clients WHERE client_id = ?")
+        .get(client.clientId);
+      const parsedClient = JSON.parse(rawClient!.record_json) as { createdAt: number };
+      db.raw.query("UPDATE oauth_clients SET created_ms = ? WHERE client_id = ?").run(Math.trunc(parsedClient.createdAt), client.clientId);
+
+      db.raw.query("UPDATE goals SET record_json = json_set(record_json, '$.repoId', 'other-repo')").run();
+      const check = validateStoreRecordConsistency(db);
+      expect(check.ok).toBe(false);
+      expect(check.errors.some((e) => e.includes("goals(") && e.includes("repoId=other-repo"))).toBe(true);
     } finally {
       db.close();
     }

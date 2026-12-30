@@ -304,6 +304,8 @@ export class SqliteEventBus {
   /**
    * Keeps read paths (`getPage`, `getGlobalSnapshot`, `getOutputById`, etc.) strictly
    * read-only unless expired rows actually exist (checked via `events_retention` index).
+   * Sweeps at most `HOT_PATH_EXPIRED_LIMIT` expired rows per read to avoid stalling read
+   * endpoints with unbounded deletes or full-table SUM scans.
    * Transient write errors during opportunistic expiry sweeps never break read callers.
    */
   private pruneExpiredIfNeeded(nowMs = Date.now()): void {
@@ -313,10 +315,24 @@ export class SqliteEventBus {
       .get(cutoffMs);
     if (hit) {
       try {
-        const { sizeEvicted, remainingBytes } = this.db.immediate(() =>
-          this.pruneAllInTx(nowMs, this.policy),
-        );
-        this.applyEvictionStateAfterCommit(sizeEvicted, remainingBytes);
+        const remainingBytes = this.db.immediate(() => {
+          let totalBytes = this.readTotalBytesInTx();
+          const expiredBatch = this.db.raw
+            .query<{ kind: EventKind; id: string; byte_size: number }, [number, number]>(
+              "SELECT kind, id, byte_size FROM events WHERE ts_ms < ? ORDER BY ts_ms ASC, id ASC, kind ASC LIMIT ?",
+            )
+            .all(cutoffMs, HOT_PATH_EXPIRED_LIMIT);
+          if (expiredBatch.length > 0) {
+            const delByPk = this.db.raw.query("DELETE FROM events WHERE kind = ? AND id = ?");
+            for (const row of expiredBatch) {
+              if (delByPk.run(row.kind, row.id).changes > 0) {
+                totalBytes = Math.max(0, totalBytes - row.byte_size);
+              }
+            }
+          }
+          return totalBytes;
+        });
+        this.applyEvictionStateAfterCommit(0, remainingBytes, this.policy.totalByteBudgetMb * 1024 * 1024);
       } catch (err) {
         this.reportPersistenceError(err, "pruneExpiredIfNeeded");
       }
@@ -441,6 +457,7 @@ export class SqliteEventBus {
       const committed = this.db.immediate(() => {
         const cutoffMs = Date.now() - this.policy.retentionDays * MS_PER_DAY;
         let totalBytes = this.readTotalBytesInTx();
+        let inserted = false;
 
         if (tsMs >= cutoffMs) {
           this.db.raw
@@ -449,6 +466,7 @@ export class SqliteEventBus {
             )
             .run(kind, id, repoId, tsMs, summaryJson, payloadJson, byteSize);
           totalBytes += byteSize;
+          inserted = true;
         }
 
         // Bounded hot-path expiry sweep via events_retention index (never unbounded).
@@ -476,12 +494,21 @@ export class SqliteEventBus {
         totalBytes = Math.max(0, totalBytes - capRes.freedBytes);
 
         // Bounded global UTF-8 byte budget eviction (O(1) skip when under budget; zero SUM scan).
-        return this.evictOverBudgetInTx(this.policy, totalBytes, HOT_PATH_EVICTION_LIMIT);
+        const evicted = this.evictOverBudgetInTx(this.policy, totalBytes, HOT_PATH_EVICTION_LIMIT);
+        return {
+          inserted,
+          sizeEvicted: evicted.sizeEvicted,
+          remainingBytes: evicted.remainingBytes,
+        };
       });
 
       // Update in-memory byte total and eviction flag strictly AFTER commit.
-      this.applyEvictionStateAfterCommit(committed.sizeEvicted, committed.remainingBytes);
-      return true;
+      this.applyEvictionStateAfterCommit(
+        committed.sizeEvicted,
+        committed.remainingBytes,
+        this.policy.totalByteBudgetMb * 1024 * 1024,
+      );
+      return committed.inserted;
     } catch (err) {
       this.reportPersistenceError(err, `record:${kind}`);
       return false;

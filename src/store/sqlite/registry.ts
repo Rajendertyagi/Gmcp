@@ -173,14 +173,14 @@ export class SqliteRepoRegistryStore {
   async setPausedWrites(id: string, paused: boolean): Promise<{ found: boolean; registry: RepoRegistry }> {
     const result = await this.db.withBusyRetry(() =>
       this.db.immediate(() => {
-        using findStmt = this.db.raw.prepare<{ record_json: string }, [string]>(
-          "SELECT record_json FROM repositories WHERE id = ?",
+        using findStmt = this.db.raw.prepare<{ id: string; record_json: string }, [string]>(
+          "SELECT id, record_json FROM repositories WHERE id = ?",
         );
         const row = findStmt.get(id);
         if (!row) {
           return { found: false, registry: this.readAllSync() };
         }
-        const current = repoEntrySchema.parse(JSON.parse(row.record_json));
+        const current = this.parseAndAssertRow(row);
         const updated = repoEntrySchema.parse({ ...current, pausedWrites: paused });
         using updateStmt = this.db.raw.prepare(
           "UPDATE repositories SET record_json = ? WHERE id = ?",
@@ -203,14 +203,14 @@ export class SqliteRepoRegistryStore {
     const parsedOverride = override ? gitPolicyPatchSchema.parse(override) : undefined;
     const result = await this.db.withBusyRetry(() =>
       this.db.immediate(() => {
-        using findStmt = this.db.raw.prepare<{ record_json: string }, [string]>(
-          "SELECT record_json FROM repositories WHERE id = ?",
+        using findStmt = this.db.raw.prepare<{ id: string; record_json: string }, [string]>(
+          "SELECT id, record_json FROM repositories WHERE id = ?",
         );
         const row = findStmt.get(id);
         if (!row) {
           return { found: false, registry: this.readAllSync() };
         }
-        const current = repoEntrySchema.parse(JSON.parse(row.record_json));
+        const current = this.parseAndAssertRow(row);
         const nextEntry: RepoEntry = { ...current };
         if (parsedOverride && Object.keys(parsedOverride).length > 0) {
           nextEntry.gitPolicyOverride = parsedOverride;

@@ -1,6 +1,7 @@
 export {
   AuthGrantError,
   type AuthGrantErrorCode,
+  MANUAL_API_TOKEN_CLIENT_ID,
   revokeTokensByClientInTx,
   revokeTokensByRepoInTx,
   SqliteOAuthStore,

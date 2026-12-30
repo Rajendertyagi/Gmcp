@@ -127,9 +127,9 @@ export function validateStoreRecordConsistency(db: GmcpDatabase): ConsistencyVal
     );
     for (const row of stmt.iterate()) {
       const parsed = JSON.parse(row.record_json) as GoalItem;
-      if (parsed.id !== row.id || parsed.status !== row.status) {
+      if (parsed.repoId !== row.repo_id || parsed.id !== row.id || parsed.status !== row.status) {
         errors.push(
-          `goals(${row.repo_id}/${row.id}): indexed columns disagree with record_json (id=${parsed.id}, status=${parsed.status}).`,
+          `goals(${row.repo_id}/${row.id}): indexed columns disagree with record_json (repoId=${parsed.repoId}, id=${parsed.id}, status=${parsed.status}).`,
         );
       }
     }

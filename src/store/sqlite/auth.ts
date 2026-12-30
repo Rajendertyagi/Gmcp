@@ -149,12 +149,18 @@ function checkRepoEnabledInTx(db: GmcpDatabase, repoId: string): "ok" | "not_fou
   return parsed.enabled === true ? "ok" : "disabled";
 }
 
+export const MANUAL_API_TOKEN_CLIENT_ID = "manual-api-token";
+
 function assertGrantPrincipalsActiveInTx(
   db: GmcpDatabase,
   clientId: string | null,
   repoId: string | null,
 ): void {
-  if (clientId !== null && !isClientActiveInTx(db, clientId)) {
+  if (
+    clientId !== null &&
+    clientId !== MANUAL_API_TOKEN_CLIENT_ID &&
+    !isClientActiveInTx(db, clientId)
+  ) {
     throw new AuthGrantError("CLIENT_NOT_FOUND", `OAuth client "${clientId}" does not exist or was deleted.`);
   }
   if (repoId !== null) {
@@ -631,13 +637,30 @@ export class SqliteOAuthStore {
     return this.getData();
   }
 
+  private parseAndAssertClientRow(row: {
+    client_id: string;
+    created_ms: number;
+    authorized_ms: number | null;
+    record_json: string;
+  }): OAuthClient {
+    const parsed = JSON.parse(row.record_json) as OAuthClient;
+    const expectedAuthMs = parsed.authorizedAt !== undefined ? Math.trunc(parsed.authorizedAt) : null;
+    if (Math.trunc(parsed.createdAt) !== row.created_ms || expectedAuthMs !== row.authorized_ms) {
+      throw new Error(
+        `OAuth client consistency mismatch for "${row.client_id}": indexed columns disagree with record_json.`,
+      );
+    }
+    return parsed;
+  }
+
   async getData(): Promise<OAuthStoreData> {
-    using stmt = this.db.raw.prepare<{ client_id: string; record_json: string }, []>(
-      "SELECT client_id, record_json FROM oauth_clients",
-    );
+    using stmt = this.db.raw.prepare<
+      { client_id: string; created_ms: number; authorized_ms: number | null; record_json: string },
+      []
+    >("SELECT client_id, created_ms, authorized_ms, record_json FROM oauth_clients");
     const clients: Record<string, OAuthClient> = {};
     for (const row of stmt.all()) {
-      clients[row.client_id] = JSON.parse(row.record_json) as OAuthClient;
+      clients[row.client_id] = this.parseAndAssertClientRow(row);
     }
     return { schemaVersion: 1, clients };
   }
@@ -685,12 +708,13 @@ export class SqliteOAuthStore {
   }
 
   async getClient(clientId: string): Promise<OAuthClient | null> {
-    using stmt = this.db.raw.prepare<{ record_json: string }, [string]>(
-      "SELECT record_json FROM oauth_clients WHERE client_id = ?",
-    );
+    using stmt = this.db.raw.prepare<
+      { client_id: string; created_ms: number; authorized_ms: number | null; record_json: string },
+      [string]
+    >("SELECT client_id, created_ms, authorized_ms, record_json FROM oauth_clients WHERE client_id = ?");
     const row = stmt.get(clientId);
     if (!row) return null;
-    return JSON.parse(row.record_json) as OAuthClient;
+    return this.parseAndAssertClientRow(row);
   }
 
   async isRedirectAllowedForClient(clientId: string, redirectUri: string): Promise<boolean> {
@@ -702,12 +726,13 @@ export class SqliteOAuthStore {
   async markClientAuthorized(clientId: string): Promise<void> {
     await this.db.withBusyRetry(() =>
       this.db.immediate(() => {
-        using selectStmt = this.db.raw.prepare<{ record_json: string }, [string]>(
-          "SELECT record_json FROM oauth_clients WHERE client_id = ?",
-        );
+        using selectStmt = this.db.raw.prepare<
+          { client_id: string; created_ms: number; authorized_ms: number | null; record_json: string },
+          [string]
+        >("SELECT client_id, created_ms, authorized_ms, record_json FROM oauth_clients WHERE client_id = ?");
         const row = selectStmt.get(clientId);
         if (!row) return;
-        const client = JSON.parse(row.record_json) as OAuthClient;
+        const client = this.parseAndAssertClientRow(row);
         const now = Date.now();
         client.authorizedAt = now;
         using updateStmt = this.db.raw.prepare(
@@ -725,11 +750,14 @@ export class SqliteOAuthStore {
   }
 
   async listClients(): Promise<OAuthClientSummary[]> {
-    using stmt = this.db.raw.prepare<{ client_id: string; record_json: string }, []>(
-      "SELECT client_id, record_json FROM oauth_clients ORDER BY created_ms DESC, client_id ASC",
+    using stmt = this.db.raw.prepare<
+      { client_id: string; created_ms: number; authorized_ms: number | null; record_json: string },
+      []
+    >(
+      "SELECT client_id, created_ms, authorized_ms, record_json FROM oauth_clients ORDER BY created_ms DESC, client_id ASC",
     );
     return stmt.all().map((row) => {
-      const c = JSON.parse(row.record_json) as OAuthClient;
+      const c = this.parseAndAssertClientRow(row);
       return {
         clientId: row.client_id,
         redirectUris: [...c.redirectUris],
