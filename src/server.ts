@@ -9,8 +9,13 @@ import { killActiveCommands } from "./mcp/tools/cmd.ts";
 import { closeWebDebugSession } from "./util/cdp-client.ts";
 import { serveBrandIconPng, serveBrandIconSvg } from "./util/brand-icon.ts";
 import { logCrashCause } from "./ops/supervisor.ts";
-import { TailscaleFunnelController } from "./tunnel/tailscale.ts";
-import { TunnelWatchdog } from "./tunnel/watchdog.ts";
+import { TunnelOperationCoordinator } from "./tunnel/coordinator.ts";
+import {
+  isTailscaleOrigin,
+  TailscaleFunnelController,
+  type TailscaleFunnelControllerOptions,
+} from "./tunnel/tailscale.ts";
+import { TunnelWatchdog, type TunnelWatchdogOptions } from "./tunnel/watchdog.ts";
 import { GitService } from "./git/service.ts";
 import { GitApprovalQueue } from "./git/approvals.ts";
 import {
@@ -54,6 +59,26 @@ export interface StartGmcpServerOptions {
   portOverride?: number;
   /** Optional timeout (ms) for SQLite drain/close during stop() (defaults to 3000ms). */
   shutdownDrainTimeoutMs?: number;
+  /** Optional Tailscale controller hooks (used by integration tests). */
+  tailscaleOptions?: TailscaleFunnelControllerOptions;
+  /** Optional TunnelWatchdog overrides (used by integration tests). */
+  watchdogOptions?: Partial<
+    Pick<
+      TunnelWatchdogOptions,
+      | "intervalMs"
+      | "initialDelayMs"
+      | "probeTimeoutMs"
+      | "probeFn"
+      | "now"
+      | "random"
+      | "backoffScheduleMs"
+      | "jitterRatio"
+      | "postRestartVerifyDelayMs"
+      | "stableHealthResetMs"
+      | "scheduleFn"
+      | "clearScheduleFn"
+    >
+  >;
   /** Optional logger callback. */
   logger?: (message: string) => void;
   /** Optional exit callback for recovery/shutdown paths. */
@@ -69,6 +94,8 @@ export interface GmcpServerHandle {
   maintenance: MaintenanceController;
   runtime?: GmcpRuntime;
   recovery?: RecoveryServerHandle;
+  watchdog?: TunnelWatchdog;
+  tailscale?: TailscaleFunnelController;
   stop: (reason?: string) => Promise<void>;
 }
 
@@ -220,19 +247,30 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
 
   const runtime = new GmcpRuntime({ dataDir, env });
   const getPublicBaseUrl = () => runtime.config.publicBaseUrl;
+  const shutdownAbort = new AbortController();
+  const tunnelCoordinator = new TunnelOperationCoordinator(shutdownAbort.signal);
   let tailscale: TailscaleFunnelController | null = null;
 
   const maintenance = new MaintenanceController({
     dataDir,
     lock,
     stopTunnel: async () => {
-      await tailscale?.stop({ skipStatus: true });
+      tunnelCoordinator.begin("maintenance");
+      await tailscale?.stop({ skipStatus: true, preserveManagedIntent: true });
     },
     invalidateSessions: async () => {
       await closeAllSessions();
     },
     onDatabaseReopened: async (db) => {
       await runtime.rebuildStores(db);
+      if (tailscale) {
+        if (runtime.config.autoStartTailscaleFunnel) {
+          const url = runtime.config.publicBaseUrl.trim();
+          tailscale.setManagedIntent(true, isTailscaleOrigin(url) ? url : null);
+        } else {
+          tailscale.setManagedIntent(false, null);
+        }
+      }
     },
   });
   runtime.attachMaintenance(maintenance);
@@ -361,12 +399,12 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
 
   const tailscaleController = new TailscaleFunnelController({
     defaultHttpsPort: runtime.config.tailscaleHttpsPort,
+    ...options.tailscaleOptions,
   });
   tailscale = tailscaleController;
 
   const gitService = new GitService();
   const gitApprovals = new GitApprovalQueue();
-  const shutdownAbort = new AbortController();
 
   const watchdog = new TunnelWatchdog({
     port: listenPort,
@@ -375,37 +413,53 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     intervalMs: 60_000,
     probeTimeoutMs: 4_000,
     initialDelayMs: 3_000,
+    ...options.watchdogOptions,
     allowAutoHeal: true,
     isManagedTailscaleActive: () => tailscaleController.isManagedIntentActive(),
     getManagedTailscaleUrl: () => tailscaleController.getManagedUrl(),
     restartManagedTailscaleFn: async (ctx) => {
-      const combinedSignal = AbortSignal.any([ctx.signal, shutdownAbort.signal]);
-      if (combinedSignal.aborted || maintenance.getState() !== "idle") {
+      if (ctx.signal.aborted || shutdownAbort.signal.aborted) {
         return { ok: false, cancelled: true, error: "cancelled" };
       }
+      if (maintenance.getState() !== "idle") {
+        return { ok: false, cancelled: true, deferred: true, error: "deferred during maintenance" };
+      }
+      const op = tunnelCoordinator.begin("watchdog_recover", ctx.signal);
       const res = await tailscaleController.start(boundPort, runtime.config.tailscaleHttpsPort, {
-        signal: combinedSignal,
+        signal: op.signal,
         expectedManagedOrigin: ctx.expectedManagedOrigin,
         requireManagedIntent: true,
+        operationId: op.id,
       });
-      if (res.code === "cancelled" || combinedSignal.aborted) {
+      if (res.code === "cancelled" || !op.isCurrent()) {
         if (res.ok) {
-          await tailscaleController.stop({ skipStatus: true });
+          await tailscaleController.stop({
+            skipStatus: true,
+            onlyIfOperationId: op.id,
+            preserveManagedIntent: true,
+          });
         }
         return { ok: false, cancelled: true, error: res.error ?? "cancelled" };
       }
       if (res.ok && res.publicUrl) {
-        const stillValid =
-          !combinedSignal.aborted &&
-          maintenance.getState() === "idle" &&
-          tailscaleController.isManagedIntentActive() &&
-          normalizeOrigin(runtime.config.publicBaseUrl) === ctx.expectedManagedOrigin;
-        if (!stillValid) {
-          await tailscaleController.stop({ skipStatus: true });
+        let applied = false;
+        await runtime.configStore.update((c) => {
+          const stillValid =
+            op.isCurrent() &&
+            maintenance.getState() === "idle" &&
+            tailscaleController.isManagedIntentActive() &&
+            (!ctx.expectedManagedOrigin || normalizeOrigin(c.publicBaseUrl) === ctx.expectedManagedOrigin);
+          if (!stillValid) return c;
+          applied = true;
+          return res.publicUrl === c.publicBaseUrl ? c : { ...c, publicBaseUrl: res.publicUrl! };
+        });
+        if (!applied) {
+          await tailscaleController.stop({
+            skipStatus: true,
+            onlyIfOperationId: op.id,
+            preserveManagedIntent: true,
+          });
           return { ok: false, cancelled: true, error: "cancelled" };
-        }
-        if (res.publicUrl !== runtime.config.publicBaseUrl) {
-          await runtime.configStore.update((c) => ({ ...c, publicBaseUrl: res.publicUrl! }));
         }
         return { ok: true };
       }
@@ -461,6 +515,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       maintenance,
       watchdog,
       tailscale: tailscaleController,
+      tunnelCoordinator,
       version: VERSION,
       instanceId,
       dataDir,
@@ -486,6 +541,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       maintenance,
       watchdog,
       tailscale: tailscaleController,
+      tunnelCoordinator,
       getListeningPort: () => boundPort,
       getFallbackAdminToken: () => runtime.getCachedAdminToken(),
       onConfigReloaded: async () => {
@@ -569,23 +625,46 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     maintenance.startDailyBackupScheduler();
 
     if (runtime.config.autoStartTailscaleFunnel) {
+      const bootOp = tunnelCoordinator.begin("boot");
+      const initialManagedUrl = isTailscaleOrigin(runtime.config.publicBaseUrl)
+        ? runtime.config.publicBaseUrl.trim()
+        : null;
       void (async () => {
         try {
-          if (shutdownAbort.signal.aborted) return;
+          if (!bootOp.isCurrent()) return;
           logger(`[gmcp] auto-starting Tailscale Funnel on HTTPS port ${runtime.config.tailscaleHttpsPort}...`);
           const res = await tailscale.start(boundPort, runtime.config.tailscaleHttpsPort, {
-            signal: shutdownAbort.signal,
+            signal: bootOp.signal,
+            operationId: bootOp.id,
+            initialManagedUrl,
           });
-          if (shutdownAbort.signal.aborted || res.code === "cancelled") {
-            if (res.ok) await tailscale.stop({ skipStatus: true });
+          if (!bootOp.isCurrent() || res.code === "cancelled") {
+            if (res.ok) {
+              await tailscale.stop({
+                skipStatus: true,
+                onlyIfOperationId: bootOp.id,
+                preserveManagedIntent: true,
+              });
+            }
             return;
           }
           if (res.ok && res.publicUrl) {
-            if (res.publicUrl !== runtime.config.publicBaseUrl) {
-              await runtime.configStore.update((c) => ({ ...c, publicBaseUrl: res.publicUrl! }));
+            let applied = false;
+            await runtime.configStore.update((c) => {
+              if (!bootOp.isCurrent()) return c;
+              applied = true;
+              return res.publicUrl === c.publicBaseUrl ? c : { ...c, publicBaseUrl: res.publicUrl! };
+            });
+            if (!applied) {
+              await tailscale.stop({
+                skipStatus: true,
+                onlyIfOperationId: bootOp.id,
+                preserveManagedIntent: true,
+              });
+              return;
             }
             logger(`[gmcp] Tailscale Funnel active at ${res.publicUrl}`);
-            if (!shutdownAbort.signal.aborted) {
+            if (bootOp.isCurrent()) {
               void watchdog.resetAndProbe();
             }
           } else {
@@ -645,6 +724,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       // 1. Stop new HTTP intake and DB-gated requests immediately, dispose approvals, and abort shutdown signal.
       maintenance.beginShutdownDrain();
       gitApprovals.dispose();
+      tunnelCoordinator.abortAll("shutdown");
       shutdownAbort.abort();
       const gracefulHttpStop = server.stop(false).catch(() => {});
       logger(`[gmcp] received ${reason}, shutting down`);
@@ -756,6 +836,8 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     port: boundPort,
     maintenance,
     runtime,
+    watchdog,
+    tailscale: tailscaleController,
     stop,
   };
 }

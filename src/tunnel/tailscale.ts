@@ -53,6 +53,14 @@ export interface TailscaleStartOptions {
   signal?: AbortSignal;
   expectedManagedOrigin?: string;
   requireManagedIntent?: boolean;
+  operationId?: number;
+  initialManagedUrl?: string | null;
+}
+
+export interface TailscaleStopOptions {
+  skipStatus?: boolean;
+  preserveManagedIntent?: boolean;
+  onlyIfOperationId?: number;
 }
 
 export interface TailscaleStartResult {
@@ -102,6 +110,12 @@ function normalizeOrigin(rawUrl: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+export function isTailscaleOrigin(rawUrl: string): boolean {
+  const origin = normalizeOrigin(rawUrl);
+  if (!origin) return false;
+  return /^https:\/\/[a-z0-9.-]+\.ts\.net(?::\d+)?$/i.test(origin);
 }
 
 export function parseTailscaleOutput(text: string, opts?: { complete?: boolean }): TailscaleParsedOutput {
@@ -352,6 +366,8 @@ export class TailscaleFunnelController {
 
   private lock: Promise<void> = Promise.resolve();
   private proc: ManagedFunnelProcess | null = null;
+  private activeOperationId: number | null = null;
+  private internalOpSeq = 0;
   private running = false;
   private wantRunning = false;
   private lastManagedUrl: string | null = null;
@@ -383,11 +399,12 @@ export class TailscaleFunnelController {
     return run;
   }
 
-  private async killManagedProc(graceMs = 2_500): Promise<boolean> {
-    const p = this.proc;
-    this.proc = null;
-    this.running = false;
+  private async killProcInstance(p: ManagedFunnelProcess | null, graceMs = 2_500): Promise<boolean> {
     if (!p) return false;
+    if (this.proc === p) {
+      this.proc = null;
+      this.running = false;
+    }
     try {
       p.kill();
     } catch {
@@ -401,6 +418,13 @@ export class TailscaleFunnelController {
       await killPidTreeSafe(p.pid);
     }
     return true;
+  }
+
+  private async killManagedProc(graceMs = 2_500): Promise<boolean> {
+    const p = this.proc;
+    this.proc = null;
+    this.running = false;
+    return this.killProcInstance(p, graceMs);
   }
 
   private async turnOffOwnedFunnelPort(
@@ -436,6 +460,19 @@ export class TailscaleFunnelController {
 
   isManagedIntentActive(): boolean {
     return this.wantRunning;
+  }
+
+  setManagedIntent(active: boolean, managedUrl?: string | null): void {
+    this.wantRunning = active;
+    if (!active) {
+      this.lastManagedUrl = null;
+    } else if (managedUrl !== undefined) {
+      this.lastManagedUrl = managedUrl ? (normalizeOrigin(managedUrl) ?? null) : null;
+    }
+  }
+
+  getActiveOperationId(): number | null {
+    return this.activeOperationId;
   }
 
   getPublicUrl(): string | null {
@@ -505,6 +542,9 @@ export class TailscaleFunnelController {
   ): Promise<TailscaleStartResult> {
     return this.withLock(async () => {
       const signal = opts?.signal;
+      const opId = opts?.operationId ?? ++this.internalOpSeq;
+      const wasAlreadyManaged = this.wantRunning;
+
       const checkCancelledBeforeSpawn = (): TailscaleStartResult | null => {
         if (signal?.aborted) {
           return {
@@ -524,11 +564,21 @@ export class TailscaleFunnelController {
             status: this.getCachedStatus(),
           };
         }
-        if (opts?.expectedManagedOrigin) {
+        if (opts?.expectedManagedOrigin !== undefined && opts.expectedManagedOrigin !== "") {
           const currentManaged = this.getManagedUrl();
           const expected = normalizeOrigin(opts.expectedManagedOrigin) ?? opts.expectedManagedOrigin.trim().toLowerCase();
-          const actual = currentManaged ? (normalizeOrigin(currentManaged) ?? currentManaged.trim().toLowerCase()) : "";
-          if (!actual || actual !== expected) {
+          if (currentManaged) {
+            const actual = normalizeOrigin(currentManaged) ?? currentManaged.trim().toLowerCase();
+            if (actual !== expected) {
+              return {
+                ok: false,
+                code: "cancelled",
+                httpsPort,
+                error: "Managed Tailscale origin changed before restart.",
+                status: this.getCachedStatus(),
+              };
+            }
+          } else if (!isTailscaleOrigin(expected)) {
             return {
               ok: false,
               code: "cancelled",
@@ -544,6 +594,18 @@ export class TailscaleFunnelController {
       const preCancel = checkCancelledBeforeSpawn();
       if (preCancel) return preCancel;
 
+      // Establish managed intent BEFORE preflight/spawn so transient startup failures
+      // (e.g. Tailscale daemon still booting, timeout, or CLI blip) automatically recover.
+      if (!opts?.requireManagedIntent) {
+        this.wantRunning = true;
+        if (opts?.initialManagedUrl && !this.lastManagedUrl) {
+          const normalizedInitial = normalizeOrigin(opts.initialManagedUrl);
+          if (normalizedInitial && isTailscaleOrigin(normalizedInitial)) {
+            this.lastManagedUrl = normalizedInitial;
+          }
+        }
+      }
+
       await this.killManagedProc();
       this.httpsPort = httpsPort;
       this.publicUrl = undefined;
@@ -556,6 +618,9 @@ export class TailscaleFunnelController {
       if (postPreflightCancel) return postPreflightCancel;
 
       if (!backend.installed || !backend.binPath) {
+        if (!wasAlreadyManaged && !opts?.requireManagedIntent) {
+          this.wantRunning = false;
+        }
         this.lastErrorCode = "not_installed";
         this.lastError = backend.detail;
         return {
@@ -590,6 +655,7 @@ export class TailscaleFunnelController {
       }
 
       this.proc = child;
+      this.activeOperationId = opId;
       let combinedOutput = "";
       let settled = false;
 
@@ -612,7 +678,10 @@ export class TailscaleFunnelController {
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
         void (async () => {
-          await this.killManagedProc(1_000);
+          await this.killProcInstance(child, 1_000);
+          if (this.activeOperationId === opId) {
+            this.activeOperationId = null;
+          }
           resolveStartup({
             ok: false,
             code: "cancelled",
@@ -717,8 +786,14 @@ export class TailscaleFunnelController {
           settled = true;
           clearTimeout(timer);
           signal?.removeEventListener("abort", onAbort);
+          if (!wasAlreadyManaged && !opts?.requireManagedIntent) {
+            this.wantRunning = false;
+          }
           void (async () => {
-            await this.killManagedProc();
+            await this.killProcInstance(child);
+            if (this.activeOperationId === opId) {
+              this.activeOperationId = null;
+            }
             resolveStartup({ ...fatal, status: this.getCachedStatus() });
           })();
           return;
@@ -734,6 +809,7 @@ export class TailscaleFunnelController {
           this.lastManagedUrl = parsed.publicUrl;
           this.ownedLocalPort = localPort;
           this.ownedHttpsPort = httpsPort;
+          this.activeOperationId = opId;
           this.clearErrorState();
           finish({
             ok: true,
@@ -786,9 +862,15 @@ export class TailscaleFunnelController {
             this.proc = null;
             this.running = false;
           }
+          if (this.activeOperationId === opId) {
+            this.activeOperationId = null;
+          }
           const finalParsed = parseTailscaleOutput(combinedOutput, { complete: true });
           const fatal = classifyParsed(finalParsed);
           if (fatal) {
+            if (!wasAlreadyManaged && !opts?.requireManagedIntent) {
+              this.wantRunning = false;
+            }
             finish({ ...fatal, status: this.getCachedStatus() });
             return;
           }
@@ -809,16 +891,24 @@ export class TailscaleFunnelController {
     });
   }
 
-  async stop(opts?: { skipStatus?: boolean }): Promise<TailscaleStopResult> {
+  async stop(opts?: TailscaleStopOptions): Promise<TailscaleStopResult> {
     return this.withLock(async () => {
       const skipStatus = opts?.skipStatus === true;
+      if (opts?.onlyIfOperationId !== undefined && this.activeOperationId !== opts.onlyIfOperationId) {
+        const status = skipStatus ? this.getCachedStatus() : await this.getStatus();
+        return { ok: true, stopped: false, funnelTurnedOff: false, status };
+      }
+
       const ownedHttpsPort = this.ownedHttpsPort;
       const ownedLocalPort = this.ownedLocalPort;
       const binPath = this.lastBackend?.binPath ?? findTailscaleBin();
 
       const stopped = await this.killManagedProc(skipStatus ? 1_000 : 2_500);
-      this.wantRunning = false;
-      this.lastManagedUrl = null;
+      this.activeOperationId = null;
+      if (opts?.preserveManagedIntent !== true) {
+        this.wantRunning = false;
+        this.lastManagedUrl = null;
+      }
       this.publicUrl = undefined;
       this.ownedLocalPort = null;
       this.ownedHttpsPort = null;

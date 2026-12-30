@@ -128,6 +128,7 @@ interface ActiveWorkerState {
   ipcCapable: boolean;
   shutdownSent: boolean;
   stopEscalationTimer: ReturnType<typeof setTimeout> | null;
+  forceKillVerifyTimer: ReturnType<typeof setTimeout> | null;
 }
 
 async function resolvePortTarget(
@@ -180,6 +181,10 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
   const killPidTree = options.killPidTreeFn ?? killPidTreeSafe;
   const verifyIdentity = options.verifyProcessIdentityFn ?? verifyWinProcessIdentity;
 
+  if (options.signal?.aborted) {
+    return 0;
+  }
+
   let stopRequested = false;
   let stopReason = "stop";
   let activeWorker: ActiveWorkerState | null = null;
@@ -190,29 +195,46 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
     ? AbortSignal.any([stopController.signal, options.signal])
     : stopController.signal;
 
-  const escalateKill = (worker: ActiveWorkerState, reason: string): void => {
-    const { proc, job, jobAttached, startedAtMs } = worker;
+  const directHandleKill = (proc: ReturnType<typeof Bun.spawn>): void => {
+    if (proc.exitCode !== null) return;
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      try {
+        proc.kill();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const runFallbackTermination = (worker: ActiveWorkerState, reason: string): void => {
+    const { proc, startedAtMs } = worker;
     // Never terminate by PID after the worker subprocess has exited (prevents PID-reuse kills).
     if (proc.exitCode !== null) return;
 
-    if (jobAttached && job && !job.isClosed()) {
-      try {
-        job.terminate(1);
-        return;
-      } catch {
-        // Fall through to handle-safe fallback below if TerminateJobObject threw.
-      }
-    }
-
-    // Degraded mode (no Job Object attached): verify process identity & lifetime
-    // before invoking PID-tree termination while the live Subprocess handle reserves the PID.
+    // Degraded mode / fallback: verify process identity & lifetime before invoking
+    // PID-tree termination while the live Subprocess handle reserves the PID.
     if (process.platform === "win32" && typeof proc.pid === "number" && proc.pid > 0) {
       const idCheck = verifyIdentity(proc.pid, {
         startedAtMs,
         ...(workerExecPath ? { execPath: workerExecPath } : {}),
       });
       if (idCheck.alive && idCheck.verified && proc.exitCode === null) {
-        void Promise.resolve(killPidTree(proc.pid)).catch(() => {});
+        void (async () => {
+          try {
+            await Promise.race([
+              Promise.resolve(killPidTree(proc.pid)).catch(() => {}),
+              Bun.sleep(1_500),
+            ]);
+          } catch {
+            // ignore
+          }
+          // If taskkill failed or did not terminate the worker, fall back to direct OS handle kill.
+          if (proc.exitCode === null) {
+            directHandleKill(proc);
+          }
+        })();
         return;
       }
       console.warn(
@@ -220,13 +242,49 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
       );
     }
 
-    if (proc.exitCode === null) {
+    directHandleKill(proc);
+  };
+
+  const escalateKill = (worker: ActiveWorkerState, reason: string): void => {
+    const { proc, job, jobAttached } = worker;
+    if (proc.exitCode !== null) return;
+
+    if (jobAttached && job && !job.isClosed()) {
+      let terminated: boolean;
       try {
-        proc.kill();
+        terminated = job.terminate(1) === true;
+      } catch {
+        terminated = false;
+      }
+      if (terminated) {
+        // Bounded verification: if TerminateJobObject returned non-zero but the worker
+        // handle still has not exited promptly, escalate to identity-safe fallback.
+        if (!worker.forceKillVerifyTimer) {
+          const verifyMs = Math.min(1_000, gracefulStopTimeoutMs);
+          worker.forceKillVerifyTimer = setTimeout(() => {
+            worker.forceKillVerifyTimer = null;
+            if (proc.exitCode === null) {
+              console.warn(
+                `[gmcp-supervisor] worker pid=${proc.pid} still alive ${verifyMs}ms after TerminateJobObject; escalating fallback`,
+              );
+              runFallbackTermination(worker, "job_terminate_verify_timeout");
+            }
+          }, verifyMs);
+          worker.forceKillVerifyTimer.unref?.();
+        }
+        return;
+      }
+      console.warn(
+        `[gmcp-supervisor] TerminateJobObject failed for pid=${proc.pid} (${reason}); escalating to identity-safe fallback`,
+      );
+      try {
+        job.close();
       } catch {
         // ignore
       }
     }
+
+    runFallbackTermination(worker, reason);
   };
 
   const stopWorkerGracefullyOrEscalate = (worker: ActiveWorkerState, reason: string): void => {
@@ -318,28 +376,38 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
         delete spawnEnv.GMCP_JOB_BARRIER;
       }
 
-      const proc = Bun.spawn(workerArgv, {
-        env: spawnEnv,
-        stdin: stdio,
-        stdout: stdio,
-        stderr: stdio,
-        ipc(message: unknown) {
-          if (!message || typeof message !== "object") return;
-          const msg = message as { type?: unknown };
-          if (msg.type === "gmcp:boot_wait") {
-            if (currentWorker) currentWorker.ipcCapable = true;
-            if (assignDone) {
-              sendJobAssigned();
-            } else {
-              pendingBootWait = true;
+      let proc: ReturnType<typeof Bun.spawn>;
+      try {
+        proc = Bun.spawn(workerArgv, {
+          env: spawnEnv,
+          stdin: stdio,
+          stdout: stdio,
+          stderr: stdio,
+          ipc(message: unknown) {
+            if (!message || typeof message !== "object") return;
+            const msg = message as { type?: unknown };
+            if (msg.type === "gmcp:boot_wait") {
+              if (currentWorker) currentWorker.ipcCapable = true;
+              if (assignDone) {
+                sendJobAssigned();
+              } else {
+                pendingBootWait = true;
+              }
+              return;
             }
-            return;
-          }
-          if (msg.type === "gmcp:ready") {
-            if (currentWorker) currentWorker.ipcCapable = true;
-          }
-        },
-      });
+            if (msg.type === "gmcp:ready") {
+              if (currentWorker) currentWorker.ipcCapable = true;
+            }
+          },
+        });
+      } catch (spawnErr) {
+        try {
+          job?.close();
+        } catch {
+          // ignore
+        }
+        throw spawnErr;
+      }
 
       currentWorker = {
         proc,
@@ -349,6 +417,7 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
         ipcCapable: enableJobBarrier,
         shutdownSent: false,
         stopEscalationTimer: null,
+        forceKillVerifyTimer: null,
       };
       activeWorker = currentWorker;
 
@@ -398,6 +467,10 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
         if (currentWorker.stopEscalationTimer) {
           clearTimeout(currentWorker.stopEscalationTimer);
           currentWorker.stopEscalationTimer = null;
+        }
+        if (currentWorker.forceKillVerifyTimer) {
+          clearTimeout(currentWorker.forceKillVerifyTimer);
+          currentWorker.forceKillVerifyTimer = null;
         }
         activeWorker = null;
         // Deterministic OS-level cleanup: closing the Job handle triggers KILL_ON_JOB_CLOSE

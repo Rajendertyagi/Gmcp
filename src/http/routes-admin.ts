@@ -13,6 +13,7 @@ import type { RepoEventBus } from "../mcp/events.ts";
 import { openFolderInExplorer } from "../mcp/tools/panel.ts";
 import { checkRepoAvailability, repoEntrySchema } from "../repos/registry.ts";
 import { checkOAuthDiscovery, checkPublicHealth } from "../tunnel/health-check.ts";
+import type { TunnelOperationCoordinator } from "../tunnel/coordinator.ts";
 import type { TailscaleFunnelController } from "../tunnel/tailscale.ts";
 import type { TunnelWatchdog } from "../tunnel/watchdog.ts";
 import { invalidateSessionsForConfigChange } from "../mcp/transport.ts";
@@ -29,6 +30,7 @@ export interface AdminRouteDeps {
   maintenance?: MaintenanceController;
   watchdog?: TunnelWatchdog;
   tailscale?: TailscaleFunnelController;
+  tunnelCoordinator?: TunnelOperationCoordinator;
   version: string;
   instanceId: string;
   dataDir: string;
@@ -281,15 +283,11 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         patch.activeRepoId = trimmedRepoId;
       }
 
-      // Stop managed Tailscale Funnel (and cancel any scheduled/in-flight watchdog recovery)
+      // Stop managed Tailscale Funnel (and cancel any in-flight boot/manual/watchdog operation)
       // if user overrides or clears publicBaseUrl.
       let stoppedManagedTailscale = false;
-      if (
-        patch.publicBaseUrl !== undefined &&
-        deps.tailscale &&
-        (deps.tailscale.isRunning() || deps.tailscale.isManagedIntentActive())
-      ) {
-        const managedUrl = deps.tailscale.getManagedUrl();
+      if (patch.publicBaseUrl !== undefined) {
+        const managedUrl = deps.tailscale?.getManagedUrl() ?? null;
         const norm = (s: string) => {
           try {
             return new URL(s).origin.toLowerCase();
@@ -297,10 +295,16 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
             return s.trim().replace(/\/+$/, "").toLowerCase();
           }
         };
-        if (!patch.publicBaseUrl || (managedUrl && norm(patch.publicBaseUrl) !== norm(managedUrl))) {
+        const matchesManaged = Boolean(managedUrl && patch.publicBaseUrl && norm(patch.publicBaseUrl) === norm(managedUrl));
+        if (!matchesManaged) {
+          // Advance unified operation ownership BEFORE stopping/updating so any in-flight
+          // boot auto-start, manual start, or watchdog recovery cannot overwrite this setting.
+          deps.tunnelCoordinator?.begin("external_url");
           deps.watchdog?.cancelRecovery();
-          await deps.tailscale.stop();
-          stoppedManagedTailscale = true;
+          if (deps.tailscale && (deps.tailscale.isRunning() || deps.tailscale.isManagedIntentActive())) {
+            await deps.tailscale.stop();
+            stoppedManagedTailscale = true;
+          }
         }
       }
 

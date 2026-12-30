@@ -9,6 +9,7 @@ import { startGmcpServer, type GmcpServerHandle } from "../src/server.ts";
 import { acquireDataDirLock } from "../src/store/database.ts";
 import { getCrashLogPath, RESTART_EXIT_CODE, runSupervised } from "../src/ops/supervisor.ts";
 import { waitForPortAvailable } from "../src/ops/restart-policy.ts";
+import { checkPublicHealth } from "../src/tunnel/health-check.ts";
 import {
   inspectFunnelOwnerForPort,
   TailscaleFunnelController,
@@ -19,7 +20,6 @@ import {
   RECOVERY_BACKOFF_MS,
   RECOVERY_MAX_BACKOFF_MS,
   TunnelWatchdog,
-  type WatchdogRestartContext,
 } from "../src/tunnel/watchdog.ts";
 
 const tempDirs: string[] = [];
@@ -76,19 +76,88 @@ afterEach(async () => {
 });
 
 describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () => {
-  test("G1: graceful shutdown drains active DB op, cancels in-flight tunnel restart, and releases lock", async () => {
+  test("G1: graceful shutdown drains active DB op, cancels in-flight production tunnel restart, and releases lock", async () => {
     const dataDir = await makeTempDir("gmcp-wp6-g1-");
+    const initialTsUrl = makeHttps(makeTsHost("g1-prod"));
+    let spawnCount = 0;
+    let recoveryProcKilled = false;
+    let secondSpawnEntered!: () => void;
+    const secondSpawnEnteredPromise = new Promise<void>((r) => {
+      secondSpawnEntered = r;
+    });
+
     const h = await startGmcpServer({
       dataDir,
       portOverride: 0,
-      disableBackgroundServices: true,
+      disableBackgroundServices: false,
       disableBrowserOpen: true,
       registerSignalHandlers: false,
       logger: () => {},
+      tailscaleOptions: {
+        preflightFn: async () => ({
+          installed: true,
+          binPath: "tailscale",
+          backendState: "Running",
+          ready: true,
+          detail: "ready",
+        }),
+        spawnFn: (): ManagedFunnelProcess => {
+          spawnCount += 1;
+          if (spawnCount === 1) {
+            let resolveFirst!: (code: number) => void;
+            return {
+              stdout: new ReadableStream<Uint8Array>({
+                start(c) {
+                  c.enqueue(new TextEncoder().encode(`Available on ${initialTsUrl}/\n`));
+                },
+              }),
+              stderr: new ReadableStream<Uint8Array>({ start() {} }),
+              exited: new Promise<number>((r) => {
+                resolveFirst = r;
+              }),
+              kill() {
+                resolveFirst(0);
+              },
+            };
+          }
+          secondSpawnEntered();
+          let resolveSecond!: (code: number) => void;
+          return {
+            stdout: new ReadableStream<Uint8Array>({ start() {} }),
+            stderr: new ReadableStream<Uint8Array>({ start() {} }),
+            exited: new Promise<number>((r) => {
+              resolveSecond = r;
+            }),
+            kill() {
+              recoveryProcKilled = true;
+              resolveSecond(1);
+            },
+          };
+        },
+        runCommandFn: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+      },
+      watchdogOptions: {
+        initialDelayMs: 60_000,
+        intervalMs: 60_000,
+        probeFn: async () => ({ configured: true, ok: false, reason: "unreachable" }),
+      },
     });
     expect(h).not.toBeNull();
     handles.push(h!);
 
+    const adminToken = await h!.maintenance.runDbOperation(() => h!.runtime!.stores.tokens.getAdminToken());
+    const headers = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
+
+    // Start managed Funnel via the real HTTP route so production wiring owns it.
+    const startRes = await fetch(`${h!.url}/api/admin/tunnel/tailscale/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ httpsPort: 443 }),
+    });
+    expect(startRes.status).toBe(200);
+    expect(h!.runtime!.config.publicBaseUrl).toBe(initialTsUrl);
+
+    // Hold an active DB op to verify graceful drain waits for it before closing SQLite.
     let releaseDbOp!: () => void;
     let dbOpEntered!: () => void;
     const dbEnteredPromise = new Promise<void>((r) => {
@@ -98,7 +167,6 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
       releaseDbOp = r;
     });
     let dbCompletedBeforeClose = false;
-
     const dbOp = h!.maintenance.runDbOperation(async () => {
       dbOpEntered();
       await dbHoldPromise;
@@ -107,82 +175,21 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     });
     await dbEnteredPromise;
 
-    let spawnedProcKilled = false;
-    let releaseExit!: (code: number) => void;
-    let spawnEntered!: () => void;
-    const spawnEnteredPromise = new Promise<void>((r) => {
-      spawnEntered = r;
-    });
-    const ctrl = new TailscaleFunnelController({
-      preflightFn: async () => ({
-        installed: true,
-        binPath: "tailscale",
-        backendState: "Running",
-        ready: true,
-        detail: "ready",
-      }),
-      spawnFn: (): ManagedFunnelProcess => {
-        spawnEntered();
-        return {
-          stdout: new ReadableStream<Uint8Array>({ start() {} }),
-          stderr: new ReadableStream<Uint8Array>({ start() {} }),
-          exited: new Promise<number>((r) => {
-            releaseExit = r;
-          }),
-          kill() {
-            spawnedProcKilled = true;
-            releaseExit(1);
-          },
-        };
-      },
-      runCommandFn: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
-    });
-
-    let restartStarted!: () => void;
-    const restartStartedPromise = new Promise<void>((r) => {
-      restartStarted = r;
-    });
-    let observedSignalAborted = false;
-    let configWrites = 0;
-    const tsUrl = makeHttps(makeTsHost("g1-test"));
-
-    const wd = new TunnelWatchdog({
-      port: h!.port,
-      instanceId: h!.instanceId,
-      getPublicBaseUrl: () => tsUrl,
-      initialDelayMs: 0,
-      isManagedTailscaleActive: () => true,
-      getManagedTailscaleUrl: () => tsUrl,
-      probeFn: async () => ({ configured: true, ok: false, reason: "unreachable" }),
-      restartManagedTailscaleFn: async (ctx) => {
-        restartStarted();
-        const res = await ctrl.start(h!.port, 443, { signal: ctx.signal });
-        observedSignalAborted = ctx.signal.aborted;
-        if (res.ok && !ctx.signal.aborted) {
-          configWrites += 1;
-        }
-        return { ok: res.ok, cancelled: res.code === "cancelled", ...(res.error ? { error: res.error } : {}) };
-      },
-    });
-
-    await wd.probeNow();
-    const secondProbe = wd.probeNow();
-    await Promise.all([restartStartedPromise, spawnEnteredPromise]);
-    // Let start() attach its abort listener on the next microtask before suspending.
+    // Trigger real production watchdog recovery (1st failure = degraded, 2nd = offline + heal).
+    await h!.watchdog!.resetAndProbe();
+    const healProbe = h!.watchdog!.probeNow();
+    await secondSpawnEnteredPromise;
     await Promise.resolve();
 
-    const suspendPromise = wd.suspend();
-    const tsStopPromise = ctrl.stop({ skipStatus: true });
+    // Initiate real server shutdown while both DB op and Funnel recovery are in flight.
     const serverStopPromise = h!.stop("test_g1_shutdown");
-
-    await Promise.all([secondProbe, suspendPromise, tsStopPromise]);
+    await healProbe;
     releaseDbOp();
     await dbOp;
     await serverStopPromise;
 
-    expect(observedSignalAborted).toBe(true);
-    expect(spawnedProcKilled).toBe(true);
-    expect(configWrites).toBe(0);
+    expect(recoveryProcKilled).toBe(true);
+    expect(h!.runtime!.config.publicBaseUrl).toBe(initialTsUrl);
     expect(dbCompletedBeforeClose).toBe(true);
     const reacquired = acquireDataDirLock(dataDir);
     expect(reacquired.held).toBe(true);
@@ -342,6 +349,85 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
       abortUnverified.abort();
       expect(await supUnverified).toBe(0);
       expect(unverifiedKillPids).toEqual([]);
+    }
+
+    // Pre-aborted signal must return 0 immediately without spawning a worker.
+    const preAbortedSentinel = path.join(dataDir, "pre-aborted.txt");
+    const preAborted = new AbortController();
+    preAborted.abort("already_aborted");
+    const preAbortedCode = await runSupervised({
+      dataDir,
+      argv: [process.execPath, "-e", `require("node:fs").writeFileSync(${JSON.stringify(preAbortedSentinel)}, "ran")`],
+      enableJobBarrier: false,
+      skipPortCheck: true,
+      maxRestarts: 0,
+      signal: preAborted.signal,
+      stdio: "ignore",
+    });
+    expect(preAbortedCode).toBe(0);
+    expect(existsSync(preAbortedSentinel)).toBe(false);
+
+    // Job handle must be closed if Bun.spawn() throws.
+    let closedOnSpawnFailure = false;
+    await expect(
+      runSupervised({
+        dataDir,
+        argv: [path.join(dataDir, "nonexistent-gmcp-worker-binary-xyz.exe")],
+        enableJobBarrier: false,
+        skipPortCheck: true,
+        maxRestarts: 0,
+        createJobObjectFn: () => ({
+          assignPid: () => true,
+          terminate: () => true,
+          close: () => {
+            closedOnSpawnFailure = true;
+          },
+          isClosed: () => closedOnSpawnFailure,
+        }),
+        stdio: "ignore",
+      }),
+    ).rejects.toThrow();
+    expect(closedOnSpawnFailure).toBe(true);
+
+    // Failed job.terminate() (returns false) + failed killPidTreeFn must escalate to direct handle kill without hanging.
+    let fakeJobClosed = false;
+    let fakeJobTerminateCalls = 0;
+    let failedTaskkillCalls = 0;
+    const abortFailedTerminate = new AbortController();
+    const supFailedTerminate = runSupervised({
+      dataDir,
+      argv: [process.execPath, "-e", "setTimeout(() => {}, 30000);"],
+      enableJobBarrier: false,
+      skipPortCheck: true,
+      maxRestarts: 0,
+      createJobObjectFn: () => ({
+        assignPid: () => true,
+        terminate: () => {
+          fakeJobTerminateCalls += 1;
+          return false;
+        },
+        close: () => {
+          fakeJobClosed = true;
+        },
+        isClosed: () => fakeJobClosed,
+      }),
+      verifyProcessIdentityFn: () => ({ alive: true, verified: true }),
+      killPidTreeFn: async () => {
+        failedTaskkillCalls += 1;
+        throw new Error("simulated taskkill failure");
+      },
+      signal: abortFailedTerminate.signal,
+      stdio: "ignore",
+    });
+    await Bun.sleep(100);
+    const killStartMs = Date.now();
+    abortFailedTerminate.abort();
+    expect(await supFailedTerminate).toBe(0);
+    expect(Date.now() - killStartMs).toBeLessThan(4_000);
+    expect(fakeJobTerminateCalls).toBe(1);
+    expect(fakeJobClosed).toBe(true);
+    if (process.platform === "win32") {
+      expect(failedTaskkillCalls).toBe(1);
     }
   });
 
@@ -543,104 +629,299 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     wd.stop();
   });
 
-  test("G7: in-flight AbortSignal cancels Tailscale start inside withLock() (P1-4) and owned-handler check protects foreign Funnels", async () => {
-    let childKilled = false;
-    let resolveChildExit!: (code: number) => void;
-    let secondSpawnEntered!: () => void;
-    const secondSpawnEnteredPromise = new Promise<void>((r) => {
-      secondSpawnEntered = r;
-    });
-    let spawnCount = 0;
+  test("G7: production unified cancellation (P1-3), boot-failure auto-recovery (P1-2), and owned-handler Funnel protection", async () => {
     const managedUrl = makeHttps(makeTsHost("g7-managed"));
+    const newerManualUrl = makeHttps(makeTsHost("g7-newer"));
+    const externalUrl = makeHttps("g7-external.example.test");
     const boxHost = makeTsHost("my-box");
     const boxUrl = makeHttps(boxHost);
 
-    const ctrl = new TailscaleFunnelController({
-      preflightFn: async () => ({
-        installed: true,
-        binPath: "tailscale",
-        backendState: "Running",
-        ready: true,
-        detail: "ready",
-      }),
-      spawnFn: (): ManagedFunnelProcess => {
-        spawnCount += 1;
-        if (spawnCount === 1) {
-          let resolveFirstExit!: (code: number) => void;
-          return {
-            stdout: new ReadableStream<Uint8Array>({
-              start(c) {
-                c.enqueue(new TextEncoder().encode(`Available on ${managedUrl}/\n`));
-              },
-            }),
-            stderr: new ReadableStream<Uint8Array>({ start() {} }),
-            exited: new Promise<number>((r) => {
-              resolveFirstExit = r;
-            }),
-            kill() {
-              resolveFirstExit(0);
-            },
-          };
-        }
-        secondSpawnEntered();
-        return {
-          stdout: new ReadableStream<Uint8Array>({ start() {} }),
-          stderr: new ReadableStream<Uint8Array>({ start() {} }),
-          exited: new Promise<number>((r) => {
-            resolveChildExit = r;
+    // 7a. Production wiring: in-flight watchdog recovery cancelled by external URL update via /api/admin/config.
+    {
+      const dataDir = await makeTempDir("gmcp-wp6-g7a-");
+      let spawnCount = 0;
+      let recoveryChildKilled = false;
+      let secondSpawnEntered!: () => void;
+      const secondSpawnEnteredPromise = new Promise<void>((r) => {
+        secondSpawnEntered = r;
+      });
+
+      const h = await startGmcpServer({
+        dataDir,
+        portOverride: 0,
+        disableBackgroundServices: false,
+        disableBrowserOpen: true,
+        registerSignalHandlers: false,
+        logger: () => {},
+        tailscaleOptions: {
+          preflightFn: async () => ({
+            installed: true,
+            binPath: "tailscale",
+            backendState: "Running",
+            ready: true,
+            detail: "ready",
           }),
-          kill() {
-            childKilled = true;
-            resolveChildExit(1);
+          spawnFn: (): ManagedFunnelProcess => {
+            spawnCount += 1;
+            if (spawnCount === 1) {
+              let resolveFirst!: (code: number) => void;
+              return {
+                stdout: new ReadableStream<Uint8Array>({
+                  start(c) {
+                    c.enqueue(new TextEncoder().encode(`Available on ${managedUrl}/\n`));
+                  },
+                }),
+                stderr: new ReadableStream<Uint8Array>({ start() {} }),
+                exited: new Promise<number>((r) => {
+                  resolveFirst = r;
+                }),
+                kill() {
+                  resolveFirst(0);
+                },
+              };
+            }
+            secondSpawnEntered();
+            let resolveSecond!: (code: number) => void;
+            return {
+              stdout: new ReadableStream<Uint8Array>({ start() {} }),
+              stderr: new ReadableStream<Uint8Array>({ start() {} }),
+              exited: new Promise<number>((r) => {
+                resolveSecond = r;
+              }),
+              kill() {
+                recoveryChildKilled = true;
+                resolveSecond(1);
+              },
+            };
           },
-        };
-      },
-      runCommandFn: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
-    });
+          runCommandFn: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+        },
+        watchdogOptions: {
+          initialDelayMs: 60_000,
+          intervalMs: 60_000,
+          probeFn: async () => ({ configured: true, ok: false, reason: "unreachable" }),
+        },
+      });
+      expect(h).not.toBeNull();
+      handles.push(h!);
 
-    const initial = await ctrl.start(8788, 443);
-    expect(initial.ok).toBe(true);
+      const adminToken = await h!.maintenance.runDbOperation(() => h!.runtime!.stores.tokens.getAdminToken());
+      const headers = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
 
-    let restartEntered!: () => void;
-    const restartEnteredPromise = new Promise<void>((r) => {
-      restartEntered = r;
-    });
-    let restartResultCode: string | undefined;
-    let staleConfigWrites = 0;
+      const startRes = await fetch(`${h!.url}/api/admin/tunnel/tailscale/start`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ httpsPort: 443 }),
+      });
+      expect(startRes.status).toBe(200);
 
-    const wd = new TunnelWatchdog({
-      port: 8788,
-      instanceId: "inst-g7",
-      getPublicBaseUrl: () => managedUrl,
-      initialDelayMs: 0,
-      isManagedTailscaleActive: () => ctrl.isManagedIntentActive(),
-      getManagedTailscaleUrl: () => ctrl.getManagedUrl(),
-      probeFn: async () => ({ configured: true, ok: false, reason: "unreachable" }),
-      restartManagedTailscaleFn: async (ctx: WatchdogRestartContext) => {
-        restartEntered();
-        const res = await ctrl.start(8788, 443, {
-          signal: ctx.signal,
-          expectedManagedOrigin: ctx.expectedManagedOrigin,
-          requireManagedIntent: true,
-        });
-        restartResultCode = res.code;
-        if (res.ok && !ctx.signal.aborted) {
-          staleConfigWrites += 1;
-        }
-        return { ok: res.ok, cancelled: res.code === "cancelled" };
-      },
-    });
+      await h!.watchdog!.resetAndProbe();
+      const healProbe = h!.watchdog!.probeNow();
+      await secondSpawnEnteredPromise;
+      await Promise.resolve();
 
-    await wd.probeNow();
-    const healProbe = wd.probeNow();
-    await Promise.all([restartEnteredPromise, secondSpawnEnteredPromise]);
-    await Promise.resolve();
+      // User switches to an external URL while watchdog recovery is mid-flight.
+      const cfgRes = await fetch(`${h!.url}/api/admin/config`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ publicBaseUrl: externalUrl }),
+      });
+      expect(cfgRes.status).toBe(200);
+      await healProbe;
 
-    wd.cancelRecovery();
-    await healProbe;
-    expect(restartResultCode).toBe("cancelled");
-    expect(childKilled).toBe(true);
-    expect(staleConfigWrites).toBe(0);
+      expect(recoveryChildKilled).toBe(true);
+      expect(h!.runtime!.config.publicBaseUrl).toBe(externalUrl);
+      expect(h!.runtime!.config.autoStartTailscaleFunnel).toBe(false);
+      expect(h!.tailscale!.isManagedIntentActive()).toBe(false);
+    }
+
+    // 7b. Production wiring: stale boot auto-start superseded by manual Start must NOT overwrite config or stop newer tunnel.
+    {
+      const dataDir = await makeTempDir("gmcp-wp6-g7b-");
+      // First boot briefly to persist autoStartTailscaleFunnel=true in SQLite.
+      const seed = await startGmcpServer({
+        dataDir,
+        portOverride: 0,
+        disableBackgroundServices: true,
+        disableBrowserOpen: true,
+        registerSignalHandlers: false,
+        logger: () => {},
+      });
+      expect(seed).not.toBeNull();
+      await seed!.runtime!.configStore.update((c) => ({ ...c, autoStartTailscaleFunnel: true }));
+      await seed!.stop("seed_done");
+
+      let spawnCount = 0;
+      let bootSpawnKilled = false;
+      let newerManualKilled = false;
+      let bootSpawnEntered!: () => void;
+      const bootSpawnEnteredPromise = new Promise<void>((r) => {
+        bootSpawnEntered = r;
+      });
+
+      const h = await startGmcpServer({
+        dataDir,
+        portOverride: 0,
+        disableBackgroundServices: false,
+        disableBrowserOpen: true,
+        registerSignalHandlers: false,
+        logger: () => {},
+        tailscaleOptions: {
+          preflightFn: async () => ({
+            installed: true,
+            binPath: "tailscale",
+            backendState: "Running",
+            ready: true,
+            detail: "ready",
+          }),
+          spawnFn: (): ManagedFunnelProcess => {
+            spawnCount += 1;
+            if (spawnCount === 1) {
+              bootSpawnEntered();
+              let resolveBoot!: (code: number) => void;
+              return {
+                stdout: new ReadableStream<Uint8Array>({ start() {} }),
+                stderr: new ReadableStream<Uint8Array>({ start() {} }),
+                exited: new Promise<number>((r) => {
+                  resolveBoot = r;
+                }),
+                kill() {
+                  bootSpawnKilled = true;
+                  resolveBoot(1);
+                },
+              };
+            }
+            let resolveManual!: (code: number) => void;
+            return {
+              stdout: new ReadableStream<Uint8Array>({
+                start(c) {
+                  c.enqueue(new TextEncoder().encode(`Available on ${newerManualUrl}/\n`));
+                },
+              }),
+              stderr: new ReadableStream<Uint8Array>({ start() {} }),
+              exited: new Promise<number>((r) => {
+                resolveManual = r;
+              }),
+              kill() {
+                newerManualKilled = true;
+                resolveManual(0);
+              },
+            };
+          },
+          runCommandFn: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+        },
+        watchdogOptions: {
+          initialDelayMs: 60_000,
+          intervalMs: 60_000,
+          probeFn: async () => ({ configured: true, ok: true }),
+        },
+      });
+      expect(h).not.toBeNull();
+      handles.push(h!);
+
+      await bootSpawnEnteredPromise;
+      await Promise.resolve();
+
+      const adminToken = await h!.maintenance.runDbOperation(() => h!.runtime!.stores.tokens.getAdminToken());
+      const headers = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
+
+      const manualRes = await fetch(`${h!.url}/api/admin/tunnel/tailscale/start`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ httpsPort: 8443 }),
+      });
+      expect(manualRes.status).toBe(200);
+      expect(bootSpawnKilled).toBe(true);
+      expect(newerManualKilled).toBe(false);
+      expect(h!.tailscale!.isRunning()).toBe(true);
+      expect(h!.runtime!.config.publicBaseUrl).toBe(newerManualUrl);
+    }
+
+    // 7c. Production wiring: transient boot-time Funnel startup failure preserves managed intent and recovers via watchdog.
+    {
+      const dataDir = await makeTempDir("gmcp-wp6-g7c-");
+      const seed = await startGmcpServer({
+        dataDir,
+        portOverride: 0,
+        disableBackgroundServices: true,
+        disableBrowserOpen: true,
+        registerSignalHandlers: false,
+        logger: () => {},
+      });
+      expect(seed).not.toBeNull();
+      await seed!.runtime!.configStore.update((c) => ({ ...c, autoStartTailscaleFunnel: true, publicBaseUrl: "" }));
+      await seed!.stop("seed_done");
+
+      let preflightCalls = 0;
+      const bootRecoveredUrl = makeHttps(makeTsHost("g7-boot-recovered"));
+
+      const h = await startGmcpServer({
+        dataDir,
+        portOverride: 0,
+        disableBackgroundServices: false,
+        disableBrowserOpen: true,
+        registerSignalHandlers: false,
+        logger: () => {},
+        tailscaleOptions: {
+          preflightFn: async () => {
+            preflightCalls += 1;
+            if (preflightCalls === 1) {
+              return {
+                installed: true,
+                binPath: "tailscale",
+                backendState: "Starting",
+                ready: false,
+                detail: "Tailscale daemon starting",
+              };
+            }
+            return {
+              installed: true,
+              binPath: "tailscale",
+              backendState: "Running",
+              ready: true,
+              detail: "ready",
+            };
+          },
+          spawnFn: (): ManagedFunnelProcess => {
+            let resolveExit!: (code: number) => void;
+            return {
+              stdout: new ReadableStream<Uint8Array>({
+                start(c) {
+                  c.enqueue(new TextEncoder().encode(`Available on ${bootRecoveredUrl}/\n`));
+                },
+              }),
+              stderr: new ReadableStream<Uint8Array>({ start() {} }),
+              exited: new Promise<number>((r) => {
+                resolveExit = r;
+              }),
+              kill() {
+                resolveExit(0);
+              },
+            };
+          },
+          runCommandFn: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+        },
+        watchdogOptions: {
+          initialDelayMs: 60_000,
+          intervalMs: 60_000,
+          probeFn: async () => ({ configured: true, ok: true }),
+        },
+      });
+      expect(h).not.toBeNull();
+      handles.push(h!);
+
+      // Wait for boot auto-start to hit the transient not_ready preflight failure.
+      expect(await waitUntil(() => preflightCalls >= 1, 3_000)).toBe(true);
+      await Bun.sleep(20);
+      expect(h!.tailscale!.isRunning()).toBe(false);
+      expect(h!.tailscale!.isManagedIntentActive()).toBe(true);
+
+      // Watchdog sees managed intent active with empty publicBaseUrl -> 2nd probe triggers recovery!
+      await h!.watchdog!.probeNow();
+      await h!.watchdog!.probeNow();
+      expect(h!.tailscale!.isRunning()).toBe(true);
+      expect(h!.runtime!.config.publicBaseUrl).toBe(bootRecoveredUrl);
+    }
 
     const foreignStatusJson = JSON.stringify({
       Web: {
@@ -741,57 +1022,128 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     }
   });
 
-  test("G9: maintenance suspend aborts in-flight recovery, suppresses auto-heal, and resume restores monitoring", async () => {
-    let restarts = 0;
-    let probeAborted = false;
-    let probeEntered!: () => void;
-    const probeEnteredPromise = new Promise<void>((r) => {
-      probeEntered = r;
-    });
-    const g9Url = makeHttps(makeTsHost("g9"));
+  test("G9: backup deferral resumes monitoring (P1-1) and actual maintenance restore preserves managed intent (P1-2)", async () => {
+    const dataDir = await makeTempDir("gmcp-wp6-g9-");
+    const tsUrl = makeHttps(makeTsHost("g9-prod"));
+    let spawnCount = 0;
+    let probeHealthy = true;
+    const scheduled: Array<{ cb: () => void; delayMs: number; cleared: boolean }> = [];
 
-    const wd = new TunnelWatchdog({
-      port: 8788,
-      instanceId: "inst-g9",
-      getPublicBaseUrl: () => g9Url,
-      initialDelayMs: 60_000,
-      isManagedTailscaleActive: () => true,
-      getManagedTailscaleUrl: () => g9Url,
-      probeFn: async (_url, _id, _t, signal) => {
-        probeEntered();
-        return new Promise((resolve) => {
-          signal?.addEventListener(
-            "abort",
-            () => {
-              probeAborted = true;
-              resolve({ configured: true, ok: false, reason: "aborted" });
+    const h = await startGmcpServer({
+      dataDir,
+      portOverride: 0,
+      disableBackgroundServices: false,
+      disableBrowserOpen: true,
+      registerSignalHandlers: false,
+      logger: () => {},
+      tailscaleOptions: {
+        preflightFn: async () => ({
+          installed: true,
+          binPath: "tailscale",
+          backendState: "Running",
+          ready: true,
+          detail: "ready",
+        }),
+        spawnFn: (): ManagedFunnelProcess => {
+          spawnCount += 1;
+          let resolveExit!: (code: number) => void;
+          return {
+            stdout: new ReadableStream<Uint8Array>({
+              start(c) {
+                c.enqueue(new TextEncoder().encode(`Available on ${tsUrl}/\n`));
+              },
+            }),
+            stderr: new ReadableStream<Uint8Array>({ start() {} }),
+            exited: new Promise<number>((r) => {
+              resolveExit = r;
+            }),
+            kill() {
+              resolveExit(0);
             },
-            { once: true },
-          );
-        });
+          };
+        },
+        runCommandFn: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
       },
-      restartManagedTailscaleFn: async () => {
-        restarts += 1;
-        return { ok: true };
+      watchdogOptions: {
+        initialDelayMs: 60_000,
+        intervalMs: 60_000,
+        postRestartVerifyDelayMs: 5_000,
+        scheduleFn: (cb, delayMs) => {
+          const entry = { cb, delayMs, cleared: false };
+          scheduled.push(entry);
+          return entry;
+        },
+        clearScheduleFn: (handle) => {
+          (handle as { cleared: boolean }).cleared = true;
+        },
+        probeFn: async () =>
+          probeHealthy
+            ? { configured: true, ok: true }
+            : { configured: true, ok: false, reason: "502 bad gateway" },
       },
     });
+    expect(h).not.toBeNull();
+    handles.push(h!);
 
-    wd.start();
-    const inFlight = wd.probeNow();
-    await probeEnteredPromise;
+    const adminToken = await h!.maintenance.runDbOperation(() => h!.runtime!.stores.tokens.getAdminToken());
+    const headers = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
 
-    await wd.suspend();
-    await inFlight;
-    expect(probeAborted).toBe(true);
-    expect(wd.isSuspended()).toBe(true);
-    expect(restarts).toBe(0);
+    // 1. Start managed Funnel via real HTTP route so autoStartTailscaleFunnel=true is persisted in SQLite.
+    const startRes = await fetch(`${h!.url}/api/admin/tunnel/tailscale/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ httpsPort: 443 }),
+    });
+    expect(startRes.status).toBe(200);
+    expect(spawnCount).toBe(1);
+    expect(h!.tailscale!.isManagedIntentActive()).toBe(true);
 
-    await wd.probeNow();
-    expect(restarts).toBe(0);
+    // 2. Create a real backup while triggering a watchdog failure during backup_running (P1-1).
+    probeHealthy = false;
+    await h!.watchdog!.resetAndProbe(); // 1st failure -> degraded
 
-    wd.resume(true);
-    expect(wd.isSuspended()).toBe(false);
-    wd.stop();
+    const backupPromise = h!.maintenance.createBackup("manual");
+    // createBackup transitions maintenance.state to "backup_running" synchronously inside withMaintenanceMutex
+    // on the first microtask before async I/O completes.
+    await Promise.resolve();
+    expect(h!.maintenance.getState()).toBe("backup_running");
+    // 2nd failure during backup_running must defer recovery AND schedule a follow-up timer!
+    const deferredStatusDuringBackup = await h!.watchdog!.probeNow();
+    const backupResult = await backupPromise;
+    expect(backupResult.manifest.generationId).toBeTruthy();
+    expect(deferredStatusDuringBackup.lastHealResult).toContain("deferred");
+    expect(deferredStatusDuringBackup.healAttempts).toBe(0);
+    expect(spawnCount).toBe(1); // Did not spawn Funnel during backup.
+
+    // Crucial P1-1 assertion: an active timer MUST still be scheduled after backup deferral!
+    const activeTimersAfterBackup = scheduled.filter((t) => !t.cleared);
+    expect(activeTimersAfterBackup.length).toBe(1);
+    expect(activeTimersAfterBackup[0]!.delayMs).toBeLessThanOrEqual(5_000);
+
+    // Fire the rescheduled timer now that backup finished -> must recover Funnel automatically!
+    const nextTimer = activeTimersAfterBackup[0]!;
+    nextTimer.cleared = true;
+    nextTimer.cb();
+    expect(await waitUntil(() => spawnCount === 2, 3_000)).toBe(true);
+    expect(h!.tailscale!.isRunning()).toBe(true);
+
+    // 3. Run ACTUAL maintenance restoreFromBackup() (P1-2):
+    //    must suspend watchdog, stop Funnel during restore, then resume watchdog & preserve managed intent!
+    const restoreRes = await h!.maintenance.restoreFromBackup({
+      generationId: backupResult.manifest.generationId,
+      revokeTokens: false,
+    });
+    expect(restoreRes.outcome).toBe("committed");
+    expect(h!.watchdog!.isSuspended()).toBe(false);
+    expect(h!.tailscale!.isRunning()).toBe(false); // Stopped during exclusive maintenance
+    expect(h!.tailscale!.isManagedIntentActive()).toBe(true); // Preserved from restored config!
+
+    // Watchdog probes after restore -> must automatically restart managed Funnel!
+    probeHealthy = false;
+    await h!.watchdog!.resetAndProbe();
+    await h!.watchdog!.probeNow();
+    expect(spawnCount).toBe(3);
+    expect(h!.tailscale!.isRunning()).toBe(true);
   });
 
   test("G10: curated settings expose common/advanced tiers, validate/clamp limits, and separate SQLite vs bootstrap restart flags", async () => {
@@ -869,22 +1221,33 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     expect(diskBootstrap.port).toBe(9876);
   });
 
-  test("G11: concurrent independent MCP repo sessions stay isolated during live settings updates and watchdog probes", async () => {
+  test("G11: concurrent independent MCP repo sessions stay isolated during live settings updates and active production watchdog probes", async () => {
     const dataDir = await makeTempDir("gmcp-wp6-g11-data-");
     const repoADir = await makeTempDir("gmcp-wp6-g11-repoA-");
     const repoBDir = await makeTempDir("gmcp-wp6-g11-repoB-");
     await writeFile(path.join(repoADir, "marker.txt"), "ALPHA_ONLY\n", "utf8");
     await writeFile(path.join(repoBDir, "marker.txt"), "BETA_ONLY\n", "utf8");
 
+    let liveServerUrl = "";
+    let watchdogProbeCalls = 0;
     const h = await startGmcpServer({
       dataDir,
       portOverride: 0,
-      disableBackgroundServices: true,
+      disableBackgroundServices: false,
       disableBrowserOpen: true,
       registerSignalHandlers: false,
       logger: () => {},
+      watchdogOptions: {
+        initialDelayMs: 60_000,
+        intervalMs: 60_000,
+        probeFn: async (_url, expectedInstanceId, timeoutMs, signal) => {
+          watchdogProbeCalls += 1;
+          return checkPublicHealth(liveServerUrl, expectedInstanceId, timeoutMs, signal);
+        },
+      },
     });
     expect(h).not.toBeNull();
+    liveServerUrl = h!.url;
     handles.push(h!);
 
     const adminToken = await h!.maintenance.runDbOperation(() => h!.runtime!.stores.tokens.getAdminToken());
@@ -892,6 +1255,14 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
       authorization: `Bearer ${adminToken}`,
       "content-type": "application/json",
     };
+
+    // Configure an external publicBaseUrl so the production watchdog actively probes /health.
+    const setUrlRes = await fetch(`${h!.url}/api/admin/config`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ publicBaseUrl: makeHttps("g11-external.example.test") }),
+    });
+    expect(setUrlRes.status).toBe(200);
 
     const addRepo = async (id: string, dir: string) => {
       const r = await fetch(`${h!.url}/api/admin/repos`, {
@@ -928,7 +1299,7 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
       return res.text();
     };
 
-    const [outA, outB, cfgRes, healthRes] = await Promise.all([
+    const [outA, outB, cfgRes, watchdogStatus] = await Promise.all([
       mcpCall("repo-a", 1),
       mcpCall("repo-b", 2),
       fetch(`${h!.url}/api/admin/config`, {
@@ -936,7 +1307,7 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
         headers: adminHeaders,
         body: JSON.stringify({ limits: { cmdTimeoutMs: 90_000 } }),
       }),
-      fetch(`${h!.url}/health`),
+      h!.watchdog!.resetAndProbe(),
     ]);
 
     expect(outA).toContain("ALPHA_ONLY");
@@ -944,6 +1315,8 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     expect(outB).toContain("BETA_ONLY");
     expect(outB).not.toContain("ALPHA_ONLY");
     expect(cfgRes.status).toBe(200);
-    expect(healthRes.status).toBe(200);
+    expect(watchdogProbeCalls).toBeGreaterThanOrEqual(1);
+    expect(watchdogStatus.state).toBe("healthy");
+    expect(watchdogStatus.lastOkAt).toBeDefined();
   });
 });

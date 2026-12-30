@@ -44,7 +44,7 @@ export interface TunnelWatchdogOptions {
   getManagedTailscaleUrl?: () => string | null;
   restartManagedTailscaleFn?: (
     ctx: WatchdogRestartContext,
-  ) => Promise<{ ok: boolean; cancelled?: boolean; error?: string }>;
+  ) => Promise<{ ok: boolean; cancelled?: boolean; deferred?: boolean; error?: string }>;
   // Injectable dependencies for deterministic unit testing
   now?: () => number;
   random?: () => number;
@@ -70,6 +70,10 @@ function normalizeOrigin(raw: string): string {
   } catch {
     return trimmed.toLowerCase();
   }
+}
+
+function isTailscaleOrigin(origin: string): boolean {
+  return /^https:\/\/[a-z0-9.-]+\.ts\.net(?::\d+)?$/i.test(origin);
 }
 
 export function computeBackoffDelayMs(
@@ -357,14 +361,15 @@ export class TunnelWatchdog {
 
     const baseUrl = this.getPublicBaseUrl().trim();
     const currentOrigin = normalizeOrigin(baseUrl);
+    const managedActiveBeforeProbe = this.isManagedTailscaleActive();
 
-    if (!baseUrl) {
+    if (!baseUrl && !managedActiveBeforeProbe) {
       this.markIdle();
       return this.getStatus();
     }
 
     // Detect publicBaseUrl change and cancel any stale recovery state from a prior origin.
-    if (this.lastObservedOrigin && currentOrigin !== this.lastObservedOrigin) {
+    if (this.lastObservedOrigin && currentOrigin && currentOrigin !== this.lastObservedOrigin) {
       this.generation += 1;
       this.abortActiveAttempt("origin_changed");
       this.clearNextTimer();
@@ -375,7 +380,9 @@ export class TunnelWatchdog {
       this.zombieFunnelSuspected = false;
       this.lastError = undefined;
     }
-    this.lastObservedOrigin = currentOrigin;
+    if (currentOrigin) {
+      this.lastObservedOrigin = currentOrigin;
+    }
 
     const gen = this.generation;
     const attemptAbort = new AbortController();
@@ -389,7 +396,9 @@ export class TunnelWatchdog {
       try {
         const tsMs = this.now();
         this.lastCheckAt = new Date(tsMs).toISOString();
-        const res = await this.probeFn(baseUrl, this.instanceId, this.probeTimeoutMs, attemptAbort.signal);
+        const res: PublicHealthStatus = baseUrl
+          ? await this.probeFn(baseUrl, this.instanceId, this.probeTimeoutMs, attemptAbort.signal)
+          : { configured: true, ok: false, reason: "Managed Tailscale Funnel has not established a public URL yet" };
         if (isStale()) {
           return this.getStatus();
         }
@@ -431,11 +440,13 @@ export class TunnelWatchdog {
         }
 
         this.state = "offline";
+        const managedActive = this.isManagedTailscaleActive();
         const managedUrl = this.getManagedTailscaleUrl();
         const matchesManaged =
-          this.isManagedTailscaleActive() &&
-          Boolean(managedUrl) &&
-          currentOrigin === normalizeOrigin(managedUrl!);
+          managedActive &&
+          (managedUrl
+            ? currentOrigin === normalizeOrigin(managedUrl)
+            : !baseUrl || isTailscaleOrigin(currentOrigin));
 
         this.zombieFunnelSuspected = matchesManaged;
 
@@ -472,7 +483,7 @@ export class TunnelWatchdog {
         this.nextHealAllowedAtMs = tsMs + backoffMs;
         this.lastHealAttemptAt = new Date(tsMs).toISOString();
 
-        let restarted: { ok: boolean; cancelled?: boolean; error?: string };
+        let restarted: { ok: boolean; cancelled?: boolean; deferred?: boolean; error?: string };
         try {
           restarted = await this.restartManagedTailscaleFn({
             signal: attemptAbort.signal,
@@ -484,7 +495,27 @@ export class TunnelWatchdog {
           restarted = { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
 
-        if (isStale() || restarted.cancelled) {
+        if (isStale()) {
+          return this.getStatus();
+        }
+
+        if (restarted.deferred) {
+          // Transient deferral (e.g. backup/maintenance running): never stop monitoring
+          // and do not penalize backoff for a skipped attempt.
+          this.healAttempts = Math.max(0, this.healAttempts - 1);
+          this.clearRecoveryScheduleFields();
+          this.lastHealResult = restarted.error ?? "deferred during maintenance";
+          const deferDelayMs = Math.min(this.intervalMs, Math.max(this.postRestartVerifyDelayMs, 5_000));
+          this.scheduleNext(deferDelayMs, gen);
+          return this.getStatus();
+        }
+
+        if (restarted.cancelled) {
+          // Non-stale cancellation: keep monitoring alive on the normal interval.
+          this.healAttempts = Math.max(0, this.healAttempts - 1);
+          this.clearRecoveryScheduleFields();
+          this.lastHealResult = restarted.error ?? "cancelled";
+          this.scheduleNext(this.intervalMs, gen);
           return this.getStatus();
         }
 
