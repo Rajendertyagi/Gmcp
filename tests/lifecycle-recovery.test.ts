@@ -109,6 +109,10 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
 
     let spawnedProcKilled = false;
     let releaseExit!: (code: number) => void;
+    let spawnEntered!: () => void;
+    const spawnEnteredPromise = new Promise<void>((r) => {
+      spawnEntered = r;
+    });
     const ctrl = new TailscaleFunnelController({
       preflightFn: async () => ({
         installed: true,
@@ -117,17 +121,20 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
         ready: true,
         detail: "ready",
       }),
-      spawnFn: (): ManagedFunnelProcess => ({
-        stdout: new ReadableStream<Uint8Array>({ start() {} }),
-        stderr: new ReadableStream<Uint8Array>({ start() {} }),
-        exited: new Promise<number>((r) => {
-          releaseExit = r;
-        }),
-        kill() {
-          spawnedProcKilled = true;
-          releaseExit(1);
-        },
-      }),
+      spawnFn: (): ManagedFunnelProcess => {
+        spawnEntered();
+        return {
+          stdout: new ReadableStream<Uint8Array>({ start() {} }),
+          stderr: new ReadableStream<Uint8Array>({ start() {} }),
+          exited: new Promise<number>((r) => {
+            releaseExit = r;
+          }),
+          kill() {
+            spawnedProcKilled = true;
+            releaseExit(1);
+          },
+        };
+      },
       runCommandFn: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
     });
 
@@ -160,17 +167,18 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
 
     await wd.probeNow();
     const secondProbe = wd.probeNow();
-    await restartStartedPromise;
-    await Bun.sleep(20);
+    await Promise.all([restartStartedPromise, spawnEnteredPromise]);
+    // Let start() attach its abort listener on the next microtask before suspending.
+    await Promise.resolve();
 
     const suspendPromise = wd.suspend();
     const tsStopPromise = ctrl.stop({ skipStatus: true });
     const serverStopPromise = h!.stop("test_g1_shutdown");
 
-    await Bun.sleep(40);
+    await Promise.all([secondProbe, suspendPromise, tsStopPromise]);
     releaseDbOp();
     await dbOp;
-    await Promise.all([secondProbe, suspendPromise, tsStopPromise, serverStopPromise]);
+    await serverStopPromise;
 
     expect(observedSignalAborted).toBe(true);
     expect(spawnedProcKilled).toBe(true);
@@ -538,6 +546,10 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
   test("G7: in-flight AbortSignal cancels Tailscale start inside withLock() (P1-4) and owned-handler check protects foreign Funnels", async () => {
     let childKilled = false;
     let resolveChildExit!: (code: number) => void;
+    let secondSpawnEntered!: () => void;
+    const secondSpawnEnteredPromise = new Promise<void>((r) => {
+      secondSpawnEntered = r;
+    });
     let spawnCount = 0;
     const managedUrl = makeHttps(makeTsHost("g7-managed"));
     const boxHost = makeTsHost("my-box");
@@ -570,6 +582,7 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
             },
           };
         }
+        secondSpawnEntered();
         return {
           stdout: new ReadableStream<Uint8Array>({ start() {} }),
           stderr: new ReadableStream<Uint8Array>({ start() {} }),
@@ -620,8 +633,8 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
 
     await wd.probeNow();
     const healProbe = wd.probeNow();
-    await restartEnteredPromise;
-    await Bun.sleep(20);
+    await Promise.all([restartEnteredPromise, secondSpawnEnteredPromise]);
+    await Promise.resolve();
 
     wd.cancelRecovery();
     await healProbe;

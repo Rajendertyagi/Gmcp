@@ -250,14 +250,15 @@ export function verifyWinProcessIdentity(
     if (expected?.execPath) {
       const buf = new Uint16Array(1024);
       const size = new Uint32Array([buf.length]);
-      if (k32.QueryFullProcessImageNameW(procHandle!, 0, buf, size) !== 0 && size[0]! > 0) {
-        const actualPath = Buffer.from(buf.buffer, 0, size[0]! * 2).toString("utf16le");
-        const actualBase = path.basename(actualPath).toLowerCase();
-        const expectedBase = path.basename(expected.execPath).toLowerCase();
-        const expectedWithExe = expectedBase.endsWith(".exe") ? expectedBase : `${expectedBase}.exe`;
-        if (actualBase !== expectedBase && actualBase !== expectedWithExe) {
-          return { alive: true, verified: false, reason: `image_mismatch:${actualBase}` };
-        }
+      if (k32.QueryFullProcessImageNameW(procHandle!, 0, buf, size) === 0 || size[0]! === 0) {
+        return { alive: true, verified: false, reason: "image_query_failed" };
+      }
+      const actualPath = Buffer.from(buf.buffer, 0, size[0]! * 2).toString("utf16le");
+      const actualBase = path.basename(actualPath).toLowerCase();
+      const expectedBase = path.basename(expected.execPath).toLowerCase();
+      const expectedWithExe = expectedBase.endsWith(".exe") ? expectedBase : `${expectedBase}.exe`;
+      if (actualBase !== expectedBase && actualBase !== expectedWithExe) {
+        return { alive: true, verified: false, reason: `image_mismatch:${actualBase}` };
       }
     }
 

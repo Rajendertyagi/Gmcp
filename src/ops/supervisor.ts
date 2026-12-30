@@ -311,8 +311,12 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
       const spawnEnv: Record<string, string | undefined> = {
         ...baseEnv,
         GMCP_SUPERVISED: "1",
-        ...(enableJobBarrier ? { GMCP_JOB_BARRIER: "1" } : {}),
       };
+      if (enableJobBarrier) {
+        spawnEnv.GMCP_JOB_BARRIER = "1";
+      } else {
+        delete spawnEnv.GMCP_JOB_BARRIER;
+      }
 
       const proc = Bun.spawn(workerArgv, {
         env: spawnEnv,
