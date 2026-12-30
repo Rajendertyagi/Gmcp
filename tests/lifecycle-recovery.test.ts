@@ -941,6 +941,35 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     });
     expect(inspectFunnelOwnerForPort(ownedStatusJson, 443, 8788).owned).toBe(true);
 
+    // Verified against live Tailscale 1.106.6 foreground `tailscale funnel status --json` schema:
+    const ownedForegroundStatusJson = JSON.stringify({
+      Foreground: {
+        "0d8d00d787022dd5": {
+          TCP: { "10000": { HTTPS: true } },
+          Web: {
+            [`${boxHost}:10000`]: {
+              Handlers: { "/": { Proxy: makeHttp("127.0.0.1:8788") } },
+            },
+          },
+          AllowFunnel: { [`${boxHost}:10000`]: true },
+        },
+      },
+    });
+    expect(inspectFunnelOwnerForPort(ownedForegroundStatusJson, 10000, 8788).owned).toBe(true);
+
+    const foreignForegroundStatusJson = JSON.stringify({
+      Foreground: {
+        "0d8d00d787022dd5": {
+          Web: {
+            [`${boxHost}:10000`]: {
+              Handlers: { "/": { Proxy: makeHttp("127.0.0.1:9999") } },
+            },
+          },
+        },
+      },
+    });
+    expect(inspectFunnelOwnerForPort(foreignForegroundStatusJson, 10000, 8788).owned).toBe(false);
+
     const runCommandsForeign: string[][] = [];
     const ctrlForeign = new TailscaleFunnelController({
       preflightFn: async () => ({ installed: true, binPath: "tailscale", backendState: "Running", ready: true, detail: "ok" }),

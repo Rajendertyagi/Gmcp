@@ -178,8 +178,20 @@ export function inspectFunnelOwnerForPort(
   }
 
   const obj = parsed as Record<string, unknown>;
-  const web = obj.Web;
-  if (!web || typeof web !== "object" || Array.isArray(web)) {
+  const webMaps: Array<Record<string, unknown>> = [];
+  if (obj.Web && typeof obj.Web === "object" && !Array.isArray(obj.Web)) {
+    webMaps.push(obj.Web as Record<string, unknown>);
+  }
+  if (obj.Foreground && typeof obj.Foreground === "object" && !Array.isArray(obj.Foreground)) {
+    for (const session of Object.values(obj.Foreground as Record<string, unknown>)) {
+      if (!session || typeof session !== "object" || Array.isArray(session)) continue;
+      const fgWeb = (session as Record<string, unknown>).Web;
+      if (fgWeb && typeof fgWeb === "object" && !Array.isArray(fgWeb)) {
+        webMaps.push(fgWeb as Record<string, unknown>);
+      }
+    }
+  }
+  if (webMaps.length === 0) {
     return { owned: false, reason: "no_web_handlers" };
   }
 
@@ -187,26 +199,28 @@ export function inspectFunnelOwnerForPort(
   const matchingProxies: string[] = [];
   const foreignProxies: string[] = [];
 
-  for (const [hostPort, entry] of Object.entries(web as Record<string, unknown>)) {
-    if (!hostPort.endsWith(portSuffix)) continue;
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const handlers = (entry as Record<string, unknown>).Handlers;
-    if (!handlers || typeof handlers !== "object" || Array.isArray(handlers)) continue;
+  for (const web of webMaps) {
+    for (const [hostPort, entry] of Object.entries(web)) {
+      if (!hostPort.endsWith(portSuffix)) continue;
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const handlers = (entry as Record<string, unknown>).Handlers;
+      if (!handlers || typeof handlers !== "object" || Array.isArray(handlers)) continue;
 
-    for (const handler of Object.values(handlers as Record<string, unknown>)) {
-      if (!handler || typeof handler !== "object" || Array.isArray(handler)) continue;
-      const proxy = (handler as Record<string, unknown>).Proxy;
-      if (typeof proxy !== "string" || !proxy.trim()) {
-        foreignProxies.push("non_proxy_handler");
-        continue;
-      }
-      const trimmed = proxy.trim().replace(/\/+$/, "").toLowerCase();
-      const expectedLoopback = `http://127.0.0.1:${expectedLocalPort}`;
-      const expectedLocalhost = `http://localhost:${expectedLocalPort}`;
-      if (trimmed === expectedLoopback || trimmed === expectedLocalhost) {
-        matchingProxies.push(trimmed);
-      } else {
-        foreignProxies.push(trimmed);
+      for (const handler of Object.values(handlers as Record<string, unknown>)) {
+        if (!handler || typeof handler !== "object" || Array.isArray(handler)) continue;
+        const proxy = (handler as Record<string, unknown>).Proxy;
+        if (typeof proxy !== "string" || !proxy.trim()) {
+          foreignProxies.push("non_proxy_handler");
+          continue;
+        }
+        const trimmed = proxy.trim().replace(/\/+$/, "").toLowerCase();
+        const expectedLoopback = `http://127.0.0.1:${expectedLocalPort}`;
+        const expectedLocalhost = `http://localhost:${expectedLocalPort}`;
+        if (trimmed === expectedLoopback || trimmed === expectedLocalhost) {
+          matchingProxies.push(trimmed);
+        } else {
+          foreignProxies.push(trimmed);
+        }
       }
     }
   }
