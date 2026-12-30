@@ -418,11 +418,119 @@ Before checkpointing or publishing, verify staging DB in three separate tiers:
 
 ---
 
-## 9. Backup, restore and recovery
+## 9. Backup, restore and recovery (Authoritative Package 34-D Specification)
 
-- **Backup (`VACUUM INTO`):** Execute `VACUUM INTO ?` outside any transaction with a unique nonexistent target path on the same volume, scheduled during idle/off-peak windows (or explicit owner trigger) so maintenance never competes with active chat bursts. Flush the file, verify `PRAGMA integrity_check` and `PRAGMA foreign_key_check` on an independent readonly connection, and record SHA-256 + `user_version`. Each verified backup generation directory includes `gmcp.sqlite`, `config.json`, and `manifest.json` (never user repos, never logged secrets). Serialize bootstrap config updates during backup. Publish generation atomically only after validation. Retention: last 3 verified daily backups plus pre-migration/pre-restore backups; never delete the last known good generation.
-- **Restore:** Owner-only local maintenance action with explicit confirmation. Acquire `data/.gmcp.lock`, stop MCP intake and tunnel, drain active calls, and **take a verified safety backup via `VACUUM INTO` BEFORE closing a healthy database** (when the DB is unhealthy/corrupt, preserve the corrupt DB + `-wal` + `-shm` files separately). Then close the DB (`close(true)`), validate candidate schema/identity/hashes/integrity/config, and use a durable restore journal for crash-safe publication. Move old DB + `-wal` + `-shm` together only after handles are closed (never attach an old WAL to a restored DB). Reopen, validate, invalidate all live MCP sessions, and restart normal service only on success. Because older backups may revive revoked grants, require an explicit owner choice to **revoke restored OAuth/refresh tokens (recommended)** or retain them.
-- **Safe Recovery Mode:** Loopback-only (`127.0.0.1`, port from `GMCP_PORT` → readable `config.port` → `8788`), rejecting any proxy/forwarded/Tailscale headers with HTTP `404`. **Authenticated independently of SQLite auth tables:** generate an ephemeral in-memory recovery token per boot, print it to the local owner console (with optional local env override), bootstrap it into the loopback `/admin` recovery HTML page, and require it on all `/api/recovery/*` mutations. **Endpoint contract:** `GET /health` (`503`, `{ ok: false, mode: "recovery", reason }`), `GET /api/recovery/status` (failure diagnostics, verified backups list, journal state — never secrets), `POST /api/recovery/restore` (restore verified backup generation or `config.json.bak` with explicit `revokeTokens: boolean` owner choice), `POST /api/recovery/reset` (owner-confirmed archive/quarantine of existing files + fresh init), and `POST /api/recovery/restart` (exits with `RESTART_EXIT_CODE = 75` under supervisor). All public MCP, OAuth, tunnel, watchdog, and normal admin mutation routes remain unmounted/blocked. Trigger on corrupt/missing DB (when any installation artifact from Section 3 exists), failed `app_meta` identity/integrity check, unsupported `user_version`, corrupt dual `config.json`+`.bak`, or incomplete migration/restore journal. Never overwrite corrupt files or silently initialize an empty DB.
+### 9.0 Scope, baseline and package boundary
+
+- **Approved baseline:** Commit `91602d0` (Packages 34-A, 34-B, and 34-C closed and approved).
+- **Package boundary:** Package 34-D implements and tests backup, restore, maintenance lifecycle, and Safe Recovery Mode strictly against **isolated SQLite fixtures**. Production runtime remains on the existing JSON backend until Package 34-E cutover. No changes to approved 34-A/B/C behavior, no new dependencies, and no lockfile changes.
+- **Mandatory reuse of existing primitives:** Build directly on existing modules without adding a database framework or background service:
+  - `src/store/database.ts`: `GmcpDatabase` (`open`, `close`, `checkpoint`, `vacuumInto`, `immediate`), `acquireDataDirLock` (`DataDirLock`, `data/.gmcp.lock`), `inspectDataDirArtifacts`, `canonicalizePath`.
+  - `src/store/schema.ts`: `GMCP_DB_FILENAME`, `CURRENT_SCHEMA_VERSION`, `validateExistingDatabaseReadonly`, `verifyDatabaseIntegrity`.
+  - `src/store/sqlite/consistency.ts`: `validateStoreRecordConsistency`, `assertStoreRecordConsistency`.
+  - `src/store/sqlite/auth.ts`: `SqliteTokenStore.revokeAllMcpTokens()`.
+  - `src/store/bootstrap-config.ts`: `bootstrapConfigSchema`, `loadBootstrapConfig`, `saveBootstrapConfig`.
+  - `src/store/fs-durable.ts`: `atomicWriteFile`, `withWindowsRetry`.
+  - `src/store/migrate-legacy.ts`: `MIGRATION_JOURNAL_FILENAME` (`migration.journal`), `RESTORE_JOURNAL_FILENAME` (`restore.journal`), `MIGRATION_ARCHIVE_DIRNAME` (`migration-archive`).
+  - `src/ops/supervisor.ts`: `RESTART_EXIT_CODE = 75`.
+
+### 9.1 Single maintenance controller and exclusive lock ownership
+
+One lean in-process `MaintenanceController` coordinates all storage maintenance for a `dataDir`:
+
+- **Continuous exclusive lock ownership:** Acquire one externally owned `DataDirLock` (`acquireDataDirLock(dataDir)`) and pass it to `GmcpDatabase.open({ dataDir, mode, lock })` (where `ownsLock = false`). When `db.close()` closes SQLite handles (`this.raw.close(true)`), `DataDirLock` remains held continuously across safety backup, database closure, quarantine, restore publication, and database reopening. No second process can acquire `data/.gmcp.lock` during any intermediate step.
+- **Serialized maintenance mutex:** Serialize all backup, restore, factory-reset, and bootstrap-config (`config.json` / `config.json.bak`) mutations through a single async mutex so a backup never captures a half-written bootstrap config and concurrent maintenance requests never race.
+- **Lifecycle drain and watchdog coordination:** Before closing the database for restore or reset, the controller transitions to `maintenance_draining` → `restoring`:
+  1. Reject new state-mutating HTTP/MCP requests with HTTP `503` and stop MCP intake.
+  2. Stop the active tunnel and **explicitly suppress `TunnelWatchdog` auto-heal/restart timers** for the duration of maintenance so the watchdog cannot race to restart or reconnect while handles are closing.
+  3. Drain in-flight operations up to a bounded drain timeout; abort maintenance cleanly (returning to normal mode) if active operations cannot drain before DB closure.
+  4. On successful reopen and verification, invalidate all live MCP sessions and re-enable intake/watchdog only after post-restore validation passes.
+
+### 9.2 Verified backup generations (`VACUUM INTO`) and idle scheduling
+
+- **Staging and execution:**
+  - Create a unique staging directory on the same volume: `data/backups/.staging-<generationId>/`.
+  - Validate with `lstat`-based checks that neither `data/backups/`, the staging path, nor the target `gmcp.sqlite` path is a symlink, NTFS junction, or pre-existing artifact before invoking `GmcpDatabase.vacuumInto(stagedDbPath)` outside any transaction.
+  - Record synchronous wall-clock pause duration (`vacuumDurationMs`) for every `VACUUM INTO` execution (and benchmark it in `scripts/bench-storage.ts` / regression tests on Windows SSD).
+  - Under the serialized maintenance mutex, capture the current validated bootstrap `config.json` bytes into the staging directory (never user repositories, never logged secrets).
+- **Independent verification before publication:**
+  - Flush staged files and verify via `lstat` that **zero** SQLite sidecars (`gmcp.sqlite-wal`, `gmcp.sqlite-shm`, `gmcp.sqlite-journal`) or unexpected files exist in the staging directory.
+  - Run `verifyDatabaseIntegrity(stagedDbPath)` on an independent readonly connection (verifying `app_meta` identity, `user_version === CURRENT_SCHEMA_VERSION`, `PRAGMA integrity_check === "ok"`, and `PRAGMA foreign_key_check` with zero violations).
+  - Run `validateStoreRecordConsistency()` against the readonly connection to verify domain record integrity.
+  - Validate staged `config.json` against `bootstrapConfigSchema`.
+  - Compute SHA-256 digests of staged `gmcp.sqlite` and `config.json`, write `manifest.json` via `atomicWriteFile` (recording `generationId`, `createdAtIso`, `reason` (`daily` | `manual` | `pre-migration` | `pre-restore`), `schemaVersion`, `dbInstanceId`, `dbBytes`, `dbSha256`, `configSha256`, `vacuumDurationMs`), and re-verify staged file hashes against the written manifest.
+- **Atomic publication and retention:**
+  - Publish `data/backups/<generationId>/` atomically by renaming the verified staging directory (`withWindowsRetry`). Published generations are **strictly immutable** and never modified in place.
+  - Retain the last **3 verified daily backups** plus tagged `pre-migration` and `pre-restore` safety backups. Prune excess daily generations only **after** a new generation is published and verified, and **never delete the last known good verified generation**.
+  - On any staging or verification failure, remove only the failed `.staging-<generationId>/` directory and leave all previously published generations intact.
+- **Eligible idle scheduling:**
+  - Automatic daily backups run only when the maintenance controller is `idle`, in-flight active MCP/HTTP call count is `0`, and the daily interval has elapsed.
+  - If active calls are in progress when the daily window arrives, defer the automatic backup with bounded backoff retry rather than competing with active chat bursts. Manual owner-triggered backups serialize through the maintenance mutex.
+
+### 9.3 Deterministic crash-safe restore journal (`restore.journal`) and token revocation
+
+- **Pre-flight conflict check:** Refuse to start a restore (HTTP `409` / typed error) if `data/migration.journal` exists; an incomplete 34-C migration must be resolved or explicitly quarantined via factory reset first.
+- **Immutable source and explicit token-revocation choice:**
+  - Restore requires an explicit owner boolean `revokeTokens: boolean` (`true` recommended so older backups cannot silently revive previously revoked OAuth grants). Never default silently.
+  - Copy the verified candidate `gmcp.sqlite` and `config.json` from `data/backups/<generationId>/` into a deterministic staging directory `data/.restore-staging-<restoreId>/` on the same volume. **Never modify the source backup directory.**
+  - If `revokeTokens === true`, open the **staged** `gmcp.sqlite` copy under the held `DataDirLock`, call `SqliteTokenStore.revokeAllMcpTokens()` inside a single `.immediate()` transaction, run `PRAGMA wal_checkpoint(TRUNCATE)` verifying `busy === 0 && log === checkpointed`, close the staged handle, and confirm zero `-wal`/`-shm`/`-journal` sidecars remain on the staged copy.
+  - Run `verifyDatabaseIntegrity()` + `validateStoreRecordConsistency()` on the final staged `gmcp.sqlite` and compute `stagedDbSha256` and `stagedConfigSha256` **after** any token revocation and checkpointing.
+- **Deterministic journal schema and state machine (`data/restore.journal`):**
+  Every transition writes `data/restore.journal` durably via `atomicWriteFile` containing: `version: 1`, `restoreId`, `state`, `sourceGenerationId`, `revokeTokens`, `revokedTokenCount`, `stagingDir` (must equal `data/.restore-staging-<restoreId>`), `quarantineDir` (must equal `data/quarantine/pre-restore-<restoreId>`), `safetyBackupGenerationId` (`string | null`), `stagedDbSha256`, `stagedConfigSha256`, and `originalHashes` (SHA-256 + presence flags for original `gmcp.sqlite`, `-wal`, `-shm`, `-journal`, `config.json`, `config.json.bak`).
+
+  | State | Action completed before advancing to this state |
+  | --- | --- |
+  | `candidate_verified` | Source backup verified against `manifest.json` (hashes, integrity, consistency, schema, zero sidecars); staged copy created; optional transactional `revokeAllMcpTokens()` + verified `TRUNCATE` checkpoint completed; final `stagedDbSha256` and `stagedConfigSha256` recorded. |
+  | `safety_backup_created` | If live DB is open and healthy, take a verified `pre-restore` backup via `VACUUM INTO` **before** calling `db.close()`. If live DB is missing or corrupt (Recovery Mode), record `safetyBackupGenerationId: null`. Close live `GmcpDatabase` (`db.close()`, keeping external `DataDirLock` held). |
+  | `originals_quarantined` | After `db.close()` confirms handles are closed, move **all present** original DB files (`gmcp.sqlite`, `gmcp.sqlite-wal`, `gmcp.sqlite-shm`, `gmcp.sqlite-journal`) together into `quarantineDir` (preserving original sidecars intact so old WAL/SHM/rollback journals can never mix with the restored DB), and copy original `config.json` / `config.json.bak` into `quarantineDir`. |
+  | `db_published` | Confirm via `lstat` that `data/gmcp.sqlite`, `-wal`, `-shm`, and `-journal` are all absent (rejecting dangling symlinks/junctions or stray sidecars). Rename staged `gmcp.sqlite` into `data/gmcp.sqlite` (`withWindowsRetry`) and verify live SHA-256 equals `stagedDbSha256`. |
+  | `config_bak_published` | Guard `data/config.json.bak` against symlinks/unexpected file types, write staged bootstrap config bytes via `atomicWriteFile`, and verify SHA-256 equals `stagedConfigSha256`. |
+  | `config_published` | Guard `data/config.json` against symlinks/unexpected file types, write staged bootstrap config bytes via `atomicWriteFile`, and verify SHA-256 equals `stagedConfigSha256`. |
+  | `committed` | Reopen `data/gmcp.sqlite` with the still-held `DataDirLock` (`GmcpDatabase.open({ dataDir, mode: "existing", lock })`), verify `verifyDatabaseIntegrity()`, `validateStoreRecordConsistency()`, and `loadBootstrapConfig()`, and invalidate all live MCP sessions. |
+  | *(journal removed)* | Delete `data/restore.journal` and `data/.restore-staging-<restoreId>/`. Keep `quarantineDir` and any `pre-restore` safety backup intact. |
+
+- **Repeatable crash recovery and rollback rules:**
+  - Before modifying anything during recovery, derive expected `stagingDir` and `quarantineDir` strictly from `restoreId` and reject path mismatches, NTFS junction aliases, or unknown sidecars (refusing recovery into Safe Recovery Mode rather than deleting arbitrary paths).
+  - **Before `originals_quarantined` (`candidate_verified`, `safety_backup_created`):** Live files are untouched; remove only the derived staging directory and `restore.journal` (clean rollback).
+  - **At `originals_quarantined`, `db_published`, `config_bak_published`, or `config_published`:**
+    - **Roll forward (preferred when staged artifacts verify):** Verify staged or already-published files against `stagedDbSha256` and `stagedConfigSha256`, ensure no stray `-wal`/`-shm`/`-journal` exists alongside `gmcp.sqlite`, and idempotently complete remaining states through `committed` and journal cleanup.
+    - **Roll back (if staging is missing/corrupt before `db_published`):** Verify all quarantined original files (`gmcp.sqlite`, `-wal`, `-shm`, `-journal`) against `originalHashes`, move the entire quarantined DB + sidecar set back together as one unit, verify hashes, and remove `restore.journal`.
+    - **Halt on mismatch:** If neither staged nor quarantined hashes validate, do not mutate live files; stay in Safe Recovery Mode with diagnostics.
+  - **At `committed`:** Re-verify live `gmcp.sqlite`, `config.json.bak`, and `config.json` against journal hashes, then remove `restore.journal` and any leftover staging directory.
+  - Recovery is strictly idempotent: terminating the process repeatedly during recovery converges to the same verified end state.
+
+### 9.4 Safe Recovery Mode (independent auth, socket loopback check and endpoint contract)
+
+- **Trigger conditions:** Enter Safe Recovery Mode whenever startup encounters a corrupt or missing `gmcp.sqlite` alongside any installation artifact detected by `inspectDataDirArtifacts()`, failed `app_meta` identity or integrity check, unsupported `user_version`, dual-corrupt `config.json` + `config.json.bak`, or an unresolved `migration.journal` / `restore.journal`. Never overwrite corrupt files or silently initialize an empty database.
+- **Network and socket isolation:**
+  - Bind strictly to `127.0.0.1` (port precedence: `GMCP_PORT` → readable `config.port` → `8788`).
+  - On every request, verify the actual peer socket address via Bun's `server.requestIP(req)` (allowing only `127.0.0.1`, `::1`, or `::ffff:127.0.0.1`) and reject any non-loopback socket or any request carrying proxy, forwarded, or Tailscale headers (`x-forwarded-for`, `x-forwarded-host`, `x-forwarded-proto`, `forwarded`, `tailscale-user-login`, `tailscale-user-name`) with HTTP `404`.
+  - Keep all public MCP, OAuth, tunnel, `TunnelWatchdog`, and regular admin mutation routes completely unmounted.
+- **Authentication independent of SQLite:**
+  - Generate a cryptographically random ephemeral per-boot recovery token (32 random bytes, hex-encoded) in memory (with optional local `GMCP_RECOVERY_TOKEN` env override for local automation/tests) and print it to the local owner console.
+  - **Never** embed, inject, or expose the recovery token in unauthenticated HTML (including `/admin`) or unauthenticated HTTP responses.
+  - Require the owner-entered recovery token (via `X-GMCP-Recovery-Token` or `Authorization: Bearer <token>`, compared in constant time) on all `/api/recovery/*` endpoints; return HTTP `401` on missing/invalid tokens.
+- **Exact endpoint contract:**
+  - `GET /health` *(loopback-only, unauthenticated)*: Returns HTTP `503` with `{ ok: false, mode: "recovery", reason, failureCode, journalState }` (no secrets or file contents).
+  - `GET /api/recovery/status` *(requires recovery token)*: Returns HTTP `200` with failure diagnostics (`reason`, `failureCode`), `inspectDataDirArtifacts()` summary, journal states (`migrationJournalPresent`, `restoreJournalPresent`, `restoreJournalState`), bootstrap config status (`primaryValid`, `backupValid`), and verified backups list (`generationId`, `createdAtIso`, `reason`, `dbBytes`, `schemaVersion`, `verified`). Never returns tokens, PINs, or secrets.
+  - `POST /api/recovery/restore` *(requires recovery token)*: Accepts one of two explicit payloads:
+    - **Backup restore:** `{ kind: "backup", generationId: string, revokeTokens: boolean, confirm: "RESTORE" }` — rejects with HTTP `409` if `migration.journal` is present; executes the full §9.3 restore journal under the held `DataDirLock`.
+    - **Config-only recovery:** `{ kind: "config_backup", confirm: "RESTORE_CONFIG" }` — validates `config.json.bak` against `bootstrapConfigSchema`, quarantines corrupt `config.json` into `data/quarantine/config-recovery-<id>/`, atomically republishes `config.json` via `atomicWriteFile`, and verifies `loadBootstrapConfig()` without touching a healthy `gmcp.sqlite`.
+  - `POST /api/recovery/reset` *(requires recovery token)*: Requires `{ confirm: "FACTORY_RESET" }`. Moves all active installation artifacts (`gmcp.sqlite`, `-wal`, `-shm`, `-journal`, `config.json`, `config.json.bak`, `migration.journal`, `restore.journal`, and any legacy JSON/JSONL/text files) into `data/quarantine/factory-reset-<timestamp>-<id>/` (preserving immutable `data/backups/` and `data/migration-archive/`). Verifies `inspectDataDirArtifacts(dataDir)` reports a clean directory **without bypassing installation-artifact detection**, then initializes a fresh `GmcpDatabase` (`mode: "create_fresh"`, using the held `DataDirLock`) and writes fresh minimal `config.json` + `config.json.bak`.
+  - `POST /api/recovery/restart` *(requires recovery token)*: Requires `{ confirm: "RESTART" }`. Flushes response `{ ok: true, supervised, exitCode }`, cleanly closes handles and releases `DataDirLock`, and exits with `RESTART_EXIT_CODE = 75` when supervised (so `src/ops/supervisor.ts` restarts GMcp into normal mode) or `0` when unsupervised.
+
+### 9.5 Mandatory Package 34-D Windows regression matrix (`tests/sqlite-recovery.test.ts`)
+
+All 34-D tests run against isolated temp SQLite fixtures on Windows (and CI) with zero production cutover:
+
+1. **Concurrent operations & lock ownership:** Serialize backup with bootstrap config writes; verify one `DataDirLock` remains continuously held across safety backup → DB close → restore → reopen (blocking a second process); verify restore drains/blocks concurrent calls and suppresses `TunnelWatchdog` auto-heal restarts; verify automatic idle backup defers while active calls > 0.
+2. **Corrupted backups:** Tampered `gmcp.sqlite`, truncated file, mismatched `manifest.json` SHA-256, foreign-key/record-consistency violation, unsupported `user_version`, or stray `-wal`/`-shm`/`-journal` inside a backup generation are rejected without modifying the live DB or deleting the last known good backup.
+3. **Config-only & backup-only recovery:** Corrupt `config.json` with valid `config.json.bak` recovers cleanly via `kind: "config_backup"` without modifying `gmcp.sqlite`; dual-corrupt `config.json` + `config.json.bak` enters Safe Recovery Mode and recovers via verified backup generation.
+4. **Disk & Windows I/O failures:** Fault injection (`ENOSPC`, `EACCES`, `EBUSY` sharing violation) during backup staging, restore staging, quarantine, or config publication leaves the last known good backup intact and recovers/rolls back without data loss.
+5. **Unexpected artifacts & journal conflicts:** Dangling symlinks, NTFS junctions, unexpected `-wal`/`-shm`/`-journal` sidecars next to target or staging DBs, tampered journal paths, and conflicting `data/migration.journal` are detected via `lstat` and refused before mutation.
+6. **Repeated child-process termination matrix:** Kill child processes at every restore journal boundary (`candidate_verified`, `safety_backup_created`, `originals_quarantined`, `db_published`, `config_bak_published`, `config_published`, `committed`) plus repeated kills mid-recovery; verify deterministic rollback/roll-forward parity and zero old-sidecar mixing.
+7. **Token restoration vs. revocation:** `revokeTokens: true` revokes all OAuth access and refresh tokens in the staged DB before `TRUNCATE` checkpoint and hashing while keeping the source backup generation byte-identical and valid; `revokeTokens: false` preserves restored tokens.
+8. **Recovery endpoint isolation, reset, restart & `VACUUM INTO` pause:** Verify `server.requestIP(req)` loopback enforcement, `404` on proxy/Tailscale headers, recovery token never exposed in `/admin` HTML, `401` without token on `/api/recovery/*`, `503` on `/health`, `FACTORY_RESET` quarantine + clean `inspectDataDirArtifacts()` + fresh DB init, `RESTART` exit code `75` under supervisor, and measured synchronous `VACUUM INTO` pause duration.
 
 ---
 
@@ -487,7 +595,7 @@ No new dependencies or lockfile changes.
 | **34-A** | `database.ts`, `data/.gmcp.lock`, `schema.ts` (`STRICT`), bootstrap `config.json` contract, `bench-storage.ts` | Bun `1.5.0` / SQLite `3.54.1` proof, Windows compiled exe smoke, schema & lock tests, CI green |
 | **34-B** | SQL implementations for `registry`, `tokens`, `oauth`/`app_secrets`, `goals`, `steer`, `snapshots`, `theme`, `events`, `audit` | Full behavior parity, transactional concurrency tests, no production cutover yet, CI green |
 | **34-C** | `migrate-legacy.ts` offline importer, SHA-256 archive, 3-tier parity validator, verified `TRUNCATE` checkpoint, dual `config.json`/`.bak` publication journal & idempotent crash recovery | Complete fixture inventory (required/optional, missing `steer.json`, orphaned `gmcptest` snapshots, `auth_pin.txt`, legacy unhashed tokens), zero legacy loader calls, full publication-boundary termination + repeated-recovery matrix, CI green |
-| **34-D** | `backup.ts` (`VACUUM INTO`), restore journal + token-revocation choice, Safe Recovery Mode, minimal WebUI updates | Restore rehearsal, fault injection, loopback-only recovery gate, CI green |
+| **34-D** | `backup.ts` (`VACUUM INTO`), single maintenance controller, crash-safe `restore.journal` + token-revocation choice, Safe Recovery Mode (isolated SQLite fixtures only; production remains JSON until 34-E) | Full §9.5 Windows regression matrix (concurrency, fault injection, repeated process-kill boundaries, token revocation, loopback-only recovery isolation, `VACUUM INTO` pause measurement), CI green |
 | **34-E** | Startup integration, remove legacy runtime JSON/JSONL/text writers, final cutover rehearsal & combined WP1–WP4 live acceptance | Full Windows CI, performance & 4h soak gates, live multi-chat Gemini acceptance, independent audit |
 
 Intermediate commits remain runnable on the existing production backend until 34-E cutover (no permanent dual writes). Each package requires explicit approval before coding and independent audit before advancing.
