@@ -303,11 +303,16 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     expect(postExitKillPids).toEqual([]);
 
     if (process.platform === "win32") {
+      const verifiedReady = path.join(dataDir, "verified-ready.txt");
       const verifiedKillPids: number[] = [];
       const abortVerified = new AbortController();
       const supVerified = runSupervised({
         dataDir,
-        argv: [process.execPath, "-e", "setTimeout(() => {}, 30000);"],
+        argv: [
+          process.execPath,
+          "-e",
+          `require("node:fs").writeFileSync(${JSON.stringify(verifiedReady)}, "1"); setTimeout(() => {}, 30000);`,
+        ],
         enableJobBarrier: false,
         skipPortCheck: true,
         maxRestarts: 0,
@@ -324,16 +329,21 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
         signal: abortVerified.signal,
         stdio: "ignore",
       });
-      await Bun.sleep(100);
+      await waitUntil(() => existsSync(verifiedReady), 5_000);
       abortVerified.abort();
       expect(await supVerified).toBe(0);
       expect(verifiedKillPids.length).toBe(1);
 
+      const unverifiedReady = path.join(dataDir, "unverified-ready.txt");
       const unverifiedKillPids: number[] = [];
       const abortUnverified = new AbortController();
       const supUnverified = runSupervised({
         dataDir,
-        argv: [process.execPath, "-e", "setTimeout(() => {}, 30000);"],
+        argv: [
+          process.execPath,
+          "-e",
+          `require("node:fs").writeFileSync(${JSON.stringify(unverifiedReady)}, "1"); setTimeout(() => {}, 30000);`,
+        ],
         enableJobBarrier: false,
         skipPortCheck: true,
         maxRestarts: 0,
@@ -345,7 +355,7 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
         signal: abortUnverified.signal,
         stdio: "ignore",
       });
-      await Bun.sleep(100);
+      await waitUntil(() => existsSync(unverifiedReady), 5_000);
       abortUnverified.abort();
       expect(await supUnverified).toBe(0);
       expect(unverifiedKillPids).toEqual([]);
@@ -390,13 +400,18 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     expect(closedOnSpawnFailure).toBe(true);
 
     // Failed job.terminate() (returns false) + failed killPidTreeFn must escalate to direct handle kill without hanging.
+    const failedTerminateReady = path.join(dataDir, "failed-terminate-ready.txt");
     let fakeJobClosed = false;
     let fakeJobTerminateCalls = 0;
     let failedTaskkillCalls = 0;
     const abortFailedTerminate = new AbortController();
     const supFailedTerminate = runSupervised({
       dataDir,
-      argv: [process.execPath, "-e", "setTimeout(() => {}, 30000);"],
+      argv: [
+        process.execPath,
+        "-e",
+        `require("node:fs").writeFileSync(${JSON.stringify(failedTerminateReady)}, "1"); setTimeout(() => {}, 30000);`,
+      ],
       enableJobBarrier: false,
       skipPortCheck: true,
       maxRestarts: 0,
@@ -419,7 +434,7 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
       signal: abortFailedTerminate.signal,
       stdio: "ignore",
     });
-    await Bun.sleep(100);
+    await waitUntil(() => existsSync(failedTerminateReady), 5_000);
     const killStartMs = Date.now();
     abortFailedTerminate.abort();
     expect(await supFailedTerminate).toBe(0);
@@ -939,7 +954,10 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
         },
       },
     });
-    expect(inspectFunnelOwnerForPort(ownedStatusJson, 443, 8788).owned).toBe(true);
+    const ownedBg = inspectFunnelOwnerForPort(ownedStatusJson, 443, 8788);
+    expect(ownedBg.owned).toBe(true);
+    expect(ownedBg.hasBackgroundRule).toBe(true);
+    expect(ownedBg.hasForegroundSession).toBe(false);
 
     // Verified against live Tailscale 1.106.6 foreground `tailscale funnel status --json` schema:
     const ownedForegroundStatusJson = JSON.stringify({
@@ -955,7 +973,10 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
         },
       },
     });
-    expect(inspectFunnelOwnerForPort(ownedForegroundStatusJson, 10000, 8788).owned).toBe(true);
+    const ownedFg = inspectFunnelOwnerForPort(ownedForegroundStatusJson, 10000, 8788);
+    expect(ownedFg.owned).toBe(true);
+    expect(ownedFg.hasBackgroundRule).toBe(false);
+    expect(ownedFg.hasForegroundSession).toBe(true);
 
     const foreignForegroundStatusJson = JSON.stringify({
       Foreground: {
@@ -969,6 +990,43 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
       },
     });
     expect(inspectFunnelOwnerForPort(foreignForegroundStatusJson, 10000, 8788).owned).toBe(false);
+
+    // Foreground-only session teardown skips redundant `funnel --https=<port> off` (only persistent background rules need `off`).
+    const runCommandsFgOnly: string[][] = [];
+    const ctrlFgOnly = new TailscaleFunnelController({
+      preflightFn: async () => ({ installed: true, binPath: "tailscale", backendState: "Running", ready: true, detail: "ok" }),
+      spawnFn: (): ManagedFunnelProcess => ({
+        stdout: new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(new TextEncoder().encode(`Available on ${boxUrl}:10000/\n`));
+          },
+        }),
+        stderr: new ReadableStream<Uint8Array>({ start() {} }),
+        exited: new Promise<number>((r) => setTimeout(() => r(0), 5)),
+        kill() {},
+      }),
+      runCommandFn: async (_bin, args) => {
+        runCommandsFgOnly.push(args);
+        return { exitCode: 0, stdout: ownedForegroundStatusJson, stderr: "" };
+      },
+    });
+    await ctrlFgOnly.start(8788, 10000);
+    const stopFgOnly = await ctrlFgOnly.stop({ skipStatus: true });
+    expect(stopFgOnly.funnelTurnedOff).toBe(false);
+    expect(runCommandsFgOnly.some((a) => a.includes("off"))).toBe(false);
+
+    // Cancelling a first-time start() before/during spawn must restore wantRunning=false.
+    const cancelAbort = new AbortController();
+    const ctrlCancelFirst = new TailscaleFunnelController({
+      preflightFn: async () => {
+        cancelAbort.abort("user_cancelled");
+        return { installed: true, binPath: "tailscale", backendState: "Running", ready: true, detail: "ok" };
+      },
+    });
+    expect(ctrlCancelFirst.isManagedIntentActive()).toBe(false);
+    const cancelledFirst = await ctrlCancelFirst.start(8788, 443, { signal: cancelAbort.signal });
+    expect(cancelledFirst.code).toBe("cancelled");
+    expect(ctrlCancelFirst.isManagedIntentActive()).toBe(false);
 
     const runCommandsForeign: string[][] = [];
     const ctrlForeign = new TailscaleFunnelController({
@@ -1347,5 +1405,103 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     expect(watchdogProbeCalls).toBeGreaterThanOrEqual(1);
     expect(watchdogStatus.state).toBe("healthy");
     expect(watchdogStatus.lastOkAt).toBeDefined();
+  });
+
+  test("WP6 polish: watchdog defers during in-flight manual_start and /api/admin/doctor surfaces Job Object isolation", async () => {
+    const dataDir = await makeTempDir("gmcp-wp6-polish-");
+    const slowUrl = makeHttps("slow-manual.example.ts.net");
+    let releaseStart!: () => void;
+    let startEntered = false;
+    let spawnCount = 0;
+
+    const h = await startGmcpServer({
+      dataDir,
+      portOverride: 0,
+      disableBackgroundServices: false,
+      disableBrowserOpen: true,
+      registerSignalHandlers: false,
+      jobObjectAttached: true,
+      logger: () => {},
+      tailscaleOptions: {
+        preflightFn: async () => ({
+          installed: true,
+          binPath: "tailscale",
+          backendState: "Running",
+          ready: true,
+          detail: "ok",
+        }),
+        spawnFn: (): ManagedFunnelProcess => {
+          spawnCount += 1;
+          startEntered = true;
+          let resolveExit!: (code: number) => void;
+          const exited = new Promise<number>((r) => { resolveExit = r; });
+          return {
+            stdout: new ReadableStream<Uint8Array>({
+              start(controller) {
+                releaseStart = () => {
+                  controller.enqueue(new TextEncoder().encode(`Available on ${slowUrl}/\n`));
+                };
+              },
+            }),
+            stderr: new ReadableStream<Uint8Array>({ start() {} }),
+            exited,
+            kill() {
+              resolveExit(0);
+            },
+          };
+        },
+      },
+      watchdogOptions: {
+        initialDelayMs: 60_000,
+        intervalMs: 60_000,
+        backoffScheduleMs: [5],
+        jitterRatio: 0,
+        probeFn: async () => ({ configured: true, ok: false, reason: "simulated_offline" }),
+      },
+    });
+    expect(h).not.toBeNull();
+    handles.push(h!);
+
+    const adminToken = await h!.maintenance.runDbOperation(() => h!.runtime!.stores.tokens.getAdminToken());
+    const headers = {
+      authorization: `Bearer ${adminToken}`,
+      "content-type": "application/json",
+    };
+
+    // Start a slow manual_start via production /api/admin/tunnel/tailscale/start.
+    const manualPromise = fetch(`${h!.url}/api/admin/tunnel/tailscale/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ httpsPort: 443 }),
+    });
+    await waitUntil(() => startEntered, 3_000);
+
+    // Seed publicBaseUrl so watchdog probes fail while manual_start is in flight.
+    await h!.runtime!.configStore.update((c) => ({ ...c, publicBaseUrl: slowUrl }));
+    await h!.watchdog!.probeNow();
+    await h!.watchdog!.probeNow();
+
+    // Watchdog must defer rather than aborting the in-flight manual_start.
+    expect(spawnCount).toBe(1);
+    releaseStart();
+    const manualRes = await manualPromise;
+    expect(manualRes.status).toBe(200);
+    const manualJson = (await manualRes.json()) as { ok: boolean; publicBaseUrl: string };
+    expect(manualJson.ok).toBe(true);
+    expect(manualJson.publicBaseUrl).toBe(slowUrl);
+
+    // /api/admin/doctor reports Windows Job Object isolation status.
+    const doctorRes = await fetch(`${h!.url}/api/admin/doctor`, { headers });
+    expect(doctorRes.status).toBe(200);
+    const doctorJson = (await doctorRes.json()) as {
+      ok: boolean;
+      checks: Array<{ name: string; status: string; detail: string }>;
+    };
+    expect(doctorJson.ok).toBe(true);
+    if (process.platform === "win32") {
+      const iso = doctorJson.checks.find((c) => c.name === "Process tree isolation");
+      expect(iso?.status).toBe("ok");
+      expect(iso?.detail).toContain("Job Object attached");
+    }
   });
 });

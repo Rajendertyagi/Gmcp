@@ -59,6 +59,8 @@ export interface StartGmcpServerOptions {
   portOverride?: number;
   /** Optional timeout (ms) for SQLite drain/close during stop() (defaults to 3000ms). */
   shutdownDrainTimeoutMs?: number;
+  /** Whether the Windows supervisor attached this worker to a KILL_ON_JOB_CLOSE Job Object. */
+  jobObjectAttached?: boolean;
   /** Optional Tailscale controller hooks (used by integration tests). */
   tailscaleOptions?: TailscaleFunnelControllerOptions;
   /** Optional TunnelWatchdog overrides (used by integration tests). */
@@ -424,46 +426,53 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       if (maintenance.getState() !== "idle") {
         return { ok: false, cancelled: true, deferred: true, error: "deferred during maintenance" };
       }
+      if (tunnelCoordinator.isStartInFlight()) {
+        return { ok: false, cancelled: true, deferred: true, error: "deferred while tunnel start is in flight" };
+      }
       const op = tunnelCoordinator.begin("watchdog_recover", ctx.signal);
-      const res = await tailscaleController.start(boundPort, runtime.config.tailscaleHttpsPort, {
-        signal: op.signal,
-        expectedManagedOrigin: ctx.expectedManagedOrigin,
-        requireManagedIntent: true,
-        operationId: op.id,
-      });
-      if (res.code === "cancelled" || !op.isCurrent()) {
-        if (res.ok) {
-          await tailscaleController.stop({
-            skipStatus: true,
-            onlyIfOperationId: op.id,
-            preserveManagedIntent: true,
-          });
-        }
-        return { ok: false, cancelled: true, error: res.error ?? "cancelled" };
-      }
-      if (res.ok && res.publicUrl) {
-        let applied = false;
-        await runtime.configStore.update((c) => {
-          const stillValid =
-            op.isCurrent() &&
-            maintenance.getState() === "idle" &&
-            tailscaleController.isManagedIntentActive() &&
-            (!ctx.expectedManagedOrigin || normalizeOrigin(c.publicBaseUrl) === ctx.expectedManagedOrigin);
-          if (!stillValid) return c;
-          applied = true;
-          return res.publicUrl === c.publicBaseUrl ? c : { ...c, publicBaseUrl: res.publicUrl! };
+      try {
+        const res = await tailscaleController.start(boundPort, runtime.config.tailscaleHttpsPort, {
+          signal: op.signal,
+          expectedManagedOrigin: ctx.expectedManagedOrigin,
+          requireManagedIntent: true,
+          operationId: op.id,
         });
-        if (!applied) {
-          await tailscaleController.stop({
-            skipStatus: true,
-            onlyIfOperationId: op.id,
-            preserveManagedIntent: true,
-          });
-          return { ok: false, cancelled: true, error: "cancelled" };
+        if (res.code === "cancelled" || !op.isCurrent()) {
+          if (res.ok) {
+            await tailscaleController.stop({
+              skipStatus: true,
+              onlyIfOperationId: op.id,
+              preserveManagedIntent: true,
+            });
+          }
+          return { ok: false, cancelled: true, error: res.error ?? "cancelled" };
         }
-        return { ok: true };
+        if (res.ok && res.publicUrl) {
+          let applied = false;
+          await runtime.configStore.update((c) => {
+            const stillValid =
+              op.isCurrent() &&
+              maintenance.getState() === "idle" &&
+              tailscaleController.isManagedIntentActive() &&
+              (!ctx.expectedManagedOrigin || normalizeOrigin(c.publicBaseUrl) === ctx.expectedManagedOrigin);
+            if (!stillValid) return c;
+            applied = true;
+            return res.publicUrl === c.publicBaseUrl ? c : { ...c, publicBaseUrl: res.publicUrl! };
+          });
+          if (!applied) {
+            await tailscaleController.stop({
+              skipStatus: true,
+              onlyIfOperationId: op.id,
+              preserveManagedIntent: true,
+            });
+            return { ok: false, cancelled: true, error: "cancelled" };
+          }
+          return { ok: true };
+        }
+        return { ok: false, ...(res.error ? { error: res.error } : {}) };
+      } finally {
+        op.finish();
       }
-      return { ok: false, ...(res.error ? { error: res.error } : {}) };
     },
   });
   maintenance.attachWatchdog(watchdog);
@@ -556,6 +565,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       getPublicBaseUrl,
       shutdownSignal: shutdownAbort.signal,
       requestShutdown: (reason, exitCode = 0) => triggerShutdown(reason, exitCode),
+      ...(options.jobObjectAttached !== undefined ? { jobObjectAttached: options.jobObjectAttached } : {}),
       gitService,
       gitApprovals,
     }) as Record<string, RouteMapEntry>,
@@ -674,6 +684,8 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
           if (!shutdownAbort.signal.aborted) {
             console.warn("[gmcp] Tailscale Funnel auto-start error", err);
           }
+        } finally {
+          bootOp.finish();
         }
       })();
     }

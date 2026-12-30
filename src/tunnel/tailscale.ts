@@ -166,40 +166,41 @@ export function inspectFunnelOwnerForPort(
   statusJson: string,
   httpsPort: number,
   expectedLocalPort: number,
-): { owned: boolean; reason: string } {
+): { owned: boolean; reason: string; hasBackgroundRule: boolean; hasForegroundSession: boolean } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(statusJson);
   } catch {
-    return { owned: false, reason: "invalid_json" };
+    return { owned: false, reason: "invalid_json", hasBackgroundRule: false, hasForegroundSession: false };
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { owned: false, reason: "empty_status" };
+    return { owned: false, reason: "empty_status", hasBackgroundRule: false, hasForegroundSession: false };
   }
 
   const obj = parsed as Record<string, unknown>;
-  const webMaps: Array<Record<string, unknown>> = [];
+  const webSources: Array<{ scope: "background" | "foreground"; web: Record<string, unknown> }> = [];
   if (obj.Web && typeof obj.Web === "object" && !Array.isArray(obj.Web)) {
-    webMaps.push(obj.Web as Record<string, unknown>);
+    webSources.push({ scope: "background", web: obj.Web as Record<string, unknown> });
   }
   if (obj.Foreground && typeof obj.Foreground === "object" && !Array.isArray(obj.Foreground)) {
     for (const session of Object.values(obj.Foreground as Record<string, unknown>)) {
       if (!session || typeof session !== "object" || Array.isArray(session)) continue;
       const fgWeb = (session as Record<string, unknown>).Web;
       if (fgWeb && typeof fgWeb === "object" && !Array.isArray(fgWeb)) {
-        webMaps.push(fgWeb as Record<string, unknown>);
+        webSources.push({ scope: "foreground", web: fgWeb as Record<string, unknown> });
       }
     }
   }
-  if (webMaps.length === 0) {
-    return { owned: false, reason: "no_web_handlers" };
+  if (webSources.length === 0) {
+    return { owned: false, reason: "no_web_handlers", hasBackgroundRule: false, hasForegroundSession: false };
   }
 
   const portSuffix = `:${httpsPort}`;
-  const matchingProxies: string[] = [];
+  let backgroundMatching = 0;
+  let foregroundMatching = 0;
   const foreignProxies: string[] = [];
 
-  for (const web of webMaps) {
+  for (const { scope, web } of webSources) {
     for (const [hostPort, entry] of Object.entries(web)) {
       if (!hostPort.endsWith(portSuffix)) continue;
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
@@ -217,7 +218,8 @@ export function inspectFunnelOwnerForPort(
         const expectedLoopback = `http://127.0.0.1:${expectedLocalPort}`;
         const expectedLocalhost = `http://localhost:${expectedLocalPort}`;
         if (trimmed === expectedLoopback || trimmed === expectedLocalhost) {
-          matchingProxies.push(trimmed);
+          if (scope === "background") backgroundMatching += 1;
+          else foregroundMatching += 1;
         } else {
           foreignProxies.push(trimmed);
         }
@@ -225,16 +227,26 @@ export function inspectFunnelOwnerForPort(
     }
   }
 
-  if (matchingProxies.length === 0) {
+  const hasBackgroundRule = backgroundMatching > 0;
+  const hasForegroundSession = foregroundMatching > 0;
+
+  if (backgroundMatching + foregroundMatching === 0) {
     return {
       owned: false,
       reason: foreignProxies.length > 0 ? `foreign_handler:${foreignProxies[0]}` : "port_not_configured",
+      hasBackgroundRule: false,
+      hasForegroundSession: false,
     };
   }
   if (foreignProxies.length > 0) {
-    return { owned: false, reason: `mixed_handlers:${foreignProxies[0]}` };
+    return {
+      owned: false,
+      reason: `mixed_handlers:${foreignProxies[0]}`,
+      hasBackgroundRule,
+      hasForegroundSession,
+    };
   }
-  return { owned: true, reason: "matched_gmcp_handler" };
+  return { owned: true, reason: "matched_gmcp_handler", hasBackgroundRule, hasForegroundSession };
 }
 
 async function runTailscaleCommand(
@@ -461,6 +473,9 @@ export class TailscaleFunnelController {
         }
         return false;
       }
+      if (!ownership.hasBackgroundRule) {
+        return false;
+      }
       const offRes = await this.runCommandFn(bin, ["funnel", `--https=${httpsPort}`, "off"], timeoutMs);
       return offRes.exitCode === 0;
     } catch {
@@ -629,7 +644,12 @@ export class TailscaleFunnelController {
       this.lastBackend = backend;
 
       const postPreflightCancel = checkCancelledBeforeSpawn();
-      if (postPreflightCancel) return postPreflightCancel;
+      if (postPreflightCancel) {
+        if (!wasAlreadyManaged && !opts?.requireManagedIntent) {
+          this.wantRunning = false;
+        }
+        return postPreflightCancel;
+      }
 
       if (!backend.installed || !backend.binPath) {
         if (!wasAlreadyManaged && !opts?.requireManagedIntent) {
@@ -691,6 +711,9 @@ export class TailscaleFunnelController {
         settled = true;
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
+        if (!wasAlreadyManaged && !opts?.requireManagedIntent) {
+          this.wantRunning = false;
+        }
         void (async () => {
           await this.killProcInstance(child, 1_000);
           if (this.activeOperationId === opId) {

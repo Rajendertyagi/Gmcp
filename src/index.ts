@@ -69,6 +69,7 @@ export function waitForSupervisorJobBarrier(
 }
 
 async function main(): Promise<void> {
+  let jobObjectAttached: boolean | undefined;
   if (
     process.env.GMCP_SUPERVISED === "1" &&
     process.env.GMCP_JOB_BARRIER === "1" &&
@@ -82,6 +83,7 @@ async function main(): Promise<void> {
       console.error(`[gmcp] startup IPC job barrier failed (${barrier.reason}); exiting`);
       process.exit(1);
     }
+    jobObjectAttached = barrier.jobAttached;
   }
 
   const approveMigration =
@@ -90,6 +92,7 @@ async function main(): Promise<void> {
   await startGmcpServer({
     approveMigration,
     registerSignalHandlers: true,
+    ...(jobObjectAttached !== undefined ? { jobObjectAttached } : {}),
   });
 }
 

@@ -12,6 +12,7 @@ export interface TunnelOperationHandle {
   readonly kind: TunnelOperationKind;
   readonly signal: AbortSignal;
   isCurrent(): boolean;
+  finish(): void;
 }
 
 /**
@@ -27,6 +28,7 @@ export class TunnelOperationCoordinator {
   private readonly shutdownSignal: AbortSignal;
   private generation = 0;
   private activeAbort: AbortController | null = null;
+  private inFlightKind: TunnelOperationKind | null = null;
 
   constructor(shutdownSignal: AbortSignal) {
     this.shutdownSignal = shutdownSignal;
@@ -34,6 +36,14 @@ export class TunnelOperationCoordinator {
 
   getCurrentId(): number {
     return this.generation;
+  }
+
+  getInFlightKind(): TunnelOperationKind | null {
+    return this.inFlightKind;
+  }
+
+  isStartInFlight(): boolean {
+    return this.inFlightKind === "boot" || this.inFlightKind === "manual_start";
   }
 
   begin(kind: TunnelOperationKind, externalSignal?: AbortSignal): TunnelOperationHandle {
@@ -51,6 +61,7 @@ export class TunnelOperationCoordinator {
 
     const opAbort = new AbortController();
     this.activeAbort = opAbort;
+    this.inFlightKind = kind;
 
     const signals: AbortSignal[] = [opAbort.signal, this.shutdownSignal];
     if (externalSignal) {
@@ -63,11 +74,17 @@ export class TunnelOperationCoordinator {
       kind,
       signal: combinedSignal,
       isCurrent: () => id === this.generation && !combinedSignal.aborted,
+      finish: () => {
+        if (id === this.generation) {
+          this.inFlightKind = null;
+        }
+      },
     };
   }
 
   abortAll(reason: string): number {
     this.generation += 1;
+    this.inFlightKind = null;
     if (this.activeAbort) {
       try {
         this.activeAbort.abort(reason);

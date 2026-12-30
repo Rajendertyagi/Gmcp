@@ -93,6 +93,7 @@ export interface AdminV2Deps {
   getPublicBaseUrl: () => string;
   shutdownSignal?: AbortSignal;
   requestShutdown?: (reason: string, exitCode?: number) => void;
+  jobObjectAttached?: boolean;
   gitService?: GitService;
   gitApprovals?: GitApprovalQueue;
 }
@@ -1417,119 +1418,127 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     const httpsPort = rawPort as TailscaleHttpsPort;
     deps.watchdog?.cancelRecovery();
     const op = deps.tunnelCoordinator?.begin("manual_start");
-    const result = await tsController.start(deps.getListeningPort?.() ?? deps.config.port, httpsPort, {
-      ...(op ? { signal: op.signal, operationId: op.id } : {}),
-    });
-    if (op && !op.isCurrent()) {
-      if (result.ok) {
-        await tsController.stop({ skipStatus: true, onlyIfOperationId: op.id, preserveManagedIntent: true });
-      }
-      return json(
-        {
-          ok: false,
-          code: "cancelled",
-          error: "Tailscale Funnel start superseded by a newer tunnel operation.",
-          tailscale: tsController.getCachedStatus(),
-          publicBaseUrl: deps.config.publicBaseUrl,
-        },
-        409,
-      );
-    }
-    if (result.ok && result.publicUrl && deps.configStore) {
-      let applied = false;
-      const saved = await deps.configStore.update((c) => {
-        if (op && !op.isCurrent()) return c;
-        applied = true;
-        return {
-          ...c,
-          tailscaleHttpsPort: httpsPort,
-          publicBaseUrl: result.publicUrl!,
-          autoStartTailscaleFunnel: true,
-        };
+    try {
+      const result = await tsController.start(deps.getListeningPort?.() ?? deps.config.port, httpsPort, {
+        ...(op ? { signal: op.signal, operationId: op.id } : {}),
       });
-      if (!applied) {
-        await tsController.stop({
-          skipStatus: true,
-          ...(op ? { onlyIfOperationId: op.id } : {}),
-          preserveManagedIntent: true,
-        });
+      if (op && !op.isCurrent()) {
+        if (result.ok) {
+          await tsController.stop({ skipStatus: true, onlyIfOperationId: op.id, preserveManagedIntent: true });
+        }
         return json(
           {
             ok: false,
             code: "cancelled",
-            error: "Tailscale Funnel start superseded before settings were saved.",
+            error: "Tailscale Funnel start superseded by a newer tunnel operation.",
             tailscale: tsController.getCachedStatus(),
             publicBaseUrl: deps.config.publicBaseUrl,
           },
           409,
         );
       }
-      deps.config.tailscaleHttpsPort = saved.tailscaleHttpsPort;
-      deps.config.publicBaseUrl = saved.publicBaseUrl;
-      deps.config.autoStartTailscaleFunnel = saved.autoStartTailscaleFunnel;
-      void deps.watchdog?.resetAndProbe();
+      if (result.ok && result.publicUrl && deps.configStore) {
+        let applied = false;
+        const saved = await deps.configStore.update((c) => {
+          if (op && !op.isCurrent()) return c;
+          applied = true;
+          return {
+            ...c,
+            tailscaleHttpsPort: httpsPort,
+            publicBaseUrl: result.publicUrl!,
+            autoStartTailscaleFunnel: true,
+          };
+        });
+        if (!applied) {
+          await tsController.stop({
+            skipStatus: true,
+            ...(op ? { onlyIfOperationId: op.id } : {}),
+            preserveManagedIntent: true,
+          });
+          return json(
+            {
+              ok: false,
+              code: "cancelled",
+              error: "Tailscale Funnel start superseded before settings were saved.",
+              tailscale: tsController.getCachedStatus(),
+              publicBaseUrl: deps.config.publicBaseUrl,
+            },
+            409,
+          );
+        }
+        deps.config.tailscaleHttpsPort = saved.tailscaleHttpsPort;
+        deps.config.publicBaseUrl = saved.publicBaseUrl;
+        deps.config.autoStartTailscaleFunnel = saved.autoStartTailscaleFunnel;
+        void deps.watchdog?.resetAndProbe();
+      }
+      return json(
+        {
+          ok: result.ok,
+          ...(result.code ? { code: result.code } : {}),
+          ...(result.approvalUrl ? { approvalUrl: result.approvalUrl } : {}),
+          ...(result.operatorCommand ? { operatorCommand: result.operatorCommand } : {}),
+          ...(result.dnsAdminUrl ? { dnsAdminUrl: result.dnsAdminUrl } : {}),
+          ...(result.error ? { error: result.error } : {}),
+          tailscale: result.status,
+          publicBaseUrl: deps.config.publicBaseUrl,
+        },
+        result.ok
+          ? 200
+          : result.code === "approval_required" ||
+              result.code === "operator_required" ||
+              result.code === "https_certs_disabled" ||
+              result.code === "port_in_use" ||
+              result.code === "cancelled"
+            ? 409
+            : 500,
+      );
+    } finally {
+      op?.finish();
     }
-    return json(
-      {
-        ok: result.ok,
-        ...(result.code ? { code: result.code } : {}),
-        ...(result.approvalUrl ? { approvalUrl: result.approvalUrl } : {}),
-        ...(result.operatorCommand ? { operatorCommand: result.operatorCommand } : {}),
-        ...(result.dnsAdminUrl ? { dnsAdminUrl: result.dnsAdminUrl } : {}),
-        ...(result.error ? { error: result.error } : {}),
-        tailscale: result.status,
-        publicBaseUrl: deps.config.publicBaseUrl,
-      },
-      result.ok
-        ? 200
-        : result.code === "approval_required" ||
-            result.code === "operator_required" ||
-            result.code === "https_certs_disabled" ||
-            result.code === "port_in_use" ||
-            result.code === "cancelled"
-          ? 409
-          : 500,
-    );
   };
 
   const tsStop = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
     const op = deps.tunnelCoordinator?.begin("manual_stop");
-    const prevManagedUrl = tsController.getManagedUrl();
-    deps.watchdog?.cancelRecovery();
-    const res = await tsController.stop();
-    const norm = (s: string) => {
-      try {
-        return new URL(s).origin.toLowerCase();
-      } catch {
-        return s.trim().replace(/\/+$/, "").toLowerCase();
-      }
-    };
-    let clearedPublic = false;
-    if (deps.configStore) {
-      const saved = await deps.configStore.update((c) => {
-        if (op && !op.isCurrent()) return c;
-        const clearPublic = Boolean(prevManagedUrl && c.publicBaseUrl && norm(c.publicBaseUrl) === norm(prevManagedUrl));
+    try {
+      const prevManagedUrl = tsController.getManagedUrl();
+      deps.watchdog?.cancelRecovery();
+      const res = await tsController.stop();
+      const norm = (s: string) => {
+        try {
+          return new URL(s).origin.toLowerCase();
+        } catch {
+          return s.trim().replace(/\/+$/, "").toLowerCase();
+        }
+      };
+      let clearedPublic = false;
+      if (deps.configStore) {
+        const saved = await deps.configStore.update((c) => {
+          if (op && !op.isCurrent()) return c;
+          const clearPublic = Boolean(prevManagedUrl && c.publicBaseUrl && norm(c.publicBaseUrl) === norm(prevManagedUrl));
+          clearedPublic = clearPublic;
+          return {
+            ...c,
+            autoStartTailscaleFunnel: false,
+            ...(clearPublic ? { publicBaseUrl: "" } : {}),
+          };
+        });
+        if (!op || op.isCurrent()) {
+          deps.config.autoStartTailscaleFunnel = saved.autoStartTailscaleFunnel;
+          if (clearedPublic) deps.config.publicBaseUrl = saved.publicBaseUrl;
+        }
+      } else if (!op || op.isCurrent()) {
+        const clearPublic = Boolean(prevManagedUrl && deps.config.publicBaseUrl && norm(deps.config.publicBaseUrl) === norm(prevManagedUrl));
         clearedPublic = clearPublic;
-        return {
-          ...c,
-          autoStartTailscaleFunnel: false,
-          ...(clearPublic ? { publicBaseUrl: "" } : {}),
-        };
-      });
-      if (!op || op.isCurrent()) {
-        deps.config.autoStartTailscaleFunnel = saved.autoStartTailscaleFunnel;
-        if (clearedPublic) deps.config.publicBaseUrl = saved.publicBaseUrl;
+        deps.config.autoStartTailscaleFunnel = false;
+        if (clearPublic) deps.config.publicBaseUrl = "";
       }
-    } else if (!op || op.isCurrent()) {
-      const clearPublic = Boolean(prevManagedUrl && deps.config.publicBaseUrl && norm(deps.config.publicBaseUrl) === norm(prevManagedUrl));
-      clearedPublic = clearPublic;
-      deps.config.autoStartTailscaleFunnel = false;
-      if (clearPublic) deps.config.publicBaseUrl = "";
+      if (clearedPublic && (!op || op.isCurrent())) deps.watchdog?.markIdle();
+      return json({ ok: res.ok, stopped: res.stopped, tailscale: res.status, publicBaseUrl: deps.config.publicBaseUrl });
+    } finally {
+      op?.finish();
     }
-    if (clearedPublic && (!op || op.isCurrent())) deps.watchdog?.markIdle();
-    return json({ ok: res.ok, stopped: res.stopped, tailscale: res.status, publicBaseUrl: deps.config.publicBaseUrl });
   };
 
   const doctor = async (req: Request): Promise<Response> => {
@@ -1542,6 +1551,19 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       status: "ok",
       detail: `Listening on ${deps.config.bindHost}:${deps.config.port} (${deps.config.mcpTransportMode})`,
     });
+
+    if (process.platform === "win32") {
+      checks.push({
+        name: "Process tree isolation",
+        status: deps.jobObjectAttached === true ? "ok" : "warn",
+        detail:
+          deps.jobObjectAttached === true
+            ? "Windows Job Object attached (KILL_ON_JOB_CLOSE active)"
+            : deps.jobObjectAttached === false
+              ? "Supervised without Windows Job Object (degraded fallback mode)"
+              : "Running unsupervised (no Windows Job Object attached)",
+      });
+    }
 
     try {
       const probe = path.join(deps.dataDir, `.doctor-${Bun.randomUUIDv7()}.tmp`);
