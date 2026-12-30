@@ -1289,7 +1289,19 @@ export async function executeFsManage(
           let visited = 0;
           while (stack.length > 0) {
             const cur = stack.pop()!;
-            const entries = await readdir(cur, { withFileTypes: true }).catch(() => []);
+            let entries;
+            try {
+              entries = await readdir(cur, { withFileTypes: true });
+            } catch (err) {
+              for (const rel of releases) await rel();
+              const curRel = path.posix.join(rootRel, path.relative(dirAbs, cur).replaceAll("\\", "/")).replace(/\/+$/, "") || rootRel;
+              return {
+                ok: false,
+                error: `Cannot read directory for backup snapshot (${curRel}): ${err instanceof Error ? err.message : String(err)}`,
+                releases: [],
+                snapshotCount: 0,
+              };
+            }
             for (const ent of entries) {
               if (++visited > MAX_DUPLICATE_DIR_ENTRIES) {
                 for (const rel of releases) await rel();

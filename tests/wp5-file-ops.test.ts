@@ -947,9 +947,15 @@ describe("WP5: Shared File Operations, Raw-Byte Snapshots & Concurrency", () => 
     // 3. P1: Released maintenance lease token is NOT accepted by detached AsyncLocalStorage callback
     // (Runs last because restoreFromBackup rotates the underlying SQLite handle.)
     const backupRes = await maintenance.createBackup("manual");
-    let runDetached!: () => Promise<string>;
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    let detachedOutcome!: Promise<string>;
     await maintenance.runWithDbOpLease(async () => {
-      runDetached = () => maintenance.runDbOperation(async () => "should-not-run");
+      // Truly inherits the active AsyncLocalStorage lease store into a detached continuation
+      // that will execute AFTER runWithDbOpLease returns and deletes the token from activeLeaseTokens.
+      detachedOutcome = gate.then(() => maintenance.runDbOperation(async () => "should-not-run"));
     });
     let releaseHold!: () => void;
     const hold = maintenance.runWithDbOpLease(
@@ -964,7 +970,8 @@ describe("WP5: Shared File Operations, Raw-Byte Snapshots & Concurrency", () => 
       revokeTokens: false,
     });
     await Bun.sleep(20);
-    await expect(runDetached()).rejects.toThrow(/maintenance/i);
+    openGate();
+    await expect(detachedOutcome).rejects.toThrow(/maintenance/i);
     releaseHold();
     await hold;
     const restDone = await restoreProm;
@@ -1079,11 +1086,20 @@ describe("WP5: Shared File Operations, Raw-Byte Snapshots & Concurrency", () => 
     const createStatuses = [dirOps[1].status, dirOps[2].status].sort((a, b) => a - b);
     expect(createStatuses).toEqual([200, 409]);
 
-    // 4. Live HTTP/SSE disconnect integration test: aborting HTTP POST mid-call does NOT let
-    // maintenance restore run until the in-flight handler lease finishes
+    // 4. Live HTTP/SSE disconnect integration test: use deterministic marker files to prove
+    // the tool handler has started BEFORE aborting the HTTP request, and stays protected until
+    // explicitly released.
     const backupRes = await maintenance.createBackup("manual");
     const slowFile = path.join(repoDir, "slow.txt");
+    const startedFlag = path.join(dir, "verify-started.flag");
+    const releaseFlag = path.join(dir, "verify-release.flag");
     writeFileSync(slowFile, "v1\n", "utf8");
+    const verifyScript = [
+      `const fs = require("fs");`,
+      `fs.writeFileSync(${JSON.stringify(startedFlag)}, "1");`,
+      `const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(releaseFlag)})) { clearInterval(timer); process.exit(0); } }, 15);`,
+      `setTimeout(() => process.exit(2), 5000);`,
+    ].join(" ");
     const abortCtrl = new AbortController();
     const mcpFetch = fetch(`${base}/mcp/demo`, {
       method: "POST",
@@ -1102,12 +1118,18 @@ describe("WP5: Shared File Operations, Raw-Byte Snapshots & Concurrency", () => 
             path: "slow.txt",
             target: "v1",
             replacement: "v2",
-            verify: { cmd: ["bun", "-e", "setTimeout(() => process.exit(0), 220)"] },
+            verify: { cmd: ["bun", "-e", verifyScript] },
           },
         },
       }),
     });
-    await Bun.sleep(40);
+
+    // Wait deterministically for the tool handler to enter verify
+    const waitDeadline = Date.now() + 4000;
+    while (!(await Bun.file(startedFlag).exists())) {
+      if (Date.now() > waitDeadline) throw new Error("Timed out waiting for verify handler to start");
+      await Bun.sleep(10);
+    }
     abortCtrl.abort();
     await mcpFetch.catch(() => null);
 
@@ -1118,9 +1140,11 @@ describe("WP5: Shared File Operations, Raw-Byte Snapshots & Concurrency", () => 
         restoreFinished = true;
         return res;
       });
-    await Bun.sleep(30);
-    // In-flight tool handler is still holding its lease after HTTP client disconnected
+    await Bun.sleep(40);
+    // In-flight tool handler is still blocked on releaseFlag and holding its DB lease after HTTP abort
     expect(restoreFinished).toBe(false);
+    expect(maintenance.getActiveDbOps()).toBeGreaterThanOrEqual(1);
+    writeFileSync(releaseFlag, "1", "utf8");
     const restRes = await restoreProm;
     expect(restRes.outcome).toBe("committed");
     expect(maintenance.getActiveDbOps()).toBe(0);
