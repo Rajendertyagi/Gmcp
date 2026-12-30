@@ -66,6 +66,8 @@ export class TunnelWatchdog {
   private timer: ReturnType<typeof setInterval> | null = null;
   private initialTimer: ReturnType<typeof setTimeout> | null = null;
   private probing = false;
+  private suspended = false;
+  private activeProbePromise: Promise<WatchdogStatus> | null = null;
   private state: WatchdogState = "idle";
   private consecutiveFailures = 0;
   private zombieFunnelSuspected = false;
@@ -117,6 +119,33 @@ export class TunnelWatchdog {
     }
   }
 
+  /**
+   * Suspends watchdog timers and awaits any in-flight probe while suppressing
+   * auto-heal tunnel restarts (used during Package 34-D storage maintenance).
+   */
+  async suspend(): Promise<void> {
+    this.suspended = true;
+    this.stop();
+    if (this.activeProbePromise) {
+      try {
+        await this.activeProbePromise;
+      } catch {
+        // Ignore probe errors during maintenance suspension.
+      }
+    }
+  }
+
+  resume(restartTimers = true): void {
+    this.suspended = false;
+    if (restartTimers) {
+      this.start();
+    }
+  }
+
+  isSuspended(): boolean {
+    return this.suspended;
+  }
+
   markIdle(): void {
     this.state = "idle";
     this.consecutiveFailures = 0;
@@ -151,7 +180,7 @@ export class TunnelWatchdog {
   }
 
   async probeNow(): Promise<WatchdogStatus> {
-    if (this.probing) return this.getStatus();
+    if (this.suspended || this.probing) return this.getStatus();
     const baseUrl = this.getPublicBaseUrl().trim();
     if (!baseUrl) {
       this.markIdle();
@@ -159,11 +188,14 @@ export class TunnelWatchdog {
     }
 
     this.probing = true;
-    try {
-      const tsMs = this.now();
-      this.lastCheckAt = new Date(tsMs).toISOString();
-      const res = await this.probeFn(baseUrl, this.instanceId, this.probeTimeoutMs);
-
+    const runProbe = (async (): Promise<WatchdogStatus> => {
+      try {
+        const tsMs = this.now();
+        this.lastCheckAt = new Date(tsMs).toISOString();
+        const res = await this.probeFn(baseUrl, this.instanceId, this.probeTimeoutMs);
+        if (this.suspended) {
+          return this.getStatus();
+        }
       if (res.ok) {
         this.state = "healthy";
         this.consecutiveFailures = 0;
@@ -194,6 +226,7 @@ export class TunnelWatchdog {
       this.zombieFunnelSuspected = matchesManaged;
 
       if (
+        !this.suspended &&
         this.allowAutoHeal &&
         matchesManaged &&
         this.restartManagedTailscaleFn &&
@@ -219,8 +252,12 @@ export class TunnelWatchdog {
       }
 
       return this.getStatus();
-    } finally {
-      this.probing = false;
-    }
+      } finally {
+        this.probing = false;
+        this.activeProbePromise = null;
+      }
+    })();
+    this.activeProbePromise = runProbe;
+    return runProbe;
   }
 }

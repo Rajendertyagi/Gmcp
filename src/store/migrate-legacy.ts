@@ -51,6 +51,7 @@ export const MIGRATION_ARCHIVE_DIRNAME = "migration-archive";
 export const ARCHIVE_MANIFEST_FILENAME = "archive-manifest.json";
 export const MIGRATION_JOURNAL_FILENAME = "migration.journal";
 export const RESTORE_JOURNAL_FILENAME = "restore.journal";
+export const RESET_JOURNAL_FILENAME = "reset.journal";
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const MIGRATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -3964,6 +3965,14 @@ export async function recoverMigrationJournal(options: MigrateLegacyOptions): Pr
 
   const lock = acquireDataDirLock(options.dataDir);
   try {
+    const resetJournalPath = path.join(options.dataDir, RESET_JOURNAL_FILENAME);
+    if (lstatOrNull(resetJournalPath) !== null) {
+      throw new LegacyMigrationError(
+        "PREEXISTING_ARTIFACT",
+        `Refusing migration journal recovery because "${RESET_JOURNAL_FILENAME}" exists in ${options.dataDir}; reset.journal recovery takes precedence over migration.journal.`,
+        { artifact: RESET_JOURNAL_FILENAME },
+      );
+    }
     const journalPath = path.join(options.dataDir, MIGRATION_JOURNAL_FILENAME);
     const journalStat = lstatOrNull(journalPath);
     if (!journalStat) {
@@ -3999,6 +4008,14 @@ export async function migrateLegacyDataDir(options: MigrateLegacyOptions): Promi
 
   const lock = acquireDataDirLock(options.dataDir);
   try {
+    const resetJournalPath = path.join(options.dataDir, RESET_JOURNAL_FILENAME);
+    if (lstatOrNull(resetJournalPath) !== null) {
+      throw new LegacyMigrationError(
+        "PREEXISTING_ARTIFACT",
+        `Refusing legacy migration because "${RESET_JOURNAL_FILENAME}" exists in ${options.dataDir}; reset.journal recovery takes precedence over migration.journal.`,
+        { artifact: RESET_JOURNAL_FILENAME },
+      );
+    }
     const journalPath = path.join(options.dataDir, MIGRATION_JOURNAL_FILENAME);
     const journalStat = lstatOrNull(journalPath);
     if (journalStat) {
@@ -4028,6 +4045,7 @@ export async function migrateLegacyDataDir(options: MigrateLegacyOptions): Promi
       `${GMCP_DB_FILENAME}-shm`,
       `${GMCP_DB_FILENAME}-journal`,
       RESTORE_JOURNAL_FILENAME,
+      RESET_JOURNAL_FILENAME,
       MIGRATION_ARCHIVE_DIRNAME,
     ];
     for (const name of blockingArtifacts) {
