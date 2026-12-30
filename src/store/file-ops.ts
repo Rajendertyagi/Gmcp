@@ -90,6 +90,8 @@ export interface WriteTextOptions {
   /** Require at least one of expectedSha256, expectedExists:false, or force:true. */
   requireConflictGuard?: boolean;
   preserveEncoding?: boolean;
+  /** Compute unified diff for event streams (default true). */
+  computeDiff?: boolean;
   maxFileReadBytes: number;
   maxFileWriteBytes: number;
   snapshots?: SnapshotStore | undefined;
@@ -269,8 +271,21 @@ export function applyEol(
  */
 export function decodeTextBytes(
   rawBytes: Uint8Array,
+  precomputedSha256?: string,
 ): { ok: true; data: DecodedText } | { ok: false; code: "BINARY_FILE" | "INVALID_TEXT_ENCODING"; error: string } {
-  const sha256 = sha256HexBytes(rawBytes);
+  const sha256 = precomputedSha256 ?? sha256HexBytes(rawBytes);
+  const buildDecoded = (encoding: TextEncoding, hasBom: boolean, rawText: string): { ok: true; data: DecodedText } => ({
+    ok: true,
+    data: {
+      encoding,
+      hasBom,
+      eol: detectEolStyle(rawText),
+      content: rawText.replaceAll("\r\n", "\n"),
+      rawText,
+      rawBytes,
+      sha256,
+    },
+  });
 
   // 1. UTF-8 BOM: EF BB BF
   if (
@@ -284,19 +299,7 @@ export function decodeTextBytes(
       return { ok: false, code: "BINARY_FILE", error: "Binary file cannot be read/edited as text" };
     }
     try {
-      const rawText = utf8FatalDecoder.decode(payload);
-      return {
-        ok: true,
-        data: {
-          encoding: "utf-8",
-          hasBom: true,
-          eol: detectEolStyle(rawText),
-          content: rawText.replaceAll("\r\n", "\n"),
-          rawText,
-          rawBytes,
-          sha256,
-        },
-      };
+      return buildDecoded("utf-8", true, utf8FatalDecoder.decode(payload));
     } catch {
       return { ok: false, code: "INVALID_TEXT_ENCODING", error: "Malformed UTF-8 byte sequence" };
     }
@@ -309,19 +312,7 @@ export function decodeTextBytes(
       return { ok: false, code: "INVALID_TEXT_ENCODING", error: "Malformed UTF-16LE payload (odd byte length)" };
     }
     try {
-      const rawText = utf16LeFatalDecoder.decode(payload);
-      return {
-        ok: true,
-        data: {
-          encoding: "utf-16le",
-          hasBom: true,
-          eol: detectEolStyle(rawText),
-          content: rawText.replaceAll("\r\n", "\n"),
-          rawText,
-          rawBytes,
-          sha256,
-        },
-      };
+      return buildDecoded("utf-16le", true, utf16LeFatalDecoder.decode(payload));
     } catch {
       return { ok: false, code: "INVALID_TEXT_ENCODING", error: "Malformed UTF-16LE byte sequence" };
     }
@@ -334,19 +325,7 @@ export function decodeTextBytes(
       return { ok: false, code: "INVALID_TEXT_ENCODING", error: "Malformed UTF-16BE payload (odd byte length)" };
     }
     try {
-      const rawText = utf16BeFatalDecoder.decode(payload);
-      return {
-        ok: true,
-        data: {
-          encoding: "utf-16be",
-          hasBom: true,
-          eol: detectEolStyle(rawText),
-          content: rawText.replaceAll("\r\n", "\n"),
-          rawText,
-          rawBytes,
-          sha256,
-        },
-      };
+      return buildDecoded("utf-16be", true, utf16BeFatalDecoder.decode(payload));
     } catch {
       return { ok: false, code: "INVALID_TEXT_ENCODING", error: "Malformed UTF-16BE byte sequence" };
     }
@@ -357,19 +336,7 @@ export function decodeTextBytes(
     return { ok: false, code: "BINARY_FILE", error: "Binary file cannot be read/edited as text" };
   }
   try {
-    const rawText = utf8FatalDecoder.decode(rawBytes);
-    return {
-      ok: true,
-      data: {
-        encoding: "utf-8",
-        hasBom: false,
-        eol: detectEolStyle(rawText),
-        content: rawText.replaceAll("\r\n", "\n"),
-        rawText,
-        rawBytes,
-        sha256,
-      },
-    };
+    return buildDecoded("utf-8", false, utf8FatalDecoder.decode(rawBytes));
   } catch {
     return { ok: false, code: "INVALID_TEXT_ENCODING", error: "Malformed UTF-8 byte sequence" };
   }
@@ -624,7 +591,7 @@ export async function readRepoTextFile(opts: {
   if (!state.exists || !state.rawBytes) {
     throw new FileOpError("NOT_FOUND", `File not found: ${relClean}`, 404);
   }
-  const dec = decodeTextBytes(state.rawBytes);
+  const dec = decodeTextBytes(state.rawBytes, state.sha256);
   if (!dec.ok) {
     return {
       abs,
@@ -672,30 +639,15 @@ export async function writeRepoTextFile(opts: WriteTextOptions): Promise<WriteTe
       let hasBom = false;
       let eol: LineEndingStyle = detectEolStyle(opts.content);
       let originalDecoded: DecodedText | undefined;
-      let originalRawText: string | undefined;
 
       if (state.exists && state.rawBytes) {
-        const dec = decodeTextBytes(state.rawBytes);
+        const dec = decodeTextBytes(state.rawBytes, state.sha256);
         if (dec.ok) {
           originalDecoded = dec.data;
           if (preserveEncoding) {
             encoding = dec.data.encoding;
             hasBom = dec.data.hasBom;
             eol = dec.data.eol;
-          }
-          if (dec.data.eol === "mixed") {
-            const payload =
-              dec.data.encoding === "utf-8" && dec.data.hasBom
-                ? state.rawBytes.subarray(3)
-                : dec.data.encoding !== "utf-8" && dec.data.hasBom
-                  ? state.rawBytes.subarray(2)
-                  : state.rawBytes;
-            originalRawText =
-              dec.data.encoding === "utf-16le"
-                ? utf16LeFatalDecoder.decode(payload)
-                : dec.data.encoding === "utf-16be"
-                  ? utf16BeFatalDecoder.decode(payload)
-                  : utf8FatalDecoder.decode(payload);
           }
         } else if (mode === "append") {
           throw new FileOpError(dec.code, dec.error, 400);
@@ -740,7 +692,10 @@ export async function writeRepoTextFile(opts: WriteTextOptions): Promise<WriteTe
         nextNormalizedForDiff =
           (originalDecoded?.content ?? "") + opts.content.replaceAll("\r\n", "\n");
       } else {
-        const dominant = originalRawText ? detectDominantEol(originalRawText) : undefined;
+        const dominant =
+          originalDecoded && originalDecoded.eol === "mixed"
+            ? detectDominantEol(originalDecoded.rawText)
+            : undefined;
         const textWithEol =
           state.exists && preserveEncoding
             ? applyEol(opts.content, eol, dominant)
@@ -786,34 +741,11 @@ export async function writeRepoTextFile(opts: WriteTextOptions): Promise<WriteTe
       }
 
       try {
-        const useExclusive = mode === "create" || opts.expectedExists === false;
-        if (useExclusive) {
-          try {
-            await writeFileExclusive(abs, nextBytes);
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
-              const latest = await readRawFileState(abs).catch(() => ({
-                exists: true,
-                rawBytes: null,
-                sha256: "",
-                size: 0,
-              }));
-              throw new FileOpError("SHA_CONFLICT", `File already exists (${relClean})`, 409, {
-                path: relClean,
-                currentExists: latest.exists,
-                currentSha256: latest.sha256,
-                expectedExists: false,
-              });
-            }
-            throw err;
-          }
-        } else {
-          await atomicWriteFile(abs, nextBytes);
-        }
+        await commitBytesToDisk(abs, relClean, nextBytes, mode === "create" || opts.expectedExists === false);
 
         const nextSha256 = sha256HexBytes(nextBytes);
         let diff: string | undefined;
-        if (originalDecoded) {
+        if (originalDecoded && opts.computeDiff !== false) {
           try {
             diff = Bun.diff.createPatch(originalDecoded.content, nextNormalizedForDiff);
           } catch {
@@ -840,6 +772,37 @@ export async function writeRepoTextFile(opts: WriteTextOptions): Promise<WriteTe
       }
     });
   });
+}
+
+async function commitBytesToDisk(
+  abs: string,
+  relClean: string,
+  bytes: Uint8Array,
+  useExclusive: boolean,
+): Promise<void> {
+  if (!useExclusive) {
+    await atomicWriteFile(abs, bytes);
+    return;
+  }
+  try {
+    await writeFileExclusive(abs, bytes);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+      const latest = await readRawFileState(abs).catch(() => ({
+        exists: true,
+        rawBytes: null,
+        sha256: "",
+        size: 0,
+      }));
+      throw new FileOpError("SHA_CONFLICT", `File already exists (${relClean})`, 409, {
+        path: relClean,
+        currentExists: latest.exists,
+        currentSha256: latest.sha256,
+        expectedExists: false,
+      });
+    }
+    throw err;
+  }
 }
 
 /**
@@ -893,30 +856,7 @@ export async function writeRepoRawBytes(opts: WriteRawBytesOptions): Promise<Wri
       }
 
       try {
-        const useExclusive = mode === "create" || opts.expectedExists === false;
-        if (useExclusive) {
-          try {
-            await writeFileExclusive(abs, opts.bytes);
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
-              const latest = await readRawFileState(abs).catch(() => ({
-                exists: true,
-                rawBytes: null,
-                sha256: "",
-                size: 0,
-              }));
-              throw new FileOpError("SHA_CONFLICT", `File already exists (${relClean})`, 409, {
-                path: relClean,
-                currentExists: latest.exists,
-                currentSha256: latest.sha256,
-                expectedExists: false,
-              });
-            }
-            throw err;
-          }
-        } else {
-          await atomicWriteFile(abs, opts.bytes);
-        }
+        await commitBytesToDisk(abs, relClean, opts.bytes, mode === "create" || opts.expectedExists === false);
 
         return {
           ok: true,
@@ -951,10 +891,10 @@ export async function diffRepoSnapshot(opts: {
   const abs = await resolveRepoPath(opts.root, rec.relPath);
   const state = await readRawFileState(abs);
   const origBytes = rec.existed ? (rec.originalBytes ?? new Uint8Array(0)) : new Uint8Array(0);
-  const origDec = rec.existed ? decodeTextBytes(origBytes) : { ok: true as const, data: { content: "" } };
+  const origDec = rec.existed ? decodeTextBytes(origBytes, rec.originalSha256) : { ok: true as const, data: { content: "" } };
   const curDec =
     state.exists && state.rawBytes
-      ? decodeTextBytes(state.rawBytes)
+      ? decodeTextBytes(state.rawBytes, state.sha256)
       : { ok: true as const, data: { content: "" } };
 
   const isBinary = !origDec.ok || !curDec.ok;

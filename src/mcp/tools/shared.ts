@@ -2,9 +2,7 @@ import type { RepoContext } from "../../types.ts";
 import { PathAccessError } from "../../security/paths.ts";
 import { redactString } from "../../security/redact.ts";
 import {
-  applyEol,
   decodeTextBytes,
-  encodeTextBytes,
   isLikelyBinaryBytes,
   sha256HexBytes,
   sha256HexText,
@@ -82,26 +80,6 @@ export function formatLineId(lineNumber1Based: number, lineText: string): string
   return `${lineNumber1Based}:${lineHash2(lineText)}`;
 }
 
-export type TextFileEncoding = TextEncoding;
-export type DecodedTextFile = DecodedText;
-
-export function decodeTextFile(
-  bytes: Uint8Array,
-): { ok: true; data: DecodedText } | { ok: false; error: string } {
-  const res = decodeTextBytes(bytes);
-  if (res.ok) return res;
-  return { ok: false, error: res.error };
-}
-
-export function encodeTextFile(
-  normalizedLf: string,
-  meta: { encoding: TextEncoding; hasBom: boolean; eol: LineEndingStyle | "\r\n" | "\n" },
-): Uint8Array {
-  const style: LineEndingStyle =
-    meta.eol === "\r\n" ? "crlf" : meta.eol === "\n" ? "lf" : meta.eol;
-  const withEol = applyEol(normalizedLf, style);
-  return encodeTextBytes(withEol, { encoding: meta.encoding, hasBom: meta.hasBom });
-}
 
 export async function auditTool(
   exec: ToolExecContext,

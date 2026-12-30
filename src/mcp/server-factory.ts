@@ -203,11 +203,21 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
           return rawArgs as z.infer<TInput>;
         })();
 
-        let result: CallToolResult;
+        const runTool = async (): Promise<CallToolResult> => {
+          const result = await cb(cleanArgs, extra);
+          return appendSteerNotesToResult(result, {
+            shouldPiggyback,
+            steer: options.steer,
+            events: options.events,
+            repoId: options.repo.repoId,
+            toolName: name,
+          });
+        };
+
         try {
-          result = options.maintenance
-            ? await options.maintenance.runWithDbOpLease(() => cb(cleanArgs, extra))
-            : await cb(cleanArgs, extra);
+          return options.maintenance
+            ? await options.maintenance.runWithDbOpLease(runTool)
+            : await runTool();
         } catch (err) {
           if (err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE") {
             return {
@@ -217,14 +227,6 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
           }
           throw err;
         }
-
-        return appendSteerNotesToResult(result, {
-          shouldPiggyback,
-          steer: options.steer,
-          events: options.events,
-          repoId: options.repo.repoId,
-          toolName: name,
-        });
       },
     );
 

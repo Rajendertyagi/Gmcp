@@ -554,6 +554,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
           content: "",
           mode: "create",
           expectedExists: false,
+          computeDiff: false,
           maxFileReadBytes: deps.config.limits.maxFileReadBytes,
           maxFileWriteBytes: deps.config.limits.maxFileWriteBytes,
           snapshots: deps.snapshots,

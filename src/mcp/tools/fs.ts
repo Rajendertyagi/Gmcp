@@ -554,6 +554,7 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
                 mode: file.mode,
                 ...(file.expectedExists !== undefined ? { expectedExists: file.expectedExists } : {}),
                 ...(file.expectedSha256 !== undefined ? { expectedSha256: file.expectedSha256 } : {}),
+                computeDiff: Boolean(exec.events),
                 maxFileReadBytes: limits.maxFileReadBytes,
                 maxFileWriteBytes: limits.maxFileWriteBytes,
                 snapshots: exec.snapshots,
@@ -877,7 +878,7 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
                 bytes: nextBytes,
                 encoding,
                 hasBom,
-                eol,
+                eol: dominantEol,
                 matchCount: lastMatchCount,
                 replacements: totalReplacements,
                 sha256: nextSha256,
@@ -963,7 +964,7 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
             }
           }
         } finally {
-          guardRes.release?.();
+          await guardRes.release?.();
         }
 
         if (diff && !rolledBack) {
@@ -1183,7 +1184,7 @@ export async function executeFsManage(
           error?: string;
           snapshotId?: string;
           warning?: string;
-          release?: () => void;
+          release?: () => Promise<void>;
           rawBytes?: Uint8Array;
         }> => {
           const targetFile = Bun.file(targetAbs);
@@ -1267,7 +1268,7 @@ export async function executeFsManage(
                   await mkdir(path.dirname(destAbs), { recursive: true });
                   await cp(abs, destAbs, { recursive: srcSt.isDirectory() });
                 } finally {
-                  bk.release?.();
+                  await bk.release?.();
                 }
                 await auditTool(exec, ctx, "fs_manage", started, true, summary);
                 return textResult(
@@ -1319,7 +1320,7 @@ export async function executeFsManage(
                   await mkdir(path.dirname(destAbs), { recursive: true });
                   await withWindowsRetry(() => rename(abs, destAbs));
                 } finally {
-                  bk.release?.();
+                  await bk.release?.();
                 }
                 await auditTool(exec, ctx, "fs_manage", started, true, summary);
                 return textResult(
@@ -1395,7 +1396,7 @@ export async function executeFsManage(
                   return textResult(msg, true);
                 }
               } finally {
-                bk.release?.();
+                await bk.release?.();
               }
               const zSt = await stat(outAbs);
               await auditTool(exec, ctx, "fs_manage", started, true, summary);
@@ -1507,7 +1508,7 @@ export async function executeFsManage(
                   const targetRel = toRepoRelative(ctx.root, targetAbs).replaceAll("\\", "/");
                   resolvedTargets.push({ targetAbs, targetRel });
                 }
-                const releases: Array<() => void> = [];
+                const releases: Array<() => Promise<void>> = [];
                 const zipWarnings: string[] = [];
                 try {
                   for (const { targetAbs, targetRel } of resolvedTargets) {
@@ -1534,7 +1535,7 @@ export async function executeFsManage(
                     return textResult(msg, true);
                   }
                 } finally {
-                  for (const rel of releases) rel();
+                  for (const rel of releases) await rel();
                 }
                 await auditTool(exec, ctx, "fs_manage", started, true, summary);
                 return textResult(
@@ -1562,7 +1563,7 @@ export async function executeFsManage(
             const st = await stat(abs);
             let snapId: string | undefined;
             let deleteWarning: string | undefined;
-            let releasePin: (() => void) | undefined;
+            let releasePin: (() => Promise<void>) | undefined;
             if (st.isFile()) {
               const bk = await backupExistingFileRaw(abs, relClean);
               if (!bk.ok) {
@@ -1628,7 +1629,7 @@ export async function executeFsManage(
                 await rm(abs, { recursive: st.isDirectory() ? recursive : false });
               }
             } finally {
-              releasePin?.();
+              await releasePin?.();
             }
 
             await auditTool(exec, ctx, "fs_manage", started, true, summary);

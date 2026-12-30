@@ -111,18 +111,16 @@ function canGrantNow(specs: NormalizedLockSpec[], earlierWaiters: Waiter[]): boo
 
 function drainWaitQueue(): void {
   const stillWaiting: Waiter[] = [];
-  let i = 0;
-  while (i < waitQueue.length) {
-    const waiter = waitQueue[i]!;
+  for (const waiter of waitQueue) {
     if (canGrantNow(waiter.specs, stillWaiting)) {
-      waitQueue.splice(i, 1);
       activeHolders.add(waiter.specs);
       waiter.grant();
-      continue;
+    } else {
+      stillWaiting.push(waiter);
     }
-    stillWaiting.push(waiter);
-    i += 1;
   }
+  waitQueue.length = 0;
+  waitQueue.push(...stillWaiting);
 }
 
 /**
