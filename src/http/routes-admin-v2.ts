@@ -708,6 +708,12 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       const res = await executeFsManage(ctx, deps.config.limits, exec, manageInput);
       const text = res.content[0]?.type === "text" ? res.content[0].text : "";
       if (res.isError) {
+        if (text.toLowerCase().includes("maintenance")) {
+          return Response.json(
+            { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
+            { status: 503, headers: { "Retry-After": "5" } },
+          );
+        }
         const status = text.toLowerCase().includes("not found") ? 404 : 400;
         return json({ ok: false, error: text || "File operation failed" }, status);
       }
@@ -715,6 +721,12 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       return json({ ...data, action });
     } catch (err) {
       if (err instanceof PathAccessError) return json({ ok: false, error: err.message }, 403);
+      if (err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE") {
+        return Response.json(
+          { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
+          { status: 503, headers: { "Retry-After": "5" } },
+        );
+      }
       const code = (err as { code?: string }).code;
       if (code === "ENOENT") return json({ ok: false, error: `Not found: ${targetPath}` }, 404);
       return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
@@ -810,15 +822,17 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       }
       if (err instanceof FileOpError) {
         const status =
-          err.code === "SHA_CONFLICT" || err.code === "BACKUP_FAILED"
+          err.code === "SHA_CONFLICT"
             ? 409
-            : err.code === "FILE_TOO_LARGE"
-              ? 413
-              : err.code === "WRITE_FORBIDDEN"
-                ? 403
-                : err.code === "NOT_FOUND"
-                  ? 404
-                  : 400;
+            : err.code === "BACKUP_FAILED"
+              ? 503
+              : err.code === "FILE_TOO_LARGE"
+                ? 413
+                : err.code === "WRITE_FORBIDDEN"
+                  ? 403
+                  : err.code === "NOT_FOUND"
+                    ? 404
+                    : 400;
         return json({ ok: false, code: err.code, error: err.message, ...(err.conflict ? { ...err.conflict } : {}) }, status);
       }
       return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
@@ -1120,13 +1134,15 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       }
       if (err instanceof FileOpError) {
         const status =
-          err.code === "SHA_CONFLICT" || err.code === "BACKUP_FAILED"
+          err.code === "SHA_CONFLICT"
             ? 409
-            : err.code === "WRITE_FORBIDDEN"
-              ? 403
-              : err.code === "NOT_FOUND"
-                ? 404
-                : 400;
+            : err.code === "BACKUP_FAILED"
+              ? 503
+              : err.code === "WRITE_FORBIDDEN"
+                ? 403
+                : err.code === "NOT_FOUND"
+                  ? 404
+                  : 400;
         return json({ ok: false, code: err.code, error: err.message, ...(err.conflict ? { ...err.conflict } : {}) }, status);
       }
       return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);

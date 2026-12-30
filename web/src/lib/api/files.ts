@@ -34,7 +34,7 @@ export interface RepoSnapshotRevertPayload {
 export interface RepoSnapshotRevertResponse {
   ok: boolean;
   path?: string;
-  existed?: boolean;
+  restoredExisted?: boolean;
   sha256?: string;
   preRevertSnapshotId?: string;
   warning?: string;
@@ -42,7 +42,7 @@ export interface RepoSnapshotRevertResponse {
 }
 
 export function isConflictError(err: unknown): err is ApiError {
-  return err instanceof ApiError && (err.status === 409 || err.code === "SHA_CONFLICT");
+  return err instanceof ApiError && (err.code === "SHA_CONFLICT" || (err.status === 409 && !err.code));
 }
 
 export function fetchRepoFile(repoId: string, filePath: string): Promise<RepoFileReadResponse> {

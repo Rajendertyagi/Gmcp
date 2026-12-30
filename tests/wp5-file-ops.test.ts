@@ -746,5 +746,26 @@ describe("WP5: Shared File Operations, Raw-Byte Snapshots & Concurrency", () => 
     });
     expect(txt.isBinary).toBe(false);
     expect(txt.sha256).toBe(sha256HexBytes(new TextEncoder().encode("hi\n")));
+
+    // 5. BACKUP_FAILED (>1 MB file with allowEditsWithoutBackup=false) returns 503, not 409
+    config.allowEditsWithoutBackup = false;
+    config.limits.maxFileReadBytes = 2_000_000;
+    config.limits.maxFileWriteBytes = 2_000_000;
+    const largePath = path.join(repoDir, "over-snap-cap.txt");
+    const largeOrig = "a".repeat(1_100_000);
+    writeFileSync(largePath, largeOrig, "utf8");
+    const largeSha = sha256HexBytes(new TextEncoder().encode(largeOrig));
+    const backupFailRes = await fetch(`${base}/api/admin/repos/demo/file`, {
+      method: "POST",
+      headers: ah,
+      body: JSON.stringify({
+        path: "over-snap-cap.txt",
+        content: "updated\n",
+        expectedSha256: largeSha,
+      }),
+    });
+    expect(backupFailRes.status).toBe(503);
+    const backupFailBody = (await backupFailRes.json()) as { code?: string };
+    expect(backupFailBody.code).toBe("BACKUP_FAILED");
   });
 });
