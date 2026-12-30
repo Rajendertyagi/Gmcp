@@ -379,10 +379,10 @@ function readPragmaValue<T extends Record<string, unknown>>(db: Database, pragma
 function configureConnectionPragmas(raw: Database, busyTimeoutMs: number): EffectivePragmas {
   const sqliteVersion = assertSupportedSqliteVersion(raw);
   raw.exec(`
+    PRAGMA busy_timeout = ${busyTimeoutMs};
     PRAGMA foreign_keys = ON;
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = FULL;
-    PRAGMA busy_timeout = ${busyTimeoutMs};
     PRAGMA wal_autocheckpoint = ${DEFAULT_WAL_AUTOCHECKPOINT};
     PRAGMA cache_size = ${DEFAULT_CACHE_SIZE_KIB};
     PRAGMA temp_store = MEMORY;
@@ -533,12 +533,36 @@ export class GmcpDatabase implements Disposable {
           `Refusing fresh database initialization in non-empty dataDir (${inspection.foundArtifacts.join(", ")}).`,
         );
       }
-    } else if (existsSync(dbPath)) {
-      // create_staging: never overwrite an existing staging database
-      throw new DatabaseValidationError(
-        "IDENTITY_MISMATCH",
-        `Refusing to overwrite existing staging database at ${dbPath}.`,
+    } else {
+      // create_staging: require an explicit staging path distinct from live gmcp.sqlite
+      // and never overwrite an existing staging DB or stale sidecar files.
+      if (!options.dbPath) {
+        throw new DatabaseValidationError(
+          "IDENTITY_MISMATCH",
+          "mode 'create_staging' requires an explicit dbPath distinct from the live database.",
+        );
+      }
+      const livePath = path.resolve(options.dataDir, GMCP_DB_FILENAME);
+      const stagingPath = path.resolve(dbPath);
+      const sameAsLive =
+        process.platform === "win32"
+          ? livePath.toLowerCase() === stagingPath.toLowerCase()
+          : livePath === stagingPath;
+      if (sameAsLive) {
+        throw new DatabaseValidationError(
+          "IDENTITY_MISMATCH",
+          `Refusing to use live database path ${livePath} for create_staging.`,
+        );
+      }
+      const existingStagingArtifact = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`].find((p) =>
+        existsSync(p),
       );
+      if (existingStagingArtifact) {
+        throw new DatabaseValidationError(
+          "IDENTITY_MISMATCH",
+          `Refusing to overwrite existing staging database artifact at ${existingStagingArtifact}.`,
+        );
+      }
     }
 
     mkdirSync(path.dirname(dbPath), { recursive: true });

@@ -63,6 +63,7 @@ CREATE TABLE oauth_refresh_tokens (
   expires_ms INTEGER NOT NULL CHECK(expires_ms >= 0),
   record_json TEXT NOT NULL CHECK(json_valid(record_json))
 ) STRICT;
+CREATE INDEX oauth_refresh_client ON oauth_refresh_tokens(client_id);
 CREATE INDEX oauth_refresh_repo ON oauth_refresh_tokens(repo_id);
 CREATE INDEX oauth_refresh_expires ON oauth_refresh_tokens(expires_ms);
 
@@ -76,6 +77,7 @@ CREATE TABLE oauth_access_tokens (
   record_json TEXT NOT NULL CHECK(json_valid(record_json))
 ) STRICT;
 CREATE INDEX oauth_access_refresh ON oauth_access_tokens(refresh_token_id);
+CREATE INDEX oauth_access_client ON oauth_access_tokens(client_id);
 CREATE INDEX oauth_access_repo ON oauth_access_tokens(repo_id);
 CREATE INDEX oauth_access_expires ON oauth_access_tokens(expires_ms);
 
@@ -511,7 +513,22 @@ export function verifyDatabaseIntegrity(dbPath: string): {
   identity: DatabaseIdentity;
 } {
   readSqliteHeaderInfo(dbPath);
-  using db = new Database(dbPath, { readonly: true, create: false, strict: true });
+  let checkDb: Database;
+  try {
+    checkDb = new Database(dbPath, { readonly: true, create: false, strict: true });
+  } catch (err) {
+    if (isSqliteReadonlyRecoveryError(err, dbPath)) {
+      throw new DatabaseValidationError(
+        "READONLY_RECOVERY_REQUIRED",
+        `WAL/journal crash recovery is required before verifying ${dbPath}.`,
+      );
+    }
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `Failed to open database readonly for verification at ${dbPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  using db = checkDb;
   const identity = validateDatabaseConnection(db, { fullIntegrity: true, dbPathForRecoveryCheck: dbPath });
   using fkStmt = db.prepare<Record<string, unknown>, []>("PRAGMA foreign_key_check");
   const fkRows = fkStmt.all();

@@ -504,6 +504,32 @@ describe("Package 34-A: Bootstrap config & fresh-install artifact detection", ()
     expect(existsSync(dbPath)).toBe(true);
   });
 
+  test("create_staging requires explicit non-live dbPath without stale sidecars, and OAuth client_id indexes exist", () => {
+    const dir = makeTempDir();
+    // Missing dbPath rejected
+    expect(() => GmcpDatabase.open({ dataDir: dir, mode: "create_staging" })).toThrow(DatabaseValidationError);
+    // Live gmcp.sqlite path rejected
+    expect(() =>
+      GmcpDatabase.open({ dataDir: dir, mode: "create_staging", dbPath: path.join(dir, GMCP_DB_FILENAME) }),
+    ).toThrow(DatabaseValidationError);
+    // Stale -wal sidecar at staging path rejected
+    const staleStaging = path.join(dir, "stale.sqlite");
+    writeFileSync(`${staleStaging}-wal`, "stale");
+    expect(() => GmcpDatabase.open({ dataDir: dir, mode: "create_staging", dbPath: staleStaging })).toThrow(
+      DatabaseValidationError,
+    );
+
+    // Clean distinct staging path succeeds and has OAuth client_id indexes
+    const cleanStaging = path.join(dir, "staging.sqlite");
+    using db = GmcpDatabase.open({ dataDir: dir, mode: "create_staging", dbPath: cleanStaging });
+    const indexNames = db.raw
+      .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index'")
+      .all()
+      .map((r) => r.name);
+    expect(indexNames).toContain("oauth_refresh_client");
+    expect(indexNames).toContain("oauth_access_client");
+  });
+
   test("runSqliteSmoke passes end-to-end in an isolated temp directory", async () => {
     const report = await runSqliteSmoke();
     expect(report.ok).toBe(true);
