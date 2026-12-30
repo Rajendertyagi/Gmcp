@@ -48,7 +48,7 @@ interface CachedWriteOp {
 }
 
 const opCache = new Map<string, CachedWriteOp>();
-const inFlightOps = new Map<string, Promise<{ ok: boolean; replayedAll: boolean; results: Record<string, unknown>[] }>>();
+const inFlightOps = new Map<string, { fingerprint: string; promise: Promise<{ ok: boolean; replayedAll: boolean; results: Record<string, unknown>[] }> }>();
 
 function getCachedOp(key: string): CachedWriteOp | null {
   const entry = opCache.get(key);
@@ -499,10 +499,23 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "fs_write_batch", summary });
       try {
         const opKey = operationId ? `${ctx.repoId}:${operationId}` : null;
+        const batchFingerprint = opKey
+          ? files.map((f) => `${f.path.replaceAll("\\", "/")}:${writeItemFingerprint(f)}`).join("\n")
+          : "";
         if (opKey) {
           const inflight = inFlightOps.get(opKey);
           if (inflight) {
-            const shared = await inflight;
+            if (inflight.fingerprint !== batchFingerprint) {
+              const results = files.map((f) => ({
+                path: f.path,
+                ok: false,
+                code: "IDEMPOTENCY_MISMATCH",
+                error: `operationId "${operationId}" is already in flight with a different payload`,
+              }));
+              await auditTool(exec, ctx, "fs_write_batch", started, false, `${summary} (idempotency mismatch)`);
+              return textResult(JSON.stringify({ operationId, results }, null, 2), true);
+            }
+            const shared = await inflight.promise;
             await auditTool(exec, ctx, "fs_write_batch", started, shared.ok, `${summary} (idempotent coalesced)`);
             return textResult(JSON.stringify({ replayed: true, operationId, results: shared.results }, null, 2), !shared.ok);
           }
@@ -609,13 +622,13 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
 
         const batchPromise = executeBatch();
         if (opKey) {
-          inFlightOps.set(opKey, batchPromise);
+          inFlightOps.set(opKey, { fingerprint: batchFingerprint, promise: batchPromise });
         }
         let batchOutcome: { ok: boolean; replayedAll: boolean; results: Array<Record<string, unknown>> };
         try {
           batchOutcome = await batchPromise;
         } finally {
-          if (opKey && inFlightOps.get(opKey) === batchPromise) {
+          if (opKey && inFlightOps.get(opKey)?.promise === batchPromise) {
             inFlightOps.delete(opKey);
           }
         }
@@ -891,7 +904,33 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
           );
         }
 
-        const guardRes = await ensureBackupBeforeMutate({
+        if (nextLf === originalLf && !verify) {
+          await auditTool(exec, ctx, "fs_edit_file", started, true, `${summary} (no-op)`);
+          return textResult(
+            JSON.stringify(
+              {
+                ok: true,
+                changed: false,
+                path: relClean,
+                bytes: originalRawBytes.byteLength,
+                encoding,
+                hasBom,
+                eol: dominantEol,
+                matchCount: lastMatchCount,
+                replacements: totalReplacements,
+                sha256: originalSha256,
+                ...(warnings.length > 0 ? { warning: warnings.join(" ") } : {}),
+              },
+              null,
+              2,
+            ),
+          );
+        }
+
+        const guardRes =
+          nextLf === originalLf
+            ? { ok: true as const, snapshot: null, warning: undefined, release: undefined }
+            : await ensureBackupBeforeMutate({
           snapshots: exec.snapshots,
           repoId: ctx.repoId,
           relPath: relClean,
@@ -916,7 +955,9 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
         let currentStateAfterConflict: { exists: boolean; sha256: string | null } | undefined;
 
         try {
-          await atomicWriteFile(abs, nextRawBytes);
+          if (nextLf !== originalLf) {
+            await atomicWriteFile(abs, nextRawBytes);
+          }
 
           if (verify && prevalidatedVerifyArgv) {
             const tMs = Math.min(verify.timeoutMs ?? limits.cmdTimeoutMs, limits.cmdTimeoutMs);
@@ -1171,9 +1212,13 @@ export async function executeFsManage(
         }
 
         if (action === "mkdir") {
-          await mkdir(abs, { recursive: true });
-          await auditTool(exec, ctx, "fs_manage", started, true, summary);
-          return textResult(JSON.stringify({ ok: true, action, path: relClean }, null, 2));
+          return await runUnderMaintenanceLease(exec.maintenance, () =>
+            withPathLocks([{ path: abs, mode: "subtree" }], async () => {
+              await mkdir(abs, { recursive: true });
+              await auditTool(exec, ctx, "fs_manage", started, true, summary);
+              return textResult(JSON.stringify({ ok: true, action, path: relClean }, null, 2));
+            }),
+          );
         }
 
         const backupExistingFileRaw = async (
@@ -1227,6 +1272,42 @@ export async function executeFsManage(
           };
         };
 
+        const backupDirectoryDescendants = async (
+          dirAbs: string,
+          rootRel: string,
+        ): Promise<{ ok: boolean; error?: string; warning?: string; releases: Array<() => Promise<void>>; snapshotCount: number }> => {
+          const releases: Array<() => Promise<void>> = [];
+          const warnings: string[] = [];
+          let snapshotCount = 0;
+          const stack: string[] = [dirAbs];
+          let visited = 0;
+          while (stack.length > 0) {
+            const cur = stack.pop()!;
+            const entries = await readdir(cur, { withFileTypes: true }).catch(() => []);
+            for (const ent of entries) {
+              if (++visited > MAX_DUPLICATE_DIR_ENTRIES) {
+                for (const rel of releases) await rel();
+                return { ok: false, error: `Directory has more than ${MAX_DUPLICATE_DIR_ENTRIES} entries for safe snapshot backup`, releases: [], snapshotCount: 0 };
+              }
+              const full = path.join(cur, ent.name);
+              const entryRel = path.posix.join(rootRel, path.relative(dirAbs, full).replaceAll("\\", "/"));
+              if (ent.isDirectory()) {
+                stack.push(full);
+              } else if (ent.isFile()) {
+                const bk = await backupExistingFileRaw(full, entryRel);
+                if (!bk.ok) {
+                  for (const rel of releases) await rel();
+                  return { ok: false, error: bk.error ?? `Backup snapshot failed for ${entryRel}`, releases: [], snapshotCount: 0 };
+                }
+                if (bk.snapshotId) snapshotCount += 1;
+                if (bk.release) releases.push(bk.release);
+                if (bk.warning && !warnings.includes(bk.warning)) warnings.push(bk.warning);
+              }
+            }
+          }
+          return { ok: true, releases, snapshotCount, ...(warnings.length > 0 ? { warning: warnings.join("; ") } : {}) };
+        };
+
         if (action === "copy") {
           if (!newPath) {
             const msg = "newPath is required for copy";
@@ -1258,17 +1339,48 @@ export async function executeFsManage(
                   await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
                   return textResult(msg, true);
                 }
-                const bk = await backupExistingFileRaw(destAbs, destRel);
-                if (!bk.ok) {
-                  const msg = bk.error ?? "Backup snapshot required before overwriting destination";
-                  await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
-                  return textResult(msg, true);
+                const copyReleases: Array<() => Promise<void>> = [];
+                let copySnapshotId: string | undefined;
+                let copyWarning: string | undefined;
+                if (srcSt.isDirectory()) {
+                  const destSt = await stat(destAbs).catch(() => null);
+                  if (destSt?.isDirectory()) {
+                    const dbk = await backupDirectoryDescendants(destAbs, destRel);
+                    if (!dbk.ok) {
+                      const msg = dbk.error ?? "Backup snapshot required before overwriting destination directory";
+                      await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                      return textResult(msg, true);
+                    }
+                    copyReleases.push(...dbk.releases);
+                    copyWarning = dbk.warning;
+                  } else {
+                    const bk = await backupExistingFileRaw(destAbs, destRel);
+                    if (!bk.ok) {
+                      const msg = bk.error ?? "Backup snapshot required before overwriting destination";
+                      await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                      return textResult(msg, true);
+                    }
+                    copySnapshotId = bk.snapshotId;
+                    copyWarning = bk.warning;
+                    if (bk.release) copyReleases.push(bk.release);
+                  }
+                } else {
+                  const bk = await backupExistingFileRaw(destAbs, destRel);
+                  if (!bk.ok) {
+                    const msg = bk.error ?? "Backup snapshot required before overwriting destination";
+                    await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                    return textResult(msg, true);
+                  }
+                  copySnapshotId = bk.snapshotId;
+                  copyWarning = bk.warning;
+                  if (bk.release) copyReleases.push(bk.release);
                 }
+                const bk = { snapshotId: copySnapshotId, warning: copyWarning };
                 try {
                   await mkdir(path.dirname(destAbs), { recursive: true });
                   await cp(abs, destAbs, { recursive: srcSt.isDirectory() });
                 } finally {
-                  await bk.release?.();
+                  for (const rel of copyReleases) await rel();
                 }
                 await auditTool(exec, ctx, "fs_manage", started, true, summary);
                 return textResult(
@@ -1563,7 +1675,7 @@ export async function executeFsManage(
             const st = await stat(abs);
             let snapId: string | undefined;
             let deleteWarning: string | undefined;
-            let releasePin: (() => Promise<void>) | undefined;
+            const deleteReleases: Array<() => Promise<void>> = [];
             if (st.isFile()) {
               const bk = await backupExistingFileRaw(abs, relClean);
               if (!bk.ok) {
@@ -1573,7 +1685,7 @@ export async function executeFsManage(
               }
               snapId = bk.snapshotId;
               deleteWarning = bk.warning;
-              releasePin = bk.release;
+              if (bk.release) deleteReleases.push(bk.release);
               if (bk.rawBytes) {
                 const dec = decodeTextBytes(bk.rawBytes);
                 if (dec.ok && dec.data.content) {
@@ -1596,7 +1708,17 @@ export async function executeFsManage(
                   }
                 }
               }
+            } else if (st.isDirectory()) {
+              const dbk = await backupDirectoryDescendants(abs, relClean);
+              if (!dbk.ok) {
+                const msg = dbk.error ?? "Backup snapshot required before deleting directory";
+                await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                return textResult(msg, true);
+              }
+              deleteWarning = dbk.warning;
+              deleteReleases.push(...dbk.releases);
             }
+            const releasePin = deleteReleases.length > 0 ? async () => { for (const rel of deleteReleases) await rel(); } : undefined;
 
             let recycled = false;
             try {

@@ -321,7 +321,11 @@ describe("Batch 2 MCP tools", () => {
     expect(delBin.isError).toBe(false);
     const binSnapId = (delBin.json as { snapshotId?: string }).snapshotId;
     expect(binSnapId).toBeTruthy();
-    const restoreBin = await mcpCall(base, "/mcp/demo", "checkpoint_undo", { action: "restore", id: binSnapId });
+    const restoreBin = await mcpCall(base, "/mcp/demo", "checkpoint_undo", {
+      action: "restore",
+      id: binSnapId,
+      expectedCurrentExists: false,
+    });
     expect(restoreBin.isError).toBe(false);
     expect(new Uint8Array(await Bun.file(path.join(repoDir, "bin.dat")).arrayBuffer())).toEqual(origBin);
 

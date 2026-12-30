@@ -163,6 +163,11 @@ export function RepoWorkspacePage({
   } | null>(null);
   const fileLoadVersionRef = useRef(0);
   const fileResetGenRef = useRef<Record<string, number>>({});
+  const openFileSeqRef = useRef(0);
+  const activeRepoIdRef = useRef(repoId);
+  activeRepoIdRef.current = repoId;
+  const activeFilePathRef = useRef<string | null>(selectedFile?.path ?? null);
+  activeFilePathRef.current = selectedFile?.path ?? null;
   const [fileLoading, setFileLoading] = useState(false);
   const [fileDirty, setFileDirty] = useState(false);
   const [discardConfirm, setDiscardConfirm] = useState<{ kind: "open"; path: string } | { kind: "close" } | null>(
@@ -342,8 +347,11 @@ export function RepoWorkspacePage({
   };
 
   useEffect(() => {
+    openFileSeqRef.current += 1;
     setSelectedFile(null);
     setFileDirty(false);
+    setSaveConflict(null);
+    setRevertConflict(null);
     setGitChanges([]);
     setGitBranch(null);
     setGitFocusPath(null);
@@ -477,6 +485,8 @@ export function RepoWorkspacePage({
         setDiscardConfirm({ kind: "open", path: relPath });
         return;
       }
+      const reqSeq = ++openFileSeqRef.current;
+      const reqRepoId = repoId;
       setFileLoading(true);
       setTab("file");
       try {
@@ -486,7 +496,9 @@ export function RepoWorkspacePage({
           size: number;
           sha256?: string;
           isBinary?: boolean;
-        }>(`/api/admin/repos/${encodeURIComponent(repoId)}/file?path=${encodeURIComponent(relPath)}`);
+          decodeError?: string;
+        }>(`/api/admin/repos/${encodeURIComponent(reqRepoId)}/file?path=${encodeURIComponent(relPath)}`);
+        if (openFileSeqRef.current !== reqSeq || activeRepoIdRef.current !== reqRepoId) return;
         if (opts?.force) {
           fileResetGenRef.current[res.path] = (fileResetGenRef.current[res.path] ?? 0) + 1;
         }
@@ -496,49 +508,63 @@ export function RepoWorkspacePage({
           content: res.content,
           size: res.size,
           sha256: res.sha256 ?? "",
-          isBinary: res.isBinary,
+          isBinary: res.isBinary || Boolean(res.decodeError),
           loadVersion: fileLoadVersionRef.current,
         });
         setFileDirty(false);
       } catch (err) {
+        if (openFileSeqRef.current !== reqSeq || activeRepoIdRef.current !== reqRepoId) return;
         toast.error(err instanceof Error ? err.message : "Failed to open file");
       } finally {
-        setFileLoading(false);
+        if (openFileSeqRef.current === reqSeq && activeRepoIdRef.current === reqRepoId) {
+          setFileLoading(false);
+        }
       }
     },
     [repoId, fileDirty, selectedFile?.path],
   );
 
-  const [saveConflict, setSaveConflict] = useState<{ path: string; content: string } | null>(null);
+  const [saveConflict, setSaveConflict] = useState<{ repoId: string; path: string; content: string } | null>(null);
   const [revertConflict, setRevertConflict] = useState<DiffEventSummary | null>(null);
 
   const saveSelectedFile = useCallback(
-    async (nextContent: string, force = false) => {
-      if (!selectedFile) return;
+    async (nextContent: string, force = false, targetOverride?: { repoId: string; path: string }) => {
+      const reqRepoId = targetOverride?.repoId ?? repoId;
+      const reqPath = targetOverride?.path ?? selectedFile?.path;
+      if (!reqPath) return;
+      const reqSha256 = targetOverride ? undefined : (selectedFile?.sha256 || undefined);
       try {
         const res = await api<{ ok: boolean; path: string; size: number; sha256: string }>(
-          `/api/admin/repos/${encodeURIComponent(repoId)}/file`,
+          `/api/admin/repos/${encodeURIComponent(reqRepoId)}/file`,
           {
             method: "POST",
             body: JSON.stringify({
-              path: selectedFile.path,
+              path: reqPath,
               content: nextContent,
-              ...(force ? { force: true } : { expectedSha256: selectedFile.sha256 || undefined }),
+              ...(force ? { force: true } : { expectedSha256: reqSha256 }),
             }),
           },
         );
-        setSelectedFile((prev) =>
-          prev && prev.path === selectedFile.path
-            ? { ...prev, content: nextContent, size: res.size, sha256: res.sha256 }
-            : prev,
-        );
-        setFileDirty(false);
-        toast.success(`Saved ${selectedFile.path}`);
-        setTreeRefreshKey((k) => k + 1);
-        void loadGitChanges();
+        const stillSameRepo = activeRepoIdRef.current === reqRepoId;
+        const stillSameFile = stillSameRepo && activeFilePathRef.current === reqPath;
+        if (stillSameFile) {
+          setSelectedFile((prev) =>
+            prev && prev.path === reqPath
+              ? { ...prev, content: nextContent, size: res.size, sha256: res.sha256 }
+              : prev,
+          );
+          setFileDirty(false);
+        }
+        toast.success(`Saved ${reqPath}`);
+        if (stillSameRepo) {
+          setTreeRefreshKey((k) => k + 1);
+          void loadGitChanges();
+        }
       } catch (err) {
         if (isConflictError(err)) {
-          setSaveConflict({ path: selectedFile.path, content: nextContent });
+          if (activeRepoIdRef.current === reqRepoId) {
+            setSaveConflict({ repoId: reqRepoId, path: reqPath, content: nextContent });
+          }
           return;
         }
         toast.error(err instanceof Error ? err.message : "Failed to save file");
@@ -1563,10 +1589,17 @@ export function RepoWorkspacePage({
         reloadLabel="Reload from disk"
         forceLabel="Force Overwrite"
         onReload={() => {
-          if (saveConflict) void openFilePath(saveConflict.path, { force: true });
+          if (saveConflict && activeRepoIdRef.current === saveConflict.repoId) {
+            void openFilePath(saveConflict.path, { force: true });
+          }
         }}
         onForce={async () => {
-          if (saveConflict) await saveSelectedFile(saveConflict.content, true);
+          if (saveConflict) {
+            await saveSelectedFile(saveConflict.content, true, {
+              repoId: saveConflict.repoId,
+              path: saveConflict.path,
+            });
+          }
         }}
         onClose={() => setSaveConflict(null)}
       />

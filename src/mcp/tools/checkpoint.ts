@@ -80,6 +80,7 @@ export function registerCheckpointTools(
             ...(expectedCurrentSha256 !== undefined ? { expectedCurrentSha256 } : {}),
             ...(expectedCurrentExists !== undefined ? { expectedCurrentExists } : {}),
             ...(force !== undefined ? { force } : {}),
+            requireConflictGuard: true,
             snapshots: exec.snapshots,
             maintenance: exec.maintenance,
             allowEditsWithoutBackup: exec.allowEditsWithoutBackup,

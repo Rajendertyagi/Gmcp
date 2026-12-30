@@ -768,4 +768,206 @@ describe("WP5: Shared File Operations, Raw-Byte Snapshots & Concurrency", () => 
     const backupFailBody = (await backupFailRes.json()) as { code?: string };
     expect(backupFailBody.code).toBe("BACKUP_FAILED");
   });
+
+  test("Audit Regressions (P1/P2): mandatory restore hash, concurrent idempotency mismatch, detached lease, descendant snapshots, malformed overwrite, read-cap, exclusive mkdir, and no-op edit", async () => {
+    const dir = makeTempDir("gmcp-wp5-audit-");
+    const dataDir = path.join(dir, "data");
+    const repoDir = path.join(dir, "repo");
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+
+    const { config, tokens, audit, snapshots, repos, maintenance } = await openTestStoresInDir(dataDir, {
+      GMCP_BIND_HOST: "127.0.0.1",
+    });
+    await repos.upsertRepo({
+      id: "demo",
+      name: "Demo",
+      path: repoDir,
+      enabled: true,
+      profile: "standard",
+      allowWrite: true,
+      allowShell: false,
+    });
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      routes: {
+        ...createMcpRoutes({
+          config,
+          registry: repos,
+          tokens,
+          version: "test",
+          serverName: "gmcp-wp5-audit",
+          getPublicBaseUrl: () => "",
+          audit,
+          snapshots,
+          maintenance,
+        }),
+      },
+      fetch: () => new Response("not found", { status: 404 }),
+    });
+    servers.push(server);
+    const base = server.url.toString().replace(/\/$/, "");
+    const policy = { repoId: "demo", root: repoDir, allowWrite: true, pausedWrites: false, readOnly: false };
+
+    // 1. P1: checkpoint_undo restore rejects missing SHA and expectedCurrentExists:true alone
+    writeFileSync(path.join(repoDir, "guard.txt"), "v1\n", "utf8");
+    const gSnap = await snapshots.save({
+      repoId: "demo",
+      relPath: "guard.txt",
+      existed: true,
+      originalBytes: new TextEncoder().encode("v0\n"),
+    });
+    const noGuard = await mcpCall(base, "/mcp/demo", "checkpoint_undo", {
+      action: "restore",
+      id: gSnap!.id,
+    });
+    expect(noGuard.isError).toBe(true);
+    expect((noGuard.json as { code?: string }).code).toBe("INVALID_REQUEST");
+
+    const existsOnlyGuard = await mcpCall(base, "/mcp/demo", "checkpoint_undo", {
+      action: "restore",
+      id: gSnap!.id,
+      expectedCurrentExists: true,
+    });
+    expect(existsOnlyGuard.isError).toBe(true);
+    expect((existsOnlyGuard.json as { code?: string }).code).toBe("INVALID_REQUEST");
+    expect(await Bun.file(path.join(repoDir, "guard.txt")).text()).toBe("v1\n");
+
+    // 2. P1: Concurrent fs_write_batch with same operationId + different payload returns IDEMPOTENCY_MISMATCH
+    const bigPad = "p".repeat(150_000);
+    const pA = mcpCall(base, "/mcp/demo", "fs_write_batch", {
+      operationId: "concurrent-mismatch-op",
+      files: [{ path: "c1.txt", mode: "overwrite", content: bigPad }],
+    });
+    const pB = mcpCall(base, "/mcp/demo", "fs_write_batch", {
+      operationId: "concurrent-mismatch-op",
+      files: [{ path: "c1.txt", mode: "overwrite", content: "DIFFERENT" }],
+    });
+    const [rA, rB] = await Promise.all([pA, pB]);
+    const hasMismatch =
+      (rA.json as { results?: Array<{ code?: string }> }).results?.some((x) => x.code === "IDEMPOTENCY_MISMATCH") ||
+      (rB.json as { results?: Array<{ code?: string }> }).results?.some((x) => x.code === "IDEMPOTENCY_MISMATCH");
+    expect(hasMismatch).toBe(true);
+
+    // 4. P2: Recursive copy overwrite & directory delete snapshot descendant files; mkdir succeeds cleanly
+    const srcDir = path.join(repoDir, "src-dir");
+    const dstDir = path.join(repoDir, "dst-dir");
+    mkdirSync(path.join(srcDir, "nested"), { recursive: true });
+    mkdirSync(path.join(dstDir, "nested"), { recursive: true });
+    writeFileSync(path.join(srcDir, "nested", "f.txt"), "NEW-CONTENT", "utf8");
+    writeFileSync(path.join(dstDir, "nested", "f.txt"), "OLD-DESCENDANT", "utf8");
+
+    const snapsBeforeCopy = (await snapshots.list("demo", { limit: 50 })).length;
+    const copyRes = await mcpCall(base, "/mcp/demo", "fs_manage", {
+      action: "copy",
+      path: "src-dir",
+      newPath: "dst-dir",
+      recursive: true,
+    });
+    expect(copyRes.isError).toBe(false);
+    const snapsAfterCopy = await snapshots.list("demo", { limit: 50 });
+    expect(snapsAfterCopy.length).toBeGreaterThan(snapsBeforeCopy);
+    expect(snapsAfterCopy.some((s) => s.relPath === "dst-dir/nested/f.txt")).toBe(true);
+
+    const delRes = await mcpCall(base, "/mcp/demo", "fs_manage", {
+      action: "delete",
+      path: "dst-dir",
+      recursive: true,
+      permanent: true,
+    });
+    expect(delRes.isError).toBe(false);
+    const snapsAfterDel = await snapshots.list("demo", { limit: 50 });
+    expect(snapsAfterDel.filter((s) => s.relPath === "dst-dir/nested/f.txt").length).toBeGreaterThanOrEqual(2);
+
+    const mkRes = await mcpCall(base, "/mcp/demo", "fs_manage", {
+      action: "mkdir",
+      path: "new-locked/sub",
+    });
+    expect(mkRes.isError).toBe(false);
+
+    // 5. P2: Malformed UTF-8 file cannot be silently overwritten without force:true
+    const badPath = path.join(repoDir, "bad-utf8.txt");
+    writeFileSync(badPath, new Uint8Array([0x61, 0xc3, 0x28, 0x62]));
+    const readBad = await readRepoTextFile({ root: repoDir, relPath: "bad-utf8.txt", maxBytes: 1_000_000 });
+    expect(readBad.decodeError).toBeTruthy();
+    await expect(
+      writeRepoTextFile({
+        policy,
+        relPath: "bad-utf8.txt",
+        content: "overwrite",
+        mode: "overwrite",
+        maxFileReadBytes: 1_000_000,
+        maxFileWriteBytes: 1_000_000,
+        snapshots,
+      }),
+    ).rejects.toThrow(/UTF-8|encoding/i);
+
+    // 6. P2: writeRepoTextFile enforces maxFileReadBytes & exclusive create creates missing parent dirs
+    const oversizedPath = path.join(repoDir, "too-big-to-read.txt");
+    writeFileSync(oversizedPath, "a".repeat(500), "utf8");
+    await expect(
+      writeRepoTextFile({
+        policy,
+        relPath: "too-big-to-read.txt",
+        content: "small",
+        mode: "overwrite",
+        maxFileReadBytes: 100,
+        maxFileWriteBytes: 1_000_000,
+        snapshots,
+      }),
+    ).rejects.toThrow(/exceeds maximum/i);
+
+    const exclNested = await writeRepoTextFile({
+      policy,
+      relPath: "missing-parent/deep/excl.txt",
+      content: "created-nested",
+      mode: "create",
+      expectedExists: false,
+      maxFileReadBytes: 1_000_000,
+      maxFileWriteBytes: 1_000_000,
+      snapshots,
+    });
+    expect(exclNested.ok).toBe(true);
+    expect(await Bun.file(path.join(repoDir, "missing-parent/deep/excl.txt")).text()).toBe("created-nested");
+
+    // 7. P2: Unchanged fs_edit_file creates zero snapshot and reports changed:false
+    writeFileSync(path.join(repoDir, "noop.txt"), "same-line\n", "utf8");
+    const noopBefore = (await snapshots.list("demo", { path: "noop.txt" })).length;
+    const noopRes = await mcpCall(base, "/mcp/demo", "fs_edit_file", {
+      path: "noop.txt",
+      target: "same-line",
+      replacement: "same-line",
+    });
+    expect(noopRes.isError).toBe(false);
+    expect((noopRes.json as { changed?: boolean }).changed).toBe(false);
+    expect((await snapshots.list("demo", { path: "noop.txt" })).length).toBe(noopBefore);
+
+    // 3. P1: Released maintenance lease token is NOT accepted by detached AsyncLocalStorage callback
+    // (Runs last because restoreFromBackup rotates the underlying SQLite handle.)
+    const backupRes = await maintenance.createBackup("manual");
+    let runDetached!: () => Promise<string>;
+    await maintenance.runWithDbOpLease(async () => {
+      runDetached = () => maintenance.runDbOperation(async () => "should-not-run");
+    });
+    let releaseHold!: () => void;
+    const hold = maintenance.runWithDbOpLease(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseHold = resolve;
+        }),
+    );
+    await Bun.sleep(10);
+    const restoreProm = maintenance.restoreFromBackup({
+      generationId: backupRes.manifest.generationId,
+      revokeTokens: false,
+    });
+    await Bun.sleep(20);
+    await expect(runDetached()).rejects.toThrow(/maintenance/i);
+    releaseHold();
+    await hold;
+    const restDone = await restoreProm;
+    expect(restDone.outcome).toBe("committed");
+  });
 });

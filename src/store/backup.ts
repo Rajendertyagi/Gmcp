@@ -2414,6 +2414,7 @@ export class MaintenanceController {
   }
 
   private readonly dbOpLeaseContext = new AsyncLocalStorage<symbol>();
+  private readonly activeLeaseTokens = new Set<symbol>();
 
   /**
    * Acquires an independent reference-counted database operation lease decoupled from
@@ -2427,7 +2428,8 @@ export class MaintenanceController {
     release: () => void;
   } {
     const isMaintenance = opts?.isMaintenanceRequest === true;
-    const alreadyLeased = this.dbOpLeaseContext.getStore() !== undefined;
+    const storeToken = this.dbOpLeaseContext.getStore();
+    const alreadyLeased = storeToken !== undefined && this.activeLeaseTokens.has(storeToken);
     if (
       !isMaintenance &&
       !alreadyLeased &&
@@ -2443,6 +2445,7 @@ export class MaintenanceController {
       throw new BackupRestoreError("MAINTENANCE_ACTIVE", "Database handle is closed.");
     }
     const token = Symbol("db-op-lease");
+    this.activeLeaseTokens.add(token);
     if (!isMaintenance) {
       this.activeDbOps += 1;
     }
@@ -2453,6 +2456,7 @@ export class MaintenanceController {
       release: () => {
         if (released) return;
         released = true;
+        this.activeLeaseTokens.delete(token);
         if (!isMaintenance) {
           this.activeDbOps = Math.max(0, this.activeDbOps - 1);
           if (this.activeDbOps === 0 && this.drainWaiters.length > 0) {
@@ -2493,7 +2497,8 @@ export class MaintenanceController {
     opts?: { isMaintenanceRequest?: boolean },
   ): Promise<T> {
     const isMaintenance = opts?.isMaintenanceRequest === true;
-    if (!isMaintenance && this.dbOpLeaseContext.getStore() !== undefined) {
+    const storeToken = this.dbOpLeaseContext.getStore();
+    if (!isMaintenance && storeToken !== undefined && this.activeLeaseTokens.has(storeToken)) {
       const db = this.db;
       if (!db || db.isClosed) {
         throw new BackupRestoreError("MAINTENANCE_ACTIVE", "Database handle is closed.");

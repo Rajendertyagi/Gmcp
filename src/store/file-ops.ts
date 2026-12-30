@@ -1,4 +1,4 @@
-import { open, rm, stat } from "node:fs/promises";
+import { mkdir, open, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { resolveRepoPath, toRepoRelative } from "../security/paths.ts";
 import type { MaintenanceController } from "./backup.ts";
@@ -409,6 +409,7 @@ export async function mapWithConcurrency<T, R>(
  * Never overwrites an existing file even if an external process creates it concurrently.
  */
 export async function writeFileExclusive(absPath: string, data: Uint8Array): Promise<void> {
+  await mkdir(path.dirname(absPath), { recursive: true });
   const handle = await open(absPath, "wx");
   let wroteOk = false;
   try {
@@ -490,18 +491,16 @@ export function validateConflictGuards(
   const mode = opts.mode ?? "overwrite";
   const isCreate = mode === "create";
 
-  if (
-    opts.requireConflictGuard &&
-    opts.force !== true &&
-    opts.expectedSha256 === undefined &&
-    opts.expectedExists === undefined &&
-    !isCreate
-  ) {
-    throw new FileOpError(
-      "INVALID_REQUEST",
-      "Conflict guard required: supply expectedSha256, expectedExists, or explicit force: true.",
-      400,
-    );
+  if (opts.requireConflictGuard && opts.force !== true && !isCreate) {
+    const hasAbsentGuard = opts.expectedExists === false;
+    const hasHashGuard = typeof opts.expectedSha256 === "string" && opts.expectedSha256.trim().length > 0;
+    if (!hasAbsentGuard && !hasHashGuard) {
+      throw new FileOpError(
+        "INVALID_REQUEST",
+        "Conflict guard required: supply expectedSha256, expectedExists: false, or explicit force: true.",
+        400,
+      );
+    }
   }
 
   // Exclusive create never silently overwrites, even if force is absent.
@@ -626,7 +625,7 @@ export async function writeRepoTextFile(opts: WriteTextOptions): Promise<WriteTe
     const preserveEncoding = opts.preserveEncoding !== false;
 
     return withFileLock(abs, async () => {
-      const state = await readRawFileState(abs);
+      const state = await readRawFileState(abs, opts.maxFileReadBytes);
       validateConflictGuards(relClean, state, {
         expectedExists: opts.expectedExists,
         expectedSha256: opts.expectedSha256,
@@ -649,7 +648,7 @@ export async function writeRepoTextFile(opts: WriteTextOptions): Promise<WriteTe
             hasBom = dec.data.hasBom;
             eol = dec.data.eol;
           }
-        } else if (mode === "append") {
+        } else if (mode === "append" || opts.force !== true) {
           throw new FileOpError(dec.code, dec.error, 400);
         }
       }
