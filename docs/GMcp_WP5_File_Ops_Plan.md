@@ -1,8 +1,9 @@
 # WP5 — Shared File Operations & Snapshot Consistency (Verified Implementation Plan)
 
-**Baseline commit:** `e022e15399b67ba6d1d7293dc1f44c4d56621769` (`e022e15`, branch `feat/git-manager-live-monitor`)  
+**Status:** **Authoritative WP5 specification** (supersedes prior WP5 outline in the foundation plan once approved; `docs/NEXT_PHASE_UX_CONFIG_PLAN.md` left untouched pending local user changes).  
+**Baseline commit:** `e022e15399b67ba6d1d7293dc1f44c4d56621769` (`e022e15`, branch `feat/git-manager-live-monitor`) · **Prior plan commit:** `195d071`  
 **Target runtime:** Windows 11 · Bun `1.5.0` (verified locally) · Zero new dependencies  
-**Scope:** Plan & local verification only — **no production code edited**, `E:\GMcp\data` and `E:\GMcp\data-backup-pre-sqlite` untouched, live `gmcp.exe` soak untouched.
+**Scope:** Plan & local verification only — **no production code edited**, `E:\GMcp\data` and `E:\GMcp\data-backup-pre-sqlite` untouched, live `gmcp.exe` soak untouched. Do **not** begin implementation until Package 34-E acceptance is complete.
 
 ---
 
@@ -33,7 +34,9 @@ Local source inspection and isolated Bun `1.5.0` runtime verification confirm **
 | MCP Read | `fs_read_batch` | `src/mcp/tools/fs.ts:199–357` | `decodeTextFile` (no UTF-16BE, non-fatal UTF-8); hashes `toHashableText()` | Shared `fileOps.readTextFile()` → raw-byte SHA-256, strict decoding, preserved `N:hh` line IDs & cursors |
 | MCP Write | `fs_write_batch` | `src/mcp/tools/fs.ts:424–630` | Custom `withFileLocks`, `ensureBackupBeforeMutate`, `atomicWriteFile`; UTF-16 only on `append`; hashes text string | Shared `fileOps.writeTextFile()` / `writeBatch()` with deterministic sorted lock order, pinned snapshot, raw-byte SHA-256, preserved `operationId` idempotency |
 | MCP Edit | `fs_edit_file` | `src/mcp/tools/fs.ts:633–945` | Custom lock/backup/write/verify/rollback; `dryRun` + `edits[]` + `N:hh`; rollback re-writes `originalRaw` manually | Shared `fileOps.editTextFile()` holding lock + pinned snapshot through `verify` and byte-exact rollback |
-| MCP Manage | `fs_manage` (`mkdir`, `copy`, `rename`, `delete`, `zip_create`, `zip_extract`) | `src/mcp/tools/fs.ts:1100–1470` | `backupExistingIfFile` decodes UTF-8 and skips binary; `delete` decodes UTF-8; `rename`/`copy` lock both paths | Shared `fileOps.manage()` backing up raw bytes (up to 1 MB) for overwritten/deleted files, pinned snapshots, deterministic sorted locks |
+| MCP Manage | `fs_manage` (`mkdir`, `copy`, `rename`, `delete`, `zip_create`, `zip_extract`) | `src/mcp/tools/fs.ts:1100–1470` | `backupExistingIfFile` decodes UTF-8 and skips binary; `delete` decodes UTF-8; `rename`/`copy` lock both paths | Shared `fileOps.manage()` backing up raw bytes (up to 1 MB) for overwritten/deleted files, pinned snapshots, subtree/descendant lock protection, Windows Recycle Bin preserved |
+| MCP Media Save | `saveTo` (`capture_screenshot`, `window_screenshot`, `harvest_clipboard_image`, `preview_grid`) | `src/mcp/tools/media.ts:128–145` | Calls `atomicWriteFile(abs, bytes)` directly—bypasses shared lock and safety snapshot | Shared `fileOps.writeRawBytes()` with canonical lock, write-policy check, raw-byte safety snapshot (`allowEditsWithoutBackup` honored), and `maxFileWriteBytes` check |
+| MCP Web Debug Save | `web_debug` (`saveTo`) | `src/mcp/tools/web-debug.ts:166–176` | Calls `atomicWriteFile(abs, compressed.bytes)` directly—bypasses shared lock and safety snapshot | Shared `fileOps.writeRawBytes()` with canonical lock, write-policy check, raw-byte safety snapshot (`allowEditsWithoutBackup` honored), and `maxFileWriteBytes` check |
 | MCP Checkpoint | `checkpoint_undo` (`list`, `diff`, `restore`) | `src/mcp/tools/checkpoint.ts:1–81` | Delegates directly to `snapshots.list/diff/revert`; `restore` checks `allowWrite`/`pausedWrites` only via MCP tool registration | `list` → `snapshots.list()`; `diff` → `fileOps.diffSnapshot()` (decode for display only); `restore` → `fileOps.revertSnapshot()` (policy + conflict check + pre-revert snapshot + byte-exact write) |
 | WebUI List | `GET /api/admin/repos/:repoId/files` | `src/http/routes-admin-v2.ts:346–395` | `Promise.all` over up to 500 `stat()` calls | Shared `mapWithConcurrency(..., 16)` helper in `file-ops.ts` |
 | WebUI Preview | `GET /api/admin/repos/:repoId/file` | `src/http/routes-admin-v2.ts:397–436` | `TextDecoder("utf-8", { fatal: false })`; hashes decoded string | Shared `fileOps.readTextFile()` returning raw-byte `sha256`, `encoding`, `hasBom`, `eol`, `exists: true` |
@@ -85,7 +88,7 @@ Verified directly on this Windows 11 host using `C:\Users\RTPC\.bun\bin\bun.exe`
 ### Schema, Validators & Historical Snapshot Preservation (Requirements 4 & 5)
 
 - **Schema (`src/store/schema.ts:351–361`):** Unchanged. `snapshots.content` is already `BLOB`, `existed` is `INTEGER CHECK(existed IN (0, 1))`, and `CHECK((existed = 0 AND content IS NULL) OR (existed = 1 AND content IS NOT NULL))` enforces missing vs empty at the DB level.
-- **Validators (`src/store/sqlite/consistency.ts:210–234`, `src/store/sqlite/snapshots.ts:26–72`, `src/store/migrate-legacy.ts:2490–2516`):** All three already validate `row.content.byteLength === meta.bytes` and `sha256HexBytes(row.content) === meta.originalSha256`. No changes needed to `migrate-legacy.ts` or `backup.ts`.
+- **Validators & Migration Parity (`src/store/sqlite/consistency.ts:210–234`, `src/store/sqlite/snapshots.ts:26–72`, `src/store/migrate-legacy.ts:2490–2516, 2911–2915`):** Tier 1 checks (`consistency.ts`, `snapshots.ts`, `migrate-legacy.ts:2490–2516`) already validate `row.content.byteLength === meta.bytes` and `sha256HexBytes(row.content) === meta.originalSha256`. **Audit correction:** Tier 3 in `src/store/migrate-legacy.ts:2911–2915` still compares `fetched!.originalContent === exp.originalContent`; update it to compare raw bytes (`existed === 0 ? fetched.originalBytes === null : fetched.originalBytes !== null && Buffer.compare(fetched.originalBytes, exp.content!) === 0`) and raw-byte SHA-256.
 - **Historical snapshots:** Pre-WP5 snapshots stored UTF-8 converted bytes in `content BLOB` with matching `bytes` and `originalSha256`. WP5 **will not** rewrite historical BLOBs or fabricate missing encoding metadata. On `restore`, `file-ops.ts` writes the stored `BLOB` bytes verbatim; on `diff`, `file-ops.ts` decodes both BLOB and current disk bytes for display only (returning a clean binary/undecodable summary instead of corrupting text if either side is binary or malformed).
 
 ---
@@ -102,9 +105,11 @@ Verified directly on this Windows 11 host using `C:\Users\RTPC\.bun\bin\bun.exe`
 | No BOM (reject if NUL byte in first 8 KiB as binary) | `utf-8` | `false` | `TextDecoder("utf-8", { fatal: true, ignoreBOM: true })` on `bytes` | `TextEncoder().encode(text)` |
 
 - **Malformed text (decode & encode):** Any invalid UTF-8 sequence, truncated/odd-length UTF-16 payload, lone UTF-16 surrogate (`!text.isWellFormed()`), or binary NUL payload fails fast with a typed error (`INVALID_TEXT_ENCODING` / `BINARY_FILE`) rather than silently inserting `U+FFFD`.
-- **Mixed-EOL policy (explicit):**
+- **Mixed-EOL & append preservation policy (explicit):**
   - Classify EOL on decoded text as: `"crlf"` (only `\r\n`), `"lf"` (only `\n`), `"mixed"` (both `\r\n` and bare `\n`), or `"none"` (no line breaks; defaults to `"\r\n"` on Windows / `"\n"` on POSIX only when new lines are added to a single-line file, or preserves caller text as-is).
-  - For **edits (`fs_edit_file`)** on a `"mixed"` file: preserve untouched lines' original endings by splitting with line endings preserved or detecting dominant EOL for newly inserted lines only; if normalized full-file save is used (WebUI save / `fs_write_batch`), preserve dominant EOL (tie-break to `\r\n` on Windows) and report `eol: "mixed"` in read metadata so callers know.
+  - **Unchanged mixed-EOL protection:** Never rewrite an unchanged mixed-EOL file. In `fs_edit_file`, preserve untouched lines' original endings byte-for-byte; in WebUI save / `fs_write_batch`, if normalized content matches the decoded original and `eol === "mixed"`, short-circuit as a no-op (`changed: false`) without normalizing untouched endings or writing disk.
+  - **Append preserves existing bytes verbatim:** On `mode === "append"`, encode only the appended text using the file's detected encoding (without BOM) and concatenate onto the original `currentBytes` (`Uint8Array`) verbatim—never decode and re-encode the existing prefix.
+  - **Limits & pagination retained:** Keep bounded reads (`maxFileReadBytes`, hard line-mode cap), encoded-byte write caps (`maxFileWriteBytes` checked against final encoded `Uint8Array.byteLength`), and existing `L:` / `B:` MCP pagination contracts.
   - **No-op write avoidance:** Before committing a snapshot or writing to disk, check `currentBytes.byteLength === nextBytes.byteLength && Buffer.compare(currentBytes, nextBytes) === 0`. If identical and file already exists, return `{ ok: true, changed: false, sha256: currentSha256, bytes: currentBytes.byteLength }` without hashing `nextBytes`, writing disk, or burning a snapshot slot.
 
 ### 5.2 Missing File vs Empty File Semantics (Requirement 7)
@@ -115,11 +120,13 @@ Verified directly on this Windows 11 host using `C:\Users\RTPC\.bun\bin\bun.exe`
 | File exists, 0 bytes | `true` | `0` | `"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"` | `existed = 1`, `content = Uint8Array(0)` |
 
 - **Conflict check rules:**
-  - If `expectedExists === false` and file exists → **409 `SHA_CONFLICT`** (`{ currentExists: true, currentSha256 }`).
+  - **Exclusive creation vs rename overwrite:** `mode: "create"` (and `expectedExists: false`) always fails on an existing file (`409 SHA_CONFLICT` with `{ currentExists: true, currentSha256 }`). Ordinary `rename` preserves POSIX/Windows overwrite semantics on an existing destination file (taking a pre-overwrite raw-byte safety snapshot first).
   - If `expectedExists === true` and file is missing → **409 `SHA_CONFLICT`** (`{ currentExists: false, currentSha256: "" }`).
   - If `expectedSha256` is supplied:
     - If file is missing → **409 `SHA_CONFLICT`** (`{ currentExists: false, currentSha256: "" }`).
     - If `currentSha256 !== expectedSha256.toLowerCase()` → **409 `SHA_CONFLICT`** (`{ currentExists: true, currentSha256 }`).
+  - **Binary & missing-file revert hashes:** `GET /api/admin/repos/:repoId/file` (and `diffSnapshot` / `409` responses) always returns the current raw-byte `currentSha256` (or `""` when `currentExists: false`), including for binary files so binary/missing-file reverts always have an accurate conflict guard.
+  - **Never bind a fresh hash to stale editor content:** On `409 SHA_CONFLICT`, the WebUI must **never** silently copy `currentSha256` into its editor state while keeping old text. `Reload` fetches fresh content + hash together; `Force Overwrite` sends explicit `force: true` only after user confirmation.
   - For **WebUI save** (`POST /api/admin/repos/:repoId/file`): caller **must** supply either `expectedSha256` (for existing files), `expectedExists: false` (for new file creation), or explicit `force: true` (confirmed overwrite). Omitting all three returns `400 INVALID_REQUEST`.
   - For **Snapshot revert** (`POST /api/admin/repos/:repoId/snapshots/:id/revert` and `checkpoint_undo` `restore`): caller **must** supply `expectedCurrentSha256` (when file currently exists), `expectedCurrentExists: false` (when file is currently missing), or explicit `force: true` (confirmed override). Read-only / paused-write repositories **always reject mutation (`403`), even when `force: true`**.
 
@@ -136,20 +143,22 @@ Verified directly on this Windows 11 host using `C:\Users\RTPC\.bun\bin\bun.exe`
   - NTFS junctions, directory symlinks, and 8.3 short paths (`PROGRA~1`)
   - Two distinct GMcp repositories whose root paths overlap or point to the same underlying directory (`withFileLock` map is process-global by canonical path, so cross-repo concurrent edits to the same physical file serialize safely without introducing any global filesystem lock).
 - Multi-file operations (`fs_write_batch`, `copy`, `rename`, `zip_extract`) acquire all canonical lock keys in **sorted lexicographical order** via `withFileLocks(paths, fn)` to prevent AB-BA deadlocks.
+- **Directory/subtree lock protection (recursive ops):** Add lightweight path-prefix conflict tracking inside `file-lock.ts` (zero global FS lock): a single-file op holds a shared reader token on its canonical path prefixes while holding its exclusive file lock; recursive `copy`, `rename`, `delete`, `zip_create`, and `zip_extract` acquire exclusive subtree tokens on their canonical source/destination directory prefixes (sorted lexicographically) so concurrent edits to any descendant file are serialized while unrelated directories and repositories run fully in parallel. Windows Recycle Bin behavior for non-permanent `delete` is retained verbatim.
 
 ### 6.2 Unified 8-Step Mutation Transaction & Maintenance Gate
 
-Every file mutation (`writeTextFile`, `editTextFile`, `manage`, `revertSnapshot`) executes inside `runDbOperation` (already active for all HTTP routes at `src/server.ts:111` and all MCP tool calls at `src/http/routes-mcp.ts:685`, plus optional `maintenance.runDbOperation` wrapper on `FileOps` for direct callers/tests) so SQLite maintenance (`maintenance_draining` / `restoring` / `recovery`) cannot close the DB while a mutation holds a pinned snapshot:
+Every file mutation (`writeTextFile`, `writeRawBytes`, `editTextFile`, `manage`, `revertSnapshot`) must run its SQLite/snapshot lifecycle inside `maintenance.runDbOperation(...)` directly—even for MCP tool handlers invoked over stateful SSE streams or after client disconnects (because `routes-mcp.ts:685` only gates the outer HTTP response lifecycle, not detached async callbacks):
 
-1. **Resolve & Policy Check:** Resolve canonical path via `resolveRepoPath()` and enforce write policy (`!ctx.readOnly && repo.allowWrite && !repo.pausedWrites`). Reject `403` even when `force: true`.
-2. **Acquire Canonical Lock(s):** `withFileLock(canonicalAbs, ...)` (or sorted `withFileLocks` for multi-path ops). **Never** re-acquire `withFileLock` inside helpers (`SqliteSnapshotStore`, rollback, or pre-revert snapshot).
+1. **Resolve, Policy & Pre-Mutation `verify` Validation:** Resolve canonical path via `resolveRepoPath()`, enforce write policy (`!ctx.readOnly && repo.allowWrite && !repo.pausedWrites`; reject `403` even when `force: true`), and for `fs_edit_file` validate `verify` commands (`allowShell`, `checkBlockedCommand`, arg schema) **before** acquiring locks or mutating disk.
+2. **Acquire Canonical Lock(s):** `withFileLock(canonicalAbs, ...)` (or sorted `withFileLocks` / subtree lock for recursive ops). **Never** re-acquire `withFileLock` inside helpers (`SqliteSnapshotStore`, rollback, or pre-revert snapshot).
 3. **Read Current Raw Bytes & Hash:** `stat` / `await Bun.file(abs).bytes()` → `{ exists, rawBytes, sha256 }` (handling `ENOENT` cleanly as `exists: false, sha256: ""`).
 4. **Conflict & Existence Validation:** Validate `expectedExists` / `expectedSha256` (unless `force: true`). On mismatch, return `SHA_CONFLICT` with `{ currentExists, currentSha256 }`. Check `Buffer.compare` no-op short-circuit before snapshotting.
-5. **Commit & Pin Safety Snapshot:** Call `ensureBackupBeforeMutate` → `snapshots.savePinned()` with raw `Uint8Array` bytes (up to 1 MB raw-byte cap; `existed = 0, content = NULL` for nonexistent targets). Snapshot commits durably in a short SQLite WAL transaction **before** touching the filesystem.
+5. **Commit & Pin Safety Snapshot (preserving `savePinned().release()` & `allowEditsWithoutBackup`):** Call `ensureBackupBeforeMutate` → `snapshots.savePinned()` with raw `Uint8Array` bytes (up to 1 MB raw-byte cap; `existed = 0, content = NULL` for nonexistent targets). Preserve the existing `{ snapshot, release }` handle contract (`src/store/sqlite/snapshots.ts:129–159`) where `release()` unpins **and** triggers deferred `pruneAfterCommit(repoId)`. When `allowEditsWithoutBackup` is enabled and snapshotting is skipped (e.g., >1 MB), keep an in-memory copy of `originalBytes` for `fs_edit_file` byte-exact rollback.
 6. **Atomic Filesystem Mutation:** Write via `atomicWriteFile()` (same-directory temp file + `fsync` + `rename` with `withWindowsRetry`) or delete/rename/copy with `withWindowsRetry`—with no open SQLite transaction.
-7. **Post-Mutation Verification & Rollback (if applicable):**
-   - For `fs_edit_file` with `verify`: run verification command while lock + pin are still held. If `verify` fails and `rollbackOnFail` is true, restore the pinned snapshot's raw bytes directly via `atomicWriteFile` (or `rm` if `existed === 0`) **without** re-acquiring `withFileLock`.
-   - Unpin snapshot in a short SQLite statement in `finally`.
+7. **Post-Mutation Verification & Safe Rollback (if applicable):**
+   - Record `postWriteSha256` immediately after step 6.
+   - For `fs_edit_file` with `verify`: run verification command while lock + pin are still held. If `verify` fails and `rollbackOnFail` is true, **re-read and hash the file on disk first**: only restore the original raw bytes (`atomicWriteFile` or `rm` if `existed === 0`, without re-acquiring `withFileLock`) if current disk SHA-256 still matches `postWriteSha256`. If an external process modified the file during `verify`, **abort rollback**, preserve the external edit, keep the pre-edit snapshot ID in the error response, and report `ROLLBACK_CONFLICT`.
+   - Call `await pinned.release()` in `finally` (unpins and runs deferred pruning).
 8. **Release File Lock(s):** Guaranteed in `finally`.
 
 > **Atomicity & Windows NTFS Durability Honesty:** SQLite and Windows NTFS do not share a two-phase commit transaction, and Win32 user-mode does not expose a documented directory-entry flush contract for namespace durability across sudden physical power loss after `MoveFileEx`/rename. Flushing the same-directory temp file before rename ensures file payload durability, and committing the raw-byte snapshot to SQLite WAL *before* filesystem mutation guarantees an exact recovery copy even if a crash or verification failure interrupts the write.
@@ -178,11 +187,14 @@ In-process `withFileLock` serializes all concurrent MCP and WebUI operations ins
 |---|---|---|
 | `src/store/file-ops.ts` | **Create** | Shared byte hashing, strict encoding/EOL codec, bounded concurrency helper (`STAT_CONCURRENCY = 16`), unified read/write/edit/manage/diff/revert orchestration |
 | `src/store/file-lock.ts` | **Modify** | Canonicalize lock keys via `canonicalizePathSync()` before Win32 lowercasing |
-| `src/store/file-guard.ts` | **Modify** | Accept raw `Uint8Array | null`; call `snapshots.savePinned()`; return `pinId` |
-| `src/store/snapshots.ts` | **Modify** | Update `SnapshotRecord` / `SnapshotStore` types for raw `Uint8Array` bytes (`originalBytes: Uint8Array | null`) + `savePinned` / `unpin` |
-| `src/store/sqlite/snapshots.ts` | **Modify** | Store/retrieve raw `Uint8Array` BLOBs directly; remove internal FS lock/write from `revert()`; decode display-only in `diff()` |
+| `src/store/file-guard.ts` | **Modify** | Accept raw `Uint8Array | null`; call `snapshots.savePinned()`; return `{ ok, snapshot, release?, warning?, error? }`; preserve `allowEditsWithoutBackup` |
+| `src/store/snapshots.ts` | **Modify** | Update `SnapshotRecord` / `SnapshotStore` types for raw `Uint8Array` bytes (`originalBytes: Uint8Array | null`) while preserving `savePinned().release()` |
+| `src/store/sqlite/snapshots.ts` | **Modify** | Store/retrieve raw `Uint8Array` BLOBs directly; preserve `savePinned().release()` deferred pruning; remove internal FS lock/write from `revert()`; decode display-only in `diff()` |
+| `src/store/migrate-legacy.ts` | **Modify** | Update Tier 3 snapshot parity check at lines `2911–2915` from `originalContent` to raw-byte `originalBytes` (`Buffer.compare`) |
 | `src/mcp/tools/shared.ts` | **Modify** | Remove dead helpers (`readTextPreserveBom`, `detectBomAndEol`, `restoreBomAndEol`, `toHashableText`); delegate codec/hash to `file-ops.ts` |
 | `src/mcp/tools/fs.ts` | **Modify** | Route `fs_read_batch`, `fs_write_batch`, `fs_edit_file`, `fs_manage` through `file-ops.ts`; remove `backupExistingIfFile` |
+| `src/mcp/tools/media.ts` | **Modify** | Route `maybeSaveToRepo` (`line 143`) through `fileOps.writeRawBytes()` |
+| `src/mcp/tools/web-debug.ts` | **Modify** | Route `saveTo` (`line 174`) through `fileOps.writeRawBytes()` |
 | `src/mcp/tools/checkpoint.ts` | **Modify** | Route `diff` and `restore` through `file-ops.ts` with write-policy and conflict enforcement |
 | `src/http/routes-admin-v2.ts` | **Modify** | Cap `repoFiles` stat concurrency to 16; route `repoFilePreview`, `repoFileSave`, `repoFilesManage`, `repoSnapshotRevert` through `file-ops.ts`; enforce `ctx.readOnly` + `allowWrite` + `pausedWrites` + `409 SHA_CONFLICT` |
 | `src/http/routes-git.ts` | **Modify** | Route `repoGitDiffFile` working-tree read/hash through `file-ops.ts` |
@@ -276,7 +288,8 @@ export interface RevertSnapshotOptions {
 | **G9** | Maintenance gate & active snapshot pinning | Start mutation → trigger 60 concurrent snapshots on same repo → pinned pre-edit snapshot survives pruning until unpin; maintenance drain waits for in-flight mutation before closing DB |
 | **G10** | Bounded directory stat concurrency (max 16) | 500-file directory listing via `GET /files` verifies peak active `stat()` concurrency `<= 16` |
 | **G11** | Preserved MCP contracts | `fs_read_batch` `N:hh` line IDs & cursors, `fs_write_batch` `operationId` idempotency, `fs_edit_file` `dryRun` (0 writes, 0 snapshots) all pass existing + new tests |
-| **G12** | Full regression & Windows CI build | Full `bun test` suite (all 333+ existing tests + WP5 suite), `bun run build:ui`, `bun run build:exe`, and `--sqlite-smoke` green |
+| **G12** | Audit-correction regression coverage | Deterministic tests covering: (a) `migrate-legacy.ts:2911–2915` raw-byte parity; (b) `media.ts:143` & `web-debug.ts:174` locking + snapshot; (c) recursive `copy`/`rename`/`delete`/ZIP vs concurrent descendant edit (with Recycle Bin preserved & unrelated repos parallel); (d) `savePinned().release()` deferred pruning + `allowEditsWithoutBackup` byte-exact rollback; (e) unchanged mixed-EOL no-op + raw-byte `append`; (f) exclusive `create` vs `rename` overwrite + binary/missing revert hashes + stale-editor non-rebinding; (g) MCP/SSE disconnect maintenance gating + pre-mutation `verify` validation + `ROLLBACK_CONFLICT` protection against external edits; (h) partial `fs_write_batch` retry behavior & same-instance multi-repo concurrency |
+| **G13** | Full regression & Windows CI build | Full `bun test` suite (all 333+ existing tests + WP5 suite), `bun run build:ui`, `bun run build:exe`, and `--sqlite-smoke` green |
 
 ---
 
@@ -288,7 +301,9 @@ Measured locally on this Windows 11 host (`Bun 1.5.0`, baseline `e022e15`, isola
 |---|---|---|
 | Raw-byte SHA-256 (`1 KB` / `100 KB` / `1 MB`) | `0.001 ms` / `0.053 ms` / `0.536 ms` | `<= 1.0 ms` at `1 MB` |
 | Strict `TextDecoder` + `TextEncoder` (`1 KB` / `100 KB` / `1 MB`) | `0.001 ms` / `0.043 ms` / `0.393 ms` | `<= 1.5 ms` at `1 MB` |
-| SQLite `BLOB` insert + select (`100 KB` / `1 MB`, in-memory) | `0.042 ms` / `1.133 ms` | `<= 5.0 ms` at `1 MB` (in-memory) / `<= 25 ms` on disk WAL |
+| SQLite `BLOB` insert + select (`100 KB` / `1 MB`, in-memory) | `0.042 ms` / `1.133 ms` | `<= 5.0 ms` at `1 MB` (in-memory) |
+| SQLite `BLOB` insert / select (`100 KB`, **disk WAL `synchronous=FULL`**) | `0.77 ms` insert / `0.04 ms` select | `<= 5.0 ms` insert / `<= 1.0 ms` select |
+| SQLite `BLOB` insert / select (`1 MB`, **disk WAL `synchronous=FULL`**) | `5.24 ms` insert / `0.73 ms` select | `<= 25.0 ms` insert / `<= 5.0 ms` select |
 | 500-file directory `stat` (unbounded vs `concurrency = 16`) | `31.04 ms` unbounded vs `32.42 ms` bounded (`+4.4%`) | `<= 1.25x` unbounded latency, peak concurrent `stat <= 16` |
 | No-op save short-circuit | Previously re-encoded + snapshot + disk write | Zero disk writes, zero snapshot inserts |
 
