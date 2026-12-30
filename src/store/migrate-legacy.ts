@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { OAuthClient, TokenEndpointAuthMethod } from "../auth/oauth.ts";
 import type { StoredAccessToken, StoredRefreshToken } from "../auth/tokens.ts";
-import { appConfigSchema } from "../config.ts";
+import { appConfigSchema, DEFAULT_CONFIG } from "../config.ts";
 import {
   type DiffEvent,
   type OutputEvent,
@@ -2652,8 +2652,23 @@ async function verifyTier3RuntimeParityOnScratchDb(
     const composed = settingsStore.composeConfig(data.bootstrapConfig, {});
     assertParity(composed.port === data.bootstrapConfig.port, "Tier 3 composed config port mismatch.");
     assertParity(composed.bindHost === data.bootstrapConfig.bindHost, "Tier 3 composed config bindHost mismatch.");
-    assertParity(composed.activeRepoId === data.config.activeRepoId, "Tier 3 activeRepoId mismatch.");
-    assertParity(composed.defaultProfile === data.config.defaultProfile, "Tier 3 defaultProfile mismatch.");
+    for (const key of RUNTIME_SETTINGS_KEYS) {
+      if (key === "allowedRedirectHosts") {
+        const expectedHosts = [...data.config.allowedRedirectHosts];
+        for (const h of DEFAULT_CONFIG.allowedRedirectHosts) {
+          if (!expectedHosts.includes(h)) expectedHosts.push(h);
+        }
+        assertParity(
+          canonicalJson(composed.allowedRedirectHosts) === canonicalJson(expectedHosts),
+          "Tier 3 composed config allowedRedirectHosts mismatch.",
+        );
+      } else {
+        assertParity(
+          canonicalJson(composed[key]) === canonicalJson(data.config[key]),
+          `Tier 3 composed config setting "${key}" mismatch.`,
+        );
+      }
+    }
 
     // 2. Secrets (including verbatim adminToken validation without trimming)
     const secretsStore = new SqliteSecretsStore(scratchDb);
@@ -2910,26 +2925,21 @@ async function verifyTier3RuntimeParityOnScratchDb(
     const currentGenRows = data.auditEvents.filter((a) => a.generation === data.auditCurrentGeneration);
     const AUDIT_QUERY_LIMIT = 2000;
     const AUDIT_QUERY_BUDGET = 524_288;
-    let expectedQueryCount = 0;
+    const expectedQueriedEntries: AuditEntry[] = [];
     let expectedQueryBytes = 0;
     for (let i = currentGenRows.length - 1; i >= 0; i--) {
       const row = currentGenRows[i]!;
       if (expectedQueryBytes + row.byteSize > AUDIT_QUERY_BUDGET) break;
       expectedQueryBytes += row.byteSize;
-      expectedQueryCount++;
-      if (expectedQueryCount >= AUDIT_QUERY_LIMIT) break;
+      expectedQueriedEntries.push(row.entry);
+      if (expectedQueriedEntries.length >= AUDIT_QUERY_LIMIT) break;
     }
     const queriedAudit = await auditLog.query({ limit: AUDIT_QUERY_LIMIT }, AUDIT_QUERY_BUDGET);
     assertParity(
-      queriedAudit.length === expectedQueryCount,
-      `Tier 3 audit query count mismatch for current generation (got ${queriedAudit.length}, expected ${expectedQueryCount}).`,
+      queriedAudit.length === expectedQueriedEntries.length &&
+        canonicalJson(queriedAudit) === canonicalJson(expectedQueriedEntries),
+      `Tier 3 audit query DTO mismatch for current generation (got ${queriedAudit.length}, expected ${expectedQueriedEntries.length}).`,
     );
-    if (expectedQueryCount > 0) {
-      assertParity(
-        queriedAudit[0]!.requestId === currentGenRows[currentGenRows.length - 1]!.entry.requestId,
-        "Tier 3 audit query newest entry requestId mismatch.",
-      );
-    }
 
     const AUDIT_TAIL_BUDGET = 1024 * 1024;
     const tailedAudit = await auditLog.tail(AUDIT_TAIL_BUDGET);
@@ -3280,16 +3290,25 @@ function assertSafeRelativeArchiveEntryPath(relPath: string): void {
   }
 }
 
+function lstatOrNull(p: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(p);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+    throw err;
+  }
+}
+
 async function verifyArchiveManifestIntegrity(dataDir: string, journal: MigrationJournal): Promise<ArchiveManifest> {
   const canonDataDir = canonicalizePath(dataDir);
   const archiveDir = path.join(dataDir, MIGRATION_ARCHIVE_DIRNAME);
-  if (!existsSync(archiveDir)) {
+  const archiveDirStat = lstatOrNull(archiveDir);
+  if (!archiveDirStat) {
     throw new LegacyMigrationError(
       "RECOVERY_FAILED",
       `Migration archive directory missing at ${archiveDir}; cannot safely recover migration.`,
     );
   }
-  const archiveDirStat = lstatSync(archiveDir);
   if (archiveDirStat.isSymbolicLink() || !archiveDirStat.isDirectory()) {
     throw new LegacyMigrationError(
       "ARCHIVE_HASH_MISMATCH",
@@ -3306,13 +3325,13 @@ async function verifyArchiveManifestIntegrity(dataDir: string, journal: Migratio
   }
 
   const manifestPath = path.join(archiveDir, ARCHIVE_MANIFEST_FILENAME);
-  if (!existsSync(manifestPath)) {
+  const manifestStat = lstatOrNull(manifestPath);
+  if (!manifestStat) {
     throw new LegacyMigrationError(
       "RECOVERY_FAILED",
       `Archive manifest missing at ${manifestPath}; cannot safely recover migration.`,
     );
   }
-  const manifestStat = lstatSync(manifestPath);
   if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
     throw new LegacyMigrationError(
       "ARCHIVE_HASH_MISMATCH",
@@ -3392,13 +3411,13 @@ async function verifyArchiveManifestIntegrity(dataDir: string, journal: Migratio
           `Archive manifest entry "${entryPath}" is marked present without sha256.`,
         );
       }
-      if (!existsSync(archivedFilePath)) {
+      const st = lstatOrNull(archivedFilePath);
+      if (!st) {
         throw new LegacyMigrationError(
           "ARCHIVE_HASH_MISMATCH",
           `Archived file "${entryPath}" is missing from migration-archive; refusing to recover.`,
         );
       }
-      const st = lstatSync(archivedFilePath);
       if (st.isSymbolicLink() || !st.isFile()) {
         throw new LegacyMigrationError(
           "ARCHIVE_HASH_MISMATCH",
@@ -3427,7 +3446,7 @@ async function verifyArchiveManifestIntegrity(dataDir: string, journal: Migratio
           `Archive manifest absent entry "${entryPath}" has non-empty hash or byteSize.`,
         );
       }
-      if (existsSync(archivedFilePath)) {
+      if (lstatOrNull(archivedFilePath) !== null) {
         throw new LegacyMigrationError(
           "ARCHIVE_HASH_MISMATCH",
           `Archive manifest marks "${entryPath}" absent, but an unexpected artifact exists at ${archivedFilePath}.`,
@@ -3438,10 +3457,21 @@ async function verifyArchiveManifestIntegrity(dataDir: string, journal: Migratio
     entries.push({ path: entryPath, required, status, byteSize, sha256 });
   }
 
+  // Verify required legacy inventory entries exist in manifest
+  for (const reqFile of ["repos.json", "oauth.json", "tokens.json", "auth_pin.txt"] as const) {
+    const reqEntry = entries.find((e) => e.path === reqFile);
+    if (!reqEntry || reqEntry.status !== "present") {
+      throw new LegacyMigrationError(
+        "ARCHIVE_HASH_MISMATCH",
+        `Archive manifest is missing required present inventory entry "${reqFile}".`,
+      );
+    }
+  }
+
   // Bind journal originalConfigSha256 and originalConfigBakSha256 directly to verified manifest entries
   const cfgEntry = entries.find((e) => e.path === "config.json");
   const cfgBakEntry = entries.find((e) => e.path === "config.json.bak");
-  if (!cfgEntry || !cfgBakEntry) {
+  if (!cfgEntry || !cfgBakEntry || (cfgEntry.status !== "present" && cfgBakEntry.status !== "present")) {
     throw new LegacyMigrationError(
       "ARCHIVE_HASH_MISMATCH",
       "Archive manifest is missing required config.json / config.json.bak inventory entries.",
@@ -3497,13 +3527,21 @@ async function checkConfigTargetBeforeReplace(
   originalSha256: string | null,
   intendedSha256: string,
 ): Promise<ConfigTargetCheck> {
-  if (!existsSync(targetPath)) {
+  const targetStat = lstatOrNull(targetPath);
+  if (!targetStat) {
     if (originalSha256 === null) {
       return "ready_to_replace";
     }
     throw new LegacyMigrationError(
       "UNKNOWN_ARTIFACT",
       `Live "${displayName}" disappeared unexpectedly before publication (expected original SHA-256 ${originalSha256.slice(0, 12)}). Refusing to overwrite.`,
+      { path: displayName },
+    );
+  }
+  if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+    throw new LegacyMigrationError(
+      "UNKNOWN_ARTIFACT",
+      `Live "${displayName}" is a symlink or non-file; refusing to overwrite.`,
       { path: displayName },
     );
   }
@@ -3611,10 +3649,10 @@ async function assertDerivedStagingPathsAndCleanRecoveryState(
     }
   }
 
-  // 3. Reject symlinks, Windows junctions, path aliases, or unexpected staging DB sidecars
-  if (existsSync(derived.stagingDir)) {
-    const st = lstatSync(derived.stagingDir);
-    if (st.isSymbolicLink() || !st.isDirectory()) {
+  // 3. Reject symlinks, dangling symlinks, Windows junctions, path aliases, or unexpected staging DB sidecars
+  const stagingStat = lstatOrNull(derived.stagingDir);
+  if (stagingStat) {
+    if (stagingStat.isSymbolicLink() || !stagingStat.isDirectory()) {
       throw new LegacyMigrationError(
         "JOURNAL_INVALID",
         `Staging directory "${derived.stagingDir}" is a symlink/junction or non-directory; refusing to proceed.`,
@@ -3629,8 +3667,8 @@ async function assertDerivedStagingPathsAndCleanRecoveryState(
     }
 
     for (const filePath of [derived.stagingDbPath, derived.stagingConfigPath, derived.stagingConfigBakPath]) {
-      if (existsSync(filePath)) {
-        const fst = lstatSync(filePath);
+      const fst = lstatOrNull(filePath);
+      if (fst) {
         if (fst.isSymbolicLink() || !fst.isFile()) {
           throw new LegacyMigrationError(
             "JOURNAL_INVALID",
@@ -3648,8 +3686,8 @@ async function assertDerivedStagingPathsAndCleanRecoveryState(
 }
 
 async function removeDerivedStagingDirSafely(derivedStagingDir: string, dataDir: string, migrationId: string): Promise<void> {
-  if (!existsSync(derivedStagingDir)) return;
-  const st = lstatSync(derivedStagingDir);
+  const st = lstatOrNull(derivedStagingDir);
+  if (!st) return;
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new LegacyMigrationError(
       "JOURNAL_INVALID",
@@ -3674,7 +3712,7 @@ function assertNoLiveDbSidecars(liveDbPath: string): void {
   ];
   for (const { suffix, label } of sidecars) {
     const p = `${liveDbPath}${suffix}`;
-    if (existsSync(p)) {
+    if (lstatOrNull(p) !== null) {
       throw new LegacyMigrationError(
         "UNKNOWN_ARTIFACT",
         `Unexpected ${label} "${path.basename(p)}" present during publication/recovery; refusing to proceed.`,

@@ -1690,4 +1690,69 @@ describe("Package 34-C — Offline Legacy Migration", () => {
       db.close();
     }
   });
+
+  test("regression (self-audit P2/P3): rejects dangling staging junction and archive-manifest missing required entries", async () => {
+    // 1. Dangling junction at derived staging dir must be caught via lstat (existsSync returns false on broken junctions)
+    const dirDangling = await makeTempDir();
+    await createLegacyFixture(dirDangling, { omitOptional: true });
+    await expect(
+      migrateLegacyDataDir({
+        dataDir: dirDangling,
+        quiesceConfirmed: true,
+        healthProbeFn: async () => false,
+        testHooks: {
+          onBoundary(b) {
+            if (b === "after_db_published_before_config_bak_publish") {
+              throw new Error("STOP_FOR_DANGLING_JUNCTION");
+            }
+          },
+        },
+      }),
+    ).rejects.toThrow("STOP_FOR_DANGLING_JUNCTION");
+
+    const jObj = JSON.parse(await readFile(path.join(dirDangling, MIGRATION_JOURNAL_FILENAME), "utf8")) as {
+      migrationId: string;
+    };
+    const stagingPath = path.join(dirDangling, `.migration-staging-${jObj.migrationId}`);
+    const nonexistentTarget = path.join(dirDangling, "does-not-exist-target");
+    await rm(stagingPath, { recursive: true, force: true });
+    await symlink(nonexistentTarget, stagingPath, process.platform === "win32" ? "junction" : "dir");
+
+    await expect(
+      recoverMigrationJournal({ dataDir: dirDangling, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "JOURNAL_INVALID" });
+
+    // 2. Archive manifest missing a required inventory entry (even with matching journal manifest SHA-256) must fail
+    const dirReq = await makeTempDir();
+    await createLegacyFixture(dirReq, { omitOptional: true });
+    await expect(
+      migrateLegacyDataDir({
+        dataDir: dirReq,
+        quiesceConfirmed: true,
+        healthProbeFn: async () => false,
+        testHooks: {
+          onBoundary(b) {
+            if (b === "after_db_published_before_config_bak_publish") {
+              throw new Error("STOP_FOR_MANIFEST_REQ");
+            }
+          },
+        },
+      }),
+    ).rejects.toThrow("STOP_FOR_MANIFEST_REQ");
+
+    const manifestPath = path.join(dirReq, MIGRATION_ARCHIVE_DIRNAME, ARCHIVE_MANIFEST_FILENAME);
+    const manifestObj = JSON.parse(await readFile(manifestPath, "utf8")) as ArchiveManifest;
+    manifestObj.entries = manifestObj.entries.filter((e) => e.path !== "tokens.json");
+    const newManifestRaw = `${JSON.stringify(manifestObj, null, 2)}\n`;
+    await writeFile(manifestPath, newManifestRaw, "utf8");
+
+    const jPath = path.join(dirReq, MIGRATION_JOURNAL_FILENAME);
+    const reqJournal = JSON.parse(await readFile(jPath, "utf8")) as Record<string, unknown>;
+    reqJournal.archiveManifestSha256 = sha256Hex(newManifestRaw);
+    await writeFile(jPath, JSON.stringify(reqJournal, null, 2), "utf8");
+
+    await expect(
+      recoverMigrationJournal({ dataDir: dirReq, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "ARCHIVE_HASH_MISMATCH" });
+  });
 });
