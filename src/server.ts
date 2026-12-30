@@ -428,6 +428,11 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       tailscale: tailscaleController,
       getListeningPort: () => boundPort,
       getFallbackAdminToken: () => runtime.getCachedAdminToken(),
+      onConfigReloaded: async () => {
+        if (runtime.isReady) {
+          await runtime.reloadConfigFromStorage();
+        }
+      },
       version: VERSION,
       serverName: SERVER_NAME,
       instanceId,
@@ -570,11 +575,25 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
         withTimeout(closeAllSessions(), 1_500, "mcp_sessions"),
       ]);
 
-      // 3. Drain active DB operations, close SQLite with WAL checkpoint, and release lock.
-      await withTimeout(maintenance.drainAndClose(), 3_000, "sqlite_drain_close");
-      runtime.clearStores();
-      if (lock.held) {
-        lock.release();
+      // 3. Drain active DB operations, close SQLite with WAL checkpoint, and release lock
+      //    ONLY once all active DB operations have drained and SQLite closed cleanly.
+      let drainResult: { drained: boolean; dbClosed: boolean } = { drained: false, dbClosed: false };
+      await withTimeout(
+        maintenance.drainAndClose().then((res) => {
+          drainResult = res;
+        }),
+        3_000,
+        "sqlite_drain_close",
+      );
+      if (drainResult.drained && drainResult.dbClosed && maintenance.getActiveDbOps() === 0) {
+        runtime.clearStores();
+        if (lock.held) {
+          lock.release();
+        }
+      } else {
+        console.warn(
+          `[gmcp] skipping lock release on shutdown because DB drain/close did not complete cleanly (drained=${drainResult.drained}, dbClosed=${drainResult.dbClosed}, activeDbOps=${maintenance.getActiveDbOps()}).`,
+        );
       }
 
       // 4. Finish graceful HTTP server stop, falling back to force-closing any lingering sockets.
@@ -596,8 +615,10 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     const hardTimer = setTimeout(() => {
       console.warn(`[gmcp] shutdown deadline reached (5000ms), forcing exit(${exitCode})`);
       try {
-        maintenance.close();
-        if (lock.held) lock.release();
+        if (maintenance.getActiveDbOps() === 0) {
+          maintenance.close();
+          if (lock.held && !maintenance.getDatabase()) lock.release();
+        }
         void server.stop(true);
       } catch {
         // ignore

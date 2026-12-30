@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { startGmcpServer, type GmcpServerHandle } from "../src/server.ts";
-import { DataDirLockError } from "../src/store/database.ts";
+import { acquireDataDirLock, DataDirLockError, GmcpDatabase } from "../src/store/database.ts";
+import { BackupRestoreError, MaintenanceController } from "../src/store/backup.ts";
+import { guardAdminRequest } from "../src/http/routes-admin.ts";
+import { runSqliteSmoke } from "../src/store/sqlite-smoke.ts";
+import type { TokenStore } from "../src/auth/tokens.ts";
 
 const tempDirs: string[] = [];
 const handles: GmcpServerHandle[] = [];
@@ -545,5 +549,228 @@ describe("Package 34-E: Production SQLite cutover, maintenance lifecycle & recov
     const vacOut = await vacPromise;
     expect(vacOut.durationMs).toBeGreaterThanOrEqual(0);
     expect(h.maintenance.getState()).toBe("idle");
+  });
+
+  test("shutdown drainAndClose keeps SQLite open and directory lock held if DB ops do not drain", async () => {
+    const dataDir = await makeTempDir("gmcp-34e-shutdown-lock-");
+    const lock = acquireDataDirLock(dataDir);
+    const db = GmcpDatabase.open({ dataDir, mode: "create_fresh", lock });
+    const controller = new MaintenanceController({
+      dataDir,
+      lock,
+      db,
+      drainTimeoutMs: 60,
+    });
+
+    let releaseOp!: () => void;
+    let opFinished = false;
+    let opPromise!: Promise<void>;
+    const opStarted = new Promise<void>((resolve) => {
+      opPromise = controller.runDbOperation(async () => {
+        resolve();
+        await new Promise<void>((r) => {
+          releaseOp = r;
+        });
+        opFinished = true;
+      });
+    });
+    await opStarted;
+
+    // Attempting drainAndClose while an op is still active past drainTimeoutMs must NOT close DB or release lock
+    const firstDrain = await controller.drainAndClose();
+    expect(firstDrain.drained).toBe(false);
+    expect(firstDrain.dbClosed).toBe(false);
+    expect(controller.getActiveDbOps()).toBe(1);
+    expect(controller.getMaintenanceStatus().dbOpen).toBe(true);
+
+    let competingErr: unknown = null;
+    try {
+      const competing = acquireDataDirLock(dataDir);
+      competing.release();
+    } catch (err) {
+      competingErr = err;
+    }
+    expect(competingErr).toBeInstanceOf(DataDirLockError);
+    expect((competingErr as DataDirLockError).code).toBe("LOCK_HELD");
+
+    // Once active op completes, drainAndClose cleanly closes SQLite and allows lock release
+    releaseOp();
+    await opPromise;
+    expect(opFinished).toBe(true);
+
+    const secondDrain = await controller.drainAndClose();
+    expect(secondDrain.drained).toBe(true);
+    expect(secondDrain.dbClosed).toBe(true);
+    expect(controller.getMaintenanceStatus().dbOpen).toBe(false);
+
+    lock.release();
+    const reacquired = acquireDataDirLock(dataDir);
+    reacquired.release();
+  });
+
+  test("concurrent configuration updates serialize without losing in-memory or persisted fields", async () => {
+    const dataDir = await makeTempDir("gmcp-34e-config-concurrency-");
+    const h = await startIsolated(dataDir);
+    expect(h.mode).toBe("normal");
+    const adminToken = await h.runtime!.stores.tokens.getAdminToken();
+    const ah = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
+
+    // Fire 4 concurrent updates touching disjoint bootstrap and SQLite runtime fields
+    const responses = await Promise.all([
+      fetch(`${h.url}/api/admin/config`, {
+        method: "POST",
+        headers: ah,
+        body: JSON.stringify({ defaultProfile: "readonly" }),
+      }),
+      fetch(`${h.url}/api/admin/config`, {
+        method: "POST",
+        headers: ah,
+        body: JSON.stringify({ tailscaleHttpsPort: 8443 }),
+      }),
+      fetch(`${h.url}/api/admin/config`, {
+        method: "POST",
+        headers: ah,
+        body: JSON.stringify({ port: 9222 }),
+      }),
+      fetch(`${h.url}/api/admin/config`, {
+        method: "POST",
+        headers: ah,
+        body: JSON.stringify({ publicBaseUrl: "https://concurrent.example.ts.net" }),
+      }),
+    ]);
+
+    for (const res of responses) {
+      expect(res.status).toBe(200);
+    }
+
+    const cfgRes = await fetch(`${h.url}/api/admin/state`, { headers: ah });
+    expect(cfgRes.status).toBe(200);
+    const cfgBody = (await cfgRes.json()) as {
+      config: {
+        defaultProfile: string;
+        tailscaleHttpsPort: number;
+        port: number;
+        publicBaseUrl: string;
+      };
+    };
+
+    expect(cfgBody.config.defaultProfile).toBe("readonly");
+    expect(cfgBody.config.tailscaleHttpsPort).toBe(8443);
+    expect(cfgBody.config.port).toBe(9222);
+    expect(cfgBody.config.publicBaseUrl).toBe("https://concurrent.example.ts.net");
+  });
+
+  test("mixed bootstrap and SQLite settings update rolls back SQLite and in-memory state on bootstrap write failure", async () => {
+    const dataDir = await makeTempDir("gmcp-34e-config-atomicity-");
+    const h = await startIsolated(dataDir);
+    expect(h.mode).toBe("normal");
+    const configStore = h.runtime!.configStore;
+    const before = configStore.get();
+    expect(before.defaultProfile).toBe("standard");
+
+    // Force bootstrap config write failure deterministically by replacing config.json with a directory
+    const configPath = path.join(dataDir, "config.json");
+    await unlink(configPath);
+    await mkdir(configPath);
+
+    let updateErr: unknown = null;
+    try {
+      await configStore.update((current) => ({
+        ...current,
+        port: 9444,
+        defaultProfile: "readonly",
+      }));
+    } catch (err) {
+      updateErr = err;
+    } finally {
+      await rm(configPath, { recursive: true, force: true });
+    }
+
+    expect(updateErr).not.toBeNull();
+
+    // In-memory state must remain untouched
+    const afterMem = configStore.get();
+    expect(afterMem.port).toBe(before.port);
+    expect(afterMem.defaultProfile).toBe("standard");
+
+    // SQLite settings row must also have been rolled back
+    const row = h.runtime!.stores.db.raw
+      .query<{ value_json: string }, [string]>("SELECT value_json FROM settings WHERE key = ?")
+      .get("defaultProfile");
+    if (row) {
+      expect(JSON.parse(row.value_json)).toBe("standard");
+    }
+  });
+
+  test("recovery fallback auth handles getter MAINTENANCE_ACTIVE cleanly and config_backup restore reloads live config", async () => {
+    // 1. guardAdminRequest catches MAINTENANCE_ACTIVE thrown by lazy tokens getter
+    const throwingTokens = (): TokenStore => {
+      throw new BackupRestoreError("MAINTENANCE_ACTIVE", "Database closed for recovery");
+    };
+    const mkReq = (token?: string) =>
+      new Request("http://127.0.0.1:8788/api/admin/storage/restore", {
+        headers: {
+          host: "127.0.0.1:8788",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+      });
+
+    const noFallbackRes = await guardAdminRequest(mkReq("any"), throwingTokens);
+    expect(noFallbackRes?.status).toBe(503);
+
+    const wrongFallbackRes = await guardAdminRequest(mkReq("wrong-token"), throwingTokens, {
+      fallbackAdminToken: () => "expected-recovery-token",
+    });
+    expect(wrongFallbackRes?.status).toBe(401);
+
+    const validFallbackRes = await guardAdminRequest(mkReq("expected-recovery-token"), throwingTokens, {
+      fallbackAdminToken: () => "expected-recovery-token",
+    });
+    expect(validFallbackRes).toBeNull();
+
+    // 2. config_backup restore reloads SqliteAppConfigStore immediately
+    const dataDir = await makeTempDir("gmcp-34e-config-reload-");
+    const h = await startIsolated(dataDir);
+    expect(h.mode).toBe("normal");
+    const adminToken = await h.runtime!.stores.tokens.getAdminToken();
+    const ah = { authorization: `Bearer ${adminToken}`, "content-type": "application/json" };
+
+    // First save creates config.json (port 9111), second save rotates 9111 into config.json.bak and writes 9222
+    const save1 = await fetch(`${h.url}/api/admin/config`, {
+      method: "POST",
+      headers: ah,
+      body: JSON.stringify({ port: 9111 }),
+    });
+    expect(save1.status).toBe(200);
+    const save2 = await fetch(`${h.url}/api/admin/config`, {
+      method: "POST",
+      headers: ah,
+      body: JSON.stringify({ port: 9222 }),
+    });
+    expect(save2.status).toBe(200);
+
+    const restoreCfgRes = await fetch(`${h.url}/api/admin/storage/restore`, {
+      method: "POST",
+      headers: ah,
+      body: JSON.stringify({ kind: "config_backup", confirm: "RESTORE_CONFIG" }),
+    });
+    expect(restoreCfgRes.status).toBe(200);
+
+    // Live GET /api/admin/state must immediately reflect restored port 9111
+    const reloadedCfgRes = await fetch(`${h.url}/api/admin/state`, { headers: ah });
+    expect(reloadedCfgRes.status).toBe(200);
+    const reloadedBody = (await reloadedCfgRes.json()) as { config: { port: number } };
+    expect(reloadedBody.config.port).toBe(9111);
+  });
+
+  test("runSqliteSmoke verifies complete production server lifecycle in isolation", async () => {
+    const smokeDir = await makeTempDir("gmcp-34e-smoke-lifecycle-");
+    const report = await runSqliteSmoke(smokeDir);
+    expect(report.ok).toBe(true);
+    expect(report.lockContentionRejected).toBe(true);
+    expect(report.snapshotCheckEnforced).toBe(true);
+    expect(report.vacuumBackupVerified).toBe(true);
+    expect(report.reopenIdentityVerified).toBe(true);
+    expect(report.serverLifecycleVerified).toBe(true);
   });
 });

@@ -76,6 +76,7 @@ export interface AdminV2Deps {
   tailscale?: TailscaleFunnelController;
   getListeningPort?: () => number;
   getFallbackAdminToken?: () => string | null;
+  onConfigReloaded?: () => Promise<void>;
   version: string;
   serverName: string;
   instanceId: string;
@@ -190,7 +191,11 @@ const pauseSchema = z.object({ paused: z.boolean() });
 const killSchema = z.object({ pid: z.number().int().positive() });
 
 export function createAdminV2Routes(deps: AdminV2Deps) {
-  const guard = (req: Request) => guardAdminRequest(req, deps.tokens);
+  const guard = (req: Request) => guardAdminRequest(req, () => deps.tokens);
+  const guardWithRecoveryFallback = (req: Request) =>
+    guardAdminRequest(req, () => deps.tokens, {
+      fallbackAdminToken: deps.getFallbackAdminToken,
+    });
 
   const activity = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
@@ -1945,9 +1950,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
     .strict();
 
   const storageStatus = async (req: Request): Promise<Response> => {
-    const denied = await guardAdminRequest(req, deps.tokens, {
-      fallbackAdminToken: deps.getFallbackAdminToken,
-    });
+    const denied = await guardWithRecoveryFallback(req);
     if (denied) return denied;
     const maintenance = deps.maintenance;
     const dbPath = path.join(deps.dataDir, GMCP_DB_FILENAME);
@@ -2031,7 +2034,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
   };
 
   const storageRestore = async (req: Request): Promise<Response> => {
-    const denied = await guard(req);
+    const denied = await guardWithRecoveryFallback(req);
     if (denied) return denied;
     if (!deps.maintenance) {
       return json({ ok: false, error: "Maintenance controller not available" }, 501);
@@ -2056,6 +2059,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
         return json({ ok: true, kind: "backup", result });
       }
       const result = await deps.maintenance.recoverConfigFromBackup();
+      await deps.onConfigReloaded?.();
       return json({ ok: true, kind: "config_backup", result });
     } catch (err) {
       const mapped = mapStorageError(err);
@@ -2064,7 +2068,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
   };
 
   const storageReset = async (req: Request): Promise<Response> => {
-    const denied = await guard(req);
+    const denied = await guardWithRecoveryFallback(req);
     if (denied) return denied;
     if (!deps.maintenance) {
       return json({ ok: false, error: "Maintenance controller not available" }, 501);

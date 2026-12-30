@@ -78,7 +78,7 @@ function constantTimeMatches(provided: string, expected: string): boolean {
 
 export async function guardAdminRequest(
   req: Request,
-  tokens: TokenStore,
+  tokens: TokenStore | (() => TokenStore),
   options?: { fallbackAdminToken?: (() => string | null) | undefined },
 ): Promise<Response | null> {
   if (!isDirectLoopback(req)) {
@@ -86,7 +86,8 @@ export async function guardAdminRequest(
   }
   const token = getBearerToken(req);
   try {
-    const ok = await tokens.validateAdminToken(token);
+    const store = typeof tokens === "function" ? tokens() : tokens;
+    const ok = await store.validateAdminToken(token);
     if (!ok) {
       return json({ ok: false, error: "Unauthorized" }, 401);
     }
@@ -110,7 +111,7 @@ export async function guardAdminRequest(
 }
 
 async function guardAdmin(req: Request, deps: AdminRouteDeps): Promise<Response | null> {
-  return guardAdminRequest(req, deps.tokens);
+  return guardAdminRequest(req, () => deps.tokens);
 }
 
 const publicConfigSchema = appConfigSchema.omit({

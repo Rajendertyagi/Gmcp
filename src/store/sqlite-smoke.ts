@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -12,6 +12,7 @@ import {
   GmcpDatabase,
 } from "./database.ts";
 import { verifyDatabaseIntegrity } from "./schema.ts";
+import { startGmcpServer } from "../server.ts";
 
 export interface SqliteSmokeReport {
   ok: true;
@@ -26,6 +27,7 @@ export interface SqliteSmokeReport {
   snapshotCheckEnforced: boolean;
   vacuumBackupVerified: boolean;
   reopenIdentityVerified: boolean;
+  serverLifecycleVerified: boolean;
 }
 
 /**
@@ -144,6 +146,130 @@ export async function runSqliteSmoke(explicitTempDir?: string): Promise<SqliteSm
 
     lock.release();
 
+    // 6. Full production server lifecycle verification in an isolated directory
+    const serverDataDir = path.join(smokeRoot, "server-data");
+    const serverHandle = await startGmcpServer({
+      dataDir: serverDataDir,
+      env: { GMCP_BIND_HOST: "127.0.0.1" },
+      portOverride: 0,
+      disableBrowserOpen: true,
+      registerSignalHandlers: false,
+      disableBackgroundServices: true,
+      logger: () => {},
+    });
+
+    let serverLifecycleVerified = false;
+    try {
+      if (!serverHandle || serverHandle.mode !== "normal" || !serverHandle.runtime || serverHandle.port <= 0) {
+        throw new Error(
+          `Expected normal server mode on ephemeral port, got mode=${serverHandle?.mode ?? "null"} port=${serverHandle?.port ?? 0}`,
+        );
+      }
+
+      const baseUrl = serverHandle.url.replace(/\/+$/, "");
+      const adminToken = await serverHandle.runtime.stores.tokens.getAdminToken();
+      const authHeaders = {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      };
+
+      const healthRes = await fetch(`${baseUrl}/health`);
+      if (!healthRes.ok) {
+        throw new Error(`Smoke /health failed with HTTP ${healthRes.status}`);
+      }
+      const healthBody = (await healthRes.json()) as { ok?: boolean; name?: string };
+      if (!healthBody.ok || healthBody.name !== "gmcp") {
+        throw new Error(`Unexpected /health payload: ${JSON.stringify(healthBody)}`);
+      }
+
+      const adminPageRes = await fetch(`${baseUrl}/admin`);
+      if (!adminPageRes.ok) {
+        throw new Error(`Smoke /admin failed with HTTP ${adminPageRes.status}`);
+      }
+
+      const statusRes = await fetch(`${baseUrl}/api/admin/storage/status`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (!statusRes.ok) {
+        throw new Error(`Smoke /api/admin/storage/status failed with HTTP ${statusRes.status}`);
+      }
+      const statusBody = (await statusRes.json()) as {
+        ok?: boolean;
+        backend?: string;
+        maintenance?: { dbOpen?: boolean };
+      };
+      if (!statusBody.ok || statusBody.backend !== "sqlite" || statusBody.maintenance?.dbOpen !== true) {
+        throw new Error(`Unexpected storage status payload: ${JSON.stringify(statusBody)}`);
+      }
+
+      const backupRes = await fetch(`${baseUrl}/api/admin/storage/backups/create`, {
+        method: "POST",
+        headers: authHeaders,
+      });
+      if (!backupRes.ok) {
+        throw new Error(`Smoke /api/admin/storage/backups/create failed with HTTP ${backupRes.status}`);
+      }
+      const backupBody = (await backupRes.json()) as { ok?: boolean; backup?: { generationId?: string } };
+      const generationId = backupBody.backup?.generationId;
+      if (!backupBody.ok || !generationId) {
+        throw new Error(`Unexpected backup response: ${JSON.stringify(backupBody)}`);
+      }
+
+      const vacuumRes = await fetch(`${baseUrl}/api/admin/storage/vacuum`, {
+        method: "POST",
+        headers: authHeaders,
+      });
+      if (!vacuumRes.ok) {
+        throw new Error(`Smoke /api/admin/storage/vacuum failed with HTTP ${vacuumRes.status}`);
+      }
+
+      const restoreRes = await fetch(`${baseUrl}/api/admin/storage/restore`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          kind: "backup",
+          generationId,
+          confirm: "RESTORE",
+          revokeTokens: false,
+        }),
+      });
+      if (!restoreRes.ok) {
+        throw new Error(`Smoke /api/admin/storage/restore failed with HTTP ${restoreRes.status}`);
+      }
+
+      // Verify rebuilt runtime references serve authenticated requests after live restore
+      const postRestoreStatus = await fetch(`${baseUrl}/api/admin/storage/status`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (!postRestoreStatus.ok) {
+        throw new Error(`Post-restore storage status failed with HTTP ${postRestoreStatus.status}`);
+      }
+      const postRestoreBody = (await postRestoreStatus.json()) as {
+        ok?: boolean;
+        maintenance?: { dbOpen?: boolean };
+      };
+      if (!postRestoreBody.ok || postRestoreBody.maintenance?.dbOpen !== true) {
+        throw new Error(`Unexpected post-restore status: ${JSON.stringify(postRestoreBody)}`);
+      }
+
+      // Verify zero legacy JSON runtime files were created
+      for (const legacyFile of ["repos.json", "tokens.json", "oauth.json", "auth.json", "theme.json", "audit.jsonl"]) {
+        if (existsSync(path.join(serverDataDir, legacyFile))) {
+          throw new Error(`Unexpected legacy runtime file written during smoke test: ${legacyFile}`);
+        }
+      }
+
+      serverLifecycleVerified = true;
+    } finally {
+      if (serverHandle) {
+        await serverHandle.stop("sqlite-smoke");
+      }
+    }
+
+    // Verify shutdown cleanly released the exclusive data-directory lock
+    const postStopLock = acquireDataDirLock(serverDataDir);
+    postStopLock.release();
+
     return {
       ok: true,
       bunVersion: Bun.version,
@@ -157,6 +283,7 @@ export async function runSqliteSmoke(explicitTempDir?: string): Promise<SqliteSm
       snapshotCheckEnforced,
       vacuumBackupVerified: true,
       reopenIdentityVerified,
+      serverLifecycleVerified,
     };
   } finally {
     if (ownsTempDir) {

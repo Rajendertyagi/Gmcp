@@ -2551,6 +2551,73 @@ export class MaintenanceController {
     });
   }
 
+  /**
+   * Executes a mixed SQLite runtime settings + bootstrap config.json update atomically
+   * under the maintenance mutex without holding activeDbOps (preventing AB-BA deadlock).
+   * If bootstrap persistence fails after SQLite commit, invokes `rollbackRuntimeSettings`
+   * before releasing the mutex so both stores stay consistent.
+   */
+  async updateSettingsAndBootstrap(options: {
+    applyRuntimeSettings?: () => Promise<void> | void;
+    rollbackRuntimeSettings?: () => Promise<void> | void;
+    nextBootstrap: BootstrapConfig;
+  }): Promise<BootstrapConfig> {
+    return this.withMaintenanceMutex(async () => {
+      if (this.state !== "idle") {
+        throw new BackupRestoreError(
+          "MAINTENANCE_ACTIVE",
+          `Configuration updates are unavailable while maintenance state is "${this.state}".`,
+        );
+      }
+      assertNoBlockingJournals(this.dataDir, "bootstrap config save", [
+        RESET_JOURNAL_FILENAME,
+        RESTORE_JOURNAL_FILENAME,
+        MIGRATION_JOURNAL_FILENAME,
+      ]);
+      const canonicalDataDir = canonicalizePath(this.dataDir);
+      const primaryPath = path.join(this.dataDir, "config.json");
+      const backupPath = path.join(this.dataDir, "config.json.bak");
+      const primaryStat = lstatOrNull(primaryPath);
+      if (primaryStat && (primaryStat.isSymbolicLink() || !primaryStat.isFile())) {
+        throw new BackupRestoreError("UNSAFE_ARTIFACT", `config.json at ${primaryPath} is not a regular file.`);
+      }
+      const backupStat = lstatOrNull(backupPath);
+      if (backupStat && (backupStat.isSymbolicLink() || !backupStat.isFile())) {
+        throw new BackupRestoreError("UNSAFE_ARTIFACT", `config.json.bak at ${backupPath} is not a regular file.`);
+      }
+      if (primaryStat && !isPathInsideCanonicalDir(primaryPath, canonicalDataDir)) {
+        throw new BackupRestoreError("UNSAFE_ARTIFACT", "config.json resolves outside dataDir.");
+      }
+      if (backupStat && !isPathInsideCanonicalDir(backupPath, canonicalDataDir)) {
+        throw new BackupRestoreError("UNSAFE_ARTIFACT", "config.json.bak resolves outside dataDir.");
+      }
+
+      const db = this.db;
+      if (options.applyRuntimeSettings && (!db || db.isClosed)) {
+        throw new BackupRestoreError("MAINTENANCE_ACTIVE", "Database handle is closed.");
+      }
+
+      let runtimeApplied = false;
+      if (options.applyRuntimeSettings) {
+        await options.applyRuntimeSettings();
+        runtimeApplied = true;
+      }
+
+      try {
+        return await rawSaveBootstrapConfig(this.dataDir, options.nextBootstrap);
+      } catch (err) {
+        if (runtimeApplied && options.rollbackRuntimeSettings) {
+          try {
+            await options.rollbackRuntimeSettings();
+          } catch (rollbackErr) {
+            console.warn("[gmcp] failed to roll back SQLite runtime settings after bootstrap save failure", rollbackErr);
+          }
+        }
+        throw err;
+      }
+    });
+  }
+
   private async executeCreateBackupLocked(
     reason: BackupReason,
     testHooks?: MaintenanceTestHooks,
@@ -2835,13 +2902,17 @@ export class MaintenanceController {
   /**
    * Graceful shutdown drain: stops intake and background schedulers, closes passive SSE
    * streams, suspends watchdog and tunnel, drains active DB operations, checkpoints and
-   * closes SQLite, and releases the exclusive data-directory lock.
+   * closes SQLite, and releases the exclusive data-directory lock ONLY once all active
+   * DB operations have drained and SQLite has closed cleanly.
    */
-  async drainAndClose(): Promise<void> {
-    if (this.closed) return;
-    await this.withMaintenanceMutex(async () => {
-      if (this.closed) return;
-      this.closed = true;
+  async drainAndClose(): Promise<{ drained: boolean; dbClosed: boolean }> {
+    if (this.closed && !this.db) {
+      return { drained: this.activeDbOps === 0, dbClosed: true };
+    }
+    return this.withMaintenanceMutex(async () => {
+      if (this.closed && !this.db) {
+        return { drained: this.activeDbOps === 0, dbClosed: true };
+      }
       this.state = "maintenance_draining";
       this.stopDailyBackupScheduler();
       this.terminatePassiveSseStreams();
@@ -2859,26 +2930,42 @@ export class MaintenanceController {
           // Best-effort tunnel stop on shutdown
         }
       }
-      await this.waitForDbOpsDrain();
+      const drained = await this.waitForDbOpsDrain();
+      if (!drained || this.activeDbOps > 0) {
+        console.warn(
+          `[gmcp] shutdown drain timed out with ${this.activeDbOps} active DB op(s); keeping SQLite open and lock held until process exit.`,
+        );
+        return { drained: false, dbClosed: false };
+      }
+      this.closed = true;
+      let dbClosed = true;
       if (this.db && !this.db.isClosed) {
         try {
           this.db.close();
-        } catch {
-          // Best-effort close on shutdown
+        } catch (err) {
+          dbClosed = false;
+          console.warn("[gmcp] SQLite close error during shutdown", err);
         }
       }
-      this.db = null;
-      if (this.ownsLock && this.lock.held) {
-        this.lock.release();
+      if (dbClosed) {
+        this.db = null;
+        if (this.ownsLock && this.lock.held) {
+          this.lock.release();
+        }
       }
+      return { drained: true, dbClosed };
     });
   }
 
   close(): void {
-    if (this.closed) return;
-    this.closed = true;
+    if (this.closed && !this.db) return;
     this.stopDailyBackupScheduler();
     this.terminatePassiveSseStreams();
+    if (this.activeDbOps > 0) {
+      // Never close SQLite or release the exclusive lock while async DB ops are still running.
+      return;
+    }
+    this.closed = true;
     if (this.db && !this.db.isClosed) {
       this.db.close();
     }
