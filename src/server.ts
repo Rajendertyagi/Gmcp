@@ -52,6 +52,8 @@ export interface StartGmcpServerOptions {
   disableBackgroundServices?: boolean;
   /** Optional port override (including 0 for ephemeral test port). */
   portOverride?: number;
+  /** Optional timeout (ms) for SQLite drain/close during stop() (defaults to 3000ms). */
+  shutdownDrainTimeoutMs?: number;
   /** Optional logger callback. */
   logger?: (message: string) => void;
   /** Optional exit callback for recovery/shutdown paths. */
@@ -585,11 +587,12 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       // 3. Drain active DB operations, close SQLite with WAL checkpoint, and release lock
       //    ONLY once all active DB operations have drained and SQLite closed cleanly.
       let drainResult: { drained: boolean; dbClosed: boolean } = { drained: false, dbClosed: false };
+      const drainTimeoutMs = Math.max(20, options.shutdownDrainTimeoutMs ?? 3_000);
       await withTimeout(
         maintenance.drainAndClose().then((res) => {
           drainResult = res;
         }),
-        3_000,
+        drainTimeoutMs,
         "sqlite_drain_close",
       );
       if (drainResult.drained && drainResult.dbClosed && maintenance.getActiveDbOps() === 0 && !maintenance.isMaintenanceBusy()) {

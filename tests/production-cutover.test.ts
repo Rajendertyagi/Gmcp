@@ -865,4 +865,110 @@ describe("Package 34-E: Production SQLite cutover, maintenance lifecycle & recov
     });
     expect(validRecoveryStatus.status).toBe(200);
   });
+
+  test("server stop() during delayed maintenance either completes safely within budget or exits with .gmcp.lock still held on timeout", async () => {
+    // Case A: Maintenance exceeds shutdownDrainTimeoutMs -> stop() returns on timeout while keeping SQLite open and .gmcp.lock held
+    const timeoutDir = await makeTempDir("gmcp-34e-shutdown-maint-timeout-");
+    const hTimeout = await startGmcpServer({
+      dataDir: timeoutDir,
+      env: { GMCP_BIND_HOST: "127.0.0.1" },
+      portOverride: 0,
+      shutdownDrainTimeoutMs: 80,
+      disableBrowserOpen: true,
+      registerSignalHandlers: false,
+      disableBackgroundServices: true,
+      logger: () => {},
+    });
+    expect(hTimeout).not.toBeNull();
+    expect(hTimeout!.mode).toBe("normal");
+
+    let releaseDelayedMaint!: () => void;
+    let maintStartedResolve!: () => void;
+    const maintStarted = new Promise<void>((resolve) => {
+      maintStartedResolve = resolve;
+    });
+    const delayedMaint = hTimeout!.maintenance.updateSettingsAndBootstrap({
+      applyRuntimeSettings: async () => {
+        maintStartedResolve();
+        await new Promise<void>((resolve) => {
+          releaseDelayedMaint = resolve;
+        });
+      },
+      nextBootstrap: { schemaVersion: 1, bindHost: "127.0.0.1", port: 8788 },
+    });
+
+    try {
+      await maintStarted;
+      expect(hTimeout!.maintenance.isMaintenanceBusy()).toBe(true);
+
+      // Trigger server stop() while maintenance holds the mutex past shutdownDrainTimeoutMs
+      await hTimeout!.stop("delayed_maint_timeout");
+
+      // Shutdown timed out before drainAndClose finished -> SQLite must still be open and .gmcp.lock MUST remain held
+      expect(hTimeout!.maintenance.isMaintenanceBusy()).toBe(true);
+      expect(hTimeout!.maintenance.getMaintenanceStatus().dbOpen).toBe(true);
+      let competingErr: unknown = null;
+      try {
+        const competing = acquireDataDirLock(timeoutDir);
+        competing.release();
+      } catch (err) {
+        competingErr = err;
+      }
+      expect(competingErr).toBeInstanceOf(DataDirLockError);
+      expect((competingErr as DataDirLockError).code).toBe("LOCK_HELD");
+
+      // Release delayed maintenance -> queued drainAndClose completes cleanly without throwing, lock stays held until process termination
+      releaseDelayedMaint();
+      await delayedMaint;
+      const deadline = Date.now() + 1_500;
+      while (hTimeout!.maintenance.getMaintenanceStatus().dbOpen && Date.now() < deadline) {
+        await Bun.sleep(15);
+      }
+      expect(hTimeout!.maintenance.getMaintenanceStatus().dbOpen).toBe(false);
+      expect(hTimeout!.maintenance.getLock().held).toBe(true);
+    } finally {
+      releaseDelayedMaint?.();
+      await delayedMaint.catch(() => {});
+      if (hTimeout!.maintenance.getLock().held) {
+        hTimeout!.maintenance.getLock().release();
+      }
+    }
+
+    // Case B: Maintenance finishes within shutdownDrainTimeoutMs -> stop() drains cleanly, closes SQLite, and releases .gmcp.lock
+    const cleanDir = await makeTempDir("gmcp-34e-shutdown-maint-clean-");
+    const hClean = await startGmcpServer({
+      dataDir: cleanDir,
+      env: { GMCP_BIND_HOST: "127.0.0.1" },
+      portOverride: 0,
+      shutdownDrainTimeoutMs: 1_500,
+      disableBrowserOpen: true,
+      registerSignalHandlers: false,
+      disableBackgroundServices: true,
+      logger: () => {},
+    });
+    expect(hClean).not.toBeNull();
+    expect(hClean!.mode).toBe("normal");
+
+    let cleanStartedResolve!: () => void;
+    const cleanStarted = new Promise<void>((resolve) => {
+      cleanStartedResolve = resolve;
+    });
+    const shortMaint = hClean!.maintenance.updateSettingsAndBootstrap({
+      applyRuntimeSettings: async () => {
+        cleanStartedResolve();
+        await Bun.sleep(60);
+      },
+      nextBootstrap: { schemaVersion: 1, bindHost: "127.0.0.1", port: 8788 },
+    });
+
+    await cleanStarted;
+    await hClean!.stop("delayed_maint_clean");
+    await shortMaint;
+
+    expect(hClean!.maintenance.isMaintenanceBusy()).toBe(false);
+    expect(hClean!.maintenance.getMaintenanceStatus().dbOpen).toBe(false);
+    expect(hClean!.maintenance.getLock().held).toBe(false);
+    const reacquired = acquireDataDirLock(cleanDir);
+    reacquired.release();
+  });
 });
