@@ -326,7 +326,7 @@ All Package 34-C offline migration work builds strictly on approved Package 34-A
 
 | Legacy path | Class | Validation rule |
 | --- | --- | --- |
-| `config.json` (+ `.bak`) | **Required** | Primary or `.bak` must exist and validate as legacy `AppConfig` v1 (`schemaVersion === 1`, valid `bindHost`, `port`, and all 15 runtime fields). Never silently generate defaults. |
+| `config.json` (+ `.bak`) | **Required** | Primary or `.bak` must exist as a valid JSON object with `schemaVersion === 1`, valid `bindHost`/`port`, and valid `appConfigSchema` field types (preserving legacy compatibility for older `schemaVersion: 1` files that omit newly added optional sub-fields without clamping existing large limits, and never fabricating a missing/corrupt `config.json`). |
 | `repos.json` (+ `.bak`) | **Required** | Primary or `.bak` must exist and validate as `RepoRegistry` v1 (`schemaVersion === 1`, `repoEntrySchema` per item, duplicate `repo.id` rejected). |
 | `tokens.json` (+ `.bak`) | **Required** | Primary or `.bak` must exist and validate as `TokenStoreData` v1 (`schemaVersion === 1`, non-empty `adminToken`, strict `accessTokens`/`refreshTokens` entry validation). Never fabricate `adminToken`. |
 | `oauth.json` (+ `.bak`) | **Required** | Primary or `.bak` must exist and validate as `OAuthStoreData` v1 (`schemaVersion === 1`, strict `OAuthClient` validation, duplicate `clientId` rejected). |
@@ -349,7 +349,7 @@ All Package 34-C offline migration work builds strictly on approved Package 34-A
 - **Credential & token relationship preservation:**
   - Preserve exact `adminToken` and `auth_pin` values verbatim.
   - Preserve both already-hashed (64-hex SHA-256) and legacy unhashed (`at_`/`rt_`) token map keys in `tokens.json` by normalizing unhashed keys and `refreshTokenId` references via the exact existing SHA-256 rule (`createHash("sha256").update(raw, "utf8").digest("hex")`). Reject any collision where two distinct legacy keys map to the same `token_hash` with differing payloads.
-  - Preserve all token fields (`clientId`, `repoId` including `null` for universal tokens, `readOnly`, `resource`, `expiresAt`, `refreshTokenId`), including expired tokens present in `tokens.json` (zero expiry pruning during import).
+  - Preserve all token fields (`clientId`, `repoId` including `null` for universal tokens, `readOnly`, `resource`, `expiresAt`, `refreshTokenId`), including expired tokens present in `tokens.json` (zero expiry pruning during import). Empty `refreshTokenId: ""` is valid for manual static API tokens (`clientId: "manual-api-token"` or `null`); non-empty `refreshTokenId` values are SHA-256 normalized if unhashed and preserved verbatim.
   - Preserve non-rotating refresh-token grant identity and every `oauth_access_tokens.refresh_token_id` relationship.
 
 ### 8.4 Direct staging SQL import (zero runtime retention, pruning, or secret generation)
@@ -400,6 +400,7 @@ Before checkpointing or publishing, verify staging DB in three separate tiers:
        - **`db_published`:** Verify `data/gmcp.sqlite` matches `stagingDbSha256`. If `data/config.json.bak` already matches `bootstrapConfigSha256` (killed between `.bak` publish and journal write), advance to `config_bak_published`; otherwise publish `data/config.json.bak` from staging (or verified `bootstrapConfigJson` in journal if staging file was already moved) and advance.
        - **`config_bak_published`:** Verify `data/gmcp.sqlite` and `data/config.json.bak` hashes. If `data/config.json` already matches `bootstrapConfigSha256` (killed between `config.json` publish and journal write), advance to `config_published`; otherwise publish `data/config.json` from staging (or verified `bootstrapConfigJson`) and advance.
        - **`config_published`:** Verify all three live targets (`gmcp.sqlite`, `config.json.bak`, `config.json`), remove staging dir if present, and clean up `data/migration.journal`.
+     - **Pre-journal crash safety:** If a crash occurs during archiving or staging **before** `data/migration.journal` is written (`staging_verified`), live `data/` targets remain 100% untouched. A subsequent run detects the pre-existing `data/migration-archive/` without a matching journal and aborts cleanly with an actionable error pointing to the partial archive/staging directory (never silently overwriting or deleting an unknown `migration-archive/`).
      - **Idempotency & repeated recovery:** Re-running recovery after an interruption at any point — including a second crash during recovery — converges deterministically to the same verified `committed` state without mutating `data/migration-archive/` or overwriting unknown artifacts.
 
 ### 8.7 Cutover & rollback boundary (Package 34-E)
