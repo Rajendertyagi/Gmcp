@@ -26,11 +26,23 @@ export class SqliteRepoRegistryStore {
     this.invalidateSessionsFn = options?.invalidateSessions ?? invalidateRepoSessions;
   }
 
+  private parseAndAssertRow(row: { id: string; record_json: string }): RepoEntry {
+    const parsed = repoEntrySchema.parse(JSON.parse(row.record_json));
+    if (parsed.id !== row.id) {
+      throw new Error(
+        `Repository consistency mismatch: indexed id="${row.id}" disagrees with record_json.id="${parsed.id}".`,
+      );
+    }
+    return parsed;
+  }
+
   private readAllSync(): RepoRegistry {
-    using stmt = this.db.raw.prepare<{ record_json: string }, []>(
-      "SELECT record_json FROM repositories ORDER BY sort_order ASC, id ASC",
-    );
-    const repos: RepoEntry[] = stmt.all().map((row) => repoEntrySchema.parse(JSON.parse(row.record_json)));
+    const rows = this.db.raw
+      .query<{ id: string; record_json: string }, []>(
+        "SELECT id, record_json FROM repositories ORDER BY sort_order ASC, id ASC",
+      )
+      .all();
+    const repos: RepoEntry[] = rows.map((row) => this.parseAndAssertRow(row));
     return { schemaVersion: 1, repos };
   }
 
@@ -53,12 +65,13 @@ export class SqliteRepoRegistryStore {
   }
 
   async getById(id: string): Promise<RepoEntry | undefined> {
-    using stmt = this.db.raw.prepare<{ record_json: string }, [string]>(
-      "SELECT record_json FROM repositories WHERE id = ?",
-    );
-    const row = stmt.get(id);
+    const row = this.db.raw
+      .query<{ id: string; record_json: string }, [string]>(
+        "SELECT id, record_json FROM repositories WHERE id = ?",
+      )
+      .get(id);
     if (!row) return undefined;
-    return repoEntrySchema.parse(JSON.parse(row.record_json));
+    return this.parseAndAssertRow(row);
   }
 
   /**
@@ -70,24 +83,23 @@ export class SqliteRepoRegistryStore {
     const parsed = repoEntrySchema.parse(entry);
     const registry = await this.db.withBusyRetry(() =>
       this.db.immediate(() => {
-        using existingStmt = this.db.raw.prepare<{ sort_order: number }, [string]>(
-          "SELECT sort_order FROM repositories WHERE id = ?",
-        );
-        const existing = existingStmt.get(parsed.id);
+        const existing = this.db.raw
+          .query<{ sort_order: number }, [string]>("SELECT sort_order FROM repositories WHERE id = ?")
+          .get(parsed.id);
         if (existing) {
-          using updateStmt = this.db.raw.prepare(
-            "UPDATE repositories SET record_json = ? WHERE id = ?",
-          );
-          updateStmt.run(JSON.stringify(parsed), parsed.id);
+          this.db.raw
+            .query("UPDATE repositories SET record_json = ? WHERE id = ?")
+            .run(JSON.stringify(parsed), parsed.id);
         } else {
-          using maxStmt = this.db.raw.prepare<{ next_order: number }, []>(
-            "SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order FROM repositories",
-          );
-          const nextOrder = maxStmt.get()?.next_order ?? 0;
-          using insertStmt = this.db.raw.prepare(
-            "INSERT INTO repositories (id, sort_order, record_json) VALUES (?, ?, ?)",
-          );
-          insertStmt.run(parsed.id, nextOrder, JSON.stringify(parsed));
+          const nextOrder =
+            this.db.raw
+              .query<{ next_order: number }, []>(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order FROM repositories",
+              )
+              .get()?.next_order ?? 0;
+          this.db.raw
+            .query("INSERT INTO repositories (id, sort_order, record_json) VALUES (?, ?, ?)")
+            .run(parsed.id, nextOrder, JSON.stringify(parsed));
         }
 
         if (!parsed.enabled) {
@@ -106,15 +118,15 @@ export class SqliteRepoRegistryStore {
    * Removes a repository entry and revokes all tokens pinned to it in the SAME
    * IMMEDIATE transaction. Invalidates live MCP sessions ONLY after commit.
    */
-  async removeRepo(id: string): Promise<{ removed: boolean; registry: RepoRegistry }> {
+  async removeRepo(
+    id: string,
+  ): Promise<{ removed: boolean; revokedTokens: number; registry: RepoRegistry }> {
     const result = await this.db.withBusyRetry(() =>
       this.db.immediate(() => {
-        using delStmt = this.db.raw.prepare("DELETE FROM repositories WHERE id = ?");
-        const removed = delStmt.run(id).changes > 0;
-        if (removed) {
-          revokeTokensByRepoInTx(this.db, id);
-        }
-        return { removed, registry: this.readAllSync() };
+        const removed =
+          this.db.raw.query("DELETE FROM repositories WHERE id = ?").run(id).changes > 0;
+        const revokedTokens = removed ? revokeTokensByRepoInTx(this.db, id) : 0;
+        return { removed, revokedTokens, registry: this.readAllSync() };
       }),
     );
 
@@ -129,26 +141,27 @@ export class SqliteRepoRegistryStore {
    * all tokens pinned to it in the SAME IMMEDIATE transaction. Invalidates live MCP
    * sessions ONLY after commit.
    */
-  async setRepoEnabled(id: string, enabled: boolean): Promise<{ found: boolean; registry: RepoRegistry }> {
+  async setRepoEnabled(
+    id: string,
+    enabled: boolean,
+  ): Promise<{ found: boolean; revokedTokens: number; registry: RepoRegistry }> {
     const result = await this.db.withBusyRetry(() =>
       this.db.immediate(() => {
-        using findStmt = this.db.raw.prepare<{ record_json: string }, [string]>(
-          "SELECT record_json FROM repositories WHERE id = ?",
-        );
-        const row = findStmt.get(id);
+        const row = this.db.raw
+          .query<{ id: string; record_json: string }, [string]>(
+            "SELECT id, record_json FROM repositories WHERE id = ?",
+          )
+          .get(id);
         if (!row) {
-          return { found: false, registry: this.readAllSync() };
+          return { found: false, revokedTokens: 0, registry: this.readAllSync() };
         }
-        const current = repoEntrySchema.parse(JSON.parse(row.record_json));
+        const current = this.parseAndAssertRow(row);
         const updated = repoEntrySchema.parse({ ...current, enabled });
-        using updateStmt = this.db.raw.prepare(
-          "UPDATE repositories SET record_json = ? WHERE id = ?",
-        );
-        updateStmt.run(JSON.stringify(updated), id);
-        if (!enabled) {
-          revokeTokensByRepoInTx(this.db, id);
-        }
-        return { found: true, registry: this.readAllSync() };
+        this.db.raw
+          .query("UPDATE repositories SET record_json = ? WHERE id = ?")
+          .run(JSON.stringify(updated), id);
+        const revokedTokens = !enabled ? revokeTokensByRepoInTx(this.db, id) : 0;
+        return { found: true, revokedTokens, registry: this.readAllSync() };
       }),
     );
 
@@ -157,7 +170,6 @@ export class SqliteRepoRegistryStore {
     }
     return result;
   }
-
   async setPausedWrites(id: string, paused: boolean): Promise<{ found: boolean; registry: RepoRegistry }> {
     const result = await this.db.withBusyRetry(() =>
       this.db.immediate(() => {

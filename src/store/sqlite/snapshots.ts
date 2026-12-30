@@ -15,16 +15,140 @@ function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+function pinKey(repoId: string, id: string): string {
+  return `${repoId}\0${id}`;
+}
+
+function assertSnapshotMetadataConsistency(
+  row: {
+    repo_id: string;
+    id: string;
+    rel_path: string;
+    existed: number;
+    created_ms: number;
+    metadata_json: string;
+    content?: Uint8Array | null;
+  },
+  meta: SnapshotSummary,
+): void {
+  if (
+    meta.repoId !== row.repo_id ||
+    meta.id !== row.id ||
+    meta.relPath !== row.rel_path ||
+    (meta.existed ? 1 : 0) !== row.existed
+  ) {
+    throw new Error(
+      `Snapshot metadata consistency mismatch for (${row.repo_id}, ${row.id}): indexed columns disagree with metadata_json.`,
+    );
+  }
+  const parsedCreatedMs = Date.parse(meta.createdAt);
+  if (!Number.isFinite(parsedCreatedMs) || Math.trunc(parsedCreatedMs) !== row.created_ms) {
+    throw new Error(
+      `Snapshot created_ms consistency mismatch for (${row.repo_id}, ${row.id}): indexed=${row.created_ms}, json=${meta.createdAt}.`,
+    );
+  }
+  if (row.content !== undefined) {
+    if (row.existed === 0 && (row.content !== null || meta.bytes !== 0)) {
+      throw new Error(`Snapshot (${row.repo_id}, ${row.id}) with existed=0 has non-empty content or bytes.`);
+    }
+    if (row.existed === 1 && (row.content === null || row.content.byteLength !== meta.bytes)) {
+      throw new Error(
+        `Snapshot (${row.repo_id}, ${row.id}) content length mismatch: blob=${row.content?.byteLength ?? -1}, metadata=${meta.bytes}.`,
+      );
+    }
+  }
+}
+
 export class SqliteSnapshotStore {
   private readonly db: GmcpDatabase;
+  private readonly activePins = new Map<string, number>();
+  private readonly pruneQueues = new Map<string, Promise<void>>();
 
   constructor(db: GmcpDatabase) {
     this.db = db;
   }
 
   /**
+   * Pins an active pre-edit snapshot in memory so concurrent saves/prunes cannot delete it
+   * while the owning file operation (write/edit/verify/rollback) is still in flight.
+   * Returns an idempotent release function.
+   */
+  pin(repoId: string, id: string): () => void {
+    const key = pinKey(repoId, id);
+    this.activePins.set(key, (this.activePins.get(key) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.unpin(repoId, id);
+    };
+  }
+
+  unpin(repoId: string, id: string): void {
+    const key = pinKey(repoId, id);
+    const cur = this.activePins.get(key) ?? 0;
+    if (cur <= 1) {
+      this.activePins.delete(key);
+    } else {
+      this.activePins.set(key, cur - 1);
+    }
+  }
+
+  isPinned(repoId: string, id: string): boolean {
+    return (this.activePins.get(pinKey(repoId, id)) ?? 0) > 0;
+  }
+
+  private getPinnedIdsForRepo(repoId: string, extraProtectedId?: string): Set<string> {
+    const prefix = `${repoId}\0`;
+    const pinned = new Set<string>();
+    for (const [k, count] of this.activePins) {
+      if (count > 0 && k.startsWith(prefix)) {
+        pinned.add(k.slice(prefix.length));
+      }
+    }
+    if (extraProtectedId) pinned.add(extraProtectedId);
+    return pinned;
+  }
+
+  /**
+   * Saves a pre-edit snapshot and keeps it pinned until `release()` is called after
+   * the owning file operation completes. `release()` unpins and triggers deferred pruning.
+   */
+  async savePinned(params: {
+    repoId: string;
+    relPath: string;
+    existed: boolean;
+    originalContent: string;
+  }): Promise<{ snapshot: SnapshotRecord; release: () => Promise<void> } | null> {
+    const effectiveContent = params.existed ? params.originalContent : "";
+    const byteLength = Buffer.byteLength(effectiveContent, "utf8");
+    if (byteLength > MAX_SNAPSHOT_BYTES) {
+      return null;
+    }
+
+    const id = Bun.randomUUIDv7();
+    const releasePin = this.pin(params.repoId, id);
+    try {
+      const snapshot = await this.saveWithId(id, params, effectiveContent, byteLength);
+      let released = false;
+      return {
+        snapshot,
+        release: async () => {
+          if (released) return;
+          released = true;
+          releasePin();
+          await this.pruneAfterCommit(params.repoId);
+        },
+      };
+    } catch (err) {
+      releasePin();
+      throw err;
+    }
+  }
+
+  /**
    * Inserts pre-edit UTF-8 text as a lossless BLOB (or SQL NULL when `existed === false`)
-   * inside an IMMEDIATE transaction. Prunes oldest snapshots beyond 50/repo ONLY AFTER
+   * inside an IMMEDIATE transaction. Prunes oldest unpinned snapshots beyond 50/repo ONLY AFTER
    * the insert transaction commits so active pre-edit backups are never dropped mid-operation.
    */
   async save(params: {
@@ -38,8 +162,21 @@ export class SqliteSnapshotStore {
     if (byteLength > MAX_SNAPSHOT_BYTES) {
       return null;
     }
-
     const id = Bun.randomUUIDv7();
+    return this.saveWithId(id, params, effectiveContent, byteLength);
+  }
+
+  private async saveWithId(
+    id: string,
+    params: {
+      repoId: string;
+      relPath: string;
+      existed: boolean;
+      originalContent: string;
+    },
+    effectiveContent: string,
+    byteLength: number,
+  ): Promise<SnapshotRecord> {
     const relPath = params.relPath.replaceAll("\\", "/");
     const createdMs = Date.now();
     const createdAt = new Date(createdMs).toISOString();
@@ -77,8 +214,8 @@ export class SqliteSnapshotStore {
       }),
     );
 
-    // Prune strictly AFTER commit so active pre-edit backups are never dropped mid-operation.
-    await this.pruneAfterCommit(params.repoId);
+    // Prune strictly AFTER commit, protecting the just-saved snapshot and any active pinned snapshots.
+    await this.pruneAfterCommit(params.repoId, id);
 
     return {
       id,
@@ -94,12 +231,23 @@ export class SqliteSnapshotStore {
     if (!SAFE_ID_RE.test(id)) return null;
     const row = this.db.raw
       .query<
-        { metadata_json: string; existed: number; content: Uint8Array | null },
+        {
+          repo_id: string;
+          id: string;
+          rel_path: string;
+          existed: number;
+          created_ms: number;
+          metadata_json: string;
+          content: Uint8Array | null;
+        },
         [string, string]
-      >("SELECT metadata_json, existed, content FROM snapshots WHERE repo_id = ? AND id = ?")
+      >(
+        "SELECT repo_id, id, rel_path, existed, created_ms, metadata_json, content FROM snapshots WHERE repo_id = ? AND id = ?",
+      )
       .get(repoId, id);
     if (!row) return null;
     const meta = JSON.parse(row.metadata_json) as SnapshotSummary;
+    assertSnapshotMetadataConsistency(row, meta);
     const originalContent =
       row.existed === 1 && row.content !== null
         ? utf8PreserveBom.decode(row.content)
@@ -122,23 +270,44 @@ export class SqliteSnapshotStore {
     const limit = Math.min(Math.max(1, opts?.limit ?? 30), MAX_SNAPSHOTS_PER_REPO);
 
     // Never select `content` BLOB for metadata listings.
-    if (filterPath) {
-      return this.db.raw
-        .query<{ metadata_json: string }, [string, string, number]>(
-          "SELECT metadata_json FROM snapshots WHERE repo_id = ? AND rel_path = ? ORDER BY created_ms DESC, id DESC LIMIT ?",
-        )
-        .all(repoId, filterPath, limit)
-        .map((r) => JSON.parse(r.metadata_json) as SnapshotSummary);
-    }
+    const rows = filterPath
+      ? this.db.raw
+          .query<
+            {
+              repo_id: string;
+              id: string;
+              rel_path: string;
+              existed: number;
+              created_ms: number;
+              metadata_json: string;
+            },
+            [string, string, number]
+          >(
+            "SELECT repo_id, id, rel_path, existed, created_ms, metadata_json FROM snapshots WHERE repo_id = ? AND rel_path = ? ORDER BY created_ms DESC, id DESC LIMIT ?",
+          )
+          .all(repoId, filterPath, limit)
+      : this.db.raw
+          .query<
+            {
+              repo_id: string;
+              id: string;
+              rel_path: string;
+              existed: number;
+              created_ms: number;
+              metadata_json: string;
+            },
+            [string, number]
+          >(
+            "SELECT repo_id, id, rel_path, existed, created_ms, metadata_json FROM snapshots WHERE repo_id = ? ORDER BY created_ms DESC, id DESC LIMIT ?",
+          )
+          .all(repoId, limit);
 
-    return this.db.raw
-      .query<{ metadata_json: string }, [string, number]>(
-        "SELECT metadata_json FROM snapshots WHERE repo_id = ? ORDER BY created_ms DESC, id DESC LIMIT ?",
-      )
-      .all(repoId, limit)
-      .map((r) => JSON.parse(r.metadata_json) as SnapshotSummary);
+    return rows.map((row) => {
+      const meta = JSON.parse(row.metadata_json) as SnapshotSummary;
+      assertSnapshotMetadataConsistency(row, meta);
+      return meta;
+    });
   }
-
   async diff(
     repoRoot: string,
     repoId: string,
@@ -208,27 +377,54 @@ export class SqliteSnapshotStore {
     });
   }
 
-  private async pruneAfterCommit(repoId: string): Promise<void> {
-    try {
-      await this.db.withBusyRetry(() =>
-        this.db.immediate(() => {
-          const count =
-            this.db.raw
-              .query<{ cnt: number }, [string]>(
-                "SELECT COUNT(*) AS cnt FROM snapshots WHERE repo_id = ?",
+  private pruneAfterCommit(repoId: string, protectedId?: string): Promise<void> {
+    const prev = this.pruneQueues.get(repoId) ?? Promise.resolve();
+    const run = async () => {
+      try {
+        await this.db.withBusyRetry(() =>
+          this.db.immediate(() => {
+            const count =
+              this.db.raw
+                .query<{ cnt: number }, [string]>(
+                  "SELECT COUNT(*) AS cnt FROM snapshots WHERE repo_id = ?",
+                )
+                .get(repoId)?.cnt ?? 0;
+            if (count <= MAX_SNAPSHOTS_PER_REPO) return;
+
+            const pinnedIds = this.getPinnedIdsForRepo(repoId, protectedId);
+            const excess = count - MAX_SNAPSHOTS_PER_REPO;
+            // Fetch oldest snapshots via snapshots_repo_time index; skip any pinned/protected IDs.
+            const oldestRows = this.db.raw
+              .query<{ id: string }, [string, number]>(
+                "SELECT id FROM snapshots WHERE repo_id = ? ORDER BY created_ms ASC, id ASC LIMIT ?",
               )
-              .get(repoId)?.cnt ?? 0;
-          if (count <= MAX_SNAPSHOTS_PER_REPO) return;
-          const excess = count - MAX_SNAPSHOTS_PER_REPO;
-          this.db.raw
-            .query(
-              "DELETE FROM snapshots WHERE repo_id = ? AND id IN (SELECT id FROM snapshots WHERE repo_id = ? ORDER BY created_ms ASC, id ASC LIMIT ?)",
-            )
-            .run(repoId, repoId, excess);
-        }),
-      );
-    } catch {
-      // Best-effort post-commit prune; never fails the already-committed snapshot save.
-    }
+              .all(repoId, excess + pinnedIds.size);
+
+            const toDelete: string[] = [];
+            for (const row of oldestRows) {
+              if (toDelete.length >= excess) break;
+              if (pinnedIds.has(row.id)) continue;
+              toDelete.push(row.id);
+            }
+            if (toDelete.length === 0) return;
+
+            const delStmt = this.db.raw.query("DELETE FROM snapshots WHERE repo_id = ? AND id = ?");
+            for (const id of toDelete) {
+              delStmt.run(repoId, id);
+            }
+          }),
+        );
+      } catch {
+        // Best-effort post-commit prune; never fails the already-committed snapshot save.
+      }
+    };
+    const next = prev.then(run, run);
+    this.pruneQueues.set(repoId, next);
+    void next.finally(() => {
+      if (this.pruneQueues.get(repoId) === next) {
+        this.pruneQueues.delete(repoId);
+      }
+    });
+    return next;
   }
 }

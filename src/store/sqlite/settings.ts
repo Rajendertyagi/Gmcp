@@ -202,6 +202,23 @@ export class SqliteSettingsStore {
 
 export type AppSecretKey = "admin_token" | "auth_pin";
 
+export class MissingSecretError extends Error {
+  readonly key: AppSecretKey;
+
+  constructor(key: AppSecretKey, message?: string) {
+    super(
+      message ??
+        `Existing GMcp database is missing required secret "${key}"; refusing to silently regenerate credentials.`,
+    );
+    this.name = "MissingSecretError";
+    this.key = key;
+  }
+}
+
+function secretInitMetaKey(key: AppSecretKey): string {
+  return `secret_initialized:${key}`;
+}
+
 export class SqliteSecretsStore {
   private readonly db: GmcpDatabase;
 
@@ -210,11 +227,40 @@ export class SqliteSecretsStore {
   }
 
   getSecret(key: AppSecretKey): string | null {
-    using stmt = this.db.raw.prepare<{ value: string }, [string]>(
-      "SELECT value FROM app_secrets WHERE key = ?",
-    );
-    const row = stmt.get(key);
+    const row = this.db.raw
+      .query<{ value: string }, [string]>("SELECT value FROM app_secrets WHERE key = ?")
+      .get(key);
     return row && row.value.trim().length > 0 ? row.value : null;
+  }
+
+  private markSecretInitializedInTx(key: AppSecretKey): void {
+    this.db.raw
+      .query(
+        "INSERT INTO app_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+      )
+      .run(secretInitMetaKey(key));
+  }
+
+  private isExistingInstallationForSecretInTx(key: AppSecretKey): boolean {
+    const marker = this.db.raw
+      .query<{ value: string }, [string]>("SELECT value FROM app_meta WHERE key = ?")
+      .get(secretInitMetaKey(key));
+    if (marker?.value === "1") return true;
+
+    const hasMigration = this.db.raw
+      .query<{ hit: number }, []>("SELECT 1 AS hit FROM migration_manifest LIMIT 1")
+      .get();
+    if (hasMigration) return true;
+
+    if (key === "admin_token") {
+      const hasOAuthState =
+        this.db.raw.query<{ hit: number }, []>("SELECT 1 AS hit FROM oauth_clients LIMIT 1").get() ??
+        this.db.raw.query<{ hit: number }, []>("SELECT 1 AS hit FROM oauth_refresh_tokens LIMIT 1").get() ??
+        this.db.raw.query<{ hit: number }, []>("SELECT 1 AS hit FROM oauth_access_tokens LIMIT 1").get();
+      if (hasOAuthState) return true;
+    }
+
+    return false;
   }
 
   setSecretInTx(key: AppSecretKey, value: string, nowMs = Date.now()): void {
@@ -225,21 +271,51 @@ export class SqliteSecretsStore {
     if (!trimmed) {
       throw new Error(`Secret "${key}" must be non-empty.`);
     }
-    using stmt = this.db.raw.prepare(
-      "INSERT INTO app_secrets (key, value, updated_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_ms = excluded.updated_ms",
-    );
-    stmt.run(key, trimmed, Math.max(0, Math.trunc(nowMs)));
+    this.db.raw
+      .query(
+        "INSERT INTO app_secrets (key, value, updated_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_ms = excluded.updated_ms",
+      )
+      .run(key, trimmed, Math.max(0, Math.trunc(nowMs)));
+    this.markSecretInitializedInTx(key);
+  }
+
+  ensureAdminTokenInTx(nowMs = Date.now()): string {
+    if (!this.db.raw.inTransaction) {
+      throw new Error("ensureAdminTokenInTx requires an active IMMEDIATE transaction.");
+    }
+    const existing = this.getSecret("admin_token");
+    if (existing) {
+      this.markSecretInitializedInTx("admin_token");
+      return existing;
+    }
+    if (this.isExistingInstallationForSecretInTx("admin_token")) {
+      throw new MissingSecretError("admin_token");
+    }
+    const generated = `gmcp_admin_${randomBytes(24).toString("hex")}`;
+    this.setSecretInTx("admin_token", generated, nowMs);
+    return generated;
+  }
+
+  ensureAuthPinInTx(nowMs = Date.now()): string {
+    if (!this.db.raw.inTransaction) {
+      throw new Error("ensureAuthPinInTx requires an active IMMEDIATE transaction.");
+    }
+    const existing = this.getSecret("auth_pin");
+    if (existing) {
+      this.markSecretInitializedInTx("auth_pin");
+      return existing;
+    }
+    if (this.isExistingInstallationForSecretInTx("auth_pin")) {
+      throw new MissingSecretError("auth_pin");
+    }
+    const pin = `gmcp-pin-${randomBytes(18).toString("hex")}`;
+    this.setSecretInTx("auth_pin", pin, nowMs);
+    return pin;
   }
 
   async loadOrCreateAdminToken(): Promise<string> {
     return this.db.withBusyRetry(() =>
-      this.db.immediate(() => {
-        const existing = this.getSecret("admin_token");
-        if (existing) return existing;
-        const generated = `gmcp_admin_${randomBytes(24).toString("hex")}`;
-        this.setSecretInTx("admin_token", generated);
-        return generated;
-      }),
+      this.db.immediate(() => this.ensureAdminTokenInTx()),
     );
   }
 
@@ -255,7 +331,8 @@ export class SqliteSecretsStore {
 
   async validateAdminToken(token: string | undefined): Promise<boolean> {
     if (!token) return false;
-    const expected = await this.loadOrCreateAdminToken();
+    const expected = this.getSecret("admin_token");
+    if (!expected) return false;
     const a = Buffer.from(token, "utf8");
     const b = Buffer.from(expected, "utf8");
     if (a.length !== b.length) return false;
@@ -264,13 +341,7 @@ export class SqliteSecretsStore {
 
   async loadOrCreateAuthPin(): Promise<string> {
     return this.db.withBusyRetry(() =>
-      this.db.immediate(() => {
-        const existing = this.getSecret("auth_pin");
-        if (existing) return existing;
-        const pin = `gmcp-pin-${randomBytes(18).toString("hex")}`;
-        this.setSecretInTx("auth_pin", pin);
-        return pin;
-      }),
+      this.db.immediate(() => this.ensureAuthPinInTx()),
     );
   }
 

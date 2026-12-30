@@ -1,15 +1,27 @@
 export {
+  AuthGrantError,
+  type AuthGrantErrorCode,
   revokeTokensByClientInTx,
   revokeTokensByRepoInTx,
   SqliteOAuthStore,
   SqliteTokenStore,
 } from "./auth.ts";
 export { SqliteAuditLog } from "./audit.ts";
-export { SqliteEventBus } from "./events.ts";
+export {
+  assertStoreRecordConsistency,
+  type ConsistencyValidationResult,
+  validateStoreRecordConsistency,
+} from "./consistency.ts";
+export {
+  type HydrateFromAuditOptions,
+  SqliteEventBus,
+  type SqliteEventBusOptions,
+} from "./events.ts";
 export { SqliteGoalsStore } from "./goals.ts";
 export { type SqliteRepoRegistryOptions, SqliteRepoRegistryStore } from "./registry.ts";
 export {
   type AppSecretKey,
+  MissingSecretError,
   RUNTIME_SETTINGS_KEYS,
   type RuntimeSettingKey,
   type RuntimeSettings,

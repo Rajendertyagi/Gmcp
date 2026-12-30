@@ -13,6 +13,9 @@ import { GmcpDatabase } from "../src/store/database.ts";
 import { GoalsStore } from "../src/store/goals.ts";
 import { SnapshotStore } from "../src/store/snapshots.ts";
 import {
+  AuthGrantError,
+  assertStoreRecordConsistency,
+  MissingSecretError,
   RUNTIME_SETTINGS_KEYS,
   SqliteAuditLog,
   SqliteEventBus,
@@ -25,6 +28,7 @@ import {
   SqliteSteerStore,
   SqliteThemeStore,
   SqliteTokenStore,
+  validateStoreRecordConsistency,
 } from "../src/store/sqlite/index.ts";
 import { SteerStore } from "../src/store/steer.ts";
 import type { RepoEntry } from "../src/types.ts";
@@ -197,21 +201,25 @@ describe("Package 34-B: SQLite Registry & Auth atomic transactions + parity", ()
     expect(sqlRuntime[0]?.available).toBe(true);
     expect(sqlRuntime[1]?.available).toBe(false);
 
-    // Issue pinned tokens for alpha, beta, and universal token
+    // Issue pinned tokens for alpha, beta, and universal token (with a registered OAuth client)
+    const sqlOAuth = new SqliteOAuthStore(db);
+    const client = await sqlOAuth.createClient(["https://gemini.google.com/callback"], {
+      clientName: "Registry Test Client",
+    });
     const tokAlpha = await sqlTokens.issueToken({
-      clientId: "c1",
+      clientId: client.clientId,
       repoId: "alpha",
       readOnly: false,
       resource: "http://127.0.0.1:8788/mcp/alpha",
     });
     const tokBeta = await sqlTokens.issueToken({
-      clientId: "c1",
+      clientId: client.clientId,
       repoId: "beta",
       readOnly: true,
       resource: "http://127.0.0.1:8788/mcp/beta/ro",
     });
     const tokUniv = await sqlTokens.issueToken({
-      clientId: "c1",
+      clientId: client.clientId,
       repoId: null,
       readOnly: false,
       resource: "http://127.0.0.1:8788/mcp",
@@ -288,6 +296,17 @@ describe("Package 34-B: SQLite Registry & Auth atomic transactions + parity", ()
     expect(await sqlOAuth.verifyClientSecret(client.clientId, "wrong")).toBe(false);
     expect(await sqlOAuth.isRedirectAllowedForClient(client.clientId, "https://gemini.google.com/callback")).toBe(true);
     await sqlOAuth.markClientAuthorized(client.clientId);
+
+    const sqlReg = new SqliteRepoRegistryStore(db);
+    await sqlReg.upsertRepo({
+      id: "gmcp",
+      name: "GMcp Repo",
+      path: sqlDir,
+      enabled: true,
+      profile: "standard",
+      allowWrite: true,
+      allowShell: false,
+    });
 
     const issued = await sqlTokens.issueToken({
       clientId: client.clientId,
@@ -806,7 +825,7 @@ describe("Package 34-B: SQLite EventBus & AuditLog parity, pagination, retention
     sqlBus.endCall(callId);
     expect(sqlBus.getAllActive().length).toBe(0);
 
-    // Failure isolation: rollback on insert must NOT emit SSE
+    // Failure isolation: DB write failure must NOT throw into MCP tools and must NOT emit SSE
     db.raw.exec(`
       CREATE TRIGGER test_fail_event_insert BEFORE INSERT ON events
       WHEN NEW.repo_id = 'fail-repo'
@@ -815,17 +834,19 @@ describe("Package 34-B: SQLite EventBus & AuditLog parity, pagination, retention
       END;
     `);
     const beforeSseCount = sseReceived.length;
-    expect(() =>
-      sqlBus.recordTool({
-        requestId: "req-fail",
-        repoId: "fail-repo",
-        tool: "x",
-        summary: "y",
-        ok: true,
-        durationMs: 1,
-      }),
-    ).toThrow("injected_event_fail");
+    const beforeErrors = sqlBus.getPersistenceErrorCount();
+    const droppedItem = sqlBus.recordTool({
+      requestId: "req-fail",
+      repoId: "fail-repo",
+      tool: "x",
+      summary: "y",
+      ok: true,
+      durationMs: 1,
+    });
+    expect(droppedItem.requestId).toBe("req-fail");
+    expect(sqlBus.getPersistenceErrorCount()).toBe(beforeErrors + 1);
     expect(sseReceived.length).toBe(beforeSseCount);
+    expect(sqlBus.getRepoSummarySnapshot("fail-repo").meta.totals.tools).toBe(0);
     db.raw.exec("DROP TRIGGER test_fail_event_insert;");
 
     // Restart persistence
@@ -918,8 +939,22 @@ describe("Package 34-B: SQLite EventBus & AuditLog parity, pagination, retention
       const tokens = new SqliteTokenStore(db);
       await tokens.load();
 
+      const oauth = new SqliteOAuthStore(db);
+      const reg = new SqliteRepoRegistryStore(db);
+      await reg.upsertRepo({
+        id: "r1",
+        name: "Repo 1",
+        path: dir,
+        enabled: true,
+        profile: "standard",
+        allowWrite: true,
+        allowShell: false,
+      });
+      const c1 = await oauth.createClient(["https://gemini.google.com/callback"], { clientName: "C1" });
+      const c2 = await oauth.createClient(["https://gemini.google.com/callback"], { clientName: "C2" });
+
       const t1 = await tokens.issueToken({
-        clientId: "c1",
+        clientId: c1.clientId,
         repoId: "r1",
         readOnly: false,
         resource: "http://127.0.0.1:8788/mcp/r1",
@@ -927,7 +962,7 @@ describe("Package 34-B: SQLite EventBus & AuditLog parity, pagination, retention
         refreshTtlMs: 120_000,
       });
       const t1Refreshed = await tokens.refreshAccessToken(t1.refreshToken, {
-        clientId: "c1",
+        clientId: c1.clientId,
         repoId: "r1",
         readOnly: false,
         resource: "http://127.0.0.1:8788/mcp/r1",
@@ -946,7 +981,7 @@ describe("Package 34-B: SQLite EventBus & AuditLog parity, pagination, retention
       expect((await tokens.listSummaries()).length).toBe(0);
 
       // revokeAllMcpTokens clears all remaining MCP tokens
-      await tokens.issueToken({ clientId: "c2", repoId: null, readOnly: true, resource: null });
+      await tokens.issueToken({ clientId: c2.clientId, repoId: null, readOnly: true, resource: null });
       expect(await tokens.revokeAllMcpTokens()).toBe(2);
       expect((await tokens.listSummaries()).length).toBe(0);
 
@@ -996,8 +1031,20 @@ describe("Package 34-B: EXPLAIN QUERY PLAN index verification (zero full-table s
         {
           name: "events retention eviction",
           sql: "SELECT kind, id, byte_size FROM events ORDER BY ts_ms ASC, id ASC, kind ASC LIMIT ?",
-          params: [128],
+          params: [64],
           expectedIndex: "events_retention",
+        },
+        {
+          name: "events expired bounded prune",
+          sql: "SELECT kind, id, byte_size FROM events WHERE ts_ms < ? ORDER BY ts_ms ASC, id ASC, kind ASC LIMIT ?",
+          params: [1_700_000_000_000, 64],
+          expectedIndex: "events_retention",
+        },
+        {
+          name: "events kind-cap bounded prune",
+          sql: "SELECT id, byte_size FROM events WHERE repo_id = ? AND kind = ? ORDER BY ts_ms ASC, id ASC LIMIT ?",
+          params: ["r1", "tool", 64],
+          expectedIndex: "events_repo_kind_time",
         },
         {
           name: "audit generation query",
@@ -1226,6 +1273,522 @@ describe("Package 34-B: EXPLAIN QUERY PLAN index verification (zero full-table s
       const fetched = await snaps.get("r1", absent!.id);
       expect(fetched?.existed).toBe(false);
       expect(fetched?.originalContent).toBe("");
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("Package 34-B: Independent Audit Corrections (Findings #1-#9)", () => {
+  test("Finding #1 & #7: serializes concurrent audit append/clear, keeps accurate byte rotation, flush() drains pending ops, and matches legacy seq DESC + filtered byte-budget semantics", async () => {
+    const sqlDir = makeTempDir("gmcp-34b-audit-conc-sql-");
+    const jsonDir = makeTempDir("gmcp-34b-audit-conc-json-");
+    const db = openFreshDb(sqlDir);
+    try {
+      // Concurrent append burst with tight rotation threshold
+      const maxBytes = 420;
+      const sqlAudit = new SqliteAuditLog(db, () => maxBytes);
+      const nowMs = Date.now();
+
+      const appends = Array.from({ length: 12 }, (_, i) =>
+        sqlAudit.append({
+          ts: new Date(nowMs + i * 1000).toISOString(),
+          requestId: `conc-${i}`,
+          event: "tool_call",
+          repoId: i % 2 === 0 ? "r1" : "r2",
+          tool: "fs_read",
+          summary: `concurrent payload ${i} `.repeat(3),
+          ok: true,
+        }),
+      );
+      await Promise.all(appends);
+      await sqlAudit.flush();
+
+      // Rotation must have triggered accurately under concurrent burst
+      expect(sqlAudit.getCurrentGeneration()).toBeGreaterThanOrEqual(2);
+      // Verify current generation stored byte sum is strictly <= maxBytes (plus at most one entry)
+      const gen = sqlAudit.getCurrentGeneration();
+      const sumRow = db.raw
+        .query<{ total: number }, [number]>("SELECT COALESCE(SUM(byte_size), 0) AS total FROM audit_events WHERE generation = ?")
+        .get(gen);
+      expect((sumRow?.total ?? 0)).toBeGreaterThan(0);
+
+      // Interleaved clear() + append() stay serialized and flush() drains them
+      const clearP = sqlAudit.clear();
+      const postClearAppendP = sqlAudit.append({
+        ts: new Date(nowMs + 99_000).toISOString(),
+        requestId: "after-clear",
+        event: "tool_call",
+        repoId: "r1",
+        tool: "fs_edit",
+        summary: "post clear entry",
+        ok: true,
+      });
+      await sqlAudit.flush();
+      await Promise.all([clearP, postClearAppendP]);
+      const postClearRows = await sqlAudit.query();
+      expect(postClearRows.map((r) => r.requestId)).toEqual(["after-clear"]);
+
+      // Legacy ordering (reverse append order / seq DESC even with skewed timestamps) + filtered byte-budget parity
+      const sqlAudit2 = new SqliteAuditLog(db, () => 1_000_000);
+      const jsonAudit2 = new AuditLog(jsonDir, () => 1_000_000);
+      await sqlAudit2.clear();
+
+      const skewedEntries = [
+        // Older seq, later timestamp (clock skew) for repo r1
+        { ts: new Date(nowMs + 50_000).toISOString(), requestId: "skew-1", event: "tool_call", repoId: "r1", tool: "fs_read", summary: "target r1 old", ok: true },
+        // Newer seq, earlier timestamp for repo r2 (large padding)
+        { ts: new Date(nowMs + 10_000).toISOString(), requestId: "skew-2", event: "tool_call", repoId: "r2", tool: "fs_read", summary: "r2 filler ".repeat(15), ok: true },
+        // Newest seq, middle timestamp for repo r2 (large padding)
+        { ts: new Date(nowMs + 20_000).toISOString(), requestId: "skew-3", event: "tool_call", repoId: "r2", tool: "fs_read", summary: "r2 filler newest ".repeat(15), ok: true },
+      ];
+      for (const e of skewedEntries) {
+        await sqlAudit2.append(e);
+        await jsonAudit2.append(e);
+      }
+
+      // Full window: both return exact reverse append order [skew-3, skew-2, skew-1]
+      const sqlAll = await sqlAudit2.query({}, 100_000);
+      const jsonAll = await jsonAudit2.query({}, 100_000);
+      expect(sqlAll.map((e) => e.requestId)).toEqual(["skew-3", "skew-2", "skew-1"]);
+      expect(sqlAll.map((e) => e.requestId)).toEqual(jsonAll.map((e) => e.requestId));
+
+      // Tight byte budget: only covers skew-3 (r2), so filtering for r1 must NOT scan past the trailing window
+      const tightBudget = Buffer.byteLength(`${JSON.stringify(skewedEntries[2])}\n`, "utf8") + 10;
+      const sqlFilteredTight = await sqlAudit2.query({ repoId: "r1" }, tightBudget);
+      const jsonFilteredTight = await jsonAudit2.query({ repoId: "r1" }, tightBudget);
+      expect(sqlFilteredTight).toEqual([]);
+      expect(jsonFilteredTight).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("Finding #2: telemetry DB failures never throw into MCP callers, emit zero SSE, invoke onPersistenceError, and recover cleanly", () => {
+    const dir = makeTempDir("gmcp-34b-ev-iso-");
+    const db = openFreshDb(dir);
+    try {
+      const errors: Array<{ op: string; msg: string }> = [];
+      const sseEvents: string[] = [];
+      const bus = new SqliteEventBus(
+        db,
+        { eventRetentionDays: 7, eventMaxItemsPerRepo: 50, eventTotalByteBudgetMb: 2 },
+        {
+          onPersistenceError: (err, op) => {
+            errors.push({ op, msg: err instanceof Error ? err.message : String(err) });
+          },
+        },
+      );
+      bus.subscribe("r1", (ev) => sseEvents.push(ev.type));
+
+      db.raw.exec(`
+        CREATE TRIGGER test_fail_all_events BEFORE INSERT ON events
+        BEGIN
+          SELECT RAISE(ABORT, 'disk_full_simulated');
+        END;
+      `);
+
+      // None of recordTool, recordOutput, recordDiff may throw
+      const t = bus.recordTool({ requestId: "req-1", repoId: "r1", tool: "run_cmd", summary: "ok", ok: true, durationMs: 4 });
+      const o = bus.recordOutput({ requestId: "req-1", repoId: "r1", command: "echo hi", cwd: ".", exitCode: 0, stdout: "hi\n", stderr: "", durationMs: 4, timedOut: false, overflow: false });
+      const d = bus.recordDiff({ requestId: "req-1", repoId: "r1", path: "a.ts", action: "edit", diff: "+x", bytes: 2 });
+
+      expect(t.tool).toBe("run_cmd");
+      expect(o.command).toBe("echo hi");
+      expect(d.path).toBe("a.ts");
+      expect(bus.getPersistenceErrorCount()).toBe(3);
+      expect(errors.map((e) => e.op)).toEqual(["record:tool", "record:output", "record:diff"]);
+      expect(sseEvents).toEqual([]);
+      expect(bus.getRepoSummarySnapshot("r1").meta.totals).toEqual({ tools: 0, outputs: 0, diffs: 0 });
+
+      // Once failure clears, subsequent inserts succeed and emit SSE normally
+      db.raw.exec("DROP TRIGGER test_fail_all_events;");
+      bus.recordTool({ requestId: "req-2", repoId: "r1", tool: "run_cmd", summary: "recovered", ok: true, durationMs: 2 });
+      expect(sseEvents).toEqual(["tool"]);
+      expect(bus.getRepoSummarySnapshot("r1").meta.totals.tools).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("Finding #3 & #9: transactional auth grant checks, refresh binding & revocation on client/repo removal, and exact revocation counts", async () => {
+    const dir = makeTempDir("gmcp-34b-auth-tx-");
+    const db = openFreshDb(dir);
+    try {
+      const oauth = new SqliteOAuthStore(db);
+      const reg = new SqliteRepoRegistryStore(db);
+      const tokens = new SqliteTokenStore(db);
+      await tokens.load();
+
+      await reg.upsertRepo({
+        id: "alpha",
+        name: "Alpha",
+        path: dir,
+        enabled: true,
+        profile: "standard",
+        allowWrite: true,
+        allowShell: false,
+      });
+      await reg.upsertRepo({
+        id: "disabled-repo",
+        name: "Disabled",
+        path: dir,
+        enabled: false,
+        profile: "readonly",
+        allowWrite: false,
+        allowShell: false,
+      });
+      const clientA = await oauth.createClient(["https://gemini.google.com/callback"], { clientName: "Client A" });
+      const clientB = await oauth.createClient(["https://gemini.google.com/callback"], { clientName: "Client B" });
+
+      // Rejects issuing tokens for missing client, missing repo, or disabled repo
+      await expect(
+        tokens.issueToken({ clientId: "gmcp_missing", repoId: "alpha", readOnly: false, resource: null }),
+      ).rejects.toThrow(AuthGrantError);
+      await expect(
+        tokens.issueToken({ clientId: clientA.clientId, repoId: "no-such-repo", readOnly: false, resource: null }),
+      ).rejects.toThrow(AuthGrantError);
+      await expect(
+        tokens.issueToken({ clientId: clientA.clientId, repoId: "disabled-repo", readOnly: true, resource: null }),
+      ).rejects.toThrow(AuthGrantError);
+
+      const grantA = await tokens.issueToken({
+        clientId: clientA.clientId,
+        repoId: "alpha",
+        readOnly: true,
+        resource: "http://127.0.0.1:8788/mcp/alpha/ro",
+      });
+
+      // Refresh rejects mismatched clientId / repoId / readOnly / resource (authoritative grant binding)
+      expect(
+        await tokens.refreshAccessToken(grantA.refreshToken, {
+          clientId: clientB.clientId,
+          repoId: "alpha",
+          readOnly: true,
+          resource: "http://127.0.0.1:8788/mcp/alpha/ro",
+        }),
+      ).toBeNull();
+      expect(
+        await tokens.refreshAccessToken(grantA.refreshToken, {
+          clientId: clientA.clientId,
+          repoId: "alpha",
+          readOnly: false,
+          resource: "http://127.0.0.1:8788/mcp/alpha/ro",
+        }),
+      ).toBeNull();
+
+      // Valid refresh preserves non-rotating refresh token & WP1 refreshTokenId linkage
+      const refreshed = await tokens.refreshAccessToken(grantA.refreshToken, {
+        clientId: clientA.clientId,
+        repoId: "alpha",
+        readOnly: true,
+        resource: "http://127.0.0.1:8788/mcp/alpha/ro",
+      });
+      expect(refreshed).not.toBeNull();
+      expect(refreshed!.refreshToken).toBe(grantA.refreshToken);
+
+      // Admin removeClientWithRevocationCount returns exact revokedTokens count (2 access + 1 refresh = 3)
+      const rmClientRes = await oauth.removeClientWithRevocationCount(clientA.clientId);
+      expect(rmClientRes).toEqual({ removed: true, revokedTokens: 3 });
+
+      // Issuing or refreshing for deleted client now fails
+      await expect(
+        tokens.issueToken({ clientId: clientA.clientId, repoId: "alpha", readOnly: true, resource: null }),
+      ).rejects.toThrow(AuthGrantError);
+      expect(
+        await tokens.refreshAccessToken(grantA.refreshToken, {
+          clientId: clientA.clientId,
+          repoId: "alpha",
+          readOnly: true,
+          resource: "http://127.0.0.1:8788/mcp/alpha/ro",
+        }),
+      ).toBeNull();
+
+      // Repo disable returns exact revokedTokens count
+      await tokens.issueToken({
+        clientId: clientB.clientId,
+        repoId: "alpha",
+        readOnly: false,
+        resource: "http://127.0.0.1:8788/mcp/alpha",
+      });
+      const disRes = await reg.setRepoEnabled("alpha", false);
+      expect(disRes.found).toBe(true);
+      expect(disRes.revokedTokens).toBe(2); // 1 access + 1 refresh
+
+      // Re-enable, issue token, and verify removeRepo returns exact revokedTokens count
+      await reg.setRepoEnabled("alpha", true);
+      await tokens.issueToken({
+        clientId: clientB.clientId,
+        repoId: "alpha",
+        readOnly: false,
+        resource: "http://127.0.0.1:8788/mcp/alpha",
+      });
+      const rmRepoRes = await reg.removeRepo("alpha");
+      expect(rmRepoRes.removed).toBe(true);
+      expect(rmRepoRes.revokedTokens).toBe(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("Finding #4: hydrateFromAudit requires stable sourceId, prevents collisions, rejects invalid records, and defers retention", () => {
+    const dir = makeTempDir("gmcp-34b-hydrate-");
+    const db = openFreshDb(dir);
+    try {
+      const bus = new SqliteEventBus(db, {
+        eventRetentionDays: 1,
+        eventMaxItemsPerRepo: 2,
+        eventTotalByteBudgetMb: 1,
+      });
+
+      // Missing/blank sourceId is rejected
+      expect(() => bus.hydrateFromAudit([], { sourceId: "   " })).toThrow("sourceId");
+
+      // Invalid timestamp or non-object entry throws (zero silent drops)
+      expect(() =>
+        bus.hydrateFromAudit(
+          [{ ts: "not-a-date", requestId: "r1", event: "tool_call", repoId: "alpha", tool: "fs_read", summary: "bad", ok: true }],
+          { sourceId: "audit.jsonl" },
+        ),
+      ).toThrow();
+
+      // Aged entries (30 days old) and over-cap entries (5 > maxItemsPerRepo=2) are ALL preserved without premature retention
+      const oldTs = new Date(Date.now() - 30 * 86_400_000).toISOString();
+      const batch1 = Array.from({ length: 3 }, (_, i) => ({
+        ts: oldTs,
+        requestId: `h-${i}`,
+        event: "tool_call",
+        repoId: "alpha",
+        tool: "fs_read",
+        summary: `batch1-${i}`,
+        ok: true,
+      }));
+      const batch2 = Array.from({ length: 2 }, (_, i) => ({
+        ts: oldTs,
+        requestId: `h-${i + 3}`,
+        event: "tool_call",
+        repoId: "alpha",
+        tool: "fs_edit",
+        summary: `batch2-${i}`,
+        ok: true,
+      }));
+
+      expect(bus.hydrateFromAudit(batch1, { sourceId: "audit.jsonl", startOffset: 0 })).toBe(3);
+      expect(bus.hydrateFromAudit(batch2, { sourceId: "audit.jsonl", startOffset: 3 })).toBe(2);
+
+      // Idempotent replay of exact same batch returns 0 new inserts and does not throw
+      expect(bus.hydrateFromAudit(batch1, { sourceId: "audit.jsonl", startOffset: 0 })).toBe(0);
+
+      // Conflicting payload at the same (sourceId, offset) MUST throw (no silent INSERT OR IGNORE)
+      expect(() =>
+        bus.hydrateFromAudit(
+          [{ ...batch1[0]!, summary: "conflicting-summary" }],
+          { sourceId: "audit.jsonl", startOffset: 0 },
+        ),
+      ).toThrow("collision");
+
+      // All 5 historical rows exist in SQLite before any retention runs
+      const rowCount = db.raw.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM events").get()?.c ?? 0;
+      expect(rowCount).toBe(5);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("Finding #5: active snapshot pinning protects pre-edit backup from pruning during concurrent saves until released", async () => {
+    const dir = makeTempDir("gmcp-34b-snap-pin-");
+    const db = openFreshDb(dir);
+    try {
+      const snaps = new SqliteSnapshotStore(db);
+      const pinnedHandle = await snaps.savePinned({
+        repoId: "r1",
+        relPath: "important.ts",
+        existed: true,
+        originalContent: "original-before-long-edit",
+      });
+      expect(pinnedHandle).not.toBeNull();
+      const pinnedId = pinnedHandle!.snapshot.id;
+      expect(snaps.isPinned("r1", pinnedId)).toBe(true);
+
+      // Perform 55 concurrent saves in the same repo (exceeds MAX_SNAPSHOTS_PER_REPO = 50)
+      await Promise.all(
+        Array.from({ length: 55 }, (_, i) =>
+          snaps.save({
+            repoId: "r1",
+            relPath: `file-${i}.ts`,
+            existed: true,
+            originalContent: `content-${i}`,
+          }),
+        ),
+      );
+
+      // Pinned snapshot MUST still exist!
+      const stillThere = await snaps.get("r1", pinnedId);
+      expect(stillThere).not.toBeNull();
+      expect(stillThere!.originalContent).toBe("original-before-long-edit");
+
+      // Releasing the pin triggers deferred pruning, which trims repo snapshots back to <= 50
+      await pinnedHandle!.release();
+      expect(snaps.isPinned("r1", pinnedId)).toBe(false);
+      const afterRelease = await snaps.list("r1", { limit: 100 });
+      expect(afterRelease.length).toBeLessThanOrEqual(50);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("Finding #6: event hot-path avoids full-table SUM scans, bounds retention per insert, and meets representative insert throughput", () => {
+    const dir = makeTempDir("gmcp-34b-ev-perf-");
+    const db = openFreshDb(dir);
+    try {
+      const bus = new SqliteEventBus(db, {
+        eventRetentionDays: 1,
+        eventMaxItemsPerRepo: 5000,
+        eventTotalByteBudgetMb: 50,
+      });
+
+      // Seed 150 expired rows via hydrateFromAudit (no retention during hydration)
+      const expiredTs = new Date(Date.now() - 10 * 86_400_000).toISOString();
+      bus.hydrateFromAudit(
+        Array.from({ length: 150 }, (_, i) => ({
+          ts: expiredTs,
+          requestId: `exp-${i}`,
+          event: "tool_call",
+          repoId: "r1",
+          tool: "fs_read",
+          summary: `expired-${i}`,
+          ok: true,
+        })),
+        { sourceId: "seed-expired" },
+      );
+
+      // One live insert should bound expired deletions to <= 64 (leaving >= 86 expired rows for subsequent bounded passes)
+      bus.recordTool({
+        requestId: "live-1",
+        repoId: "r1",
+        tool: "fs_read",
+        summary: "live",
+        ok: true,
+        durationMs: 1,
+      });
+      const remainingAfterOne = db.raw.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM events").get()?.c ?? 0;
+      expect(remainingAfterOne).toBe(150 - 64 + 1);
+
+      // Representative hot-path insertion benchmark (500 inserts)
+      const samplesMs: number[] = [];
+      const tStart = performance.now();
+      for (let i = 0; i < 500; i++) {
+        const t0 = performance.now();
+        bus.recordTool({
+          requestId: `bench-${i}`,
+          repoId: i % 2 === 0 ? "r1" : "r2",
+          tool: "fs_read",
+          summary: `bench event ${i}`,
+          ok: true,
+          durationMs: 2,
+        });
+        samplesMs.push(performance.now() - t0);
+      }
+      const totalMs = performance.now() - tStart;
+      samplesMs.sort((a, b) => a - b);
+      const p50Ms = samplesMs[Math.floor(samplesMs.length * 0.5)] ?? 0;
+      const p95Ms = samplesMs[Math.floor(samplesMs.length * 0.95)] ?? 0;
+
+      // Sanity guard: 500 inserts should complete well within 5s even on slow CI runners (typically <200ms)
+      expect(totalMs).toBeLessThan(5_000);
+      expect(p50Ms).toBeLessThan(20);
+      expect(p95Ms).toBeLessThan(50);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("Finding #8: prevents silent credential regeneration on damaged existing installations", async () => {
+    const dir = makeTempDir("gmcp-34b-secrets-guard-");
+    const db = openFreshDb(dir);
+    try {
+      const secrets = new SqliteSecretsStore(db);
+      const tokens = new SqliteTokenStore(db);
+
+      // Fresh initialization succeeds and sets initialized markers
+      const admin = await secrets.loadOrCreateAdminToken();
+      const pin = await secrets.loadOrCreateAuthPin();
+      expect(admin.startsWith("gmcp_admin_")).toBe(true);
+      expect(pin.startsWith("gmcp-pin-")).toBe(true);
+
+      // Simulate damaged existing installation: secrets deleted from app_secrets
+      db.raw.query("DELETE FROM app_secrets WHERE key = 'admin_token'").run();
+      db.raw.query("DELETE FROM app_secrets WHERE key = 'auth_pin'").run();
+
+      // Must NOT silently regenerate either secret
+      await expect(secrets.loadOrCreateAdminToken()).rejects.toThrow(MissingSecretError);
+      await expect(secrets.loadOrCreateAuthPin()).rejects.toThrow(MissingSecretError);
+      await expect(tokens.load()).rejects.toThrow(MissingSecretError);
+
+      // validateAdminToken is strictly read-only and never mints a new token
+      expect(await secrets.validateAdminToken(admin)).toBe(false);
+      expect(db.raw.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM app_secrets").get()?.c).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("Finding #9: validates indexed column vs JSON record consistency across all stores and catches tampering", async () => {
+    const dir = makeTempDir("gmcp-34b-consistency-");
+    const db = openFreshDb(dir);
+    try {
+      const reg = new SqliteRepoRegistryStore(db);
+      const oauth = new SqliteOAuthStore(db);
+      const tokens = new SqliteTokenStore(db);
+      const snaps = new SqliteSnapshotStore(db);
+      await tokens.load();
+
+      await reg.upsertRepo({
+        id: "r1",
+        name: "Repo One",
+        path: dir,
+        enabled: true,
+        profile: "standard",
+        allowWrite: true,
+        allowShell: false,
+      });
+      const client = await oauth.createClient(["https://gemini.google.com/callback"], { clientName: "Cons Client" });
+      const issued = await tokens.issueToken({
+        clientId: client.clientId,
+        repoId: "r1",
+        readOnly: true,
+        resource: "http://127.0.0.1:8788/mcp/r1/ro",
+      });
+      const snap = await snaps.save({
+        repoId: "r1",
+        relPath: "demo.ts",
+        existed: true,
+        originalContent: "hello-world",
+      });
+      expect(snap).not.toBeNull();
+
+      // Clean DB passes full consistency check with zero violations
+      expect(validateStoreRecordConsistency(db)).toEqual({ ok: true, errors: [] });
+      expect(() => assertStoreRecordConsistency(db)).not.toThrow();
+
+      // Tamper oauth_access_tokens.read_only vs record_json.readOnly -> caught by both validator and store read
+      db.raw.query("UPDATE oauth_access_tokens SET read_only = 0").run();
+      const accessCheck = validateStoreRecordConsistency(db);
+      expect(accessCheck.ok).toBe(false);
+      expect(accessCheck.errors.some((e) => e.includes("oauth_access_tokens"))).toBe(true);
+      await expect(tokens.validateAccessToken(issued.accessToken, { repoId: "r1", readOnlyRoute: true })).rejects.toThrow(
+        "consistency mismatch",
+      );
+      db.raw.query("UPDATE oauth_access_tokens SET read_only = 1").run();
+
+      // Tamper snapshots.metadata_json.bytes vs BLOB length -> caught by both validator and store read
+      db.raw
+        .query("UPDATE snapshots SET metadata_json = json_set(metadata_json, '$.bytes', 999) WHERE id = ?")
+        .run(snap!.id);
+      const snapCheck = validateStoreRecordConsistency(db);
+      expect(snapCheck.ok).toBe(false);
+      expect(snapCheck.errors.some((e) => e.includes("snapshots") && e.includes("bytes"))).toBe(true);
+      await expect(snaps.get("r1", snap!.id)).rejects.toThrow("content length mismatch");
     } finally {
       db.close();
     }

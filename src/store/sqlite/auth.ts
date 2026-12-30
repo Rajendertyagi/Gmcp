@@ -68,6 +68,106 @@ function pruneExpiredTokensInTx(db: GmcpDatabase, nowMs: number): void {
   pruneRefresh.run(nowMs);
 }
 
+export type AuthGrantErrorCode = "CLIENT_NOT_FOUND" | "REPO_NOT_FOUND" | "REPO_DISABLED";
+
+export class AuthGrantError extends Error {
+  readonly code: AuthGrantErrorCode;
+
+  constructor(code: AuthGrantErrorCode, message: string) {
+    super(message);
+    this.name = "AuthGrantError";
+    this.code = code;
+  }
+}
+
+interface RefreshTokenRow {
+  token_hash: string;
+  client_id: string | null;
+  repo_id: string | null;
+  read_only: number;
+  expires_ms: number;
+  record_json: string;
+}
+
+interface AccessTokenRow {
+  token_hash: string;
+  refresh_token_id: string;
+  client_id: string | null;
+  repo_id: string | null;
+  read_only: number;
+  expires_ms: number;
+  record_json: string;
+}
+
+function assertRefreshTokenConsistency(row: RefreshTokenRow, rec: StoredRefreshToken): void {
+  if (
+    (rec.clientId ?? null) !== row.client_id ||
+    (rec.repoId ?? null) !== row.repo_id ||
+    (rec.readOnly ? 1 : 0) !== row.read_only ||
+    Math.trunc(rec.expiresAt) !== row.expires_ms
+  ) {
+    throw new Error(
+      `OAuth refresh token consistency mismatch for ${row.token_hash.slice(0, 12)}: indexed columns disagree with record_json.`,
+    );
+  }
+}
+
+function assertAccessTokenConsistency(row: AccessTokenRow, rec: StoredAccessToken): void {
+  if (
+    rec.refreshTokenId !== row.refresh_token_id ||
+    (rec.clientId ?? null) !== row.client_id ||
+    (rec.repoId ?? null) !== row.repo_id ||
+    (rec.readOnly ? 1 : 0) !== row.read_only ||
+    Math.trunc(rec.expiresAt) !== row.expires_ms
+  ) {
+    throw new Error(
+      `OAuth access token consistency mismatch for ${row.token_hash.slice(0, 12)}: indexed columns disagree with record_json.`,
+    );
+  }
+}
+
+function isClientActiveInTx(db: GmcpDatabase, clientId: string): boolean {
+  const row = db.raw
+    .query<{ hit: number }, [string]>("SELECT 1 AS hit FROM oauth_clients WHERE client_id = ?")
+    .get(clientId);
+  return row !== null;
+}
+
+function checkRepoEnabledInTx(db: GmcpDatabase, repoId: string): "ok" | "not_found" | "disabled" {
+  const row = db.raw
+    .query<{ id: string; record_json: string }, [string]>(
+      "SELECT id, record_json FROM repositories WHERE id = ?",
+    )
+    .get(repoId);
+  if (!row) return "not_found";
+  const parsed = JSON.parse(row.record_json) as { id?: unknown; enabled?: unknown };
+  if (parsed.id !== row.id) {
+    throw new Error(
+      `Repository record consistency mismatch for "${row.id}": record_json.id="${String(parsed.id ?? "")}".`,
+    );
+  }
+  return parsed.enabled === true ? "ok" : "disabled";
+}
+
+function assertGrantPrincipalsActiveInTx(
+  db: GmcpDatabase,
+  clientId: string | null,
+  repoId: string | null,
+): void {
+  if (clientId !== null && !isClientActiveInTx(db, clientId)) {
+    throw new AuthGrantError("CLIENT_NOT_FOUND", `OAuth client "${clientId}" does not exist or was deleted.`);
+  }
+  if (repoId !== null) {
+    const repoState = checkRepoEnabledInTx(db, repoId);
+    if (repoState === "not_found") {
+      throw new AuthGrantError("REPO_NOT_FOUND", `Repository "${repoId}" does not exist or was removed.`);
+    }
+    if (repoState === "disabled") {
+      throw new AuthGrantError("REPO_DISABLED", `Repository "${repoId}" is disabled.`);
+    }
+  }
+}
+
 export class SqliteTokenStore {
   private readonly db: GmcpDatabase;
   private readonly secrets: SqliteSecretsStore;
@@ -82,11 +182,7 @@ export class SqliteTokenStore {
       this.db.immediate(() => {
         const now = Date.now();
         pruneExpiredTokensInTx(this.db, now);
-        let adminToken = this.secrets.getSecret("admin_token");
-        if (!adminToken) {
-          adminToken = `gmcp_admin_${randomBytes(24).toString("hex")}`;
-          this.secrets.setSecretInTx("admin_token", adminToken, now);
-        }
+        const adminToken = this.secrets.ensureAdminTokenInTx(now);
         return this.readDataSync(adminToken, now);
       }),
     );
@@ -96,18 +192,26 @@ export class SqliteTokenStore {
     const accessTokens: Record<string, StoredAccessToken> = {};
     const refreshTokens: Record<string, StoredRefreshToken> = {};
 
-    using accessStmt = this.db.raw.prepare<{ token_hash: string; record_json: string }, [number]>(
-      "SELECT token_hash, record_json FROM oauth_access_tokens WHERE expires_ms > ?",
-    );
-    for (const row of accessStmt.all(nowMs)) {
-      accessTokens[row.token_hash] = JSON.parse(row.record_json) as StoredAccessToken;
+    const accessRows = this.db.raw
+      .query<AccessTokenRow, [number]>(
+        "SELECT token_hash, refresh_token_id, client_id, repo_id, read_only, expires_ms, record_json FROM oauth_access_tokens WHERE expires_ms > ?",
+      )
+      .all(nowMs);
+    for (const row of accessRows) {
+      const rec = JSON.parse(row.record_json) as StoredAccessToken;
+      assertAccessTokenConsistency(row, rec);
+      accessTokens[row.token_hash] = rec;
     }
 
-    using refreshStmt = this.db.raw.prepare<{ token_hash: string; record_json: string }, [number]>(
-      "SELECT token_hash, record_json FROM oauth_refresh_tokens WHERE expires_ms > ?",
-    );
-    for (const row of refreshStmt.all(nowMs)) {
-      refreshTokens[row.token_hash] = JSON.parse(row.record_json) as StoredRefreshToken;
+    const refreshRows = this.db.raw
+      .query<RefreshTokenRow, [number]>(
+        "SELECT token_hash, client_id, repo_id, read_only, expires_ms, record_json FROM oauth_refresh_tokens WHERE expires_ms > ?",
+      )
+      .all(nowMs);
+    for (const row of refreshRows) {
+      const rec = JSON.parse(row.record_json) as StoredRefreshToken;
+      assertRefreshTokenConsistency(row, rec);
+      refreshTokens[row.token_hash] = rec;
     }
 
     return {
@@ -169,30 +273,34 @@ export class SqliteTokenStore {
     await this.db.withBusyRetry(() =>
       this.db.immediate(() => {
         pruneExpiredTokensInTx(this.db, now);
-        using insertRefresh = this.db.raw.prepare(
-          "INSERT INTO oauth_refresh_tokens (token_hash, client_id, repo_id, read_only, expires_ms, record_json) VALUES (?, ?, ?, ?, ?, ?)",
-        );
-        insertRefresh.run(
-          refreshHash,
-          params.clientId,
-          params.repoId,
-          params.readOnly ? 1 : 0,
-          Math.max(0, Math.trunc(refreshExpires)),
-          JSON.stringify(refreshRecord),
-        );
+        assertGrantPrincipalsActiveInTx(this.db, params.clientId, params.repoId);
 
-        using insertAccess = this.db.raw.prepare(
-          "INSERT INTO oauth_access_tokens (token_hash, refresh_token_id, client_id, repo_id, read_only, expires_ms, record_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        );
-        insertAccess.run(
-          accessHash,
-          refreshHash,
-          params.clientId,
-          params.repoId,
-          params.readOnly ? 1 : 0,
-          Math.max(0, Math.trunc(accessExpires)),
-          JSON.stringify(accessRecord),
-        );
+        this.db.raw
+          .query(
+            "INSERT INTO oauth_refresh_tokens (token_hash, client_id, repo_id, read_only, expires_ms, record_json) VALUES (?, ?, ?, ?, ?, ?)",
+          )
+          .run(
+            refreshHash,
+            params.clientId,
+            params.repoId,
+            params.readOnly ? 1 : 0,
+            Math.max(0, Math.trunc(refreshExpires)),
+            JSON.stringify(refreshRecord),
+          );
+
+        this.db.raw
+          .query(
+            "INSERT INTO oauth_access_tokens (token_hash, refresh_token_id, client_id, repo_id, read_only, expires_ms, record_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(
+            accessHash,
+            refreshHash,
+            params.clientId,
+            params.repoId,
+            params.readOnly ? 1 : 0,
+            Math.max(0, Math.trunc(accessExpires)),
+            JSON.stringify(accessRecord),
+          );
       }),
     );
 
@@ -207,27 +315,32 @@ export class SqliteTokenStore {
 
   async getRefreshToken(refreshToken: string): Promise<StoredRefreshToken | null> {
     const refreshHash = hashToken(refreshToken);
-    using stmt = this.db.raw.prepare<{ expires_ms: number; record_json: string }, [string]>(
-      "SELECT expires_ms, record_json FROM oauth_refresh_tokens WHERE token_hash = ?",
-    );
-    const row = stmt.get(refreshHash);
+    const row = this.db.raw
+      .query<RefreshTokenRow, [string]>(
+        "SELECT token_hash, client_id, repo_id, read_only, expires_ms, record_json FROM oauth_refresh_tokens WHERE token_hash = ?",
+      )
+      .get(refreshHash);
     if (!row) return null;
     if (row.expires_ms <= Date.now()) return null;
-    return JSON.parse(row.record_json) as StoredRefreshToken;
+    const rec = JSON.parse(row.record_json) as StoredRefreshToken;
+    assertRefreshTokenConsistency(row, rec);
+    return rec;
   }
 
   /**
    * Non-rotating refresh flow (for Google Gemini Persistent Linking):
    * keeps the exact same refresh_token active with sliding 90-day expiry and issues
    * a fresh access_token linked via refresh_token_id inside one IMMEDIATE transaction.
+   * Enforces the authoritative grant binding stored on the refresh token and verifies
+   * the client and repository are still active inside the same transaction.
    */
   async refreshAccessToken(
     refreshToken: string,
-    params: {
-      clientId: string | null;
-      repoId: string | null;
-      readOnly: boolean;
-      resource: string | null;
+    params?: {
+      clientId?: string | null;
+      repoId?: string | null;
+      readOnly?: boolean;
+      resource?: string | null;
       scope?: string;
     },
   ): Promise<TokenIssueResult | null> {
@@ -237,61 +350,81 @@ export class SqliteTokenStore {
         const now = Date.now();
         pruneExpiredTokensInTx(this.db, now);
 
-        using findStmt = this.db.raw.prepare<{ expires_ms: number; record_json: string }, [string]>(
-          "SELECT expires_ms, record_json FROM oauth_refresh_tokens WHERE token_hash = ?",
-        );
-        const row = findStmt.get(refreshHash);
+        const row = this.db.raw
+          .query<RefreshTokenRow, [string]>(
+            "SELECT token_hash, client_id, repo_id, read_only, expires_ms, record_json FROM oauth_refresh_tokens WHERE token_hash = ?",
+          )
+          .get(refreshHash);
         if (!row || row.expires_ms <= now) {
           if (row) {
-            using delExpired = this.db.raw.prepare("DELETE FROM oauth_refresh_tokens WHERE token_hash = ?");
-            delExpired.run(refreshHash);
+            this.db.raw.query("DELETE FROM oauth_refresh_tokens WHERE token_hash = ?").run(refreshHash);
+            this.db.raw.query("DELETE FROM oauth_access_tokens WHERE refresh_token_id = ?").run(refreshHash);
           }
           return null;
         }
 
         const existing = JSON.parse(row.record_json) as StoredRefreshToken;
+        assertRefreshTokenConsistency(row, existing);
+
+        // Enforce authoritative grant binding: caller params must never alter clientId, repoId, readOnly, or resource.
+        if (params) {
+          if (params.clientId !== undefined && params.clientId !== existing.clientId) return null;
+          if (params.repoId !== undefined && params.repoId !== existing.repoId) return null;
+          if (params.readOnly !== undefined && params.readOnly !== existing.readOnly) return null;
+          if (params.resource !== undefined && params.resource !== existing.resource) return null;
+        }
+
+        // Verify client still exists and repo is still registered & enabled in the SAME transaction.
+        const clientOk = existing.clientId === null || isClientActiveInTx(this.db, existing.clientId);
+        const repoOk = existing.repoId === null || checkRepoEnabledInTx(this.db, existing.repoId) === "ok";
+        if (!clientOk || !repoOk) {
+          this.db.raw.query("DELETE FROM oauth_refresh_tokens WHERE token_hash = ?").run(refreshHash);
+          this.db.raw.query("DELETE FROM oauth_access_tokens WHERE refresh_token_id = ?").run(refreshHash);
+          return null;
+        }
+
         const nextRefreshExpires = now + REFRESH_TTL_MS;
         const updatedRefresh: StoredRefreshToken = {
           ...existing,
           expiresAt: nextRefreshExpires,
         };
 
-        using updateRefresh = this.db.raw.prepare(
-          "UPDATE oauth_refresh_tokens SET expires_ms = ?, record_json = ? WHERE token_hash = ?",
-        );
-        updateRefresh.run(Math.trunc(nextRefreshExpires), JSON.stringify(updatedRefresh), refreshHash);
+        this.db.raw
+          .query("UPDATE oauth_refresh_tokens SET expires_ms = ?, record_json = ? WHERE token_hash = ?")
+          .run(Math.trunc(nextRefreshExpires), JSON.stringify(updatedRefresh), refreshHash);
 
         const accessToken = `at_${randomBytes(28).toString("hex")}`;
         const accessHash = hashToken(accessToken);
         const accessExpires = now + ACCESS_TTL_MS;
         const accessRecord: StoredAccessToken = {
-          clientId: params.clientId,
-          repoId: params.repoId,
-          readOnly: params.readOnly,
-          resource: params.resource,
+          clientId: existing.clientId,
+          repoId: existing.repoId,
+          readOnly: existing.readOnly,
+          resource: existing.resource,
           expiresAt: accessExpires,
           refreshTokenId: refreshHash,
         };
 
-        using insertAccess = this.db.raw.prepare(
-          "INSERT INTO oauth_access_tokens (token_hash, refresh_token_id, client_id, repo_id, read_only, expires_ms, record_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        );
-        insertAccess.run(
-          accessHash,
-          refreshHash,
-          params.clientId,
-          params.repoId,
-          params.readOnly ? 1 : 0,
-          Math.trunc(accessExpires),
-          JSON.stringify(accessRecord),
-        );
+        this.db.raw
+          .query(
+            "INSERT INTO oauth_access_tokens (token_hash, refresh_token_id, client_id, repo_id, read_only, expires_ms, record_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(
+            accessHash,
+            refreshHash,
+            existing.clientId,
+            existing.repoId,
+            existing.readOnly ? 1 : 0,
+            Math.trunc(accessExpires),
+            JSON.stringify(accessRecord),
+          );
 
         return {
           accessToken,
           refreshToken,
           expiresInSeconds: Math.floor(ACCESS_TTL_MS / 1000),
-          scope: params.scope ?? "mcp",
-          resource: params.resource,
+          scope: params?.scope ?? "mcp",
+          resource: existing.resource,
         };
       }),
     );
@@ -302,10 +435,12 @@ export class SqliteTokenStore {
     return this.db.withBusyRetry(() =>
       this.db.immediate(() => {
         pruneExpiredTokensInTx(this.db, Date.now());
-        using delRefresh = this.db.raw.prepare("DELETE FROM oauth_refresh_tokens WHERE token_hash = ?");
-        using delAccess = this.db.raw.prepare("DELETE FROM oauth_access_tokens WHERE refresh_token_id = ?");
-        const r = delRefresh.run(refreshHash).changes;
-        const a = delAccess.run(refreshHash).changes;
+        const r = this.db.raw
+          .query("DELETE FROM oauth_refresh_tokens WHERE token_hash = ?")
+          .run(refreshHash).changes;
+        const a = this.db.raw
+          .query("DELETE FROM oauth_access_tokens WHERE refresh_token_id = ?")
+          .run(refreshHash).changes;
         return r + a;
       }),
     );
@@ -318,14 +453,15 @@ export class SqliteTokenStore {
     if (!token) return { ok: false, reason: "missing" };
     const tokenHash = hashToken(token);
     const row = this.db.raw
-      .query<{ expires_ms: number; record_json: string }, [string]>(
-        "SELECT expires_ms, record_json FROM oauth_access_tokens WHERE token_hash = ?",
+      .query<AccessTokenRow, [string]>(
+        "SELECT token_hash, refresh_token_id, client_id, repo_id, read_only, expires_ms, record_json FROM oauth_access_tokens WHERE token_hash = ?",
       )
       .get(tokenHash);
     if (!row) return { ok: false, reason: "invalid" };
     if (row.expires_ms <= Date.now()) return { ok: false, reason: "expired" };
 
     const rec = JSON.parse(row.record_json) as StoredAccessToken;
+    assertAccessTokenConsistency(row, rec);
 
     // Binding rules (exact parity with TokenStore):
     // - On universal route (expected.repoId === null), reject repo-pinned tokens.
@@ -357,11 +493,14 @@ export class SqliteTokenStore {
     const now = Date.now();
     const out: TokenSummary[] = [];
 
-    using accessStmt = this.db.raw.prepare<{ token_hash: string; record_json: string }, [number]>(
-      "SELECT token_hash, record_json FROM oauth_access_tokens WHERE expires_ms > ?",
-    );
-    for (const row of accessStmt.all(now)) {
+    const accessRows = this.db.raw
+      .query<AccessTokenRow, [number]>(
+        "SELECT token_hash, refresh_token_id, client_id, repo_id, read_only, expires_ms, record_json FROM oauth_access_tokens WHERE expires_ms > ?",
+      )
+      .all(now);
+    for (const row of accessRows) {
       const v = JSON.parse(row.record_json) as StoredAccessToken;
+      assertAccessTokenConsistency(row, v);
       out.push({
         id: summaryIdFromHash(row.token_hash),
         kind: "access",
@@ -373,11 +512,14 @@ export class SqliteTokenStore {
       });
     }
 
-    using refreshStmt = this.db.raw.prepare<{ token_hash: string; record_json: string }, [number]>(
-      "SELECT token_hash, record_json FROM oauth_refresh_tokens WHERE expires_ms > ?",
-    );
-    for (const row of refreshStmt.all(now)) {
+    const refreshRows = this.db.raw
+      .query<RefreshTokenRow, [number]>(
+        "SELECT token_hash, client_id, repo_id, read_only, expires_ms, record_json FROM oauth_refresh_tokens WHERE expires_ms > ?",
+      )
+      .all(now);
+    for (const row of refreshRows) {
       const v = JSON.parse(row.record_json) as StoredRefreshToken;
+      assertRefreshTokenConsistency(row, v);
       out.push({
         id: summaryIdFromHash(row.token_hash),
         kind: "refresh",
@@ -601,17 +743,21 @@ export class SqliteOAuthStore {
 
   /**
    * Atomically deletes the OAuth client AND revokes all associated access and refresh
-   * tokens in one IMMEDIATE transaction. Clears matching in-memory auth codes ONLY
-   * after the transaction commits.
+   * tokens in one IMMEDIATE transaction, returning both `removed` and the exact
+   * `revokedTokens` count required by the admin API. Clears matching in-memory auth
+   * codes ONLY after the transaction commits.
    */
-  async removeClient(clientId: string): Promise<boolean> {
-    const removed = await this.db.withBusyRetry(() =>
+  async removeClientWithRevocationCount(
+    clientId: string,
+  ): Promise<{ removed: boolean; revokedTokens: number }> {
+    const result = await this.db.withBusyRetry(() =>
       this.db.immediate(() => {
-        using delClient = this.db.raw.prepare("DELETE FROM oauth_clients WHERE client_id = ?");
-        const changes = delClient.run(clientId).changes;
+        const changes = this.db.raw
+          .query("DELETE FROM oauth_clients WHERE client_id = ?")
+          .run(clientId).changes;
         // Always revoke any tokens tied to clientId in the same transaction.
-        revokeTokensByClientInTx(this.db, clientId);
-        return changes > 0;
+        const revokedTokens = revokeTokensByClientInTx(this.db, clientId);
+        return { removed: changes > 0, revokedTokens };
       }),
     );
 
@@ -619,7 +765,16 @@ export class SqliteOAuthStore {
     for (const [code, rec] of this.codes) {
       if (rec.clientId === clientId) this.codes.delete(code);
     }
-    return removed;
+    return result;
+  }
+
+  /**
+   * Drop-in parity wrapper returning `boolean`. Admin callers needing the atomic
+   * revocation count should use `removeClientWithRevocationCount()`.
+   */
+  async removeClient(clientId: string): Promise<boolean> {
+    const res = await this.removeClientWithRevocationCount(clientId);
+    return res.removed;
   }
 
   createAuthCode(params: Omit<AuthCodeRecord, "code" | "expiresAt">): AuthCodeRecord {

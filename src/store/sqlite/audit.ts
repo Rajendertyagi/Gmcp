@@ -38,6 +38,7 @@ export class SqliteAuditLog {
   private readonly maxBytes: () => number;
   private currentGenBytes: number | null = null;
   private cachedGeneration: number | null = null;
+  private writeQueue: Promise<void> = Promise.resolve();
   private readonly dailyCache = new Map<string, { expiresAt: number; value: DailyAuditCountsResult }>();
 
   constructor(db: GmcpDatabase, maxBytes: () => number) {
@@ -49,10 +50,18 @@ export class SqliteAuditLog {
     return this.db.dbPath;
   }
 
-  async flush(): Promise<void> {
-    // SQLite writes are committed synchronously inside IMMEDIATE transactions.
+  private enqueueWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.writeQueue.then(fn, fn);
+    this.writeQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
+  async flush(): Promise<void> {
+    await this.writeQueue;
+  }
   private readCurrentGenerationSync(): number {
     const row = this.db.raw
       .query<{ current_generation: number }, []>(
@@ -82,56 +91,65 @@ export class SqliteAuditLog {
   }
 
   async append(entry: AuditEntry): Promise<void> {
-    const redacted = redactValue(entry) as AuditEntry;
-    const recordJson = JSON.stringify(redacted);
-    const lineBytes = Buffer.byteLength(`${recordJson}\n`, "utf8");
-    const tsMs = parseTsMs(typeof redacted.ts === "string" ? redacted.ts : new Date().toISOString());
-    const repoId = typeof redacted.repoId === "string" && redacted.repoId ? redacted.repoId : null;
-    const tool = typeof redacted.tool === "string" && redacted.tool ? redacted.tool : null;
-    const okVal = redacted.ok === true ? 1 : 0;
+    return this.enqueueWrite(async () => {
+      const redacted = redactValue(entry) as AuditEntry;
+      const recordJson = JSON.stringify(redacted);
+      const lineBytes = Buffer.byteLength(`${recordJson}\n`, "utf8");
+      const tsMs = parseTsMs(typeof redacted.ts === "string" ? redacted.ts : new Date().toISOString());
+      const repoId = typeof redacted.repoId === "string" && redacted.repoId ? redacted.repoId : null;
+      const tool = typeof redacted.tool === "string" && redacted.tool ? redacted.tool : null;
+      const okVal = redacted.ok === true ? 1 : 0;
 
-    const committed = await this.db.withBusyRetry(() =>
-      this.db.immediate(() => {
-        let gen = this.readCurrentGenerationSync();
-        let genBytes = this.readCurrentGenBytesSync(gen);
-        const limit = Math.max(1, this.maxBytes());
-        let didRotate = false;
+      try {
+        const committed = await this.db.withBusyRetry(() =>
+          this.db.immediate(() => {
+            let gen = this.readCurrentGenerationSync();
+            let genBytes = this.readCurrentGenBytesSync(gen);
+            const limit = Math.max(1, this.maxBytes());
+            let didRotate = false;
 
-        // Match AuditLog rotation semantics: rotate before appending when current generation exceeds limit.
-        if (genBytes > limit) {
-          gen = gen + 1;
-          this.db.raw
-            .query("UPDATE audit_meta SET current_generation = ? WHERE singleton = 1")
-            .run(gen);
+            // Match AuditLog rotation semantics: rotate before appending when current generation exceeds limit.
+            if (genBytes > limit) {
+              gen = gen + 1;
+              this.db.raw
+                .query("UPDATE audit_meta SET current_generation = ? WHERE singleton = 1")
+                .run(gen);
 
-          if (gen >= 2) {
-            this.db.raw.query("DELETE FROM audit_events WHERE generation < ?").run(gen - 1);
-          }
+              if (gen >= 2) {
+                this.db.raw.query("DELETE FROM audit_events WHERE generation < ?").run(gen - 1);
+              }
 
-          genBytes = 0;
-          didRotate = true;
+              genBytes = 0;
+              didRotate = true;
+            }
+
+            this.db.raw
+              .query(
+                "INSERT INTO audit_events (generation, repo_id, ts_ms, tool, ok, record_json, byte_size) VALUES (?, ?, ?, ?, ?, ?, ?)",
+              )
+              .run(gen, repoId, tsMs, tool, okVal, recordJson, lineBytes);
+
+            return { didRotate, nextGen: gen, nextGenBytes: genBytes + lineBytes };
+          }),
+        );
+
+        // Update in-memory byte/generation cache and invalidate daily cache strictly AFTER commit.
+        this.cachedGeneration = committed.nextGen;
+        this.currentGenBytes = committed.nextGenBytes;
+        if (committed.didRotate) {
+          this.dailyCache.clear();
         }
-
-        this.db.raw
-          .query(
-            "INSERT INTO audit_events (generation, repo_id, ts_ms, tool, ok, record_json, byte_size) VALUES (?, ?, ?, ?, ?, ?, ?)",
-          )
-          .run(gen, repoId, tsMs, tool, okVal, recordJson, lineBytes);
-
-        return { didRotate, nextGen: gen, nextGenBytes: genBytes + lineBytes };
-      }),
-    );
-
-    // Update in-memory byte/generation cache and invalidate daily cache strictly AFTER commit.
-    this.cachedGeneration = committed.nextGen;
-    this.currentGenBytes = committed.nextGenBytes;
-    if (committed.didRotate) {
-      this.dailyCache.clear();
-    }
+      } catch (err) {
+        // Force fresh DB byte sum on the next serialized write after any failed/rolled-back attempt.
+        this.cachedGeneration = null;
+        this.currentGenBytes = null;
+        throw err;
+      }
+    });
   }
 
   /**
-   * Generates a JSONL tail from the current audit generation (ordered chronologically,
+   * Generates a JSONL tail from the current audit generation (ordered in append order,
    * bounded by `maxBytes` from the end, matching `AuditLog.tail()`).
    */
   async tail(maxBytes: number): Promise<string> {
@@ -139,13 +157,15 @@ export class SqliteAuditLog {
     if (limit === 0) return "";
     const gen = this.readCurrentGenerationSync();
 
-    using stmt = this.db.raw.prepare<{ record_json: string; byte_size: number }, [number]>(
-      "SELECT record_json, byte_size FROM audit_events WHERE generation = ? ORDER BY ts_ms DESC, seq DESC",
+    using stmt = this.db.raw.prepare<{ generation: number; record_json: string; byte_size: number }, []>(
+      "SELECT generation, record_json, byte_size FROM audit_events ORDER BY seq DESC",
     );
 
     const linesDesc: string[] = [];
     let totalBytes = 0;
-    for (const row of stmt.iterate(gen)) {
+    for (const row of stmt.iterate()) {
+      if (row.generation < gen) break;
+      if (row.generation !== gen) continue;
       linesDesc.push(row.record_json);
       totalBytes += row.byte_size;
       if (totalBytes >= limit) break;
@@ -163,63 +183,67 @@ export class SqliteAuditLog {
    * resets current-generation byte counter, and clears the 60s dailyCounts cache after commit.
    */
   async clear(): Promise<void> {
-    const nextGen = await this.db.withBusyRetry(() =>
-      this.db.immediate(() => {
-        const gen = this.readCurrentGenerationSync();
-        const bumped = gen + 1;
-        this.db.raw
-          .query("UPDATE audit_meta SET current_generation = ? WHERE singleton = 1")
-          .run(bumped);
+    return this.enqueueWrite(async () => {
+      try {
+        const nextGen = await this.db.withBusyRetry(() =>
+          this.db.immediate(() => {
+            const gen = this.readCurrentGenerationSync();
+            const bumped = gen + 1;
+            this.db.raw
+              .query("UPDATE audit_meta SET current_generation = ? WHERE singleton = 1")
+              .run(bumped);
 
-        if (bumped >= 2) {
-          this.db.raw.query("DELETE FROM audit_events WHERE generation < ?").run(bumped - 1);
-        }
+            if (bumped >= 2) {
+              this.db.raw.query("DELETE FROM audit_events WHERE generation < ?").run(bumped - 1);
+            }
 
-        return bumped;
-      }),
-    );
+            return bumped;
+          }),
+        );
 
-    // Update in-memory state strictly AFTER commit.
-    this.currentGenBytes = 0;
-    this.cachedGeneration = nextGen;
-    this.dailyCache.clear();
+        // Update in-memory state strictly AFTER commit.
+        this.currentGenBytes = 0;
+        this.cachedGeneration = nextGen;
+        this.dailyCache.clear();
+      } catch (err) {
+        this.cachedGeneration = null;
+        this.currentGenBytes = null;
+        throw err;
+      }
+    });
   }
 
+  /**
+   * Queries the trailing `maxReadBytes` window of the current audit generation in reverse
+   * append order (`seq DESC`), matching legacy `AuditLog.query()` byte-budget and ordering semantics.
+   */
   async query(filter: AuditQueryFilter = {}, maxReadBytes = 524_288): Promise<AuditEntry[]> {
     const readBudget = Math.max(0, Math.trunc(maxReadBytes));
     if (readBudget === 0) return [];
     const gen = this.readCurrentGenerationSync();
     const limit = Math.max(1, Math.min(filter.limit ?? 200, 2000));
     const q = filter.q?.trim().toLowerCase() ?? "";
-    const whereParts: string[] = [];
-    const params: Array<string | number> = [];
 
-    if (filter.repoId) {
-      whereParts.push("repo_id = ?");
-      params.push(filter.repoId);
-    }
-    whereParts.push("generation = ?");
-    params.push(gen);
-
-    if (filter.tool) {
-      whereParts.push("tool = ?");
-      params.push(filter.tool);
-    }
-    if (filter.ok !== undefined) {
-      whereParts.push("ok = ?");
-      params.push(filter.ok ? 1 : 0);
-    }
-
-    const sql = `SELECT record_json, byte_size FROM audit_events WHERE ${whereParts.join(" AND ")} ORDER BY ts_ms DESC, seq DESC`;
-    using stmt = this.db.raw.prepare<{ record_json: string; byte_size: number }, Array<string | number>>(sql);
+    using stmt = this.db.raw.prepare<
+      { generation: number; repo_id: string | null; tool: string | null; ok: number | null; record_json: string; byte_size: number },
+      []
+    >(
+      "SELECT generation, repo_id, tool, ok, record_json, byte_size FROM audit_events ORDER BY seq DESC",
+    );
 
     const items: AuditEntry[] = [];
     let readBytes = 0;
-    for (const row of stmt.iterate(...params)) {
-      if (readBudget > 0 && readBytes > 0 && readBytes + row.byte_size > readBudget) {
+    for (const row of stmt.iterate()) {
+      if (row.generation < gen) break;
+      if (row.generation !== gen) continue;
+      if (readBytes + row.byte_size > readBudget) {
         break;
       }
       readBytes += row.byte_size;
+
+      if (filter.repoId && row.repo_id !== filter.repoId) continue;
+      if (filter.tool && row.tool !== filter.tool) continue;
+      if (filter.ok !== undefined && (row.ok === 1) !== filter.ok) continue;
 
       const parsed = JSON.parse(row.record_json) as AuditEntry;
       if (q) {
@@ -227,13 +251,13 @@ export class SqliteAuditLog {
           `${parsed.tool ?? ""} ${parsed.repoId ?? ""} ${parsed.summary ?? ""} ${parsed.error ?? ""} ${parsed.requestId ?? ""}`.toLowerCase();
         if (!hay.includes(q)) continue;
       }
+
       items.push(parsed);
       if (items.length >= limit) break;
     }
 
     return items;
   }
-
   /**
    * Read-only aggregation of daily ok/fail counts across current and previous generation
    * (`current_generation` and `current_generation - 1`, matching `audit.jsonl` + `audit.1.jsonl`),

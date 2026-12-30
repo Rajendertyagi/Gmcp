@@ -26,8 +26,22 @@ import type { GmcpDatabase } from "../database.ts";
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const EVICTION_BATCH_SIZE = 128;
+const HOT_PATH_EXPIRED_LIMIT = 64;
+const HOT_PATH_KIND_CAP_LIMIT = 64;
+const HOT_PATH_EVICTION_LIMIT = 64;
 
 type EventKind = "tool" | "output" | "diff";
+
+export interface SqliteEventBusOptions {
+  onPersistenceError?: (err: unknown, context: string) => void;
+}
+
+export interface HydrateFromAuditOptions {
+  /** Mandatory stable source identifier (e.g. "audit.jsonl" or "audit.1.jsonl"). */
+  sourceId: string;
+  /** Zero-based starting line/record offset for multi-batch migration without ID collisions. */
+  startOffset?: number;
+}
 
 function clip(text: string, max: number): string {
   const safe = redactString(text);
@@ -39,6 +53,17 @@ function parseTsMs(ts: string): number {
   const parsed = Date.parse(ts);
   if (Number.isFinite(parsed) && parsed >= 0) return Math.trunc(parsed);
   return Date.now();
+}
+
+function parseStrictTsMs(ts: unknown, index: number): number {
+  if (typeof ts !== "string" || ts.trim().length === 0) {
+    throw new Error(`Migration audit entry #${index} is missing a valid ISO timestamp.`);
+  }
+  const parsed = Date.parse(ts);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new Error(`Migration audit entry #${index} has an invalid timestamp "${ts}".`);
+  }
+  return Math.trunc(parsed);
 }
 
 function buildPolicy(limits?: Partial<AppLimits>): EventHistoryPolicy {
@@ -54,6 +79,7 @@ function buildPolicy(limits?: Partial<AppLimits>): EventHistoryPolicy {
 
 export class SqliteEventBus {
   private readonly db: GmcpDatabase;
+  private readonly onPersistenceError: ((err: unknown, context: string) => void) | undefined;
   // Ephemeral runtime state stays strictly in memory.
   private readonly activeCalls = new Map<string, ActiveCall>();
   private readonly panelByRepo = new Map<string, PanelState>();
@@ -62,17 +88,36 @@ export class SqliteEventBus {
 
   private policy: EventHistoryPolicy;
   private evictedBySize = false;
+  private cachedTotalBytes: number | null = null;
+  private persistenceErrorCount = 0;
 
-  constructor(db: GmcpDatabase, limits?: Partial<AppLimits>) {
+  constructor(db: GmcpDatabase, limits?: Partial<AppLimits>, options?: SqliteEventBusOptions) {
     this.db = db;
     this.policy = buildPolicy(limits);
+    this.onPersistenceError = options?.onPersistenceError;
   }
 
   getPolicy(): EventHistoryPolicy {
     return { ...this.policy };
   }
 
-  getTotalBytes(): number {
+  getPersistenceErrorCount(): number {
+    return this.persistenceErrorCount;
+  }
+
+  private reportPersistenceError(err: unknown, context: string): void {
+    this.persistenceErrorCount++;
+    this.cachedTotalBytes = null;
+    if (this.onPersistenceError) {
+      try {
+        this.onPersistenceError(err, context);
+      } catch {
+        // Error observer failures must never affect MCP calls.
+      }
+    }
+  }
+
+  private queryTotalBytesFromDb(): number {
     return (
       this.db.raw
         .query<{ total: number }, []>("SELECT COALESCE(SUM(byte_size), 0) AS total FROM events")
@@ -80,7 +125,28 @@ export class SqliteEventBus {
     );
   }
 
-  private applyEvictionStateAfterCommit(sizeEvicted: number, remainingBytes: number, budgetBytes?: number): void {
+  private readTotalBytesInTx(): number {
+    if (this.cachedTotalBytes !== null) {
+      return this.cachedTotalBytes;
+    }
+    return this.queryTotalBytesFromDb();
+  }
+
+  getTotalBytes(): number {
+    if (this.cachedTotalBytes !== null) {
+      return this.cachedTotalBytes;
+    }
+    const total = this.queryTotalBytesFromDb();
+    this.cachedTotalBytes = total;
+    return total;
+  }
+
+  private applyEvictionStateAfterCommit(
+    sizeEvicted: number,
+    remainingBytes: number,
+    budgetBytes?: number,
+  ): void {
+    this.cachedTotalBytes = Math.max(0, remainingBytes);
     if (sizeEvicted > 0) {
       this.evictedBySize = true;
     } else if (remainingBytes === 0 || (budgetBytes !== undefined && remainingBytes <= budgetBytes)) {
@@ -98,41 +164,61 @@ export class SqliteEventBus {
       eventMaxDiffChars: limits.eventMaxDiffChars ?? this.policy.maxDiffChars,
     });
     const budgetBytes = nextPolicy.totalByteBudgetMb * 1024 * 1024;
-    const { pruned, sizeEvicted, remainingBytes } = this.db.immediate(() =>
-      this.pruneAllInTx(Date.now(), nextPolicy),
-    );
-    // Update in-memory policy & eviction flag strictly AFTER commit.
-    this.policy = nextPolicy;
-    this.applyEvictionStateAfterCommit(sizeEvicted, remainingBytes, budgetBytes);
-    return { pruned };
+    try {
+      const { pruned, sizeEvicted, remainingBytes } = this.db.immediate(() =>
+        this.pruneAllInTx(Date.now(), nextPolicy),
+      );
+      // Update in-memory policy & eviction flag strictly AFTER commit.
+      this.policy = nextPolicy;
+      this.applyEvictionStateAfterCommit(sizeEvicted, remainingBytes, budgetBytes);
+      return { pruned };
+    } catch (err) {
+      this.cachedTotalBytes = null;
+      throw err;
+    }
   }
 
-  private pruneRepoKindCapInTx(repoId: string, kind: EventKind, maxItems: number): number {
+  private pruneRepoKindCapInTx(
+    repoId: string,
+    kind: EventKind,
+    maxItems: number,
+    maxDeletions?: number,
+  ): { removed: number; freedBytes: number } {
     const cnt =
       this.db.raw
         .query<{ cnt: number }, [string, string]>(
           "SELECT COUNT(*) AS cnt FROM events WHERE repo_id = ? AND kind = ?",
         )
         .get(repoId, kind)?.cnt ?? 0;
-    if (cnt <= maxItems) return 0;
-    const excess = cnt - maxItems;
-    return this.db.raw
-      .query(
-        "DELETE FROM events WHERE kind = ? AND id IN (SELECT id FROM events WHERE repo_id = ? AND kind = ? ORDER BY ts_ms ASC, id ASC LIMIT ?)",
+    if (cnt <= maxItems) return { removed: 0, freedBytes: 0 };
+    const excess = maxDeletions !== undefined ? Math.min(cnt - maxItems, maxDeletions) : cnt - maxItems;
+    const rows = this.db.raw
+      .query<{ id: string; byte_size: number }, [string, string, number]>(
+        "SELECT id, byte_size FROM events WHERE repo_id = ? AND kind = ? ORDER BY ts_ms ASC, id ASC LIMIT ?",
       )
-      .run(kind, repoId, kind, excess).changes;
+      .all(repoId, kind, excess);
+    if (rows.length === 0) return { removed: 0, freedBytes: 0 };
+
+    const delByPk = this.db.raw.query("DELETE FROM events WHERE kind = ? AND id = ?");
+    let removed = 0;
+    let freedBytes = 0;
+    for (const row of rows) {
+      if (delByPk.run(kind, row.id).changes > 0) {
+        removed++;
+        freedBytes += row.byte_size;
+      }
+    }
+    return { removed, freedBytes };
   }
 
   private evictOverBudgetInTx(
     policy: EventHistoryPolicy,
+    initialTotalBytes: number,
+    maxDeletions?: number,
   ): { pruned: PrunedCounts; remainingBytes: number; sizeEvicted: number } {
     const budgetBytes = policy.totalByteBudgetMb * 1024 * 1024;
     const pruned: PrunedCounts = { tools: 0, outputs: 0, diffs: 0 };
-
-    let totalBytes =
-      this.db.raw
-        .query<{ total: number }, []>("SELECT COALESCE(SUM(byte_size), 0) AS total FROM events")
-        .get()?.total ?? 0;
+    let totalBytes = initialTotalBytes;
     let sizeEvicted = 0;
 
     if (totalBytes > budgetBytes) {
@@ -142,16 +228,22 @@ export class SqliteEventBus {
       const delByPk = this.db.raw.query("DELETE FROM events WHERE kind = ? AND id = ?");
 
       while (totalBytes > budgetBytes) {
-        const batch = oldestStmt.all(EVICTION_BATCH_SIZE);
+        const remainingCap =
+          maxDeletions !== undefined ? maxDeletions - sizeEvicted : EVICTION_BATCH_SIZE;
+        if (remainingCap <= 0) break;
+        const batchSize = Math.min(EVICTION_BATCH_SIZE, remainingCap);
+        const batch = oldestStmt.all(batchSize);
         if (batch.length === 0) break;
         for (const row of batch) {
           if (totalBytes <= budgetBytes) break;
-          delByPk.run(row.kind, row.id);
-          totalBytes = Math.max(0, totalBytes - row.byte_size);
-          sizeEvicted++;
-          if (row.kind === "tool") pruned.tools++;
-          else if (row.kind === "output") pruned.outputs++;
-          else pruned.diffs++;
+          if (maxDeletions !== undefined && sizeEvicted >= maxDeletions) break;
+          if (delByPk.run(row.kind, row.id).changes > 0) {
+            totalBytes = Math.max(0, totalBytes - row.byte_size);
+            sizeEvicted++;
+            if (row.kind === "tool") pruned.tools++;
+            else if (row.kind === "output") pruned.outputs++;
+            else pruned.diffs++;
+          }
         }
       }
     }
@@ -189,14 +281,15 @@ export class SqliteEventBus {
       )
       .all(maxItems);
     for (const grp of overCapGroups) {
-      const removed = this.pruneRepoKindCapInTx(grp.repo_id, grp.kind, maxItems);
+      const { removed } = this.pruneRepoKindCapInTx(grp.repo_id, grp.kind, maxItems);
       if (grp.kind === "tool") pruned.tools += removed;
       else if (grp.kind === "output") pruned.outputs += removed;
       else pruned.diffs += removed;
     }
 
-    // 3. Enforce global UTF-8 byte budget.
-    const evicted = this.evictOverBudgetInTx(policy);
+    // 3. Enforce global UTF-8 byte budget (explicit policy convergence recomputes exact DB total).
+    const currentTotal = this.queryTotalBytesFromDb();
+    const evicted = this.evictOverBudgetInTx(policy, currentTotal);
     pruned.tools += evicted.pruned.tools;
     pruned.outputs += evicted.pruned.outputs;
     pruned.diffs += evicted.pruned.diffs;
@@ -211,6 +304,7 @@ export class SqliteEventBus {
   /**
    * Keeps read paths (`getPage`, `getGlobalSnapshot`, `getOutputById`, etc.) strictly
    * read-only unless expired rows actually exist (checked via `events_retention` index).
+   * Transient write errors during opportunistic expiry sweeps never break read callers.
    */
   private pruneExpiredIfNeeded(nowMs = Date.now()): void {
     const cutoffMs = nowMs - this.policy.retentionDays * MS_PER_DAY;
@@ -218,10 +312,14 @@ export class SqliteEventBus {
       .query<{ hit: number }, [number]>("SELECT 1 AS hit FROM events WHERE ts_ms < ? LIMIT 1")
       .get(cutoffMs);
     if (hit) {
-      const { sizeEvicted, remainingBytes } = this.db.immediate(() =>
-        this.pruneAllInTx(nowMs, this.policy),
-      );
-      this.applyEvictionStateAfterCommit(sizeEvicted, remainingBytes);
+      try {
+        const { sizeEvicted, remainingBytes } = this.db.immediate(() =>
+          this.pruneAllInTx(nowMs, this.policy),
+        );
+        this.applyEvictionStateAfterCommit(sizeEvicted, remainingBytes);
+      } catch (err) {
+        this.reportPersistenceError(err, "pruneExpiredIfNeeded");
+      }
     }
   }
 
@@ -338,24 +436,56 @@ export class SqliteEventBus {
     summaryJson: string,
     payloadJson: string,
     byteSize: number,
-  ): void {
-    const { sizeEvicted, remainingBytes } = this.db.immediate(() => {
-      const cutoffMs = Date.now() - this.policy.retentionDays * MS_PER_DAY;
-      if (tsMs >= cutoffMs) {
-        this.db.raw
-          .query(
-            "INSERT INTO events (kind, id, repo_id, ts_ms, summary_json, payload_json, byte_size) VALUES (?, ?, ?, ?, ?, ?, ?)",
-          )
-          .run(kind, id, repoId, tsMs, summaryJson, payloadJson, byteSize);
-      }
+  ): boolean {
+    try {
+      const committed = this.db.immediate(() => {
+        const cutoffMs = Date.now() - this.policy.retentionDays * MS_PER_DAY;
+        let totalBytes = this.readTotalBytesInTx();
 
-      // Prune expired rows and enforce per-repo-per-kind cap + global UTF-8 byte budget.
-      this.db.raw.query("DELETE FROM events WHERE ts_ms < ?").run(cutoffMs);
-      this.pruneRepoKindCapInTx(repoId, kind, this.policy.maxItemsPerRepo);
-      return this.evictOverBudgetInTx(this.policy);
-    });
-    // Update in-memory eviction flag strictly AFTER commit.
-    this.applyEvictionStateAfterCommit(sizeEvicted, remainingBytes);
+        if (tsMs >= cutoffMs) {
+          this.db.raw
+            .query(
+              "INSERT INTO events (kind, id, repo_id, ts_ms, summary_json, payload_json, byte_size) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .run(kind, id, repoId, tsMs, summaryJson, payloadJson, byteSize);
+          totalBytes += byteSize;
+        }
+
+        // Bounded hot-path expiry sweep via events_retention index (never unbounded).
+        const expiredBatch = this.db.raw
+          .query<{ kind: EventKind; id: string; byte_size: number }, [number, number]>(
+            "SELECT kind, id, byte_size FROM events WHERE ts_ms < ? ORDER BY ts_ms ASC, id ASC, kind ASC LIMIT ?",
+          )
+          .all(cutoffMs, HOT_PATH_EXPIRED_LIMIT);
+        if (expiredBatch.length > 0) {
+          const delByPk = this.db.raw.query("DELETE FROM events WHERE kind = ? AND id = ?");
+          for (const row of expiredBatch) {
+            if (delByPk.run(row.kind, row.id).changes > 0) {
+              totalBytes = Math.max(0, totalBytes - row.byte_size);
+            }
+          }
+        }
+
+        // Bounded per-repo-per-kind cap enforcement.
+        const capRes = this.pruneRepoKindCapInTx(
+          repoId,
+          kind,
+          this.policy.maxItemsPerRepo,
+          HOT_PATH_KIND_CAP_LIMIT,
+        );
+        totalBytes = Math.max(0, totalBytes - capRes.freedBytes);
+
+        // Bounded global UTF-8 byte budget eviction (O(1) skip when under budget; zero SUM scan).
+        return this.evictOverBudgetInTx(this.policy, totalBytes, HOT_PATH_EVICTION_LIMIT);
+      });
+
+      // Update in-memory byte total and eviction flag strictly AFTER commit.
+      this.applyEvictionStateAfterCommit(committed.sizeEvicted, committed.remainingBytes);
+      return true;
+    } catch (err) {
+      this.reportPersistenceError(err, `record:${kind}`);
+      return false;
+    }
   }
 
   recordTool(event: Omit<ToolEvent, "id" | "ts"> & { ts?: string }): ToolEvent {
@@ -370,11 +500,21 @@ export class SqliteEventBus {
     const byteSize = Buffer.byteLength(payloadJson, "utf8");
     const tsMs = parseTsMs(item.ts);
 
-    this.insertAndRetainSync("tool", item.id, item.repoId, tsMs, payloadJson, payloadJson, byteSize);
+    const committed = this.insertAndRetainSync(
+      "tool",
+      item.id,
+      item.repoId,
+      tsMs,
+      payloadJson,
+      payloadJson,
+      byteSize,
+    );
 
-    // Emit SSE strictly AFTER commit.
-    this.emit(event.repoId, { type: "tool", item });
-    this.emitGlobal({ type: "tool", item });
+    // Emit SSE strictly AFTER commit; never emit for rolled-back writes.
+    if (committed) {
+      this.emit(event.repoId, { type: "tool", item });
+      this.emitGlobal({ type: "tool", item });
+    }
     return item;
   }
 
@@ -393,11 +533,21 @@ export class SqliteEventBus {
     const byteSize = Buffer.byteLength(payloadJson, "utf8");
     const tsMs = parseTsMs(item.ts);
 
-    this.insertAndRetainSync("output", item.id, item.repoId, tsMs, summaryJson, payloadJson, byteSize);
+    const committed = this.insertAndRetainSync(
+      "output",
+      item.id,
+      item.repoId,
+      tsMs,
+      summaryJson,
+      payloadJson,
+      byteSize,
+    );
 
-    // Emit SSE strictly AFTER commit.
-    this.emit(event.repoId, { type: "output", item });
-    this.emitGlobal({ type: "output", item: summary });
+    // Emit SSE strictly AFTER commit; never emit for rolled-back writes.
+    if (committed) {
+      this.emit(event.repoId, { type: "output", item });
+      this.emitGlobal({ type: "output", item: summary });
+    }
     return item;
   }
 
@@ -414,11 +564,21 @@ export class SqliteEventBus {
     const byteSize = Buffer.byteLength(payloadJson, "utf8");
     const tsMs = parseTsMs(item.ts);
 
-    this.insertAndRetainSync("diff", item.id, item.repoId, tsMs, summaryJson, payloadJson, byteSize);
+    const committed = this.insertAndRetainSync(
+      "diff",
+      item.id,
+      item.repoId,
+      tsMs,
+      summaryJson,
+      payloadJson,
+      byteSize,
+    );
 
-    // Emit SSE strictly AFTER commit.
-    this.emit(event.repoId, { type: "diff", item });
-    this.emitGlobal({ type: "diff", item: summary });
+    // Emit SSE strictly AFTER commit; never emit for rolled-back writes.
+    if (committed) {
+      this.emit(event.repoId, { type: "diff", item });
+      this.emitGlobal({ type: "diff", item: summary });
+    }
     return item;
   }
 
@@ -713,68 +873,107 @@ export class SqliteEventBus {
   }
 
   /**
-   * Idempotent audit-to-tool-event hydration helper (used by migration / parity tests).
-   * Does not emit SSE events. Uses deterministic IDs when provided.
+   * Strict, deterministic audit-to-tool-event migration hydration helper.
+   * - Requires an explicit stable `sourceId` (and optional `startOffset` for multi-batch imports);
+   *   never generates random IDs.
+   * - Strictly validates every entry (tool, repoId, ts); zero silent drops.
+   * - Rejects payload collisions on identical IDs instead of silently ignoring via INSERT OR IGNORE;
+   *   exact duplicate replays are idempotent.
+   * - Never runs retention, per-repo cap pruning, or byte-budget eviction during hydration so
+   *   migration parity verification sees 100% of historical entries.
+   * - Never emits SSE events.
    */
-  hydrateFromAudit(entries: AuditEntry[], stableIdPrefix?: string): number {
-    const cutoffMs = Date.now() - this.policy.retentionDays * MS_PER_DAY;
-    const maxItems = this.policy.maxItemsPerRepo;
+  hydrateFromAudit(entries: AuditEntry[], options: HydrateFromAuditOptions): number {
+    const sourceId = typeof options?.sourceId === "string" ? options.sourceId.trim() : "";
+    if (!sourceId) {
+      throw new Error("hydrateFromAudit requires a non-empty stable sourceId.");
+    }
+    const startOffset = options.startOffset ?? 0;
+    if (!Number.isInteger(startOffset) || startOffset < 0) {
+      throw new Error("hydrateFromAudit startOffset must be a non-negative integer.");
+    }
 
-    const committed = this.db.immediate(() => {
-      let count = 0;
-      const insertedPerRepo = new Map<string, number>();
-      const existingCountStmt = this.db.raw.query<{ cnt: number }, [string]>(
-        "SELECT COUNT(*) AS cnt FROM events WHERE repo_id = ? AND kind = 'tool'",
-      );
-      const insertStmt = this.db.raw.query(
-        "INSERT OR IGNORE INTO events (kind, id, repo_id, ts_ms, summary_json, payload_json, byte_size) VALUES ('tool', ?, ?, ?, ?, ?, ?)",
-      );
+    // Pre-validate all entries before opening the transaction so invalid inputs fail atomically.
+    const prepared: Array<{
+      id: string;
+      repoId: string;
+      tsMs: number;
+      json: string;
+      bytes: number;
+    }> = [];
+    const seenIds = new Set<string>();
 
-      for (let i = 0; i < entries.length; i++) {
-        const entry = entries[i]!;
-        if (typeof entry.tool !== "string" || !entry.tool) continue;
-        if (typeof entry.repoId !== "string" || !entry.repoId) continue;
-        const ts = typeof entry.ts === "string" ? entry.ts : new Date().toISOString();
-        const tsMs = parseTsMs(ts);
-        if (tsMs < cutoffMs) continue;
-
-        let repoCount = insertedPerRepo.get(entry.repoId);
-        if (repoCount === undefined) {
-          repoCount = existingCountStmt.get(entry.repoId)?.cnt ?? 0;
-          insertedPerRepo.set(entry.repoId, repoCount);
-        }
-        if (repoCount >= maxItems) continue;
-
-        const id = stableIdPrefix ? `${stableIdPrefix}:${i}` : Bun.randomUUIDv7();
-        const item: ToolEvent = {
-          id,
-          requestId: typeof entry.requestId === "string" ? entry.requestId : "",
-          repoId: entry.repoId,
-          tool: entry.tool,
-          summary: clip(typeof entry.summary === "string" ? entry.summary : "", 240),
-          ok: Boolean(entry.ok),
-          durationMs: typeof entry.durationMs === "number" ? entry.durationMs : 0,
-          ts,
-          ...(typeof entry.error === "string" && entry.error ? { error: clip(entry.error, 500) } : {}),
-        };
-        const json = JSON.stringify(item);
-        const bytes = Buffer.byteLength(json, "utf8");
-        const changes = insertStmt.run(id, item.repoId, tsMs, json, json, bytes).changes;
-        if (changes > 0) {
-          insertedPerRepo.set(entry.repoId, repoCount + 1);
-          count++;
-        }
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry || typeof entry !== "object") {
+        throw new Error(`Migration audit entry #${startOffset + i} is not an object.`);
       }
+      if (typeof entry.tool !== "string" || entry.tool.trim().length === 0) {
+        throw new Error(`Migration audit entry #${startOffset + i} is missing a valid tool name.`);
+      }
+      if (typeof entry.repoId !== "string" || entry.repoId.trim().length === 0) {
+        throw new Error(`Migration audit entry #${startOffset + i} is missing a valid repoId.`);
+      }
+      const tsMs = parseStrictTsMs(entry.ts, startOffset + i);
+      const rawId = (entry as unknown as { id?: unknown }).id;
+      const explicitId = typeof rawId === "string" && rawId.trim().length > 0 ? rawId.trim() : null;
+      const id = explicitId ?? `${sourceId}:${startOffset + i}`;
+      if (seenIds.has(id)) {
+        throw new Error(`Duplicate migration event ID "${id}" within batch.`);
+      }
+      seenIds.add(id);
 
-      const evicted = this.evictOverBudgetInTx(this.policy);
-      return {
-        count,
-        sizeEvicted: evicted.sizeEvicted,
-        remainingBytes: evicted.remainingBytes,
+      const item: ToolEvent = {
+        id,
+        requestId: typeof entry.requestId === "string" ? entry.requestId : "",
+        repoId: entry.repoId,
+        tool: entry.tool,
+        summary: clip(typeof entry.summary === "string" ? entry.summary : "", 240),
+        ok: Boolean(entry.ok),
+        durationMs: typeof entry.durationMs === "number" ? entry.durationMs : 0,
+        ts: entry.ts,
+        ...(typeof entry.error === "string" && entry.error ? { error: clip(entry.error, 500) } : {}),
       };
-    });
+      const json = JSON.stringify(item);
+      const bytes = Buffer.byteLength(json, "utf8");
+      prepared.push({ id, repoId: item.repoId, tsMs, json, bytes });
+    }
 
-    this.applyEvictionStateAfterCommit(committed.sizeEvicted, committed.remainingBytes);
-    return committed.count;
+    try {
+      const committed = this.db.immediate(() => {
+        let count = 0;
+        let addedBytes = 0;
+        const existingStmt = this.db.raw.query<{ payload_json: string }, [string]>(
+          "SELECT payload_json FROM events WHERE kind = 'tool' AND id = ?",
+        );
+        const insertStmt = this.db.raw.query(
+          "INSERT INTO events (kind, id, repo_id, ts_ms, summary_json, payload_json, byte_size) VALUES ('tool', ?, ?, ?, ?, ?, ?)",
+        );
+
+        for (const rec of prepared) {
+          const existing = existingStmt.get(rec.id);
+          if (existing) {
+            if (existing.payload_json === rec.json) {
+              continue; // Exact idempotent replay
+            }
+            throw new Error(
+              `Migration event ID collision for "tool:${rec.id}": existing payload differs from incoming record.`,
+            );
+          }
+          insertStmt.run(rec.id, rec.repoId, rec.tsMs, rec.json, rec.json, rec.bytes);
+          count++;
+          addedBytes += rec.bytes;
+        }
+
+        const totalBytes = this.readTotalBytesInTx() + addedBytes;
+        return { count, totalBytes };
+      });
+
+      this.cachedTotalBytes = committed.totalBytes;
+      return committed.count;
+    } catch (err) {
+      this.cachedTotalBytes = null;
+      throw err;
+    }
   }
 }
