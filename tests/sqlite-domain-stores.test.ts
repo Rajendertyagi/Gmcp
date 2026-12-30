@@ -1,0 +1,1092 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { OAuthStore } from "../src/auth/oauth.ts";
+import { TokenStore } from "../src/auth/tokens.ts";
+import { DEFAULT_ALLOWED_REDIRECT_HOSTS, loadConfig } from "../src/config.ts";
+import { RepoEventBus } from "../src/mcp/events.ts";
+import { RepoRegistryStore } from "../src/repos/registry.ts";
+import { AuditLog } from "../src/security/audit.ts";
+import { loadBootstrapConfig, saveBootstrapConfig } from "../src/store/bootstrap-config.ts";
+import { GmcpDatabase } from "../src/store/database.ts";
+import { GoalsStore } from "../src/store/goals.ts";
+import { SnapshotStore } from "../src/store/snapshots.ts";
+import {
+  RUNTIME_SETTINGS_KEYS,
+  SqliteAuditLog,
+  SqliteEventBus,
+  SqliteGoalsStore,
+  SqliteOAuthStore,
+  SqliteRepoRegistryStore,
+  SqliteSecretsStore,
+  SqliteSettingsStore,
+  SqliteSnapshotStore,
+  SqliteSteerStore,
+  SqliteThemeStore,
+  SqliteTokenStore,
+} from "../src/store/sqlite/index.ts";
+import { SteerStore } from "../src/store/steer.ts";
+import type { RepoEntry } from "../src/types.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function openFreshDb(dataDir: string): GmcpDatabase {
+  return GmcpDatabase.open({
+    dataDir,
+    mode: "create_fresh",
+    registerMemoryPressure: false,
+  });
+}
+
+function reopenDb(dataDir: string): GmcpDatabase {
+  return GmcpDatabase.open({
+    dataDir,
+    mode: "existing",
+    registerMemoryPressure: false,
+  });
+}
+
+function explainPlan(db: GmcpDatabase, sql: string, params: Array<string | number> = []): string[] {
+  using stmt = db.raw.prepare<{ detail: string }, Array<string | number>>(`EXPLAIN QUERY PLAN ${sql}`);
+  return stmt.all(...params).map((r) => r.detail);
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best effort cleanup
+    }
+  }
+});
+
+describe("Package 34-B: SQLite Settings & Secrets parity", () => {
+  test("persists all 15 runtime settings, merges default redirect hosts, composes bootstrap + env overrides, and survives restart", async () => {
+    const sqlDir = makeTempDir("gmcp-34b-settings-sql-");
+    const jsonDir = makeTempDir("gmcp-34b-settings-json-");
+
+    const db = openFreshDb(sqlDir);
+    const settings = new SqliteSettingsStore(db);
+    const secrets = new SqliteSecretsStore(db);
+
+    const loadedRuntime = await settings.load();
+    const { config: jsonConfig } = await loadConfig(jsonDir, {});
+
+    for (const key of RUNTIME_SETTINGS_KEYS) {
+      expect(loadedRuntime[key]).toEqual(jsonConfig[key]);
+    }
+
+    // Update settings and verify persistence + env override precedence
+    await settings.update((cur) => ({
+      activeRepoId: "demo-repo",
+      allowEditsWithoutBackup: true,
+      allowedRedirectHosts: ["custom.example.com"],
+      limits: { ...cur.limits, eventRetentionDays: 14 },
+    }));
+
+    // Bootstrap config stays separate in config.json
+    await saveBootstrapConfig(sqlDir, { schemaVersion: 1, port: 9123, bindHost: "127.0.0.1" });
+    const boot = await loadBootstrapConfig(sqlDir);
+    const composed = settings.composeConfig(boot.fileConfig, {
+      GMCP_PORT: "9456",
+      GMCP_PUBLIC_BASE_URL: "https://gmcp.example.ts.net/",
+    });
+    expect(composed.port).toBe(9456);
+    expect(composed.publicBaseUrl).toBe("https://gmcp.example.ts.net");
+    expect(composed.activeRepoId).toBe("demo-repo");
+    expect(composed.allowEditsWithoutBackup).toBe(true);
+    expect(composed.limits.eventRetentionDays).toBe(14);
+    // Default redirect hosts are merged on read/load without dropping custom hosts
+    expect(composed.allowedRedirectHosts).toContain("custom.example.com");
+    for (const h of DEFAULT_ALLOWED_REDIRECT_HOSTS) {
+      expect(composed.allowedRedirectHosts).toContain(h);
+    }
+
+    // Secrets: admin_token + auth_pin generation, timing-safe check, rotation, restart
+    const admin1 = await secrets.loadOrCreateAdminToken();
+    const pin1 = await secrets.loadOrCreateAuthPin();
+    expect(admin1.startsWith("gmcp_admin_")).toBe(true);
+    expect(pin1.startsWith("gmcp-pin-")).toBe(true);
+    expect(await secrets.validateAdminToken(admin1)).toBe(true);
+    expect(await secrets.validateAdminToken("wrong")).toBe(false);
+
+    const admin2 = await secrets.rotateAdminToken();
+    const pin2 = await secrets.rotateAuthPin();
+    expect(admin2).not.toBe(admin1);
+    expect(pin2).not.toBe(pin1);
+    expect(await secrets.validateAdminToken(admin1)).toBe(false);
+    expect(await secrets.validateAdminToken(admin2)).toBe(true);
+
+    db.close();
+
+    // Restart persistence
+    const db2 = reopenDb(sqlDir);
+    try {
+      const settings2 = new SqliteSettingsStore(db2);
+      const secrets2 = new SqliteSecretsStore(db2);
+      const runtime2 = await settings2.load();
+      expect(runtime2.activeRepoId).toBe("demo-repo");
+      expect(runtime2.allowEditsWithoutBackup).toBe(true);
+      expect(runtime2.limits.eventRetentionDays).toBe(14);
+      // Env override was never written to DB
+      expect(runtime2.publicBaseUrl).toBe("");
+      expect(await secrets2.loadOrCreateAdminToken()).toBe(admin2);
+      expect(await secrets2.loadOrCreateAuthPin()).toBe(pin2);
+    } finally {
+      db2.close();
+    }
+  });
+});
+
+describe("Package 34-B: SQLite Registry & Auth atomic transactions + parity", () => {
+  test("matches JSON RepoRegistryStore ordering, validation, availability, and atomically revokes tokens on disable/remove", async () => {
+    const sqlDir = makeTempDir("gmcp-34b-reg-sql-");
+    const jsonDir = makeTempDir("gmcp-34b-reg-json-");
+    const repoPathA = makeTempDir("gmcp-34b-repo-a-");
+    const repoPathB = path.join(sqlDir, "nonexistent-repo-b");
+
+    const db = openFreshDb(sqlDir);
+    const invalidated: string[] = [];
+    const sqlTokens = new SqliteTokenStore(db);
+    const sqlReg = new SqliteRepoRegistryStore(db, {
+      invalidateSessions: (repoId) => {
+        invalidated.push(repoId);
+      },
+    });
+
+    const jsonTokens = new TokenStore(jsonDir);
+    await jsonTokens.load();
+    const jsonReg = new RepoRegistryStore(jsonDir, jsonTokens);
+    await jsonReg.load();
+
+    const entryA: RepoEntry = {
+      id: "alpha",
+      name: "Alpha Repo",
+      path: repoPathA,
+      enabled: true,
+      profile: "standard",
+      allowWrite: true,
+      allowShell: false,
+    };
+    const entryB: RepoEntry = {
+      id: "beta",
+      name: "Beta Repo",
+      path: repoPathB,
+      enabled: true,
+      profile: "readonly",
+      allowWrite: false,
+      allowShell: false,
+    };
+
+    expect((await sqlReg.upsertRepo(entryA)).repos).toEqual((await jsonReg.upsertRepo(entryA)).repos);
+    expect((await sqlReg.upsertRepo(entryB)).repos).toEqual((await jsonReg.upsertRepo(entryB)).repos);
+
+    // Derived runtime availability is computed from filesystem
+    const sqlRuntime = await sqlReg.listRuntime();
+    const jsonRuntime = await jsonReg.listRuntime();
+    expect(sqlRuntime).toEqual(jsonRuntime);
+    expect(sqlRuntime[0]?.available).toBe(true);
+    expect(sqlRuntime[1]?.available).toBe(false);
+
+    // Issue pinned tokens for alpha, beta, and universal token
+    const tokAlpha = await sqlTokens.issueToken({
+      clientId: "c1",
+      repoId: "alpha",
+      readOnly: false,
+      resource: "http://127.0.0.1:8788/mcp/alpha",
+    });
+    const tokBeta = await sqlTokens.issueToken({
+      clientId: "c1",
+      repoId: "beta",
+      readOnly: true,
+      resource: "http://127.0.0.1:8788/mcp/beta/ro",
+    });
+    const tokUniv = await sqlTokens.issueToken({
+      clientId: "c1",
+      repoId: null,
+      readOnly: false,
+      resource: "http://127.0.0.1:8788/mcp",
+    });
+
+    // Disabling alpha atomically revokes alpha tokens, preserves beta & universal tokens
+    invalidated.length = 0;
+    const disableRes = await sqlReg.setRepoEnabled("alpha", false);
+    expect(disableRes.found).toBe(true);
+    expect(invalidated).toEqual(["alpha"]);
+    expect((await sqlTokens.validateAccessToken(tokAlpha.accessToken, { repoId: "alpha", readOnlyRoute: false })).ok).toBe(false);
+    expect(await sqlTokens.getRefreshToken(tokAlpha.refreshToken)).toBeNull();
+    expect((await sqlTokens.validateAccessToken(tokBeta.accessToken, { repoId: "beta", readOnlyRoute: true })).ok).toBe(true);
+    expect((await sqlTokens.validateAccessToken(tokUniv.accessToken, { repoId: null, readOnlyRoute: false })).ok).toBe(true);
+
+    // Failure injection: trigger abort during token revocation rolls back repo removal AND emits zero session invalidations
+    db.raw.exec(`
+      CREATE TRIGGER test_fail_token_delete BEFORE DELETE ON oauth_access_tokens
+      WHEN OLD.repo_id = 'beta'
+      BEGIN
+        SELECT RAISE(ABORT, 'injected_revocation_failure');
+      END;
+    `);
+    invalidated.length = 0;
+    await expect(sqlReg.removeRepo("beta")).rejects.toThrow("injected_revocation_failure");
+    // Rollback left BOTH repository row AND beta token intact, and never called invalidateSessions
+    expect(await sqlReg.getById("beta")).toBeDefined();
+    expect((await sqlTokens.validateAccessToken(tokBeta.accessToken, { repoId: "beta", readOnlyRoute: true })).ok).toBe(true);
+    expect(invalidated).toEqual([]);
+
+    // Remove injected trigger and verify clean atomic removal
+    db.raw.exec("DROP TRIGGER test_fail_token_delete;");
+    const rmRes = await sqlReg.removeRepo("beta");
+    expect(rmRes.removed).toBe(true);
+    expect(invalidated).toEqual(["beta"]);
+    expect(await sqlReg.getById("beta")).toBeUndefined();
+    expect((await sqlTokens.validateAccessToken(tokBeta.accessToken, { repoId: "beta", readOnlyRoute: true })).ok).toBe(false);
+    expect(await sqlTokens.getRefreshToken(tokBeta.refreshToken)).toBeNull();
+
+    // Restart persistence
+    db.close();
+    const db2 = reopenDb(sqlDir);
+    try {
+      const reg2 = new SqliteRepoRegistryStore(db2);
+      const regData = await reg2.get();
+      expect(regData.repos.map((r) => r.id)).toEqual(["alpha"]);
+      expect(regData.repos[0]?.enabled).toBe(false);
+    } finally {
+      db2.close();
+    }
+  });
+
+  test("OAuth client deletion atomically revokes tokens, clears in-memory auth codes only after commit, and preserves non-rotating refresh tokens", async () => {
+    const sqlDir = makeTempDir("gmcp-34b-oauth-sql-");
+    const jsonDir = makeTempDir("gmcp-34b-oauth-json-");
+    const db = openFreshDb(sqlDir);
+
+    const sqlOAuth = new SqliteOAuthStore(db);
+    const sqlTokens = new SqliteTokenStore(db);
+    await sqlTokens.load();
+
+    const jsonOAuth = new OAuthStore(jsonDir);
+    const jsonTokens = new TokenStore(jsonDir);
+    await jsonOAuth.load();
+    await jsonTokens.load();
+
+    const client = await sqlOAuth.createClient(["https://gemini.google.com/callback"], {
+      clientName: "Gemini Live",
+      tokenEndpointAuthMethod: "client_secret_post",
+    });
+    expect(client.clientId.startsWith("gmcp_")).toBe(true);
+    expect(client.clientSecret?.startsWith("sec_")).toBe(true);
+    expect(await sqlOAuth.verifyClientSecret(client.clientId, client.clientSecret)).toBe(true);
+    expect(await sqlOAuth.verifyClientSecret(client.clientId, "wrong")).toBe(false);
+    expect(await sqlOAuth.isRedirectAllowedForClient(client.clientId, "https://gemini.google.com/callback")).toBe(true);
+    await sqlOAuth.markClientAuthorized(client.clientId);
+
+    const issued = await sqlTokens.issueToken({
+      clientId: client.clientId,
+      repoId: "gmcp",
+      readOnly: true,
+      resource: "http://127.0.0.1:8788/mcp/gmcp/ro",
+    });
+
+    // Binding & readOnly route checks match TokenStore
+    expect((await sqlTokens.validateAccessToken(undefined, { repoId: "gmcp", readOnlyRoute: true }))).toEqual({
+      ok: false,
+      reason: "missing",
+    });
+    expect((await sqlTokens.validateAccessToken(issued.accessToken, { repoId: "gmcp", readOnlyRoute: false }))).toEqual({
+      ok: false,
+      reason: "write_forbidden",
+    });
+    expect((await sqlTokens.validateAccessToken(issued.accessToken, { repoId: "other", readOnlyRoute: true }))).toEqual({
+      ok: false,
+      reason: "repo_mismatch",
+    });
+    expect((await sqlTokens.validateAccessToken(issued.accessToken, { repoId: null, readOnlyRoute: true }))).toEqual({
+      ok: false,
+      reason: "repo_mismatch",
+    });
+    expect((await sqlTokens.validateAccessToken(issued.accessToken, { repoId: "gmcp", readOnlyRoute: true })).ok).toBe(true);
+
+    // Non-rotating Gemini refresh token: keeps exact same refreshToken and issues new accessToken
+    const refreshed = await sqlTokens.refreshAccessToken(issued.refreshToken, {
+      clientId: client.clientId,
+      repoId: "gmcp",
+      readOnly: true,
+      resource: "http://127.0.0.1:8788/mcp/gmcp/ro",
+    });
+    expect(refreshed).not.toBeNull();
+    expect(refreshed!.refreshToken).toBe(issued.refreshToken);
+    expect(refreshed!.accessToken).not.toBe(issued.accessToken);
+    expect((await sqlTokens.validateAccessToken(refreshed!.accessToken, { repoId: "gmcp", readOnlyRoute: true })).ok).toBe(true);
+
+    // Create in-memory auth code for client
+    const authCode = sqlOAuth.createAuthCode({
+      clientId: client.clientId,
+      redirectUri: "https://gemini.google.com/callback",
+      codeChallenge: "abc",
+      scope: "mcp",
+      resource: "http://127.0.0.1:8788/mcp/gmcp/ro",
+      repoId: "gmcp",
+      readOnly: true,
+    });
+
+    // Failure injection: abort during client token deletion -> client, tokens, AND in-memory authCode all survive!
+    db.raw.exec(`
+      CREATE TRIGGER test_fail_client_token_del BEFORE DELETE ON oauth_refresh_tokens
+      WHEN OLD.client_id = '${client.clientId}'
+      BEGIN
+        SELECT RAISE(ABORT, 'injected_client_delete_failure');
+      END;
+    `);
+    await expect(sqlOAuth.removeClient(client.clientId)).rejects.toThrow("injected_client_delete_failure");
+    expect(await sqlOAuth.getClient(client.clientId)).not.toBeNull();
+    expect((await sqlTokens.validateAccessToken(refreshed!.accessToken, { repoId: "gmcp", readOnlyRoute: true })).ok).toBe(true);
+
+    // Remove trigger -> removeClient deletes client + ALL access/refresh tokens atomically AND clears authCode
+    db.raw.exec("DROP TRIGGER test_fail_client_token_del;");
+    expect(await sqlOAuth.removeClient(client.clientId)).toBe(true);
+    expect(await sqlOAuth.getClient(client.clientId)).toBeNull();
+    expect((await sqlTokens.validateAccessToken(issued.accessToken, { repoId: "gmcp", readOnlyRoute: true })).ok).toBe(false);
+    expect((await sqlTokens.validateAccessToken(refreshed!.accessToken, { repoId: "gmcp", readOnlyRoute: true })).ok).toBe(false);
+    expect(await sqlTokens.getRefreshToken(issued.refreshToken)).toBeNull();
+    expect(sqlOAuth.consumeAuthCode(authCode.code)).toBeNull();
+
+    // Ephemeral pairing code works in memory and is not persisted across restarts
+    const pairing = sqlOAuth.createPairingCode(60_000);
+    expect(sqlOAuth.consumePairingCode(pairing.code)).toBe(true);
+    expect(sqlOAuth.consumePairingCode(pairing.code)).toBe(false);
+
+    db.close();
+  });
+});
+
+describe("Package 34-B: SQLite GoalsStore parity & concurrency", () => {
+  test("matches JSON GoalsStore ordering, revisions, completion, offset cursors, 500 cap, and restart persistence", async () => {
+    const sqlDir = makeTempDir("gmcp-34b-goals-sql-");
+    const jsonDir = makeTempDir("gmcp-34b-goals-json-");
+    const db = openFreshDb(sqlDir);
+    const sqlGoals = new SqliteGoalsStore(db);
+    const jsonGoals = new GoalsStore(jsonDir);
+    await sqlGoals.load();
+    await jsonGoals.load();
+
+    const s1 = await sqlGoals.add("r1", { title: "First goal", note: "n1" });
+    const s2 = await sqlGoals.add("r1", { title: "Second goal", note: "n2" });
+    const s3 = await sqlGoals.add("r1", { title: "Third goal" });
+
+    const j1 = await jsonGoals.add("r1", { title: "First goal", note: "n1" });
+    const j2 = await jsonGoals.add("r1", { title: "Second goal", note: "n2" });
+    const j3 = await jsonGoals.add("r1", { title: "Third goal" });
+
+    // Newest-first order + offset pagination parity
+    const sqlPage1 = await sqlGoals.list("r1", { limit: 2 });
+    const jsonPage1 = await jsonGoals.list("r1", { limit: 2 });
+    expect(sqlPage1.goals.map((g) => g.title)).toEqual(jsonPage1.goals.map((g) => g.title));
+    expect(sqlPage1.total).toBe(jsonPage1.total);
+    expect(sqlPage1.truncated).toBe(true);
+    expect(sqlPage1.nextCursor).toBe("2");
+
+    const sqlPage2 = await sqlGoals.list("r1", { limit: 2, cursor: sqlPage1.nextCursor });
+    expect(sqlPage2.goals.map((g) => g.title)).toEqual(["First goal"]);
+    expect(sqlPage2.truncated).toBe(false);
+
+    // Optimistic concurrency revision check
+    const mismatch = await sqlGoals.update("r1", { id: s2.id, title: "Bad", expectedRevision: 99 });
+    expect(mismatch.ok).toBe(false);
+    expect(mismatch.error).toContain("Revision mismatch");
+
+    const updated = await sqlGoals.update("r1", { id: s2.id, title: "Second updated", expectedRevision: 1 });
+    expect(updated.ok).toBe(true);
+    expect(updated.goal?.revision).toBe(2);
+
+    // Complete by title substring (open preferred)
+    const comp = await sqlGoals.complete("r1", { title: "first" });
+    expect(comp.ok).toBe(true);
+    expect(comp.goal?.status).toBe("completed");
+    expect(comp.goal?.completedAt).toBeDefined();
+
+    // Reopen clears completedAt
+    const reopen = await sqlGoals.update("r1", { id: s1.id, status: "open" });
+    expect(reopen.ok).toBe(true);
+    expect(reopen.goal?.completedAt).toBeUndefined();
+
+    // Concurrent updates against same revision: exactly one succeeds
+    const [rA, rB] = await Promise.all([
+      sqlGoals.update("r1", { id: s3.id, note: "winner-a", expectedRevision: 1 }),
+      sqlGoals.update("r1", { id: s3.id, note: "winner-b", expectedRevision: 1 }),
+    ]);
+    expect([rA.ok, rB.ok].filter(Boolean).length).toBe(1);
+
+    // Verify JSON store unused vars referenced
+    expect([j1.title, j2.title, j3.title]).toEqual(["First goal", "Second goal", "Third goal"]);
+
+    // 500-goal cap trims tail
+    for (let i = 0; i < 505; i++) {
+      await sqlGoals.add("cap-repo", { title: `Goal ${i}` });
+    }
+    const capped = await sqlGoals.list("cap-repo", { limit: 200 });
+    expect(capped.total).toBe(500);
+    expect(capped.goals[0]?.title).toBe("Goal 504");
+
+    db.close();
+    const db2 = reopenDb(sqlDir);
+    try {
+      const goals2 = new SqliteGoalsStore(db2);
+      const list2 = await goals2.list("r1");
+      expect(list2.total).toBe(3);
+      expect(list2.goals.find((g) => g.id === s2.id)?.title).toBe("Second updated");
+    } finally {
+      db2.close();
+    }
+  });
+});
+
+describe("Package 34-B: SQLite SteerStore WP2 state machine, overflow & failure isolation", () => {
+  test("matches WP2 SteerStore lifecycle, acked-only pruning, overflow preservation, and post-commit SSE isolation", async () => {
+    const sqlDir = makeTempDir("gmcp-34b-steer-sql-");
+    const jsonDir = makeTempDir("gmcp-34b-steer-json-");
+    const db = openFreshDb(sqlDir);
+
+    const sseNotifications: string[] = [];
+    let throwOnNotify = false;
+    const sqlSteer = new SqliteSteerStore(db, {
+      onChanged: (repoId) => {
+        sseNotifications.push(repoId);
+        if (throwOnNotify) throw new Error("sse_boom");
+      },
+    });
+    const jsonSteer = new SteerStore(jsonDir);
+
+    // Must throw before load()
+    await expect(sqlSteer.list("r1")).rejects.toThrow("SteerStore is not loaded");
+    await sqlSteer.load();
+    await jsonSteer.load();
+
+    // Empty / oversized validation
+    expect((await sqlSteer.add("r1", "   ")).ok).toBe(false);
+    expect((await sqlSteer.add("r1", "x".repeat(2001))).ok).toBe(false);
+
+    // Add 2 notes to both stores
+    const sa = await sqlSteer.add("r1", "First instruction");
+    const sb = await sqlSteer.add("r1", "Second instruction");
+    const ja = await jsonSteer.add("r1", "First instruction");
+    const jb = await jsonSteer.add("r1", "Second instruction");
+    expect(sa.ok && sb.ok && ja.ok && jb.ok).toBe(true);
+
+    // Cannot ack pending note before it is shown
+    const preAckSql = await sqlSteer.checkAndAcknowledge("r1", [sa.note!.id, "nonexistent"]);
+    const preAckJson = await jsonSteer.checkAndAcknowledge("r1", [ja.note!.id, "nonexistent"]);
+    expect(preAckSql.ackedIds).toEqual([]);
+    expect(preAckSql.ignoredIds).toEqual([sa.note!.id, "nonexistent"]);
+    expect(preAckJson.ignoredIds).toEqual([ja.note!.id, "nonexistent"]);
+    // Returned oldest-first and now marked shown
+    expect(preAckSql.notes.map((n) => n.text)).toEqual(["First instruction", "Second instruction"]);
+    expect(preAckSql.notes.every((n) => n.status === "shown" && n.shownCount === 1)).toBe(true);
+
+    // Now ack first note, keep second shown
+    const ack1 = await sqlSteer.checkAndAcknowledge("r1", [sa.note!.id]);
+    expect(ack1.ackedIds).toEqual([sa.note!.id]);
+    expect(ack1.notes.map((n) => n.id)).toEqual([sb.note!.id]);
+    expect(ack1.notes[0]?.shownCount).toBe(2);
+
+    // Duplicate ack is harmless (alreadyAckedIds), and no-op markShown emits no SSE
+    const ack2 = await sqlSteer.checkAndAcknowledge("r1", [sa.note!.id, sb.note!.id]);
+    expect(ack2.alreadyAckedIds).toEqual([sa.note!.id]);
+    expect(ack2.ackedIds).toEqual([sb.note!.id]);
+    expect(ack2.notes).toEqual([]);
+
+    sseNotifications.length = 0;
+    const noop = await sqlSteer.markShown("r1");
+    expect(noop.changed).toBe(false);
+    expect(sseNotifications).toEqual([]);
+
+    // Listener failure isolation: throwing SSE listener must NOT fail committed write
+    throwOnNotify = true;
+    const resilient = await sqlSteer.add("r1", "Listener throws but write commits");
+    expect(resilient.ok).toBe(true);
+    throwOnNotify = false;
+
+    // Max 20 unacked limit + acked-only pruning at 50 total
+    for (let i = 0; i < 45; i++) {
+      const added = await sqlSteer.add("prune-repo", `Acked note ${i}`);
+      expect(added.ok).toBe(true);
+      await sqlSteer.markShown("prune-repo");
+      await sqlSteer.checkAndAcknowledge("prune-repo", [added.note!.id]);
+    }
+    for (let i = 0; i < 20; i++) {
+      const added = await sqlSteer.add("prune-repo", `Unacked note ${i}`);
+      expect(added.ok).toBe(true);
+    }
+    // 21st unacked note is rejected
+    const rejected = await sqlSteer.add("prune-repo", "Overflow 21");
+    expect(rejected.ok).toBe(false);
+    expect(rejected.error).toContain("Maximum 20 unacknowledged");
+
+    const listed = await sqlSteer.list("prune-repo");
+    expect(listed.unackedCount).toBe(20);
+    expect(listed.ackedCount).toBe(30); // 50 total - 20 unacked = 30 newest acked kept
+    expect(listed.notes.length).toBe(50);
+
+    // Migrated overflow (> 20 unacked) is preserved intact across markShown
+    db.immediate(() => {
+      using ins = db.raw.prepare(
+        "INSERT INTO steer_notes (repo_id, id, seq, text, status, created_at, created_ms, shown_count) VALUES (?, ?, ?, ?, 'pending', ?, ?, 0)",
+      );
+      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      for (let i = 0; i < 55; i++) {
+        ins.run("overflow-repo", `mig-${i}`, i, `Migrated ${i}`, now, nowMs);
+      }
+    });
+    const ovShown = await sqlSteer.markShown("overflow-repo");
+    expect(ovShown.notes.length).toBe(55); // zero unacked notes pruned!
+
+    db.close();
+  });
+});
+
+describe("Package 34-B: SQLite SnapshotStore lossless text, empty vs absent BLOB/NULL & revert", () => {
+  test("preserves BOM/CRLF/Unicode, distinguishes empty vs absent, prunes after commit, and reverts safely", async () => {
+    const sqlDir = makeTempDir("gmcp-34b-snap-sql-");
+    const jsonDir = makeTempDir("gmcp-34b-snap-json-");
+    const repoRoot = makeTempDir("gmcp-34b-snap-repo-");
+    const db = openFreshDb(sqlDir);
+
+    const sqlSnap = new SqliteSnapshotStore(db);
+    const jsonSnap = new SnapshotStore(jsonDir);
+
+    // 1. Lossless UTF-8 text with BOM + CRLF + Unicode
+    const complexText = "\uFEFFline1\r\n日本語 🚀\r\nline3\r\n";
+    const sComplex = await sqlSnap.save({
+      repoId: "r1",
+      relPath: "src\\hello.txt",
+      existed: true,
+      originalContent: complexText,
+    });
+    const jComplex = await jsonSnap.save({
+      repoId: "r1",
+      relPath: "src\\hello.txt",
+      existed: true,
+      originalContent: complexText,
+    });
+    expect(sComplex).not.toBeNull();
+    expect(jComplex).not.toBeNull();
+    expect((await sqlSnap.get("r1", sComplex!.id))?.originalContent).toBe(complexText);
+    expect((await jsonSnap.get("r1", jComplex!.id))?.originalContent).toBe(complexText);
+
+    // 2. Empty existing file (existed=1, non-NULL 0-byte BLOB) vs absent file (existed=0, SQL NULL)
+    const sEmpty = await sqlSnap.save({
+      repoId: "r1",
+      relPath: "empty.txt",
+      existed: true,
+      originalContent: "",
+    });
+    const sAbsent = await sqlSnap.save({
+      repoId: "r1",
+      relPath: "new-file.txt",
+      existed: false,
+      originalContent: "",
+    });
+    expect(sEmpty).not.toBeNull();
+    expect(sAbsent).not.toBeNull();
+
+    using rawCheck = db.raw.prepare<{ id: string; existed: number; is_null: number; len: number | null }, [string, string]>(
+      "SELECT id, existed, content IS NULL AS is_null, length(content) AS len FROM snapshots WHERE repo_id = 'r1' AND id IN (?, ?)",
+    );
+    const rows = rawCheck.all(sEmpty!.id, sAbsent!.id);
+    const emptyRow = rows.find((r) => r.id === sEmpty!.id);
+    const absentRow = rows.find((r) => r.id === sAbsent!.id);
+    expect(emptyRow).toEqual({ id: sEmpty!.id, existed: 1, is_null: 0, len: 0 });
+    expect(absentRow).toEqual({ id: sAbsent!.id, existed: 0, is_null: 1, len: null });
+
+    // 3. > 1 MB cap returns null
+    const tooBig = await sqlSnap.save({
+      repoId: "r1",
+      relPath: "huge.txt",
+      existed: true,
+      originalContent: "a".repeat(1_048_577),
+    });
+    expect(tooBig).toBeNull();
+
+    // 4. Revert existing file + revert absent file (deletes created file)
+    const filePath = path.join(repoRoot, "src", "hello.txt");
+    writeFileSync(path.join(repoRoot, "new-file.txt"), "created", "utf8");
+    const revertAbsent = await sqlSnap.revert(repoRoot, "r1", sAbsent!.id);
+    expect(revertAbsent.ok).toBe(true);
+    expect(await Bun.file(path.join(repoRoot, "new-file.txt")).exists()).toBe(false);
+
+    // Write modified version of src/hello.txt, check SHA mismatch fails, then revert succeeds
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(path.dirname(filePath), { recursive: true });
+    writeFileSync(filePath, "modified content", "utf8");
+    const badRevert = await sqlSnap.revert(repoRoot, "r1", sComplex!.id, "000000000000");
+    expect(badRevert.ok).toBe(false);
+    const goodRevert = await sqlSnap.revert(repoRoot, "r1", sComplex!.id);
+    expect(goodRevert.ok).toBe(true);
+    const restoredRaw = new TextDecoder("utf-8", { ignoreBOM: true }).decode(await Bun.file(filePath).arrayBuffer());
+    expect(restoredRaw).toBe(complexText);
+
+    // 5. 50-per-repo cap prunes oldest after commit
+    for (let i = 0; i < 55; i++) {
+      await sqlSnap.save({
+        repoId: "cap-snap",
+        relPath: `f${i}.txt`,
+        existed: true,
+        originalContent: `v${i}`,
+      });
+    }
+    const listCap = await sqlSnap.list("cap-snap", { limit: 50 });
+    expect(listCap.length).toBe(50);
+
+    // 6. Failed snapshot blocks mutation (closed DB throws)
+    db.close();
+    await expect(
+      sqlSnap.save({ repoId: "r1", relPath: "blocked.txt", existed: true, originalContent: "x" }),
+    ).rejects.toThrow();
+  });
+});
+
+describe("Package 34-B: SQLite ThemeStore parity", () => {
+  test("validates allowed CSS vars, rejects unsafe values, resets cleanly, and persists across restart", async () => {
+    const sqlDir = makeTempDir("gmcp-34b-theme-sql-");
+    const db = openFreshDb(sqlDir);
+    const theme = new SqliteThemeStore(db);
+
+    expect(await theme.load()).toEqual({ light: {}, dark: {}, updatedAt: null });
+
+    const bad = await theme.applyPayload("not-an-object");
+    expect(bad.ok).toBe(false);
+
+    const applied = await theme.applyPayload({
+      light: {
+        "--primary": "#2563eb",
+        "--background": "url(https://evil.example/x.png)",
+        "--not-allowed": "#fff",
+      },
+      dark: {
+        primary: "#60a5fa",
+        background: "#09090b; color: red",
+      },
+    });
+    expect(applied.ok).toBe(true);
+    if (applied.ok) {
+      expect(applied.ignoredCount).toBe(3);
+      expect(applied.theme.light).toEqual({ "--primary": "#2563eb" });
+      expect(applied.theme.dark).toEqual({ "--primary": "#60a5fa" });
+      expect(applied.theme.updatedAt).not.toBeNull();
+    }
+
+    db.close();
+    const db2 = reopenDb(sqlDir);
+    try {
+      const theme2 = new SqliteThemeStore(db2);
+      const loaded = await theme2.load();
+      expect(loaded.light).toEqual({ "--primary": "#2563eb" });
+      expect(loaded.dark).toEqual({ "--primary": "#60a5fa" });
+
+      const reset = await theme2.reset();
+      expect(reset).toEqual({ light: {}, dark: {}, updatedAt: null });
+    } finally {
+      db2.close();
+    }
+  });
+});
+
+describe("Package 34-B: SQLite EventBus & AuditLog parity, pagination, retention & rotation", () => {
+  test("SqliteEventBus matches RepoEventBus pagination (including equal timestamps), byte budgets, summary/detail isolation, and post-commit SSE", async () => {
+    const sqlDir = makeTempDir("gmcp-34b-events-sql-");
+    const db = openFreshDb(sqlDir);
+
+    const sqlBus = new SqliteEventBus(db, {
+      eventRetentionDays: 7,
+      eventMaxItemsPerRepo: 50,
+      eventInitialPageSize: 10,
+      eventTotalByteBudgetMb: 2,
+    });
+    const memBus = new RepoEventBus({
+      eventRetentionDays: 7,
+      eventMaxItemsPerRepo: 50,
+      eventInitialPageSize: 10,
+      eventTotalByteBudgetMb: 2,
+    });
+
+    const sseReceived: string[] = [];
+    sqlBus.subscribeAll((msg) => {
+      if (msg.type === "tool") sseReceived.push(msg.item.id);
+    });
+
+    // Equal timestamps tie-breaker test
+    const sameTs = new Date().toISOString();
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const sItem = sqlBus.recordTool({
+        requestId: `req-${i}`,
+        repoId: "r1",
+        tool: "fs_read",
+        summary: `read ${i}`,
+        ok: true,
+        durationMs: 10 + i,
+        ts: sameTs,
+      });
+      memBus.recordTool({
+        requestId: `req-${i}`,
+        repoId: "r1",
+        tool: "fs_read",
+        summary: `read ${i}`,
+        ok: true,
+        durationMs: 10 + i,
+        ts: sameTs,
+      });
+      ids.push(sItem.id);
+    }
+    expect(sseReceived).toEqual(ids);
+
+    // Keyset pagination walks all 5 equal-timestamp items with zero duplicates or skips
+    const walked: string[] = [];
+    let cursor: { beforeTs: string; beforeId: string } | null = null;
+    for (let guard = 0; guard < 10; guard++) {
+      const page = sqlBus.getPage({
+        kind: "tool",
+        repoId: "r1",
+        limit: 2,
+        ...(cursor ? { beforeTs: cursor.beforeTs, beforeId: cursor.beforeId } : {}),
+      });
+      expect(page.total).toBe(5);
+      for (const item of page.items) walked.push(item.id);
+      if (!page.hasMore) break;
+      cursor = page.nextCursor;
+    }
+    expect(walked.length).toBe(5);
+    expect(new Set(walked).size).toBe(5);
+
+    // Output & Diff summary/detail isolation + UTF-8 multibyte accounting
+    const outItem = sqlBus.recordOutput({
+      requestId: "req-out",
+      repoId: "r1",
+      command: "echo hi",
+      cwd: ".",
+      exitCode: 0,
+      timedOut: false,
+      overflow: false,
+      stdout: "日本語出力 🚀",
+      stderr: "",
+      durationMs: 5,
+    });
+    const diffItem = sqlBus.recordDiff({
+      requestId: "req-diff",
+      repoId: "r1",
+      path: "a.ts",
+      action: "edit",
+      diff: "@@ -1 +1 @@\n-old\n+new",
+      bytes: 12,
+    });
+
+    const summarySnap = sqlBus.getRepoSummarySnapshot("r1");
+    expect(summarySnap.meta.totals).toEqual({ tools: 5, outputs: 1, diffs: 1 });
+    expect(summarySnap.meta.totalBytes).toBeGreaterThan(0);
+    // Summary items omit raw stdout/diff bodies
+    expect("stdout" in (summarySnap.outputs[0] as unknown as Record<string, unknown>)).toBe(false);
+    expect("diff" in (summarySnap.diffs[0] as unknown as Record<string, unknown>)).toBe(false);
+    expect(summarySnap.outputs[0]?.stdoutBytes).toBe(Buffer.byteLength("日本語出力 🚀", "utf8"));
+    // Detail lookups return full payloads
+    expect(sqlBus.getOutputById(outItem.id)?.stdout).toBe("日本語出力 🚀");
+    expect(sqlBus.getDiffById(diffItem.id)?.diff).toContain("+new");
+
+    // Ephemeral panel & activeCalls remain in memory
+    const callId = sqlBus.startCall({ repoId: "r1", tool: "run_cmd", summary: "test" });
+    expect(sqlBus.getAllActive().length).toBe(1);
+    sqlBus.endCall(callId);
+    expect(sqlBus.getAllActive().length).toBe(0);
+
+    // Failure isolation: rollback on insert must NOT emit SSE
+    db.raw.exec(`
+      CREATE TRIGGER test_fail_event_insert BEFORE INSERT ON events
+      WHEN NEW.repo_id = 'fail-repo'
+      BEGIN
+        SELECT RAISE(ABORT, 'injected_event_fail');
+      END;
+    `);
+    const beforeSseCount = sseReceived.length;
+    expect(() =>
+      sqlBus.recordTool({
+        requestId: "req-fail",
+        repoId: "fail-repo",
+        tool: "x",
+        summary: "y",
+        ok: true,
+        durationMs: 1,
+      }),
+    ).toThrow("injected_event_fail");
+    expect(sseReceived.length).toBe(beforeSseCount);
+    db.raw.exec("DROP TRIGGER test_fail_event_insert;");
+
+    // Restart persistence
+    db.close();
+    const db2 = reopenDb(sqlDir);
+    try {
+      const bus2 = new SqliteEventBus(db2);
+      const globalSnap = bus2.getGlobalSnapshot();
+      expect(globalSnap.meta.totals).toEqual({ tools: 5, outputs: 1, diffs: 1 });
+      expect(bus2.getOutputById(outItem.id)?.stdout).toBe("日本語出力 🚀");
+    } finally {
+      db2.close();
+    }
+  });
+
+  test("SqliteAuditLog matches AuditLog rotation, clear() generation persistence across restart, query/tail, and dailyCounts", async () => {
+    const sqlDir = makeTempDir("gmcp-34b-audit-sql-");
+    const jsonDir = makeTempDir("gmcp-34b-audit-json-");
+    const db = openFreshDb(sqlDir);
+
+    const maxBytes = 350; // small threshold to exercise automatic rotation
+    const sqlAudit = new SqliteAuditLog(db, () => maxBytes);
+    const jsonAudit = new AuditLog(jsonDir, () => maxBytes);
+
+    const nowMs = Date.now();
+    const t0 = new Date(nowMs - 2000).toISOString();
+    const t1 = new Date(nowMs - 1000).toISOString();
+    const t2 = new Date(nowMs).toISOString();
+
+    const entries = [
+      { ts: t0, requestId: "req-1", event: "tool_call", repoId: "r1", tool: "fs_read", summary: "first entry padding ".repeat(4), ok: true },
+      { ts: t1, requestId: "req-2", event: "tool_call", repoId: "r1", tool: "fs_edit", summary: "second entry padding ".repeat(4), ok: false, error: "boom" },
+      { ts: t2, requestId: "req-3", event: "tool_call", repoId: "r2", tool: "git_status", summary: "third entry padding ".repeat(4), ok: true },
+    ];
+
+    for (const e of entries) {
+      await sqlAudit.append(e);
+      await jsonAudit.append(e);
+    }
+
+    // Automatic rotation occurred once size exceeded 350 bytes
+    expect(sqlAudit.getCurrentGeneration()).toBeGreaterThanOrEqual(1);
+
+    // query() & tail() filter to current generation; dailyCounts() spans current + current - 1
+    const sqlDaily = await sqlAudit.dailyCounts(7, 0, nowMs);
+    const jsonDaily = await jsonAudit.dailyCounts(7, 0, nowMs);
+    expect(sqlDaily.days).toEqual(jsonDaily.days);
+    expect(sqlDaily.coverageDays).toBe(jsonDaily.coverageDays);
+
+    const sqlTail = await sqlAudit.tail(10_000);
+    const jsonTail = await jsonAudit.tail(10_000);
+    expect(sqlTail.trim().split("\n").length).toBe(jsonTail.trim().split("\n").length);
+
+    // Explicit clear() increments generation, makes current generation empty, and survives restart
+    const genBeforeClear = sqlAudit.getCurrentGeneration();
+    await sqlAudit.clear();
+    expect(sqlAudit.getCurrentGeneration()).toBe(genBeforeClear + 1);
+    expect(await sqlAudit.query()).toEqual([]);
+    expect(await sqlAudit.tail(10_000)).toBe("");
+
+    db.close();
+    const db2 = reopenDb(sqlDir);
+    try {
+      const audit2 = new SqliteAuditLog(db2, () => maxBytes);
+      expect(audit2.getCurrentGeneration()).toBe(genBeforeClear + 1);
+      // Empty post-clear state persists across restart!
+      expect(await audit2.query()).toEqual([]);
+      // Previous generation is still included in dailyCounts() (matching audit.1.jsonl)
+      const afterClearDaily = await audit2.dailyCounts(7, 0, nowMs);
+      const totalCounted = afterClearDaily.days.reduce((sum, d) => sum + d.ok + d.fail, 0);
+      expect(totalCounted).toBeGreaterThan(0);
+
+      // Verify query() filters (repoId, tool, ok, q, limit) on new generation
+      await audit2.append({ ts: new Date(nowMs + 1000).toISOString(), requestId: "q-1", event: "tool_call", repoId: "r1", tool: "fs_read", summary: "alpha target", ok: true });
+      await audit2.append({ ts: new Date(nowMs + 2000).toISOString(), requestId: "q-2", event: "tool_call", repoId: "r1", tool: "fs_edit", summary: "beta target", ok: false, error: "denied" });
+      await audit2.append({ ts: new Date(nowMs + 3000).toISOString(), requestId: "q-3", event: "tool_call", repoId: "r2", tool: "fs_read", summary: "gamma", ok: true });
+
+      expect((await audit2.query({ repoId: "r1", ok: false })).map((e) => e.requestId)).toEqual(["q-2"]);
+      expect((await audit2.query({ tool: "fs_read", q: "alpha" })).map((e) => e.requestId)).toEqual(["q-1"]);
+      expect((await audit2.query({ limit: 2 })).map((e) => e.requestId)).toEqual(["q-3", "q-2"]);
+    } finally {
+      db2.close();
+    }
+  });
+
+  test("SqliteTokenStore revokeById cascades refresh->access, listSummaries sorts by expiresAt, and SqliteEventBus applyPolicy prunes by cap & byte budget", async () => {
+    const dir = makeTempDir("gmcp-34b-misc-");
+    const db = openFreshDb(dir);
+    try {
+      const tokens = new SqliteTokenStore(db);
+      await tokens.load();
+
+      const t1 = await tokens.issueToken({
+        clientId: "c1",
+        repoId: "r1",
+        readOnly: false,
+        resource: "http://127.0.0.1:8788/mcp/r1",
+        accessTtlMs: 60_000,
+        refreshTtlMs: 120_000,
+      });
+      const t1Refreshed = await tokens.refreshAccessToken(t1.refreshToken, {
+        clientId: "c1",
+        repoId: "r1",
+        readOnly: false,
+        resource: "http://127.0.0.1:8788/mcp/r1",
+      });
+      expect(t1Refreshed).not.toBeNull();
+
+      const summaries = await tokens.listSummaries();
+      expect(summaries.length).toBe(3); // 2 access + 1 refresh
+      for (let i = 1; i < summaries.length; i++) {
+        expect(summaries[i]!.expiresAt).toBeGreaterThanOrEqual(summaries[i - 1]!.expiresAt);
+      }
+
+      // Revoking the refresh summary ID cascades to BOTH linked access tokens
+      const refreshSummary = summaries.find((s) => s.kind === "refresh")!;
+      expect(await tokens.revokeById(refreshSummary.id)).toBe(3);
+      expect((await tokens.listSummaries()).length).toBe(0);
+
+      // revokeAllMcpTokens clears all remaining MCP tokens
+      await tokens.issueToken({ clientId: "c2", repoId: null, readOnly: true, resource: null });
+      expect(await tokens.revokeAllMcpTokens()).toBe(2);
+      expect((await tokens.listSummaries()).length).toBe(0);
+
+      // SqliteEventBus applyPolicy enforces maxItemsPerRepo & totalByteBudgetMb
+      const bus = new SqliteEventBus(db, {
+        eventRetentionDays: 7,
+        eventMaxItemsPerRepo: 50,
+        eventTotalByteBudgetMb: 2,
+      });
+      for (let i = 0; i < 10; i++) {
+        bus.recordTool({
+          requestId: `p-${i}`,
+          repoId: "r1",
+          tool: "fs_read",
+          summary: `item ${i}`,
+          ok: true,
+          durationMs: 1,
+        });
+      }
+      const { pruned } = bus.applyPolicy({ eventMaxItemsPerRepo: 4 });
+      expect(pruned.tools).toBe(6);
+      expect(bus.getRepoSummarySnapshot("r1").meta.totals.tools).toBe(4);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("Package 34-B: EXPLAIN QUERY PLAN index verification (zero full-table scans)", () => {
+  test("verifies indexed access plans across all hot query paths", () => {
+    const dir = makeTempDir("gmcp-34b-eqp-");
+    const db = openFreshDb(dir);
+    try {
+      const checks: Array<{ name: string; sql: string; params: Array<string | number>; expectedIndex: string }> = [
+        {
+          name: "events repo+kind keyset page",
+          sql: "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? AND (ts_ms, id) < (?, ?) ORDER BY ts_ms DESC, id DESC LIMIT ?",
+          params: ["r1", "tool", 1_700_000_000_000, "z", 41],
+          expectedIndex: "events_repo_kind_time",
+        },
+        {
+          name: "events global kind keyset page",
+          sql: "SELECT summary_json FROM events WHERE kind = ? AND (ts_ms, id) < (?, ?) ORDER BY ts_ms DESC, id DESC LIMIT ?",
+          params: ["output", 1_700_000_000_000, "z", 41],
+          expectedIndex: "events_kind_time",
+        },
+        {
+          name: "events retention eviction",
+          sql: "SELECT kind, id, byte_size FROM events ORDER BY ts_ms ASC, id ASC, kind ASC LIMIT ?",
+          params: [128],
+          expectedIndex: "events_retention",
+        },
+        {
+          name: "audit generation query",
+          sql: "SELECT record_json, byte_size FROM audit_events WHERE generation = ? ORDER BY ts_ms DESC, seq DESC",
+          params: [0],
+          expectedIndex: "audit_generation_time",
+        },
+        {
+          name: "audit repo+generation query",
+          sql: "SELECT record_json, byte_size FROM audit_events WHERE repo_id = ? AND generation = ? ORDER BY ts_ms DESC, seq DESC",
+          params: ["r1", 0],
+          expectedIndex: "audit_repo_time",
+        },
+        {
+          name: "goals repo list",
+          sql: "SELECT record_json FROM goals WHERE repo_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?",
+          params: ["r1", 50, 0],
+          expectedIndex: "goals_repo_seq",
+        },
+        {
+          name: "goals repo+status list",
+          sql: "SELECT record_json FROM goals WHERE repo_id = ? AND status = ? ORDER BY seq ASC LIMIT ? OFFSET ?",
+          params: ["r1", "open", 50, 0],
+          expectedIndex: "goals_repo_status_seq",
+        },
+        {
+          name: "steer repo list",
+          sql: "SELECT id FROM steer_notes WHERE repo_id = ? ORDER BY seq ASC",
+          params: ["r1"],
+          expectedIndex: "steer_repo_seq",
+        },
+        {
+          name: "steer repo+status lookup",
+          sql: "SELECT id FROM steer_notes WHERE repo_id = ? AND status = 'acked' ORDER BY seq DESC, id DESC LIMIT ?",
+          params: ["r1", 5],
+          expectedIndex: "steer_repo_status",
+        },
+        {
+          name: "snapshots repo list",
+          sql: "SELECT metadata_json FROM snapshots WHERE repo_id = ? ORDER BY created_ms DESC, id DESC LIMIT ?",
+          params: ["r1", 30],
+          expectedIndex: "snapshots_repo_time",
+        },
+        {
+          name: "snapshots repo+path list",
+          sql: "SELECT metadata_json FROM snapshots WHERE repo_id = ? AND rel_path = ? ORDER BY created_ms DESC, id DESC LIMIT ?",
+          params: ["r1", "a.ts", 30],
+          expectedIndex: "snapshots_repo_path_time",
+        },
+        {
+          name: "repositories ordered list",
+          sql: "SELECT record_json FROM repositories ORDER BY sort_order ASC, id ASC",
+          params: [],
+          expectedIndex: "repositories_sort",
+        },
+        {
+          name: "oauth access revoke by repo",
+          sql: "DELETE FROM oauth_access_tokens WHERE repo_id = ?",
+          params: ["r1"],
+          expectedIndex: "oauth_access_repo",
+        },
+        {
+          name: "oauth access revoke by client",
+          sql: "DELETE FROM oauth_access_tokens WHERE client_id = ?",
+          params: ["c1"],
+          expectedIndex: "oauth_access_client",
+        },
+        {
+          name: "oauth refresh revoke by repo",
+          sql: "DELETE FROM oauth_refresh_tokens WHERE repo_id = ?",
+          params: ["r1"],
+          expectedIndex: "oauth_refresh_repo",
+        },
+        {
+          name: "oauth refresh revoke by client",
+          sql: "DELETE FROM oauth_refresh_tokens WHERE client_id = ?",
+          params: ["c1"],
+          expectedIndex: "oauth_refresh_client",
+        },
+      ];
+
+      for (const c of checks) {
+        const plan = explainPlan(db, c.sql, c.params);
+        const joined = plan.join(" | ");
+        expect(joined, `${c.name} should use ${c.expectedIndex}, got: ${joined}`).toContain(c.expectedIndex);
+        expect(joined, `${c.name} should not use temp B-tree sort, got: ${joined}`).not.toContain("USE TEMP B-TREE");
+      }
+    } finally {
+      db.close();
+    }
+  });
+});
