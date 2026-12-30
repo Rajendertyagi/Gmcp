@@ -13,7 +13,9 @@ import {
 } from "../src/store/bootstrap-config.ts";
 import {
   acquireDataDirLock,
+  canonicalizePath,
   DataDirLockError,
+  type DataDirLock,
   GmcpDatabase,
   inspectDataDirArtifacts,
 } from "../src/store/database.ts";
@@ -425,6 +427,120 @@ describe("Package 34-A: SQLite foundation & schema contracts", () => {
     expect(sha256File(dbPath)).toBe(dbHashBefore);
     expect(sha256File(`${dbPath}-wal`)).toBe(walHashBefore);
     expect(existsSync(`${dbPath}-shm`)).toBe(false);
+
+    // verifyDatabaseIntegrity() also shares the zero-mutation readonly opener (no -shm created)
+    let verifyErr: unknown;
+    try {
+      verifyDatabaseIntegrity(dbPath);
+    } catch (e) {
+      verifyErr = e;
+    }
+    expect(verifyErr).toBeInstanceOf(DatabaseValidationError);
+    expect((verifyErr as DatabaseValidationError).code).toBe("READONLY_RECOVERY_REQUIRED");
+    expect(sha256File(dbPath)).toBe(dbHashBefore);
+    expect(sha256File(`${dbPath}-wal`)).toBe(walHashBefore);
+    expect(existsSync(`${dbPath}-shm`)).toBe(false);
+  });
+
+  test("Deep Audit: enforces column types/PKs, index DESC/non-partial, full CHECKs, issued lock brand, and canonical dataDir boundary", async () => {
+    // 1. Wrong column STRICT type (snapshots.content TEXT instead of BLOB)
+    const dirBadType = makeTempDir();
+    {
+      using db = GmcpDatabase.open({ dataDir: dirBadType, mode: "create_fresh" });
+      db.raw.exec(`
+        DROP TABLE snapshots;
+        CREATE TABLE snapshots (
+          repo_id TEXT NOT NULL,
+          id TEXT NOT NULL,
+          rel_path TEXT NOT NULL,
+          existed INTEGER NOT NULL CHECK(existed IN (0, 1)),
+          created_ms INTEGER NOT NULL CHECK(created_ms >= 0),
+          metadata_json TEXT NOT NULL CHECK(json_valid(metadata_json)),
+          content TEXT,
+          PRIMARY KEY (repo_id, id),
+          CHECK((existed = 0 AND content IS NULL) OR (existed = 1 AND content IS NOT NULL))
+        ) STRICT;
+        CREATE INDEX snapshots_repo_time ON snapshots(repo_id, created_ms DESC, id DESC);
+        CREATE INDEX snapshots_repo_path_time ON snapshots(repo_id, rel_path, created_ms DESC, id DESC);
+      `);
+    }
+    expect(() => GmcpDatabase.open({ dataDir: dirBadType, mode: "existing" })).toThrow(/has type "TEXT"; expected "BLOB"/);
+
+    // 2. Wrong index DESC direction (events_repo_kind_time ASC instead of DESC)
+    const dirBadDir = makeTempDir();
+    {
+      using db = GmcpDatabase.open({ dataDir: dirBadDir, mode: "create_fresh" });
+      db.raw.exec(`
+        DROP INDEX events_repo_kind_time;
+        CREATE INDEX events_repo_kind_time ON events(repo_id, kind, ts_ms ASC, id ASC);
+      `);
+    }
+    expect(() => GmcpDatabase.open({ dataDir: dirBadDir, mode: "existing" })).toThrow(/Index "events_repo_kind_time"/);
+
+    // 3. Partial index rejected (repositories_sort with WHERE clause)
+    const dirPartial = makeTempDir();
+    {
+      using db = GmcpDatabase.open({ dataDir: dirPartial, mode: "create_fresh" });
+      db.raw.exec(`
+        DROP INDEX repositories_sort;
+        CREATE INDEX repositories_sort ON repositories(sort_order, id) WHERE sort_order >= 0;
+      `);
+    }
+    expect(() => GmcpDatabase.open({ dataDir: dirPartial, mode: "existing" })).toThrow(/must not be a partial index/);
+
+    // 4. Forged/unissued duck-typed lock rejected
+    const dirLockTest = makeTempDir();
+    {
+      using _db = GmcpDatabase.open({ dataDir: dirLockTest, mode: "create_fresh" });
+    }
+    const forgedLock: DataDirLock = {
+      lockPath: path.join(dirLockTest, ".gmcp.lock"),
+      canonicalDataDir: canonicalizePath(dirLockTest),
+      held: true,
+      release() {},
+      [Symbol.dispose]() {},
+    };
+    expect(() => GmcpDatabase.open({ dataDir: dirLockTest, mode: "existing", lock: forgedLock })).toThrow(
+      DataDirLockError,
+    );
+
+    // 5. dbPath outside locked dataDir rejected (prevents cross-dataDir lock bypass)
+    const dirOther = makeTempDir();
+    expect(() =>
+      GmcpDatabase.open({
+        dataDir: dirOther,
+        mode: "existing",
+        dbPath: path.join(dirLockTest, GMCP_DB_FILENAME),
+      }),
+    ).toThrow(/resolves outside locked dataDir/);
+
+    // 6. create_staging rejects junction alias to live gmcp.sqlite even before gmcp.sqlite exists
+    if (process.platform === "win32") {
+      const root = makeTempDir();
+      const freshDir = path.join(root, "real-data");
+      mkdirSync(freshDir, { recursive: true });
+      const junctionDir = path.join(root, "junction-data");
+      symlinkSync(freshDir, junctionDir, "junction");
+      expect(() =>
+        GmcpDatabase.open({
+          dataDir: freshDir,
+          mode: "create_staging",
+          dbPath: path.join(junctionDir, GMCP_DB_FILENAME),
+        }),
+      ).toThrow(/Refusing to use live database path/);
+    }
+
+    // 7. Non-existent directory canonicalization matches before & after mkdir + concurrent saveBootstrapConfig
+    const brandNewRoot = makeTempDir();
+    const nonExistentDir = path.join(brandNewRoot, "nested", "new-data");
+    const canonicalBefore = canonicalizePath(nonExistentDir);
+    await Promise.all([
+      saveBootstrapConfig(nonExistentDir, { schemaVersion: 1, bindHost: "127.0.0.1", port: 8810 }),
+      saveBootstrapConfig(nonExistentDir, { schemaVersion: 1, bindHost: "127.0.0.1", port: 8811 }),
+    ]);
+    expect(canonicalizePath(nonExistentDir)).toBe(canonicalBefore);
+    const loadedNew = await loadBootstrapConfig(nonExistentDir, {});
+    expect(loadedNew.fileConfig.port).toBe(8811);
   });
 });
 

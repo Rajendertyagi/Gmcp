@@ -28,72 +28,206 @@ export const REQUIRED_TABLES = [
 
 export type RequiredTableName = (typeof REQUIRED_TABLES)[number];
 
-export const REQUIRED_TABLE_COLUMNS: Record<RequiredTableName, readonly string[]> = {
-  app_meta: ["key", "value"],
-  settings: ["key", "value_json"],
-  app_secrets: ["key", "value", "updated_ms"],
-  repositories: ["id", "sort_order", "record_json"],
-  oauth_clients: ["client_id", "created_ms", "authorized_ms", "record_json"],
-  oauth_refresh_tokens: ["token_hash", "client_id", "repo_id", "read_only", "expires_ms", "record_json"],
-  oauth_access_tokens: ["token_hash", "refresh_token_id", "client_id", "repo_id", "read_only", "expires_ms", "record_json"],
-  goals: ["repo_id", "id", "seq", "status", "updated_ms", "record_json"],
-  steer_notes: ["repo_id", "id", "seq", "text", "status", "created_at", "created_ms", "last_shown_at", "shown_count", "last_shown_via", "acked_at"],
-  events: ["kind", "id", "repo_id", "ts_ms", "summary_json", "payload_json", "byte_size"],
-  audit_meta: ["singleton", "current_generation"],
-  audit_events: ["seq", "generation", "repo_id", "ts_ms", "tool", "ok", "record_json", "byte_size"],
-  snapshots: ["repo_id", "id", "rel_path", "existed", "created_ms", "metadata_json", "content"],
-  theme: ["singleton", "record_json"],
-  migration_manifest: ["source_path", "sha256", "byte_size", "record_count"],
+export interface RequiredColumnSpec {
+  readonly name: string;
+  readonly type: "TEXT" | "INTEGER" | "BLOB";
+  readonly notnull: 0 | 1;
+  readonly pk: number;
+}
+
+export interface RequiredIndexColumnSpec {
+  readonly name: string;
+  readonly desc: 0 | 1;
+}
+
+export interface RequiredIndexSpec {
+  readonly name: string;
+  readonly table: RequiredTableName;
+  readonly columns: readonly RequiredIndexColumnSpec[];
+}
+
+export const REQUIRED_TABLE_COLUMNS: Record<RequiredTableName, readonly RequiredColumnSpec[]> = {
+  app_meta: [
+    { name: "key", type: "TEXT", notnull: 1, pk: 1 },
+    { name: "value", type: "TEXT", notnull: 1, pk: 0 },
+  ],
+  settings: [
+    { name: "key", type: "TEXT", notnull: 1, pk: 1 },
+    { name: "value_json", type: "TEXT", notnull: 1, pk: 0 },
+  ],
+  app_secrets: [
+    { name: "key", type: "TEXT", notnull: 1, pk: 1 },
+    { name: "value", type: "TEXT", notnull: 1, pk: 0 },
+    { name: "updated_ms", type: "INTEGER", notnull: 1, pk: 0 },
+  ],
+  repositories: [
+    { name: "id", type: "TEXT", notnull: 1, pk: 1 },
+    { name: "sort_order", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "record_json", type: "TEXT", notnull: 1, pk: 0 },
+  ],
+  oauth_clients: [
+    { name: "client_id", type: "TEXT", notnull: 1, pk: 1 },
+    { name: "created_ms", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "authorized_ms", type: "INTEGER", notnull: 0, pk: 0 },
+    { name: "record_json", type: "TEXT", notnull: 1, pk: 0 },
+  ],
+  oauth_refresh_tokens: [
+    { name: "token_hash", type: "TEXT", notnull: 1, pk: 1 },
+    { name: "client_id", type: "TEXT", notnull: 0, pk: 0 },
+    { name: "repo_id", type: "TEXT", notnull: 0, pk: 0 },
+    { name: "read_only", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "expires_ms", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "record_json", type: "TEXT", notnull: 1, pk: 0 },
+  ],
+  oauth_access_tokens: [
+    { name: "token_hash", type: "TEXT", notnull: 1, pk: 1 },
+    { name: "refresh_token_id", type: "TEXT", notnull: 1, pk: 0 },
+    { name: "client_id", type: "TEXT", notnull: 0, pk: 0 },
+    { name: "repo_id", type: "TEXT", notnull: 0, pk: 0 },
+    { name: "read_only", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "expires_ms", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "record_json", type: "TEXT", notnull: 1, pk: 0 },
+  ],
+  goals: [
+    { name: "repo_id", type: "TEXT", notnull: 1, pk: 1 },
+    { name: "id", type: "TEXT", notnull: 1, pk: 2 },
+    { name: "seq", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "status", type: "TEXT", notnull: 1, pk: 0 },
+    { name: "updated_ms", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "record_json", type: "TEXT", notnull: 1, pk: 0 },
+  ],
+  steer_notes: [
+    { name: "repo_id", type: "TEXT", notnull: 1, pk: 1 },
+    { name: "id", type: "TEXT", notnull: 1, pk: 2 },
+    { name: "seq", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "text", type: "TEXT", notnull: 1, pk: 0 },
+    { name: "status", type: "TEXT", notnull: 1, pk: 0 },
+    { name: "created_at", type: "TEXT", notnull: 1, pk: 0 },
+    { name: "created_ms", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "last_shown_at", type: "TEXT", notnull: 0, pk: 0 },
+    { name: "shown_count", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "last_shown_via", type: "TEXT", notnull: 0, pk: 0 },
+    { name: "acked_at", type: "TEXT", notnull: 0, pk: 0 },
+  ],
+  events: [
+    { name: "kind", type: "TEXT", notnull: 1, pk: 1 },
+    { name: "id", type: "TEXT", notnull: 1, pk: 2 },
+    { name: "repo_id", type: "TEXT", notnull: 1, pk: 0 },
+    { name: "ts_ms", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "summary_json", type: "TEXT", notnull: 1, pk: 0 },
+    { name: "payload_json", type: "TEXT", notnull: 1, pk: 0 },
+    { name: "byte_size", type: "INTEGER", notnull: 1, pk: 0 },
+  ],
+  audit_meta: [
+    { name: "singleton", type: "INTEGER", notnull: 0, pk: 1 },
+    { name: "current_generation", type: "INTEGER", notnull: 1, pk: 0 },
+  ],
+  audit_events: [
+    { name: "seq", type: "INTEGER", notnull: 0, pk: 1 },
+    { name: "generation", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "repo_id", type: "TEXT", notnull: 0, pk: 0 },
+    { name: "ts_ms", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "tool", type: "TEXT", notnull: 0, pk: 0 },
+    { name: "ok", type: "INTEGER", notnull: 0, pk: 0 },
+    { name: "record_json", type: "TEXT", notnull: 1, pk: 0 },
+    { name: "byte_size", type: "INTEGER", notnull: 1, pk: 0 },
+  ],
+  snapshots: [
+    { name: "repo_id", type: "TEXT", notnull: 1, pk: 1 },
+    { name: "id", type: "TEXT", notnull: 1, pk: 2 },
+    { name: "rel_path", type: "TEXT", notnull: 1, pk: 0 },
+    { name: "existed", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "created_ms", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "metadata_json", type: "TEXT", notnull: 1, pk: 0 },
+    { name: "content", type: "BLOB", notnull: 0, pk: 0 },
+  ],
+  theme: [
+    { name: "singleton", type: "INTEGER", notnull: 0, pk: 1 },
+    { name: "record_json", type: "TEXT", notnull: 1, pk: 0 },
+  ],
+  migration_manifest: [
+    { name: "source_path", type: "TEXT", notnull: 1, pk: 1 },
+    { name: "sha256", type: "TEXT", notnull: 1, pk: 0 },
+    { name: "byte_size", type: "INTEGER", notnull: 1, pk: 0 },
+    { name: "record_count", type: "INTEGER", notnull: 1, pk: 0 },
+  ],
 };
 
-export const REQUIRED_INDEXES: ReadonlyArray<{
-  name: string;
-  table: RequiredTableName;
-  columns: readonly string[];
-}> = [
-  { name: "repositories_sort", table: "repositories", columns: ["sort_order", "id"] },
-  { name: "oauth_refresh_client", table: "oauth_refresh_tokens", columns: ["client_id"] },
-  { name: "oauth_refresh_repo", table: "oauth_refresh_tokens", columns: ["repo_id"] },
-  { name: "oauth_refresh_expires", table: "oauth_refresh_tokens", columns: ["expires_ms"] },
-  { name: "oauth_access_refresh", table: "oauth_access_tokens", columns: ["refresh_token_id"] },
-  { name: "oauth_access_client", table: "oauth_access_tokens", columns: ["client_id"] },
-  { name: "oauth_access_repo", table: "oauth_access_tokens", columns: ["repo_id"] },
-  { name: "oauth_access_expires", table: "oauth_access_tokens", columns: ["expires_ms"] },
-  { name: "goals_repo_seq", table: "goals", columns: ["repo_id", "seq"] },
-  { name: "goals_repo_status_seq", table: "goals", columns: ["repo_id", "status", "seq"] },
-  { name: "steer_repo_status", table: "steer_notes", columns: ["repo_id", "status", "seq", "id"] },
-  { name: "steer_repo_seq", table: "steer_notes", columns: ["repo_id", "seq"] },
-  { name: "events_repo_kind_time", table: "events", columns: ["repo_id", "kind", "ts_ms", "id"] },
-  { name: "events_kind_time", table: "events", columns: ["kind", "ts_ms", "id"] },
-  { name: "events_retention", table: "events", columns: ["ts_ms", "id", "kind"] },
-  { name: "audit_generation_time", table: "audit_events", columns: ["generation", "ts_ms", "seq"] },
-  { name: "audit_repo_time", table: "audit_events", columns: ["repo_id", "generation", "ts_ms", "seq"] },
-  { name: "snapshots_repo_time", table: "snapshots", columns: ["repo_id", "created_ms", "id"] },
-  { name: "snapshots_repo_path_time", table: "snapshots", columns: ["repo_id", "rel_path", "created_ms", "id"] },
+export const REQUIRED_INDEXES: readonly RequiredIndexSpec[] = [
+  { name: "repositories_sort", table: "repositories", columns: [{ name: "sort_order", desc: 0 }, { name: "id", desc: 0 }] },
+  { name: "oauth_refresh_client", table: "oauth_refresh_tokens", columns: [{ name: "client_id", desc: 0 }] },
+  { name: "oauth_refresh_repo", table: "oauth_refresh_tokens", columns: [{ name: "repo_id", desc: 0 }] },
+  { name: "oauth_refresh_expires", table: "oauth_refresh_tokens", columns: [{ name: "expires_ms", desc: 0 }] },
+  { name: "oauth_access_refresh", table: "oauth_access_tokens", columns: [{ name: "refresh_token_id", desc: 0 }] },
+  { name: "oauth_access_client", table: "oauth_access_tokens", columns: [{ name: "client_id", desc: 0 }] },
+  { name: "oauth_access_repo", table: "oauth_access_tokens", columns: [{ name: "repo_id", desc: 0 }] },
+  { name: "oauth_access_expires", table: "oauth_access_tokens", columns: [{ name: "expires_ms", desc: 0 }] },
+  { name: "goals_repo_seq", table: "goals", columns: [{ name: "repo_id", desc: 0 }, { name: "seq", desc: 0 }] },
+  { name: "goals_repo_status_seq", table: "goals", columns: [{ name: "repo_id", desc: 0 }, { name: "status", desc: 0 }, { name: "seq", desc: 0 }] },
+  { name: "steer_repo_status", table: "steer_notes", columns: [{ name: "repo_id", desc: 0 }, { name: "status", desc: 0 }, { name: "seq", desc: 0 }, { name: "id", desc: 0 }] },
+  { name: "steer_repo_seq", table: "steer_notes", columns: [{ name: "repo_id", desc: 0 }, { name: "seq", desc: 0 }] },
+  { name: "events_repo_kind_time", table: "events", columns: [{ name: "repo_id", desc: 0 }, { name: "kind", desc: 0 }, { name: "ts_ms", desc: 1 }, { name: "id", desc: 1 }] },
+  { name: "events_kind_time", table: "events", columns: [{ name: "kind", desc: 0 }, { name: "ts_ms", desc: 1 }, { name: "id", desc: 1 }] },
+  { name: "events_retention", table: "events", columns: [{ name: "ts_ms", desc: 0 }, { name: "id", desc: 0 }, { name: "kind", desc: 0 }] },
+  { name: "audit_generation_time", table: "audit_events", columns: [{ name: "generation", desc: 0 }, { name: "ts_ms", desc: 1 }, { name: "seq", desc: 1 }] },
+  { name: "audit_repo_time", table: "audit_events", columns: [{ name: "repo_id", desc: 0 }, { name: "generation", desc: 0 }, { name: "ts_ms", desc: 1 }, { name: "seq", desc: 1 }] },
+  { name: "snapshots_repo_time", table: "snapshots", columns: [{ name: "repo_id", desc: 0 }, { name: "created_ms", desc: 1 }, { name: "id", desc: 1 }] },
+  { name: "snapshots_repo_path_time", table: "snapshots", columns: [{ name: "repo_id", desc: 0 }, { name: "rel_path", desc: 0 }, { name: "created_ms", desc: 1 }, { name: "id", desc: 1 }] },
 ];
 
 const REQUIRED_TABLE_CONSTRAINTS: Partial<Record<RequiredTableName, readonly RegExp[]>> = {
   settings: [/json_valid\s*\(\s*value_json\s*\)/i],
-  app_secrets: [/key\s+in\s*\(\s*'admin_token'\s*,\s*'auth_pin'\s*\)/i],
+  app_secrets: [
+    /key\s+in\s*\(\s*'admin_token'\s*,\s*'auth_pin'\s*\)/i,
+    /length\s*\(\s*value\s*\)\s*>\s*0/i,
+    /updated_ms\s*>=\s*0/i,
+  ],
   repositories: [/json_valid\s*\(\s*record_json\s*\)/i],
-  oauth_clients: [/json_valid\s*\(\s*record_json\s*\)/i],
-  oauth_refresh_tokens: [/json_valid\s*\(\s*record_json\s*\)/i],
-  oauth_access_tokens: [/json_valid\s*\(\s*record_json\s*\)/i],
-  goals: [/status\s+in\s*\(\s*'open'\s*,\s*'completed'\s*\)/i, /json_valid\s*\(\s*record_json\s*\)/i],
-  steer_notes: [/status\s+in\s*\(\s*'pending'\s*,\s*'shown'\s*,\s*'acked'\s*\)/i],
+  oauth_clients: [/created_ms\s*>=\s*0/i, /json_valid\s*\(\s*record_json\s*\)/i],
+  oauth_refresh_tokens: [
+    /read_only\s+in\s*\(\s*0\s*,\s*1\s*\)/i,
+    /expires_ms\s*>=\s*0/i,
+    /json_valid\s*\(\s*record_json\s*\)/i,
+  ],
+  oauth_access_tokens: [
+    /read_only\s+in\s*\(\s*0\s*,\s*1\s*\)/i,
+    /expires_ms\s*>=\s*0/i,
+    /json_valid\s*\(\s*record_json\s*\)/i,
+  ],
+  goals: [
+    /status\s+in\s*\(\s*'open'\s*,\s*'completed'\s*\)/i,
+    /updated_ms\s*>=\s*0/i,
+    /json_valid\s*\(\s*record_json\s*\)/i,
+  ],
+  steer_notes: [
+    /status\s+in\s*\(\s*'pending'\s*,\s*'shown'\s*,\s*'acked'\s*\)/i,
+    /created_ms\s*>=\s*0/i,
+    /shown_count\s*>=\s*0/i,
+  ],
   events: [
     /kind\s+in\s*\(\s*'tool'\s*,\s*'output'\s*,\s*'diff'\s*\)/i,
+    /ts_ms\s*>=\s*0/i,
     /json_valid\s*\(\s*summary_json\s*\)/i,
     /json_valid\s*\(\s*payload_json\s*\)/i,
+    /byte_size\s*>=\s*0/i,
   ],
-  audit_meta: [/singleton\s*=\s*1/i],
-  audit_events: [/json_valid\s*\(\s*record_json\s*\)/i],
+  audit_meta: [/singleton\s*=\s*1/i, /current_generation\s*>=\s*0/i],
+  audit_events: [
+    /generation\s*>=\s*0/i,
+    /ts_ms\s*>=\s*0/i,
+    /ok\s+in\s*\(\s*0\s*,\s*1\s*\)/i,
+    /json_valid\s*\(\s*record_json\s*\)/i,
+    /byte_size\s*>=\s*0/i,
+  ],
   snapshots: [
+    /existed\s+in\s*\(\s*0\s*,\s*1\s*\)/i,
+    /created_ms\s*>=\s*0/i,
     /json_valid\s*\(\s*metadata_json\s*\)/i,
     /existed\s*=\s*0\s+and\s+content\s+is\s+null/i,
     /existed\s*=\s*1\s+and\s+content\s+is\s+not\s+null/i,
   ],
   theme: [/singleton\s*=\s*1/i, /json_valid\s*\(\s*record_json\s*\)/i],
+  migration_manifest: [/byte_size\s*>=\s*0/i, /record_count\s*>=\s*0/i],
 };
 
 export const SCHEMA_V1_DDL = `
@@ -491,15 +625,37 @@ export function validateDatabaseConnection(
       );
     }
 
-    // Validate required columns via PRAGMA table_info
-    using colStmt = db.prepare<{ name: string }, []>(`PRAGMA table_info("${table}")`);
-    const existingCols = new Set(colStmt.all().map((c) => c.name));
-    const missingCols = REQUIRED_TABLE_COLUMNS[table].filter((col) => !existingCols.has(col));
-    if (missingCols.length > 0) {
-      throw new DatabaseValidationError(
-        "SCHEMA_INCOMPLETE",
-        `Required table "${table}" is missing columns: ${missingCols.join(", ")}`,
-      );
+    // Validate required columns (name, STRICT declared type, NOT NULL, and PRIMARY KEY order)
+    using colStmt = db.prepare<{ name: string; type: string; notnull: number; pk: number }, []>(
+      `PRAGMA table_info("${table}")`,
+    );
+    const colByName = new Map(colStmt.all().map((c) => [c.name, c]));
+    for (const reqCol of REQUIRED_TABLE_COLUMNS[table]) {
+      const actual = colByName.get(reqCol.name);
+      if (!actual) {
+        throw new DatabaseValidationError(
+          "SCHEMA_INCOMPLETE",
+          `Required table "${table}" is missing column "${reqCol.name}".`,
+        );
+      }
+      if (actual.type.trim().toUpperCase() !== reqCol.type) {
+        throw new DatabaseValidationError(
+          "SCHEMA_INCOMPLETE",
+          `Column "${table}.${reqCol.name}" has type "${actual.type}"; expected "${reqCol.type}".`,
+        );
+      }
+      if (actual.notnull !== reqCol.notnull) {
+        throw new DatabaseValidationError(
+          "SCHEMA_INCOMPLETE",
+          `Column "${table}.${reqCol.name}" has notnull=${actual.notnull}; expected ${reqCol.notnull}.`,
+        );
+      }
+      if (actual.pk !== reqCol.pk) {
+        throw new DatabaseValidationError(
+          "SCHEMA_INCOMPLETE",
+          `Column "${table}.${reqCol.name}" has pk=${actual.pk}; expected ${reqCol.pk}.`,
+        );
+      }
     }
 
     // Validate required CHECK constraints in table DDL
@@ -517,34 +673,47 @@ export function validateDatabaseConnection(
     }
   }
 
-  // Validate required indexes and their exact indexed column order
-  let indexRows: Array<{ name: string; tbl_name: string }>;
-  {
-    using idxMasterStmt = db.prepare<{ name: string; tbl_name: string }, []>(
-      "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'",
-    );
-    indexRows = idxMasterStmt.all();
+  // Validate required indexes: table binding, non-partial status, exact key columns, and ASC/DESC direction
+  const indexMetaByName = new Map<string, { table: RequiredTableName; partial: number }>();
+  for (const table of REQUIRED_TABLES) {
+    using idxListStmt = db.prepare<{ name: string; partial: number }, []>(`PRAGMA index_list("${table}")`);
+    for (const row of idxListStmt.all()) {
+      indexMetaByName.set(row.name, { table, partial: row.partial });
+    }
   }
-  const indexTableByName = new Map(indexRows.map((r) => [r.name, r.tbl_name]));
   for (const reqIdx of REQUIRED_INDEXES) {
-    if (indexTableByName.get(reqIdx.name) !== reqIdx.table) {
+    const meta = indexMetaByName.get(reqIdx.name);
+    if (!meta || meta.table !== reqIdx.table) {
       throw new DatabaseValidationError(
         "SCHEMA_INCOMPLETE",
         `Database is missing required index "${reqIdx.name}" on table "${reqIdx.table}".`,
       );
     }
-    using idxInfoStmt = db.prepare<{ seqno: number; name: string | null }, []>(`PRAGMA index_info("${reqIdx.name}")`);
-    const actualCols = idxInfoStmt
-      .all()
-      .sort((a, b) => a.seqno - b.seqno)
-      .map((r) => r.name ?? "");
-    const columnsMatch =
-      actualCols.length === reqIdx.columns.length &&
-      reqIdx.columns.every((col, idx) => actualCols[idx] === col);
-    if (!columnsMatch) {
+    if (meta.partial !== 0) {
       throw new DatabaseValidationError(
         "SCHEMA_INCOMPLETE",
-        `Index "${reqIdx.name}" has columns (${actualCols.join(", ")}); expected (${reqIdx.columns.join(", ")}).`,
+        `Index "${reqIdx.name}" must not be a partial index.`,
+      );
+    }
+    using idxInfoStmt = db.prepare<{ seqno: number; name: string | null; desc: number; key: number }, []>(
+      `PRAGMA index_xinfo("${reqIdx.name}")`,
+    );
+    const actualCols = idxInfoStmt
+      .all()
+      .filter((r) => r.key === 1)
+      .sort((a, b) => a.seqno - b.seqno)
+      .map((r) => ({ name: r.name ?? "", desc: r.desc }));
+    const columnsMatch =
+      actualCols.length === reqIdx.columns.length &&
+      reqIdx.columns.every(
+        (col, idx) => actualCols[idx]?.name === col.name && actualCols[idx]?.desc === col.desc,
+      );
+    if (!columnsMatch) {
+      const actualDesc = actualCols.map((c) => `${c.name}${c.desc ? " DESC" : ""}`).join(", ");
+      const expectedDesc = reqIdx.columns.map((c) => `${c.name}${c.desc ? " DESC" : ""}`).join(", ");
+      throw new DatabaseValidationError(
+        "SCHEMA_INCOMPLETE",
+        `Index "${reqIdx.name}" has columns (${actualDesc}); expected (${expectedDesc}).`,
       );
     }
   }
@@ -614,37 +783,43 @@ export function validateDatabaseConnection(
 }
 
 /**
+ * Single zero-mutation readonly opener shared by all validation and integrity entry points.
+ * Checks the 100-byte SQLite header first and refuses to open SQLite readonly when an
+ * uncheckpointed WAL lacks `-shm` (preventing SQLite from creating `-shm` in the live directory).
+ */
+function openValidatedReadonlyConnection(dbPath: string, actionLabel: string): Database {
+  const header = readSqliteHeaderInfo(dbPath);
+  if (header.isWalHeader && existsSync(`${dbPath}-wal`) && !existsSync(`${dbPath}-shm`)) {
+    throw new DatabaseValidationError(
+      "READONLY_RECOVERY_REQUIRED",
+      `Uncheckpointed WAL without -shm requires isolated scratch-copy recovery before ${actionLabel} ${dbPath}.`,
+    );
+  }
+
+  try {
+    return new Database(dbPath, { readonly: true, create: false, strict: true });
+  } catch (err) {
+    if (isSqliteReadonlyRecoveryError(err, dbPath)) {
+      throw new DatabaseValidationError(
+        "READONLY_RECOVERY_REQUIRED",
+        `WAL/journal crash recovery is required before ${actionLabel} ${dbPath}.`,
+      );
+    }
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `Failed to open database readonly for ${actionLabel} at ${dbPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+/**
  * Validates an existing SQLite database on an independent readonly connection
  * BEFORE any read-write open or persistent PRAGMA is applied (Section 5 precedence).
  * Never mutates the database file. Throws READONLY_RECOVERY_REQUIRED if the 100-byte
  * header confirms schema v1 but WAL crash recovery requires a write handle.
  */
 export function validateExistingDatabaseReadonly(dbPath: string): DatabaseIdentity {
-  const header = readSqliteHeaderInfo(dbPath);
-  if (header.isWalHeader && existsSync(`${dbPath}-wal`) && !existsSync(`${dbPath}-shm`)) {
-    throw new DatabaseValidationError(
-      "READONLY_RECOVERY_REQUIRED",
-      `Uncheckpointed WAL without -shm requires isolated scratch-copy recovery before validating ${dbPath}.`,
-    );
-  }
-
-  let checkDb: Database;
-  try {
-    checkDb = new Database(dbPath, { readonly: true, create: false, strict: true });
-  } catch (err) {
-    if (isSqliteReadonlyRecoveryError(err, dbPath)) {
-      throw new DatabaseValidationError(
-        "READONLY_RECOVERY_REQUIRED",
-        `WAL/journal crash recovery is required before validating ${dbPath}.`,
-      );
-    }
-    throw new DatabaseValidationError(
-      "CORRUPT",
-      `Failed to open database readonly at ${dbPath}: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-
-  using db = checkDb;
+  using db = openValidatedReadonlyConnection(dbPath, "validating");
   return validateDatabaseConnection(db, { fullIntegrity: false, dbPathForRecoveryCheck: dbPath });
 }
 
@@ -689,23 +864,7 @@ export function verifyDatabaseIntegrity(dbPath: string): {
   foreignKeyViolations: number;
   identity: DatabaseIdentity;
 } {
-  readSqliteHeaderInfo(dbPath);
-  let checkDb: Database;
-  try {
-    checkDb = new Database(dbPath, { readonly: true, create: false, strict: true });
-  } catch (err) {
-    if (isSqliteReadonlyRecoveryError(err, dbPath)) {
-      throw new DatabaseValidationError(
-        "READONLY_RECOVERY_REQUIRED",
-        `WAL/journal crash recovery is required before verifying ${dbPath}.`,
-      );
-    }
-    throw new DatabaseValidationError(
-      "CORRUPT",
-      `Failed to open database readonly for verification at ${dbPath}: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  using db = checkDb;
+  using db = openValidatedReadonlyConnection(dbPath, "verifying");
   const identity = validateDatabaseConnection(db, { fullIntegrity: true, dbPathForRecoveryCheck: dbPath });
   using fkStmt = db.prepare<Record<string, unknown>, []>("PRAGMA foreign_key_check");
   const fkRows = fkStmt.all();

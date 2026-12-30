@@ -53,6 +53,8 @@ try {
   // 1. Seed representative database
   let sqliteVersion = "";
   let logicalBytes = 0;
+  let walBytesBeforeCheckpoint = 0;
+  let checkpointMs = 0;
   const insertLatenciesMs: number[] = [];
   const mixedTxLatenciesMs: number[] = [];
 
@@ -132,7 +134,11 @@ try {
       logicalBytes += snapBlob.byteLength;
     }
 
+    // Measure real dirty-WAL TRUNCATE checkpoint right after uncheckpointed writes
+    walBytesBeforeCheckpoint = fileSizeOrZero(`${db.dbPath}-wal`);
+    const tc = performance.now();
     db.checkpoint("TRUNCATE");
+    checkpointMs = Number((performance.now() - tc).toFixed(3));
   }
 
   insertLatenciesMs.sort((a, b) => a - b);
@@ -143,7 +149,6 @@ try {
   const pageQueryMs: number[] = [];
   let explainPlan: string[] = [];
   let vacuumMs = 0;
-  let checkpointMs = 0;
 
   for (let r = 0; r < runs; r++) {
     const tOpen = performance.now();
@@ -173,10 +178,6 @@ try {
       vacuumMs = Number((performance.now() - tv).toFixed(3));
       const check = verifyDatabaseIntegrity(backupPath);
       if (!check.ok) throw new Error(`Benchmark backup integrity failed: ${check.integrityResult}`);
-
-      const tc = performance.now();
-      db.checkpoint("TRUNCATE");
-      checkpointMs = Number((performance.now() - tc).toFixed(3));
     }
   }
 
@@ -215,6 +216,7 @@ try {
         },
         explainPlan,
         vacuumIntoMs: vacuumMs,
+        walBytesBeforeCheckpoint,
         checkpointTruncateMs: checkpointMs,
         logicalPayloadBytes: logicalBytes,
         physicalDbBytes: fileSizeOrZero(dbPath),

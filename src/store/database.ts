@@ -151,15 +151,38 @@ export interface DataDirLock extends Disposable {
   release(): void;
 }
 
-function canonicalizeDataDir(dataDir: string): string {
-  const resolved = path.resolve(dataDir);
-  let canonical = resolved;
-  try {
-    canonical = realpathSync.native(resolved);
-  } catch {
-    // Directory may not exist yet; fall back to path.resolve
+const issuedLocks = new WeakSet<DataDirLock>();
+
+/**
+ * Deterministic canonical path resolver across Windows 8.3 short paths, junctions,
+ * symlinks, and non-existent targets: walks up to the nearest existing ancestor,
+ * resolves `realpathSync.native`, re-appends remaining segments, and normalizes
+ * case on Windows.
+ */
+export function canonicalizePath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  let current = resolved;
+  const suffixSegments: string[] = [];
+
+  while (true) {
+    try {
+      const realBase = realpathSync.native(current);
+      const joined = suffixSegments.length > 0 ? path.join(realBase, ...suffixSegments.reverse()) : realBase;
+      return process.platform === "win32" ? joined.toLowerCase() : joined;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+      }
+      suffixSegments.push(path.basename(current));
+      current = parent;
+    }
   }
-  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+}
+
+function isPathWithinCanonicalDir(canonicalTarget: string, canonicalDir: string): boolean {
+  const dirWithSep = canonicalDir.endsWith(path.sep) ? canonicalDir : `${canonicalDir}${path.sep}`;
+  return canonicalTarget.startsWith(dirWithSep);
 }
 
 // Windows kernel32.dll constants (live-verified on Windows 11 Bun 1.5.0)
@@ -253,7 +276,7 @@ function getPosixFlockLib() {
  */
 export function acquireDataDirLock(dataDir: string): DataDirLock {
   mkdirSync(dataDir, { recursive: true });
-  const canonicalDataDir = canonicalizeDataDir(dataDir);
+  const canonicalDataDir = canonicalizePath(dataDir);
   const lockPath = path.join(dataDir, GMCP_LOCK_FILENAME);
 
   if (process.platform === "win32") {
@@ -294,7 +317,7 @@ export function acquireDataDirLock(dataDir: string): DataDirLock {
       released = true;
       k32.symbols.CloseHandle(handle);
     };
-    return {
+    const lockObj: DataDirLock = {
       lockPath,
       canonicalDataDir,
       get held() {
@@ -303,6 +326,8 @@ export function acquireDataDirLock(dataDir: string): DataDirLock {
       release,
       [Symbol.dispose]: release,
     };
+    issuedLocks.add(lockObj);
+    return lockObj;
   }
 
   // POSIX fallback (Linux / macOS) using Node openSync (avoids variadic open() FFI ABI issues)
@@ -335,7 +360,7 @@ export function acquireDataDirLock(dataDir: string): DataDirLock {
     released = true;
     closeSync(fd);
   };
-  return {
+  const lockObj: DataDirLock = {
     lockPath,
     canonicalDataDir,
     get held() {
@@ -344,6 +369,8 @@ export function acquireDataDirLock(dataDir: string): DataDirLock {
     release,
     [Symbol.dispose]: release,
   };
+  issuedLocks.add(lockObj);
+  return lockObj;
 }
 
 export interface OpenDatabaseOptions {
@@ -409,6 +436,14 @@ function validateWalRecoveryInScratchCopy(dbPath: string): DatabaseIdentity {
     }
     using scratchDb = new Database(scratchDbPath, { create: false, strict: true });
     return validateDatabaseConnection(scratchDb, { fullIntegrity: false });
+  } catch (err) {
+    if (err instanceof DatabaseValidationError) {
+      throw err;
+    }
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `WAL/journal scratch-copy recovery failed for ${dbPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
   } finally {
     try {
       rmSync(scratchDir, { recursive: true, force: true });
@@ -549,6 +584,13 @@ export class GmcpDatabase implements Disposable {
     let lock: DataDirLock;
     let ownsLock: boolean;
     if (options.lock) {
+      if (!issuedLocks.has(options.lock)) {
+        throw new DataDirLockError(
+          "LOCK_FAILED",
+          options.lock.lockPath ?? "",
+          "Provided data-directory lock was not issued by acquireDataDirLock().",
+        );
+      }
       if (!options.lock.held) {
         throw new DataDirLockError(
           "LOCK_FAILED",
@@ -556,7 +598,7 @@ export class GmcpDatabase implements Disposable {
           "Provided data-directory lock is not held.",
         );
       }
-      const expectedCanonicalDir = canonicalizeDataDir(options.dataDir);
+      const expectedCanonicalDir = canonicalizePath(options.dataDir);
       if (options.lock.canonicalDataDir !== expectedCanonicalDir) {
         throw new DataDirLockError(
           "LOCK_FAILED",
@@ -573,6 +615,13 @@ export class GmcpDatabase implements Disposable {
 
     try {
       const dbPath = options.dbPath ?? path.join(options.dataDir, GMCP_DB_FILENAME);
+      const canonicalDbPath = canonicalizePath(dbPath);
+      if (!isPathWithinCanonicalDir(canonicalDbPath, lock.canonicalDataDir)) {
+        throw new DatabaseValidationError(
+          "IDENTITY_MISMATCH",
+          `Target database path ${dbPath} resolves outside locked dataDir ${options.dataDir}.`,
+        );
+      }
 
       if (options.mode === "existing") {
         // Section 5 precedence: validate header + identity, version, columns, constraints,
@@ -627,16 +676,11 @@ export class GmcpDatabase implements Disposable {
             "mode 'create_staging' requires an explicit dbPath distinct from the live database.",
           );
         }
-        const livePath = path.resolve(options.dataDir, GMCP_DB_FILENAME);
-        const stagingPath = path.resolve(dbPath);
-        const sameAsLive =
-          process.platform === "win32"
-            ? livePath.toLowerCase() === stagingPath.toLowerCase()
-            : livePath === stagingPath;
-        if (sameAsLive) {
+        const canonicalLivePath = canonicalizePath(path.join(options.dataDir, GMCP_DB_FILENAME));
+        if (canonicalDbPath === canonicalLivePath) {
           throw new DatabaseValidationError(
             "IDENTITY_MISMATCH",
-            `Refusing to use live database path ${livePath} for create_staging.`,
+            `Refusing to use live database path ${path.resolve(options.dataDir, GMCP_DB_FILENAME)} for create_staging.`,
           );
         }
       }

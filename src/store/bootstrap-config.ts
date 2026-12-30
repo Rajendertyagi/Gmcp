@@ -1,8 +1,8 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { inspectDataDirArtifacts } from "./database.ts";
+import { canonicalizePath, inspectDataDirArtifacts } from "./database.ts";
 import { atomicWriteFile } from "./fs-durable.ts";
 
 export const BOOTSTRAP_CONFIG_SCHEMA_VERSION = 1;
@@ -195,17 +195,6 @@ export async function loadBootstrapConfig(
 
 const bootstrapSaveQueues = new Map<string, Promise<unknown>>();
 
-function canonicalizeBootstrapKey(dataDir: string): string {
-  const resolved = path.resolve(dataDir);
-  let canonical = resolved;
-  try {
-    canonical = realpathSync.native(resolved);
-  } catch {
-    // Directory may not exist yet; fall back to path.resolve
-  }
-  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
-}
-
 /**
  * Atomically and serially saves minimal bootstrap `data/config.json`:
  * validates input, serializes concurrent saves per canonical `dataDir`, refreshes
@@ -214,7 +203,7 @@ function canonicalizeBootstrapKey(dataDir: string): string {
  */
 export async function saveBootstrapConfig(dataDir: string, next: BootstrapConfig): Promise<BootstrapConfig> {
   const validated = bootstrapConfigSchema.parse(next);
-  const queueKey = canonicalizeBootstrapKey(dataDir);
+  const queueKey = canonicalizePath(dataDir);
   const prev = bootstrapSaveQueues.get(queueKey) ?? Promise.resolve();
 
   const task = prev
