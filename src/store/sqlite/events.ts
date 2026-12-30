@@ -302,41 +302,62 @@ export class SqliteEventBus {
   }
 
   /**
-   * Keeps read paths (`getPage`, `getGlobalSnapshot`, `getOutputById`, etc.) strictly
-   * read-only unless expired rows actually exist (checked via `events_retention` index).
-   * Sweeps at most `HOT_PATH_EXPIRED_LIMIT` expired rows per read to avoid stalling read
-   * endpoints with unbounded deletes or full-table SUM scans.
-   * Transient write errors during opportunistic expiry sweeps never break read callers.
+   * Separates logical expiry (`ts_ms >= cutoffMs` enforced on every read) from bounded
+   * physical cleanup (`HOT_PATH_EXPIRED_LIMIT` rows per read via `events_retention` index).
+   * Returns `{ cutoffMs, hasRemainingExpired }` so callers filter logically expired rows
+   * immediately even when >64 expired rows exist or a transient write error occurs.
    */
-  private pruneExpiredIfNeeded(nowMs = Date.now()): void {
+  private pruneExpiredIfNeeded(nowMs = Date.now()): { cutoffMs: number; hasRemainingExpired: boolean } {
     const cutoffMs = nowMs - this.policy.retentionDays * MS_PER_DAY;
     const hit = this.db.raw
       .query<{ hit: number }, [number]>("SELECT 1 AS hit FROM events WHERE ts_ms < ? LIMIT 1")
       .get(cutoffMs);
-    if (hit) {
-      try {
-        const remainingBytes = this.db.immediate(() => {
-          let totalBytes = this.readTotalBytesInTx();
-          const expiredBatch = this.db.raw
-            .query<{ kind: EventKind; id: string; byte_size: number }, [number, number]>(
-              "SELECT kind, id, byte_size FROM events WHERE ts_ms < ? ORDER BY ts_ms ASC, id ASC, kind ASC LIMIT ?",
-            )
-            .all(cutoffMs, HOT_PATH_EXPIRED_LIMIT);
-          if (expiredBatch.length > 0) {
-            const delByPk = this.db.raw.query("DELETE FROM events WHERE kind = ? AND id = ?");
-            for (const row of expiredBatch) {
-              if (delByPk.run(row.kind, row.id).changes > 0) {
-                totalBytes = Math.max(0, totalBytes - row.byte_size);
-              }
+    if (!hit) {
+      return { cutoffMs, hasRemainingExpired: false };
+    }
+
+    try {
+      const res = this.db.immediate(() => {
+        let totalBytes = this.readTotalBytesInTx();
+        const expiredBatch = this.db.raw
+          .query<{ kind: EventKind; id: string; byte_size: number }, [number, number]>(
+            "SELECT kind, id, byte_size FROM events WHERE ts_ms < ? ORDER BY ts_ms ASC, id ASC, kind ASC LIMIT ?",
+          )
+          .all(cutoffMs, HOT_PATH_EXPIRED_LIMIT);
+        if (expiredBatch.length > 0) {
+          const delByPk = this.db.raw.query("DELETE FROM events WHERE kind = ? AND id = ?");
+          for (const row of expiredBatch) {
+            if (delByPk.run(row.kind, row.id).changes > 0) {
+              totalBytes = Math.max(0, totalBytes - row.byte_size);
             }
           }
-          return totalBytes;
-        });
-        this.applyEvictionStateAfterCommit(0, remainingBytes, this.policy.totalByteBudgetMb * 1024 * 1024);
-      } catch (err) {
-        this.reportPersistenceError(err, "pruneExpiredIfNeeded");
-      }
+        }
+        const stillExpired =
+          expiredBatch.length >= HOT_PATH_EXPIRED_LIMIT &&
+          this.db.raw
+            .query<{ hit: number }, [number]>("SELECT 1 AS hit FROM events WHERE ts_ms < ? LIMIT 1")
+            .get(cutoffMs) !== null;
+        return { totalBytes, stillExpired };
+      });
+      this.applyEvictionStateAfterCommit(0, res.totalBytes, this.policy.totalByteBudgetMb * 1024 * 1024);
+      return { cutoffMs, hasRemainingExpired: res.stillExpired };
+    } catch (err) {
+      this.reportPersistenceError(err, "pruneExpiredIfNeeded");
+      return { cutoffMs, hasRemainingExpired: true };
     }
+  }
+
+  private getActiveTotalBytes(cutoffMs: number, hasRemainingExpired: boolean): number {
+    if (!hasRemainingExpired) {
+      return this.getTotalBytes();
+    }
+    return (
+      this.db.raw
+        .query<{ total: number }, [number]>(
+          "SELECT COALESCE(SUM(byte_size), 0) AS total FROM events WHERE ts_ms >= ?",
+        )
+        .get(cutoffMs)?.total ?? 0
+    );
   }
 
   private emit(repoId: string, msg: LiveRepoMessage): void {
@@ -610,13 +631,13 @@ export class SqliteEventBus {
   }
 
   getRepoSnapshot(repoId: string): RepoEventsSnapshot {
-    this.pruneExpiredIfNeeded();
-    const stmt = this.db.raw.query<{ payload_json: string }, [string, string]>(
-      "SELECT payload_json FROM events WHERE repo_id = ? AND kind = ? ORDER BY ts_ms DESC, id DESC",
+    const { cutoffMs } = this.pruneExpiredIfNeeded();
+    const stmt = this.db.raw.query<{ payload_json: string }, [string, string, number]>(
+      "SELECT payload_json FROM events WHERE repo_id = ? AND kind = ? AND ts_ms >= ? ORDER BY ts_ms DESC, id DESC",
     );
-    const tools = stmt.all(repoId, "tool").map((r) => JSON.parse(r.payload_json) as ToolEvent);
-    const outputs = stmt.all(repoId, "output").map((r) => JSON.parse(r.payload_json) as OutputEvent);
-    const diffs = stmt.all(repoId, "diff").map((r) => JSON.parse(r.payload_json) as DiffEvent);
+    const tools = stmt.all(repoId, "tool", cutoffMs).map((r) => JSON.parse(r.payload_json) as ToolEvent);
+    const outputs = stmt.all(repoId, "output", cutoffMs).map((r) => JSON.parse(r.payload_json) as OutputEvent);
+    const diffs = stmt.all(repoId, "diff", cutoffMs).map((r) => JSON.parse(r.payload_json) as DiffEvent);
     return {
       active: this.getActiveForRepo(repoId),
       tools,
@@ -626,14 +647,14 @@ export class SqliteEventBus {
     };
   }
 
-  private getKindTotals(repoId?: string): { tools: number; outputs: number; diffs: number } {
+  private getKindTotals(cutoffMs: number, repoId?: string): { tools: number; outputs: number; diffs: number } {
     const totals = { tools: 0, outputs: 0, diffs: 0 };
     if (repoId) {
       const rows = this.db.raw
-        .query<{ kind: EventKind; cnt: number }, [string]>(
-          "SELECT kind, COUNT(*) AS cnt FROM events WHERE repo_id = ? GROUP BY kind",
+        .query<{ kind: EventKind; cnt: number }, [string, number]>(
+          "SELECT kind, COUNT(*) AS cnt FROM events WHERE repo_id = ? AND ts_ms >= ? GROUP BY kind",
         )
-        .all(repoId);
+        .all(repoId, cutoffMs);
       for (const row of rows) {
         if (row.kind === "tool") totals.tools = row.cnt;
         else if (row.kind === "output") totals.outputs = row.cnt;
@@ -643,8 +664,10 @@ export class SqliteEventBus {
     }
 
     const rows = this.db.raw
-      .query<{ kind: EventKind; cnt: number }, []>("SELECT kind, COUNT(*) AS cnt FROM events GROUP BY kind")
-      .all();
+      .query<{ kind: EventKind; cnt: number }, [number]>(
+        "SELECT kind, COUNT(*) AS cnt FROM events WHERE ts_ms >= ? GROUP BY kind",
+      )
+      .all(cutoffMs);
     for (const row of rows) {
       if (row.kind === "tool") totals.tools = row.cnt;
       else if (row.kind === "output") totals.outputs = row.cnt;
@@ -657,25 +680,25 @@ export class SqliteEventBus {
     repoId: string,
     limits?: { tools?: number; outputs?: number; diffs?: number },
   ): RepoEventsSummarySnapshot {
-    this.pruneExpiredIfNeeded();
+    const { cutoffMs, hasRemainingExpired } = this.pruneExpiredIfNeeded();
     const defaultToolCap = Math.min(200, this.policy.initialPageSize * 2);
     const toolCap = Math.max(1, Math.min(200, limits?.tools ?? defaultToolCap));
     const outputCap = Math.max(1, Math.min(200, limits?.outputs ?? this.policy.initialPageSize));
     const diffCap = Math.max(1, Math.min(200, limits?.diffs ?? this.policy.initialPageSize));
 
     // Summary-only queries: NEVER select payload_json.
-    const summaryStmt = this.db.raw.query<{ summary_json: string }, [string, string, number]>(
-      "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
+    const summaryStmt = this.db.raw.query<{ summary_json: string }, [string, string, number, number]>(
+      "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? AND ts_ms >= ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
     );
-    const tools = summaryStmt.all(repoId, "tool", toolCap).map((r) => JSON.parse(r.summary_json) as ToolEvent);
+    const tools = summaryStmt.all(repoId, "tool", cutoffMs, toolCap).map((r) => JSON.parse(r.summary_json) as ToolEvent);
     const outputs = summaryStmt
-      .all(repoId, "output", outputCap)
+      .all(repoId, "output", cutoffMs, outputCap)
       .map((r) => JSON.parse(r.summary_json) as OutputEventSummary);
     const diffs = summaryStmt
-      .all(repoId, "diff", diffCap)
+      .all(repoId, "diff", cutoffMs, diffCap)
       .map((r) => JSON.parse(r.summary_json) as DiffEventSummary);
-    const totals = this.getKindTotals(repoId);
-    const totalBytes = this.getTotalBytes();
+    const totals = this.getKindTotals(cutoffMs, repoId);
+    const totalBytes = this.getActiveTotalBytes(cutoffMs, hasRemainingExpired);
 
     return {
       active: this.getActiveForRepo(repoId),
@@ -701,25 +724,26 @@ export class SqliteEventBus {
   }
 
   getGlobalSnapshot(limits?: { tools?: number; outputs?: number; diffs?: number }): GlobalEventsSnapshot {
-    this.pruneExpiredIfNeeded();
+    const { cutoffMs, hasRemainingExpired } = this.pruneExpiredIfNeeded();
     const defaultToolCap = Math.min(200, this.policy.initialPageSize * 2);
     const toolCap = Math.max(1, Math.min(200, limits?.tools ?? defaultToolCap));
     const outputCap = Math.max(1, Math.min(200, limits?.outputs ?? this.policy.initialPageSize));
     const diffCap = Math.max(1, Math.min(200, limits?.diffs ?? this.policy.initialPageSize));
 
     // Summary-only queries: NEVER select payload_json.
-    const summaryStmt = this.db.raw.query<{ summary_json: string }, [string, number]>(
-      "SELECT summary_json FROM events WHERE kind = ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
+    const summaryStmt = this.db.raw.query<{ summary_json: string }, [string, number, number]>(
+      "SELECT summary_json FROM events WHERE kind = ? AND ts_ms >= ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
     );
-    const tools = summaryStmt.all("tool", toolCap).map((r) => JSON.parse(r.summary_json) as ToolEvent);
+
+    const tools = summaryStmt.all("tool", cutoffMs, toolCap).map((r) => JSON.parse(r.summary_json) as ToolEvent);
     const outputs = summaryStmt
-      .all("output", outputCap)
+      .all("output", cutoffMs, outputCap)
       .map((r) => JSON.parse(r.summary_json) as OutputEventSummary);
     const diffs = summaryStmt
-      .all("diff", diffCap)
+      .all("diff", cutoffMs, diffCap)
       .map((r) => JSON.parse(r.summary_json) as DiffEventSummary);
-    const totals = this.getKindTotals();
-    const totalBytes = this.getTotalBytes();
+    const totals = this.getKindTotals(cutoffMs);
+    const totalBytes = this.getActiveTotalBytes(cutoffMs, hasRemainingExpired);
 
     return {
       active: this.getAllActive(),
@@ -744,7 +768,8 @@ export class SqliteEventBus {
   }
 
   /**
-   * Indexed keyset pagination using `(ts_ms, id) < (?, ?)` DESC with `LIMIT pageSize + 1`.
+   * Indexed keyset pagination using `(ts_ms, id) < (?, ?)` DESC with `LIMIT pageSize + 1`
+   * and logical expiry filter `ts_ms >= cutoffMs`.
    * Selects ONLY `summary_json` and uses `events_repo_kind_time` or `events_kind_time`.
    */
   getPage(params: {
@@ -754,7 +779,7 @@ export class SqliteEventBus {
     beforeId?: string;
     limit?: number;
   }): EventPageResult<ToolEvent | OutputEventSummary | DiffEventSummary> {
-    this.pruneExpiredIfNeeded();
+    const { cutoffMs } = this.pruneExpiredIfNeeded();
     const defaultCap =
       params.kind === "tool"
         ? Math.min(200, this.policy.initialPageSize * 2)
@@ -766,15 +791,17 @@ export class SqliteEventBus {
     if (params.repoId) {
       total =
         this.db.raw
-          .query<{ cnt: number }, [string, string]>(
-            "SELECT COUNT(*) AS cnt FROM events WHERE repo_id = ? AND kind = ?",
+          .query<{ cnt: number }, [string, string, number]>(
+            "SELECT COUNT(*) AS cnt FROM events WHERE repo_id = ? AND kind = ? AND ts_ms >= ?",
           )
-          .get(params.repoId, params.kind)?.cnt ?? 0;
+          .get(params.repoId, params.kind, cutoffMs)?.cnt ?? 0;
     } else {
       total =
         this.db.raw
-          .query<{ cnt: number }, [string]>("SELECT COUNT(*) AS cnt FROM events WHERE kind = ?")
-          .get(params.kind)?.cnt ?? 0;
+          .query<{ cnt: number }, [string, number]>(
+            "SELECT COUNT(*) AS cnt FROM events WHERE kind = ? AND ts_ms >= ?",
+          )
+          .get(params.kind, cutoffMs)?.cnt ?? 0;
     }
 
     let rows: Array<{ summary_json: string }>;
@@ -784,41 +811,41 @@ export class SqliteEventBus {
     if (params.repoId) {
       if (hasCursor && params.beforeId) {
         rows = this.db.raw
-          .query<{ summary_json: string }, [string, string, number, string, number]>(
-            "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? AND (ts_ms, id) < (?, ?) ORDER BY ts_ms DESC, id DESC LIMIT ?",
+          .query<{ summary_json: string }, [string, string, number, number, string, number]>(
+            "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? AND ts_ms >= ? AND (ts_ms, id) < (?, ?) ORDER BY ts_ms DESC, id DESC LIMIT ?",
           )
-          .all(params.repoId, params.kind, Math.trunc(beforeMs), params.beforeId, fetchLimit);
+          .all(params.repoId, params.kind, cutoffMs, Math.trunc(beforeMs), params.beforeId, fetchLimit);
       } else if (hasCursor) {
         rows = this.db.raw
-          .query<{ summary_json: string }, [string, string, number, number]>(
-            "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? AND ts_ms < ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
+          .query<{ summary_json: string }, [string, string, number, number, number]>(
+            "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? AND ts_ms >= ? AND ts_ms < ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
           )
-          .all(params.repoId, params.kind, Math.trunc(beforeMs), fetchLimit);
+          .all(params.repoId, params.kind, cutoffMs, Math.trunc(beforeMs), fetchLimit);
       } else {
         rows = this.db.raw
-          .query<{ summary_json: string }, [string, string, number]>(
-            "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
+          .query<{ summary_json: string }, [string, string, number, number]>(
+            "SELECT summary_json FROM events WHERE repo_id = ? AND kind = ? AND ts_ms >= ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
           )
-          .all(params.repoId, params.kind, fetchLimit);
+          .all(params.repoId, params.kind, cutoffMs, fetchLimit);
       }
     } else if (hasCursor && params.beforeId) {
       rows = this.db.raw
-        .query<{ summary_json: string }, [string, number, string, number]>(
-          "SELECT summary_json FROM events WHERE kind = ? AND (ts_ms, id) < (?, ?) ORDER BY ts_ms DESC, id DESC LIMIT ?",
+        .query<{ summary_json: string }, [string, number, number, string, number]>(
+          "SELECT summary_json FROM events WHERE kind = ? AND ts_ms >= ? AND (ts_ms, id) < (?, ?) ORDER BY ts_ms DESC, id DESC LIMIT ?",
         )
-        .all(params.kind, Math.trunc(beforeMs), params.beforeId, fetchLimit);
+        .all(params.kind, cutoffMs, Math.trunc(beforeMs), params.beforeId, fetchLimit);
     } else if (hasCursor) {
       rows = this.db.raw
-        .query<{ summary_json: string }, [string, number, number]>(
-          "SELECT summary_json FROM events WHERE kind = ? AND ts_ms < ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
+        .query<{ summary_json: string }, [string, number, number, number]>(
+          "SELECT summary_json FROM events WHERE kind = ? AND ts_ms >= ? AND ts_ms < ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
         )
-        .all(params.kind, Math.trunc(beforeMs), fetchLimit);
+        .all(params.kind, cutoffMs, Math.trunc(beforeMs), fetchLimit);
     } else {
       rows = this.db.raw
-        .query<{ summary_json: string }, [string, number]>(
-          "SELECT summary_json FROM events WHERE kind = ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
+        .query<{ summary_json: string }, [string, number, number]>(
+          "SELECT summary_json FROM events WHERE kind = ? AND ts_ms >= ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
         )
-        .all(params.kind, fetchLimit);
+        .all(params.kind, cutoffMs, fetchLimit);
     }
 
     const hasMore = rows.length > cap;
@@ -837,35 +864,35 @@ export class SqliteEventBus {
   }
 
   getOutputById(id: string): OutputEvent | null {
-    this.pruneExpiredIfNeeded();
+    const { cutoffMs } = this.pruneExpiredIfNeeded();
     const row = this.db.raw
-      .query<{ payload_json: string }, [string]>(
-        "SELECT payload_json FROM events WHERE kind = 'output' AND id = ?",
+      .query<{ payload_json: string }, [string, number]>(
+        "SELECT payload_json FROM events WHERE kind = 'output' AND id = ? AND ts_ms >= ?",
       )
-      .get(id);
+      .get(id, cutoffMs);
     if (!row) return null;
     return JSON.parse(row.payload_json) as OutputEvent;
   }
 
   getDiffById(id: string): DiffEvent | null {
-    this.pruneExpiredIfNeeded();
+    const { cutoffMs } = this.pruneExpiredIfNeeded();
     const row = this.db.raw
-      .query<{ payload_json: string }, [string]>(
-        "SELECT payload_json FROM events WHERE kind = 'diff' AND id = ?",
+      .query<{ payload_json: string }, [string, number]>(
+        "SELECT payload_json FROM events WHERE kind = 'diff' AND id = ? AND ts_ms >= ?",
       )
-      .get(id);
+      .get(id, cutoffMs);
     if (!row) return null;
     return JSON.parse(row.payload_json) as DiffEvent;
   }
 
   getGlobalRecentTools(limit = 10): ToolEvent[] {
-    this.pruneExpiredIfNeeded();
+    const { cutoffMs } = this.pruneExpiredIfNeeded();
     const cap = Math.max(1, limit);
     return this.db.raw
-      .query<{ summary_json: string }, [number]>(
-        "SELECT summary_json FROM events WHERE kind = 'tool' ORDER BY ts_ms DESC, id DESC LIMIT ?",
+      .query<{ summary_json: string }, [number, number]>(
+        "SELECT summary_json FROM events WHERE kind = 'tool' AND ts_ms >= ? ORDER BY ts_ms DESC, id DESC LIMIT ?",
       )
-      .all(cap)
+      .all(cutoffMs, cap)
       .map((r) => JSON.parse(r.summary_json) as ToolEvent);
   }
 
@@ -968,6 +995,8 @@ export class SqliteEventBus {
 
     try {
       const committed = this.db.immediate(() => {
+        // Read pre-batch byte total BEFORE inserting so a cold cache never double-counts addedBytes.
+        const baseBytes = this.readTotalBytesInTx();
         let count = 0;
         let addedBytes = 0;
         const existingStmt = this.db.raw.query<{ payload_json: string }, [string]>(
@@ -992,8 +1021,7 @@ export class SqliteEventBus {
           addedBytes += rec.bytes;
         }
 
-        const totalBytes = this.readTotalBytesInTx() + addedBytes;
-        return { count, totalBytes };
+        return { count, totalBytes: baseBytes + addedBytes };
       });
 
       this.cachedTotalBytes = committed.totalBytes;

@@ -1997,4 +1997,243 @@ describe("Package 34-B: Independent Audit Corrections (Findings #1-#9)", () => {
       db.close();
     }
   });
+
+  test("Re-audit #1: hydrateFromAudit keeps exact byte accounting on cold cache, repeated batches, idempotent replay, and rollback", () => {
+    const dir = makeTempDir("gmcp-34b-hydrate-bytes-");
+    const db = openFreshDb(dir);
+    try {
+      const bus = new SqliteEventBus(db, {
+        eventRetentionDays: 7,
+        eventMaxItemsPerRepo: 500,
+        eventTotalByteBudgetMb: 1,
+      });
+
+      const dbSum = () =>
+        db.raw.query<{ total: number }, []>("SELECT COALESCE(SUM(byte_size), 0) AS total FROM events").get()?.total ?? 0;
+
+      const nowIso = new Date().toISOString();
+      const batch1 = [
+        { ts: nowIso, requestId: "r1", event: "tool_call", repoId: "repo1", tool: "git_status", summary: "s1", ok: true, durationMs: 2 },
+        { ts: nowIso, requestId: "r2", event: "tool_call", repoId: "repo1", tool: "fs_read_batch", summary: "s2", ok: true, durationMs: 3 },
+      ];
+      const batch2 = [
+        { ts: nowIso, requestId: "r3", event: "tool_call", repoId: "repo1", tool: "search_files", summary: "s3", ok: true, durationMs: 4 },
+      ];
+
+      // 1. Cold cache first batch must NOT double-count imported bytes
+      expect(bus.hydrateFromAudit(batch1, { sourceId: "audit.jsonl", startOffset: 0 })).toBe(2);
+      expect(bus.getTotalBytes()).toBe(dbSum());
+
+      // 2. Repeated second batch keeps exact cumulative bytes
+      expect(bus.hydrateFromAudit(batch2, { sourceId: "audit.jsonl", startOffset: 2 })).toBe(1);
+      expect(bus.getTotalBytes()).toBe(dbSum());
+
+      // 3. Idempotent replay of batch1 adds 0 bytes
+      expect(bus.hydrateFromAudit(batch1, { sourceId: "audit.jsonl", startOffset: 0 })).toBe(0);
+      expect(bus.getTotalBytes()).toBe(dbSum());
+
+      // 4. Rolled-back batch (ID collision on offset 0 after a new item) leaves cache & DB consistent
+      const collidingBatch = [
+        { ts: nowIso, requestId: "r4", event: "tool_call", repoId: "repo1", tool: "git_log", summary: "new-before-fail", ok: true, durationMs: 1 },
+        { ts: nowIso, requestId: "r1-diff", event: "tool_call", repoId: "repo1", tool: "git_status", summary: "COLLISION", ok: false, durationMs: 9 },
+      ];
+      expect(() =>
+        bus.hydrateFromAudit(
+          [
+            { ...collidingBatch[0]!, id: "audit.jsonl:99" } as unknown as (typeof batch1)[number],
+            { ...collidingBatch[1]!, id: "audit.jsonl:0" } as unknown as (typeof batch1)[number],
+          ],
+          { sourceId: "audit.jsonl", startOffset: 10 },
+        ),
+      ).toThrow("collision");
+      expect(bus.getTotalBytes()).toBe(dbSum());
+      expect(db.raw.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM events").get()?.c).toBe(3);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("Re-audit #2: logical event expiry hides expired rows from history, totals, bytes, and detail endpoints even while bounded cleanup remains incomplete", () => {
+    const dir = makeTempDir("gmcp-34b-logical-expiry-");
+    const db = openFreshDb(dir);
+    try {
+      // Record 2 fresh active events first using a writer instance
+      const writerBus = new SqliteEventBus(db, {
+        eventRetentionDays: 7,
+        eventMaxItemsPerRepo: 500,
+        eventTotalByteBudgetMb: 10,
+      });
+      const activeTool = writerBus.recordTool({
+        repoId: "r1",
+        requestId: "req-fresh-1",
+        tool: "fs_read_batch",
+        summary: "fresh tool",
+        ok: true,
+        durationMs: 2,
+      });
+      const activeOut = writerBus.recordOutput({
+        repoId: "r1",
+        requestId: "req-fresh-2",
+        command: "echo fresh",
+        cwd: ".",
+        exitCode: 0,
+        timedOut: false,
+        overflow: false,
+        durationMs: 2,
+        stdout: "fresh-output",
+        stderr: "",
+      });
+
+      // Seed 402 expired rows (400 tools + 1 output + 1 diff) so expired rows — including the newest expired
+      // output/diff — remain physically present in SQLite across all 6+ bounded (64-row) read sweeps below.
+      const expiredBaseMs = Date.now() - 20 * 24 * 60 * 60 * 1000;
+      db.immediate(() => {
+        const ins = db.raw.query(
+          "INSERT INTO events (kind, id, repo_id, ts_ms, summary_json, payload_json, byte_size) VALUES (?, ?, 'r1', ?, ?, ?, ?)",
+        );
+        for (let i = 0; i < 400; i++) {
+          const tsMs = expiredBaseMs + i;
+          const payload = JSON.stringify({
+            id: `exp-tool-${String(i).padStart(4, "0")}`,
+            requestId: `req-exp-${i}`,
+            repoId: "r1",
+            tool: "git_status",
+            summary: `old-${i}`,
+            ok: true,
+            durationMs: 1,
+            ts: new Date(tsMs).toISOString(),
+          });
+          ins.run("tool", `exp-tool-${String(i).padStart(4, "0")}`, tsMs, payload, payload, Buffer.byteLength(payload, "utf8"));
+        }
+        const expOutTs = expiredBaseMs + 2000;
+        const expOut = JSON.stringify({
+          id: "exp-out-survivor",
+          requestId: "req-exp-out-2",
+          repoId: "r1",
+          command: "echo old2",
+          cwd: ".",
+          exitCode: 0,
+          timedOut: false,
+          overflow: false,
+          durationMs: 1,
+          stdout: "stale-output-2",
+          stderr: "",
+          ts: new Date(expOutTs).toISOString(),
+        });
+        ins.run("output", "exp-out-survivor", expOutTs, expOut, expOut, Buffer.byteLength(expOut, "utf8"));
+
+        const expDiffTs = expiredBaseMs + 2001;
+        const expDiff = JSON.stringify({
+          id: "exp-diff-survivor",
+          requestId: "req-exp-diff-2",
+          repoId: "r1",
+          path: "old2.ts",
+          diff: "-x\n+y",
+          ts: new Date(expDiffTs).toISOString(),
+        });
+        ins.run("diff", "exp-diff-survivor", expDiffTs, expDiff, expDiff, Buffer.byteLength(expDiff, "utf8"));
+      });
+
+      // Fresh SqliteEventBus instance (cold byte cache, simulating restart / clock advance with expired backlog)
+      const bus = new SqliteEventBus(db, {
+        eventRetentionDays: 7,
+        eventMaxItemsPerRepo: 500,
+        eventTotalByteBudgetMb: 10,
+      });
+
+      const activeBytes =
+        db.raw
+          .query<{ total: number }, [string, string]>(
+            "SELECT COALESCE(SUM(byte_size), 0) AS total FROM events WHERE id IN (?, ?)",
+          )
+          .get(activeTool.id, activeOut.id)?.total ?? 0;
+
+      // Each read sweeps at most 64 expired rows, leaving hundreds physically in DB — yet ZERO expired rows may be visible!
+      const repoSummary = bus.getRepoSummarySnapshot("r1");
+      const physicalAfterSummary = db.raw.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM events").get()?.c ?? 0;
+      expect(physicalAfterSummary).toBeGreaterThan(300);
+
+      expect(repoSummary.tools.map((t) => t.id)).toEqual([activeTool.id]);
+      expect(repoSummary.outputs.map((o) => o.id)).toEqual([activeOut.id]);
+      expect(repoSummary.diffs).toHaveLength(0);
+      expect(repoSummary.meta.totals).toEqual({ tools: 1, outputs: 1, diffs: 0 });
+      expect(repoSummary.meta.totalBytes).toBe(activeBytes);
+
+      const globalSnap = bus.getGlobalSnapshot();
+      expect(globalSnap.tools.map((t) => t.id)).toEqual([activeTool.id]);
+      expect(globalSnap.outputs.map((o) => o.id)).toEqual([activeOut.id]);
+      expect(globalSnap.diffs).toHaveLength(0);
+      expect(globalSnap.meta.totals).toEqual({ tools: 1, outputs: 1, diffs: 0 });
+      expect(globalSnap.meta.totalBytes).toBe(activeBytes);
+
+      const page = bus.getPage({ kind: "tool", repoId: "r1" });
+      expect(page.total).toBe(1);
+      expect(page.items.map((i) => i.id)).toEqual([activeTool.id]);
+
+      const fullSnap = bus.getRepoSnapshot("r1");
+      expect(fullSnap.tools.map((t) => t.id)).toEqual([activeTool.id]);
+      expect(fullSnap.outputs.map((o) => o.id)).toEqual([activeOut.id]);
+      expect(fullSnap.diffs).toHaveLength(0);
+
+      expect(bus.getGlobalRecentTools(10).map((t) => t.id)).toEqual([activeTool.id]);
+
+      // Confirm the expired output and diff rows are STILL physically present in SQLite right before detail lookups
+      const survivorsBeforeDetail =
+        db.raw
+          .query<{ c: number }, []>(
+            "SELECT COUNT(*) AS c FROM events WHERE id IN ('exp-out-survivor', 'exp-diff-survivor')",
+          )
+          .get()?.c ?? 0;
+      expect(survivorsBeforeDetail).toBe(2);
+
+      // Detail endpoints must reject expired rows logically even while physically present
+      expect(bus.getOutputById("exp-out-survivor")).toBeNull();
+      expect(bus.getDiffById("exp-diff-survivor")).toBeNull();
+      expect(bus.getOutputById(activeOut.id)?.stdout).toBe("fresh-output");
+
+      // Drain remaining expired rows via repeated reads and verify steady-state totalBytes stays exact
+      for (let i = 0; i < 6; i++) {
+        bus.getGlobalRecentTools(10);
+      }
+      const physicalAfterDrain = db.raw.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM events").get()?.c ?? 0;
+      expect(physicalAfterDrain).toBe(2);
+      expect(bus.getGlobalSnapshot().meta.totalBytes).toBe(activeBytes);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("Re-audit #3: verifies snapshot BLOB SHA-256 on get() and blocks revert() on same-length corrupted BLOB", async () => {
+    const dir = makeTempDir("gmcp-34b-snap-sha-");
+    const db = openFreshDb(dir);
+    try {
+      const snaps = new SqliteSnapshotStore(db);
+      const targetFile = path.join(dir, "app.ts");
+      writeFileSync(targetFile, "hello-world", "utf8");
+
+      const snap = await snaps.save({
+        repoId: "r1",
+        relPath: "app.ts",
+        existed: true,
+        originalContent: "hello-world",
+      });
+      expect(snap).not.toBeNull();
+
+      // Modify file on disk to simulate post-edit state
+      writeFileSync(targetFile, "modified-11", "utf8");
+
+      // Corrupt SQLite BLOB with EXACT SAME byte length (11 bytes) so length check passes but SHA-256 fails
+      db.raw
+        .query("UPDATE snapshots SET content = ? WHERE repo_id = 'r1' AND id = ?")
+        .run(Buffer.from("XXXXX-XXXXX", "utf8"), snap!.id);
+
+      await expect(snaps.get("r1", snap!.id)).rejects.toThrow("SHA-256 mismatch");
+      await expect(snaps.revert(dir, "r1", snap!.id)).rejects.toThrow("SHA-256 mismatch");
+
+      // File on disk must remain untouched (never overwritten with corrupted BLOB)
+      expect(await Bun.file(targetFile).text()).toBe("modified-11");
+    } finally {
+      db.close();
+    }
+  });
 });

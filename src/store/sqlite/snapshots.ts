@@ -15,6 +15,10 @@ function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+function sha256HexBytes(buf: Uint8Array): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
 function pinKey(repoId: string, id: string): string {
   return `${repoId}\0${id}`;
 }
@@ -51,10 +55,18 @@ function assertSnapshotMetadataConsistency(
     if (row.existed === 0 && (row.content !== null || meta.bytes !== 0)) {
       throw new Error(`Snapshot (${row.repo_id}, ${row.id}) with existed=0 has non-empty content or bytes.`);
     }
-    if (row.existed === 1 && (row.content === null || row.content.byteLength !== meta.bytes)) {
-      throw new Error(
-        `Snapshot (${row.repo_id}, ${row.id}) content length mismatch: blob=${row.content?.byteLength ?? -1}, metadata=${meta.bytes}.`,
-      );
+    if (row.existed === 1) {
+      if (row.content === null || row.content.byteLength !== meta.bytes) {
+        throw new Error(
+          `Snapshot (${row.repo_id}, ${row.id}) content length mismatch: blob=${row.content?.byteLength ?? -1}, metadata=${meta.bytes}.`,
+        );
+      }
+      const actualSha256 = sha256HexBytes(row.content);
+      if (actualSha256 !== meta.originalSha256) {
+        throw new Error(
+          `Snapshot (${row.repo_id}, ${row.id}) content SHA-256 mismatch: blob=${actualSha256.slice(0, 12)}, metadata=${String(meta.originalSha256 ?? "").slice(0, 12)}.`,
+        );
+      }
     }
   }
 }
