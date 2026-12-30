@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { copyFile, mkdir, readdir, readFile, rename, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import type { OAuthClient, TokenEndpointAuthMethod } from "../auth/oauth.ts";
 import type { StoredAccessToken, StoredRefreshToken } from "../auth/tokens.ts";
@@ -312,6 +313,14 @@ async function verifyLegacyServerQuiesced(options: MigrateLegacyOptions): Promis
   const probeTargets = await peekConfigHostPortsReadonly(options.dataDir);
   if (probeTargets.length === 0) {
     probeTargets.push({ host: DEFAULT_BOOTSTRAP_BIND_HOST, port: DEFAULT_BOOTSTRAP_PORT });
+  }
+  const envPortRaw = process.env.GMCP_PORT?.trim();
+  if (envPortRaw) {
+    const envPort = Number(envPortRaw);
+    if (Number.isInteger(envPort) && envPort >= 1 && envPort <= 65535) {
+      const envHost = process.env.GMCP_BIND_HOST?.trim() || DEFAULT_BOOTSTRAP_BIND_HOST;
+      probeTargets.push({ host: normalizeProbeHost(envHost), port: envPort });
+    }
   }
   if (options.healthProbeHosts) {
     for (const extra of options.healthProbeHosts) {
@@ -2471,12 +2480,52 @@ async function verifyTier3RuntimeParityOnScratchDb(
 
     // 9. Audit log
     const auditLog = new SqliteAuditLog(scratchDb, () => data.config.limits.maxAuditFileBytes);
-    const currentGenCount = data.auditEvents.filter((a) => a.generation === data.auditCurrentGeneration).length;
-    const queriedAudit = await auditLog.query({ limit: Math.max(100, currentGenCount + 10) });
-    assertParity(queriedAudit.length === currentGenCount, "Tier 3 audit query count mismatch for current generation.");
-    const tailedAudit = await auditLog.tail(1024 * 1024);
-    const tailLineCount = tailedAudit.trim() ? tailedAudit.trim().split(/\r?\n/).length : 0;
-    assertParity(tailLineCount === currentGenCount, "Tier 3 audit tail line count mismatch for current generation.");
+    const currentGenRows = data.auditEvents.filter((a) => a.generation === data.auditCurrentGeneration);
+    const AUDIT_QUERY_LIMIT = 2000;
+    const AUDIT_QUERY_BUDGET = 524_288;
+    let expectedQueryCount = 0;
+    let expectedQueryBytes = 0;
+    for (let i = currentGenRows.length - 1; i >= 0; i--) {
+      const row = currentGenRows[i]!;
+      if (expectedQueryBytes + row.byteSize > AUDIT_QUERY_BUDGET) break;
+      expectedQueryBytes += row.byteSize;
+      expectedQueryCount++;
+      if (expectedQueryCount >= AUDIT_QUERY_LIMIT) break;
+    }
+    const queriedAudit = await auditLog.query({ limit: AUDIT_QUERY_LIMIT }, AUDIT_QUERY_BUDGET);
+    assertParity(
+      queriedAudit.length === expectedQueryCount,
+      `Tier 3 audit query count mismatch for current generation (got ${queriedAudit.length}, expected ${expectedQueryCount}).`,
+    );
+    if (expectedQueryCount > 0) {
+      assertParity(
+        queriedAudit[0]!.requestId === currentGenRows[currentGenRows.length - 1]!.entry.requestId,
+        "Tier 3 audit query newest entry requestId mismatch.",
+      );
+    }
+
+    const AUDIT_TAIL_BUDGET = 1024 * 1024;
+    const tailedAudit = await auditLog.tail(AUDIT_TAIL_BUDGET);
+    if (currentGenRows.length === 0) {
+      assertParity(tailedAudit === "", "Tier 3 audit tail expected empty string when current generation is empty.");
+    } else {
+      const expectedLinesDesc: string[] = [];
+      let tailBytes = 0;
+      for (let i = currentGenRows.length - 1; i >= 0; i--) {
+        const row = currentGenRows[i]!;
+        expectedLinesDesc.push(row.recordJson);
+        tailBytes += row.byteSize;
+        if (tailBytes >= AUDIT_TAIL_BUDGET) break;
+      }
+      const fullTail = `${expectedLinesDesc.reverse().join("\n")}\n`;
+      const fullBuf = Buffer.from(fullTail, "utf8");
+      const expectedTail =
+        fullBuf.length <= AUDIT_TAIL_BUDGET
+          ? fullTail
+          : fullBuf.subarray(fullBuf.length - AUDIT_TAIL_BUDGET).toString("utf8");
+      assertParity(tailedAudit === expectedTail, "Tier 3 audit tail content mismatch for current generation.");
+    }
+
     const daily = await auditLog.dailyCounts(31, 0);
     const bucketDates = new Set(daily.days.map((d) => d.date));
     const expectedBucketedOk = data.auditEvents.filter(
@@ -2492,19 +2541,45 @@ async function verifyTier3RuntimeParityOnScratchDb(
       `Tier 3 audit dailyCounts mismatch (got ok=${actualBucketedOk}/fail=${actualBucketedFail}, expected ok=${expectedBucketedOk}/fail=${expectedBucketedFail}).`,
     );
 
-    // 10. EventBus (non-expired DTOs, running safely on scratch DB so opportunistic cleanup never touches staging DB)
+    // 10. EventBus (non-expired summary, page, and detail DTOs on scratch DB)
     const eventBus = new SqliteEventBus(scratchDb, data.config.limits);
     const cutoffMs = Date.now() - Math.max(1, data.config.limits.eventRetentionDays) * 24 * 60 * 60 * 1000;
-    const expectedNonExpiredTools = data.events.filter((e) => e.kind === "tool" && e.tsMs >= cutoffMs).length;
-    const expectedNonExpiredOutputs = data.events.filter((e) => e.kind === "output" && e.tsMs >= cutoffMs).length;
-    const expectedNonExpiredDiffs = data.events.filter((e) => e.kind === "diff" && e.tsMs >= cutoffMs).length;
+    const nonExpiredTools = data.events.filter((e) => e.kind === "tool" && e.tsMs >= cutoffMs);
+    const nonExpiredOutputs = data.events.filter((e) => e.kind === "output" && e.tsMs >= cutoffMs);
+    const nonExpiredDiffs = data.events.filter((e) => e.kind === "diff" && e.tsMs >= cutoffMs);
     const globalSnap = eventBus.getGlobalSnapshot();
     assertParity(
-      globalSnap.meta.totals.tools === expectedNonExpiredTools &&
-        globalSnap.meta.totals.outputs === expectedNonExpiredOutputs &&
-        globalSnap.meta.totals.diffs === expectedNonExpiredDiffs,
-      `Tier 3 EventBus non-expired totals mismatch (got ${JSON.stringify(globalSnap.meta.totals)}, expected tools=${expectedNonExpiredTools}, outputs=${expectedNonExpiredOutputs}, diffs=${expectedNonExpiredDiffs}).`,
+      globalSnap.meta.totals.tools === nonExpiredTools.length &&
+        globalSnap.meta.totals.outputs === nonExpiredOutputs.length &&
+        globalSnap.meta.totals.diffs === nonExpiredDiffs.length,
+      `Tier 3 EventBus non-expired totals mismatch (got ${JSON.stringify(globalSnap.meta.totals)}, expected tools=${nonExpiredTools.length}, outputs=${nonExpiredOutputs.length}, diffs=${nonExpiredDiffs.length}).`,
     );
+    const toolPage = eventBus.getPage({ kind: "tool", limit: 200 });
+    const outputPage = eventBus.getPage({ kind: "output", limit: 200 });
+    const diffPage = eventBus.getPage({ kind: "diff", limit: 200 });
+    assertParity(
+      toolPage.total === nonExpiredTools.length &&
+        toolPage.items.length === Math.min(200, nonExpiredTools.length) &&
+        outputPage.total === nonExpiredOutputs.length &&
+        outputPage.items.length === Math.min(200, nonExpiredOutputs.length) &&
+        diffPage.total === nonExpiredDiffs.length &&
+        diffPage.items.length === Math.min(200, nonExpiredDiffs.length),
+      "Tier 3 EventBus page parity mismatch.",
+    );
+    for (const ev of nonExpiredOutputs.slice(0, 3)) {
+      const detail = eventBus.getOutputById(ev.id);
+      assertParity(detail !== null && detail.id === ev.id && detail.repoId === ev.repoId, `Tier 3 output detail mismatch for "${ev.id}".`);
+    }
+    for (const ev of nonExpiredDiffs.slice(0, 3)) {
+      const detail = eventBus.getDiffById(ev.id);
+      assertParity(detail !== null && detail.id === ev.id && detail.repoId === ev.repoId, `Tier 3 diff detail mismatch for "${ev.id}".`);
+    }
+    for (const ev of data.events.filter((e) => e.kind === "output" && e.tsMs < cutoffMs).slice(0, 3)) {
+      assertParity(eventBus.getOutputById(ev.id) === null, `Tier 3 expired output "${ev.id}" was exposed by detail endpoint.`);
+    }
+    for (const ev of data.events.filter((e) => e.kind === "diff" && e.tsMs < cutoffMs).slice(0, 3)) {
+      assertParity(eventBus.getDiffById(ev.id) === null, `Tier 3 expired diff "${ev.id}" was exposed by detail endpoint.`);
+    }
   } finally {
     if (scratchDb) {
       try {
@@ -2522,6 +2597,20 @@ async function verifyTier3RuntimeParityOnScratchDb(
 // ---------------------------------------------------------------------------
 // Checkpoint & close (§8.6.1)
 // ---------------------------------------------------------------------------
+
+async function validateClosedDbWithoutSidecarCreation(dbPath: string): Promise<void> {
+  // SQLite opens WAL-header DBs readonly by creating a 0-byte -wal file that a readonly
+  // handle cannot unlink on close. Validate an exact byte-for-byte temp copy so the
+  // verified staging/live DB directory stays 100% free of -wal/-shm sidecars.
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gmcp-34c-ro-"));
+  const copyPath = path.join(tmpDir, GMCP_DB_FILENAME);
+  try {
+    await copyFile(dbPath, copyPath);
+    validateExistingDatabaseReadonly(copyPath);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }).catch(() => {});
+  }
+}
 
 async function checkpointAndCloseStagingDb(
   stagingDb: GmcpDatabase,
@@ -2553,31 +2642,44 @@ async function checkpointAndCloseStagingDb(
 
   stagingDb.close();
 
-  // Verify WAL and SHM sidecars are absent (fail if non-empty -wal remains)
-  const walPath = `${stagingDbPath}-wal`;
-  const shmPath = `${stagingDbPath}-shm`;
-  if (existsSync(walPath)) {
-    const st = statSync(walPath);
-    if (st.size > 0) {
+  // Verify WAL, SHM, and rollback-journal sidecars are absent before and after readonly validation
+  const assertStagingSidecarsAbsent = (phase: string): void => {
+    const walPath = `${stagingDbPath}-wal`;
+    const shmPath = `${stagingDbPath}-shm`;
+    const jrnPath = `${stagingDbPath}-journal`;
+    if (existsSync(walPath)) {
+      const st = statSync(walPath);
+      if (st.size > 0) {
+        throw new LegacyMigrationError(
+          "CHECKPOINT_FAILED",
+          `Non-empty WAL sidecar (${st.size} bytes) remains ${phase}.`,
+        );
+      }
       throw new LegacyMigrationError(
         "CHECKPOINT_FAILED",
-        `Non-empty WAL sidecar (${st.size} bytes) remains after TRUNCATE checkpoint and close.`,
+        `WAL sidecar file remains ${phase}.`,
       );
     }
-    throw new LegacyMigrationError(
-      "CHECKPOINT_FAILED",
-      "WAL sidecar file remains after TRUNCATE checkpoint and close.",
-    );
-  }
-  if (existsSync(shmPath)) {
-    throw new LegacyMigrationError(
-      "CHECKPOINT_FAILED",
-      "SHM sidecar file remains after TRUNCATE checkpoint and close.",
-    );
-  }
+    if (existsSync(shmPath)) {
+      throw new LegacyMigrationError(
+        "CHECKPOINT_FAILED",
+        `SHM sidecar file remains ${phase}.`,
+      );
+    }
+    if (existsSync(jrnPath)) {
+      throw new LegacyMigrationError(
+        "CHECKPOINT_FAILED",
+        `Rollback journal sidecar file remains ${phase}.`,
+      );
+    }
+  };
 
-  // Independent read-only structural validation of closed staging DB
-  validateExistingDatabaseReadonly(stagingDbPath);
+  assertStagingSidecarsAbsent("after TRUNCATE checkpoint and close");
+
+  // Independent read-only structural validation of closed staging DB (without creating sidecars)
+  await validateClosedDbWithoutSidecarCreation(stagingDbPath);
+
+  assertStagingSidecarsAbsent("after independent readonly validation");
 
   return sha256File(stagingDbPath);
 }
@@ -2585,6 +2687,23 @@ async function checkpointAndCloseStagingDb(
 // ---------------------------------------------------------------------------
 // Publication journal state machine & crash recovery (§8.6.3 + Clarifications #1 & #2)
 // ---------------------------------------------------------------------------
+
+const REQUIRED_COUNT_FIELDS: readonly (keyof MigrationCounts)[] = [
+  "settings",
+  "secrets",
+  "repositories",
+  "oauthClients",
+  "refreshTokens",
+  "accessTokens",
+  "goals",
+  "steerNotes",
+  "snapshots",
+  "theme",
+  "auditEvents",
+  "events",
+  "auditDerivedToolEvents",
+  "migrationManifest",
+];
 
 function validateJournalShape(raw: unknown): MigrationJournal {
   if (!isPlainObject(raw) || raw.schemaVersion !== 1) {
@@ -2618,18 +2737,56 @@ function validateJournalShape(raw: unknown): MigrationJournal {
       throw new LegacyMigrationError("JOURNAL_INVALID", `migration.journal is missing required field "${field}".`);
     }
   }
-  if (raw.originalConfigSha256 !== null && typeof raw.originalConfigSha256 !== "string") {
-    throw new LegacyMigrationError("JOURNAL_INVALID", "migration.journal originalConfigSha256 must be string or null.");
+  for (const hashField of ["archiveManifestSha256", "stagingDbSha256", "bootstrapConfigSha256"] as const) {
+    if (!SHA256_HEX_RE.test(raw[hashField] as string)) {
+      throw new LegacyMigrationError("JOURNAL_INVALID", `migration.journal field "${hashField}" is not a valid SHA-256 hex digest.`);
+    }
   }
-  if (raw.originalConfigBakSha256 !== null && typeof raw.originalConfigBakSha256 !== "string") {
-    throw new LegacyMigrationError("JOURNAL_INVALID", "migration.journal originalConfigBakSha256 must be string or null.");
+  if (
+    raw.originalConfigSha256 !== null &&
+    (typeof raw.originalConfigSha256 !== "string" || !SHA256_HEX_RE.test(raw.originalConfigSha256))
+  ) {
+    throw new LegacyMigrationError("JOURNAL_INVALID", "migration.journal originalConfigSha256 must be a valid SHA-256 hex digest or null.");
   }
-  // Verify bootstrapConfigJson hash self-consistency
+  if (
+    raw.originalConfigBakSha256 !== null &&
+    (typeof raw.originalConfigBakSha256 !== "string" || !SHA256_HEX_RE.test(raw.originalConfigBakSha256))
+  ) {
+    throw new LegacyMigrationError("JOURNAL_INVALID", "migration.journal originalConfigBakSha256 must be a valid SHA-256 hex digest or null.");
+  }
+  // Verify bootstrapConfigJson hash self-consistency AND strict bootstrap schema validity
   if (sha256HexText(raw.bootstrapConfigJson as string) !== raw.bootstrapConfigSha256) {
     throw new LegacyMigrationError(
       "JOURNAL_INVALID",
       "migration.journal bootstrapConfigJson does not match bootstrapConfigSha256.",
     );
+  }
+  try {
+    const parsedBoot = JSON.parse(raw.bootstrapConfigJson as string);
+    const bootRes = bootstrapConfigSchema.safeParse(parsedBoot);
+    if (!bootRes.success) {
+      throw new Error(bootRes.error.issues.map((i) => i.message).join("; "));
+    }
+  } catch (err) {
+    throw new LegacyMigrationError(
+      "JOURNAL_INVALID",
+      `migration.journal bootstrapConfigJson failed strict bootstrap schema validation (${err instanceof Error ? err.message : String(err)}).`,
+    );
+  }
+  if (!Array.isArray(raw.recoveredFromBak) || !raw.recoveredFromBak.every((x) => typeof x === "string")) {
+    throw new LegacyMigrationError("JOURNAL_INVALID", "migration.journal recoveredFromBak must be a string array.");
+  }
+  if (!Array.isArray(raw.absentOptionalFiles) || !raw.absentOptionalFiles.every((x) => typeof x === "string")) {
+    throw new LegacyMigrationError("JOURNAL_INVALID", "migration.journal absentOptionalFiles must be a string array.");
+  }
+  if (!isPlainObject(raw.counts)) {
+    throw new LegacyMigrationError("JOURNAL_INVALID", "migration.journal counts must be an object.");
+  }
+  for (const field of REQUIRED_COUNT_FIELDS) {
+    const val = raw.counts[field];
+    if (typeof val !== "number" || !Number.isInteger(val) || val < 0) {
+      throw new LegacyMigrationError("JOURNAL_INVALID", `migration.journal counts.${field} must be a non-negative integer.`);
+    }
   }
   return raw as unknown as MigrationJournal;
 }
@@ -2743,19 +2900,20 @@ function assertPathWithinDataDir(targetPath: string, dataDir: string, label: str
 }
 
 function assertNoLiveDbSidecars(liveDbPath: string): void {
-  const journalPath = `${liveDbPath}-journal`;
-  if (existsSync(journalPath)) {
-    throw new LegacyMigrationError(
-      "UNKNOWN_ARTIFACT",
-      `Unexpected SQLite rollback journal "${path.basename(journalPath)}" present during publication/recovery; refusing to proceed.`,
-    );
-  }
-  const walPath = `${liveDbPath}-wal`;
-  if (existsSync(walPath) && statSync(walPath).size > 0) {
-    throw new LegacyMigrationError(
-      "UNKNOWN_ARTIFACT",
-      `Unexpected non-empty SQLite WAL sidecar "${path.basename(walPath)}" present during publication/recovery; refusing to proceed.`,
-    );
+  const sidecars: Array<{ suffix: string; label: string }> = [
+    { suffix: "-journal", label: "SQLite rollback journal" },
+    { suffix: "-wal", label: "SQLite WAL sidecar" },
+    { suffix: "-shm", label: "SQLite SHM sidecar" },
+  ];
+  for (const { suffix, label } of sidecars) {
+    const p = `${liveDbPath}${suffix}`;
+    if (existsSync(p)) {
+      throw new LegacyMigrationError(
+        "UNKNOWN_ARTIFACT",
+        `Unexpected ${label} "${path.basename(p)}" present during publication/recovery; refusing to proceed.`,
+        { artifact: path.basename(p) },
+      );
+    }
   }
 }
 
@@ -2772,7 +2930,8 @@ async function verifyAllLivePublishedTargets(dataDir: string, journal: Migration
   if (liveDbHash !== journal.stagingDbSha256) {
     throw new LegacyMigrationError("UNKNOWN_ARTIFACT", "Published gmcp.sqlite SHA-256 does not match verified staging DB.");
   }
-  validateExistingDatabaseReadonly(liveDbPath);
+  await validateClosedDbWithoutSidecarCreation(liveDbPath);
+  assertNoLiveDbSidecars(liveDbPath);
 
   if (!existsSync(liveConfigBakPath)) {
     throw new LegacyMigrationError("RECOVERY_FAILED", "Published config.json.bak is missing during final verification.");
@@ -2859,6 +3018,7 @@ async function drivePublicationJournal(
 
   // Step 3: db_published -> config_bak_published
   if (journal.state === "db_published") {
+    assertNoLiveDbSidecars(liveDbPath);
     if (!existsSync(liveDbPath) || (await sha256File(liveDbPath)) !== journal.stagingDbSha256) {
       throw new LegacyMigrationError("UNKNOWN_ARTIFACT", "Live gmcp.sqlite missing or hash mismatch in db_published state.");
     }
@@ -2882,6 +3042,7 @@ async function drivePublicationJournal(
 
   // Step 4: config_bak_published -> config_published
   if (journal.state === "config_bak_published") {
+    assertNoLiveDbSidecars(liveDbPath);
     if (!existsSync(liveDbPath) || (await sha256File(liveDbPath)) !== journal.stagingDbSha256) {
       throw new LegacyMigrationError("UNKNOWN_ARTIFACT", "Live gmcp.sqlite missing or hash mismatch in config_bak_published state.");
     }
@@ -3015,6 +3176,19 @@ export async function migrateLegacyDataDir(options: MigrateLegacyOptions): Promi
           `Refusing to start migration because "${name}" already exists in ${options.dataDir} without an active migration.journal. Inspect or archive it explicitly before retrying.`,
           { artifact: name },
         );
+      }
+    }
+    if (existsSync(options.dataDir)) {
+      const dirEntries = await readdir(options.dataDir);
+      for (const name of dirEntries) {
+        const lower = process.platform === "win32" ? name.toLowerCase() : name;
+        if (lower.startsWith(".migration-staging-") || lower.endsWith(".journal")) {
+          throw new LegacyMigrationError(
+            "PREEXISTING_ARTIFACT",
+            `Refusing to start migration because "${name}" already exists in ${options.dataDir} without an active migration.journal. Inspect or archive it explicitly before retrying.`,
+            { artifact: name },
+          );
+        }
       }
     }
 

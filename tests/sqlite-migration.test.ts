@@ -1060,4 +1060,188 @@ describe("Package 34-C — Offline Legacy Migration", () => {
     expect(existsSync(path.join(multiDir, MIGRATION_JOURNAL_FILENAME))).toBe(false);
     validateExistingDatabaseReadonly(path.join(multiDir, GMCP_DB_FILENAME));
   }, 60_000);
+
+  test("regression: large audit.jsonl (> 2,000 lines & > 512 KiB) passes Tier 1-3 parity without false query/tail cap failure", async () => {
+    const dataDir = await makeTempDir("gmcp-large-audit-");
+    await createLegacyFixture(dataDir, { omitOptional: true });
+
+    const nowIso = new Date(Date.now() - 60_000).toISOString();
+    const pad = "x".repeat(260);
+    const lines: string[] = [];
+    for (let i = 0; i < 2_250; i++) {
+      lines.push(
+        JSON.stringify({
+          ts: nowIso,
+          requestId: `req-large-${i}`,
+          event: "tool_call",
+          repoId: "alpha",
+          tool: "fs_read_batch",
+          summary: `entry-${i}-${pad}`,
+          ok: i % 10 !== 0,
+          durationMs: 5,
+        }),
+      );
+    }
+    const auditBody = `${lines.join("\n")}\n`;
+    expect(Buffer.byteLength(auditBody, "utf8")).toBeGreaterThan(700_000);
+    await writeFile(path.join(dataDir, "audit.jsonl"), auditBody, "utf8");
+
+    const report = await migrateLegacyDataDir({
+      dataDir,
+      quiesceConfirmed: true,
+      healthProbeFn: async () => false,
+    });
+    expect(report.counts.auditEvents).toBe(2_250);
+    expect(report.counts.auditDerivedToolEvents).toBe(2_250);
+  });
+
+  test("regression: rejects duplicate goal IDs, mismatched repoId, dual-corrupt config, and orphan staging/journal artifacts", async () => {
+    // 1. Duplicate goal ID
+    const dirDup = await makeTempDir();
+    await createLegacyFixture(dirDup, { omitOptional: true });
+    const nowIso = new Date().toISOString();
+    await writeFile(
+      path.join(dirDup, "goals.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        repos: {
+          alpha: [
+            { id: "g-dup", repoId: "alpha", title: "A", note: "", status: "open", revision: 1, createdAt: nowIso, updatedAt: nowIso },
+            { id: "g-dup", repoId: "alpha", title: "B", note: "", status: "open", revision: 1, createdAt: nowIso, updatedAt: nowIso },
+          ],
+        },
+      }),
+      "utf8",
+    );
+    await expect(
+      migrateLegacyDataDir({ dataDir: dirDup, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
+
+    // 2. Mismatched repoId in events_history.json
+    const dirMismatch = await makeTempDir();
+    await createLegacyFixture(dirMismatch, { omitOptional: true });
+    await writeFile(
+      path.join(dirMismatch, "events_history.json"),
+      JSON.stringify({
+        outputs: {
+          alpha: [
+            {
+              id: "out-bad",
+              requestId: "r1",
+              repoId: "beta",
+              command: "echo hi",
+              cwd: ".",
+              exitCode: 0,
+              timedOut: false,
+              overflow: false,
+              stdout: "hi",
+              stderr: "",
+              durationMs: 1,
+              ts: nowIso,
+            },
+          ],
+        },
+        diffs: {},
+      }),
+      "utf8",
+    );
+    await expect(
+      migrateLegacyDataDir({ dataDir: dirMismatch, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
+
+    // 3. Dual-corrupt config.json + config.json.bak
+    const dirDualCorrupt = await makeTempDir();
+    await createLegacyFixture(dirDualCorrupt, { omitOptional: true });
+    await writeFile(path.join(dirDualCorrupt, "config.json"), "{bad", "utf8");
+    await writeFile(path.join(dirDualCorrupt, "config.json.bak"), "{also bad", "utf8");
+    await expect(
+      migrateLegacyDataDir({ dataDir: dirDualCorrupt, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
+
+    // 4. Orphan .migration-staging-* dir without journal
+    const dirOrphanStaging = await makeTempDir();
+    await createLegacyFixture(dirOrphanStaging, { omitOptional: true });
+    await mkdir(path.join(dirOrphanStaging, ".migration-staging-orphan"), { recursive: true });
+    await expect(
+      migrateLegacyDataDir({ dataDir: dirOrphanStaging, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "PREEXISTING_ARTIFACT" });
+  });
+
+  test("regression: rejects unexpected -wal/-shm sidecar in db_published, tampered archive-manifest, and invalid migration.journal", async () => {
+    // 1. Unexpected -wal sidecar appearing during db_published recovery must abort BEFORE touching config.json.bak
+    const dirSidecar = await makeTempDir();
+    await createLegacyFixture(dirSidecar, { omitOptional: true });
+    const origBakHash = sha256Hex(await readFile(path.join(dirSidecar, "config.json.bak")));
+    await expect(
+      migrateLegacyDataDir({
+        dataDir: dirSidecar,
+        quiesceConfirmed: true,
+        healthProbeFn: async () => false,
+        testHooks: {
+          onBoundary(b) {
+            if (b === "after_db_published_before_config_bak_publish") {
+              throw new Error("STOP_AT_DB_PUBLISHED");
+            }
+          },
+        },
+      }),
+    ).rejects.toThrow("STOP_AT_DB_PUBLISHED");
+
+    await writeFile(path.join(dirSidecar, `${GMCP_DB_FILENAME}-shm`), new Uint8Array([0, 1, 2, 3]));
+    await expect(
+      recoverMigrationJournal({ dataDir: dirSidecar, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "UNKNOWN_ARTIFACT" });
+    expect(sha256Hex(await readFile(path.join(dirSidecar, "config.json.bak")))).toBe(origBakHash);
+
+    // 2. Tampered archive-manifest.json during recovery
+    const dirArchive = await makeTempDir();
+    await createLegacyFixture(dirArchive, { omitOptional: true });
+    await expect(
+      migrateLegacyDataDir({
+        dataDir: dirArchive,
+        quiesceConfirmed: true,
+        healthProbeFn: async () => false,
+        testHooks: {
+          onBoundary(b) {
+            if (b === "after_db_published_before_config_bak_publish") {
+              throw new Error("STOP_FOR_ARCHIVE_TAMPER");
+            }
+          },
+        },
+      }),
+    ).rejects.toThrow("STOP_FOR_ARCHIVE_TAMPER");
+
+    await writeFile(path.join(dirArchive, MIGRATION_ARCHIVE_DIRNAME, ARCHIVE_MANIFEST_FILENAME), '{"tampered":true}\n', "utf8");
+    await expect(
+      recoverMigrationJournal({ dataDir: dirArchive, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "ARCHIVE_HASH_MISMATCH" });
+
+    // 3. Tampered migration.journal with invalid bootstrapConfigJson schema (even with matching SHA-256)
+    const dirJournal = await makeTempDir();
+    await createLegacyFixture(dirJournal, { omitOptional: true });
+    await expect(
+      migrateLegacyDataDir({
+        dataDir: dirJournal,
+        quiesceConfirmed: true,
+        healthProbeFn: async () => false,
+        testHooks: {
+          onBoundary(b) {
+            if (b === "after_db_published_before_config_bak_publish") {
+              throw new Error("STOP_FOR_JOURNAL_TAMPER");
+            }
+          },
+        },
+      }),
+    ).rejects.toThrow("STOP_FOR_JOURNAL_TAMPER");
+
+    const jPath = path.join(dirJournal, MIGRATION_JOURNAL_FILENAME);
+    const jObj = JSON.parse(await readFile(jPath, "utf8")) as Record<string, unknown>;
+    const badBoot = '{"schemaVersion":1,"bindHost":"127.0.0.1","port":8788,"unexpected":true}\n';
+    jObj.bootstrapConfigJson = badBoot;
+    jObj.bootstrapConfigSha256 = sha256Hex(badBoot);
+    await writeFile(jPath, JSON.stringify(jObj, null, 2), "utf8");
+    await expect(
+      recoverMigrationJournal({ dataDir: dirJournal, quiesceConfirmed: true, healthProbeFn: async () => false }),
+    ).rejects.toMatchObject({ code: "JOURNAL_INVALID" });
+  });
 });
