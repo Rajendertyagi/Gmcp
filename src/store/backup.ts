@@ -477,6 +477,33 @@ export async function cleanupOrphanVerifyScratchDirs(dataDir: string): Promise<v
   }
 }
 
+export async function cleanupOrphanBackupStagingDirs(dataDir: string, lock: DataDirLock): Promise<void> {
+  if (!lock.held) {
+    throw new BackupRestoreError(
+      "LOCK_ERROR",
+      "Data directory lock must be held before cleaning orphan backup staging directories.",
+    );
+  }
+  const dirStat = lstatOrNull(dataDir);
+  if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+  const canonicalDataDir = canonicalizePath(dataDir);
+  const backupsRoot = path.join(dataDir, BACKUPS_DIRNAME);
+  const backupsRootStat = lstatOrNull(backupsRoot);
+  if (!backupsRootStat || backupsRootStat.isSymbolicLink() || !backupsRootStat.isDirectory()) return;
+  if (!isPathInsideCanonicalDir(backupsRoot, canonicalDataDir)) return;
+  const canonicalBackupsRoot = canonicalizePath(backupsRoot);
+  const entries = await readdir(backupsRoot);
+  for (const name of entries) {
+    if (!name.startsWith(BACKUP_STAGING_PREFIX)) continue;
+    if (name.includes("..") || name.includes("/") || name.includes("\\")) continue;
+    const full = path.join(backupsRoot, name);
+    const st = lstatOrNull(full);
+    if (st && !st.isSymbolicLink() && st.isDirectory() && isPathInsideCanonicalDir(full, canonicalBackupsRoot)) {
+      await removeDirSafe(full);
+    }
+  }
+}
+
 /**
  * Verifies a standalone SQLite database file strictly on an isolated scratch copy
  * under the held DataDirLock so the source file is NEVER opened in-place and
@@ -2288,9 +2315,11 @@ export class MaintenanceController {
         MIGRATION_JOURNAL_FILENAME,
       ]);
       await cleanupOrphanVerifyScratchDirs(this.dataDir);
+      await cleanupOrphanBackupStagingDirs(this.dataDir, this.lock);
       if (this.db && !this.db.isClosed) {
         return this.db;
       }
+      this.state = "restoring";
       let opened: GmcpDatabase;
       try {
         opened = GmcpDatabase.open({
@@ -2303,7 +2332,6 @@ export class MaintenanceController {
         this.state = "recovery";
         throw openErr;
       }
-      this.db = opened;
       try {
         await this.onDatabaseReopened?.(opened);
       } catch (reopenErr) {
@@ -2314,6 +2342,7 @@ export class MaintenanceController {
         this.state = "recovery";
         throw reopenErr;
       }
+      this.db = opened;
       this.state = "idle";
       return opened;
     });
@@ -2490,6 +2519,17 @@ export class MaintenanceController {
     reason: BackupReason,
     testHooks?: MaintenanceTestHooks,
   ): Promise<CreateBackupResult> {
+    if (this.state === "recovery") {
+      throw new BackupRestoreError(
+        "MAINTENANCE_ACTIVE",
+        "Cannot create backup while in Safe Recovery Mode.",
+      );
+    }
+    assertNoBlockingJournals(this.dataDir, "creating backup", [
+      RESET_JOURNAL_FILENAME,
+      RESTORE_JOURNAL_FILENAME,
+      MIGRATION_JOURNAL_FILENAME,
+    ]);
     const db = this.db;
     if (!db || db.isClosed) {
       throw new BackupRestoreError("MAINTENANCE_ACTIVE", "Cannot create backup without an open database.");
@@ -2531,6 +2571,9 @@ export class MaintenanceController {
       }
       if (!this.db || this.db.isClosed) {
         return { ran: false, skippedReason: "db_closed" };
+      }
+      if (this.hasUnresolvedJournals()) {
+        return { ran: false, skippedReason: "unresolved_journal" };
       }
       if (this.activeDbOps > 0) {
         return { ran: false, skippedReason: "active_db_ops" };
@@ -2590,7 +2633,6 @@ export class MaintenanceController {
             mode: "existing",
             lock: this.lock,
           });
-          this.db = reopened;
           try {
             await this.onDatabaseReopened?.(reopened);
             if (result.outcome === "committed") {
@@ -2603,6 +2645,7 @@ export class MaintenanceController {
             this.db = null;
             throw reopenErr;
           }
+          this.db = reopened;
           this.state = "idle";
           if (this.watchdog && watchdogWasRunning) {
             this.watchdog.resume(true);
@@ -2662,7 +2705,6 @@ export class MaintenanceController {
             mode: "existing",
             lock: this.lock,
           });
-          this.db = reopened;
           try {
             await this.onDatabaseReopened?.(reopened);
             if (result.outcome === "committed") {
@@ -2675,6 +2717,7 @@ export class MaintenanceController {
             this.db = null;
             throw reopenErr;
           }
+          this.db = reopened;
           this.state = "idle";
           if (this.watchdog && watchdogWasRunning) {
             this.watchdog.resume(true);

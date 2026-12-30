@@ -8,6 +8,7 @@ import { RESTART_EXIT_CODE } from "../src/ops/supervisor.ts";
 import {
   BACKUPS_DIRNAME,
   BackupRestoreError,
+  cleanupOrphanBackupStagingDirs,
   createVerifiedBackup,
   executeConfigBackupRecovery,
   executeFactoryReset,
@@ -1768,6 +1769,139 @@ describe("Package 34-D §9 hardening regressions", () => {
       expect(reopened.isClosed).toBe(false);
       expect(controller.getDatabase()).toBe(reopened);
       expect(controller.getState()).toBe("idle");
+    } finally {
+      controller.close();
+    }
+  });
+
+  test("openExistingDatabase blocks DB operations and hides handle during delayed first-startup store initialization", async () => {
+    const dataDir = await makeTempDir("gmcp-34d-startup-race-");
+    await seedSqliteFixture(dataDir);
+
+    let initStarted!: () => void;
+    const initStartedPromise = new Promise<void>((resolve) => {
+      initStarted = resolve;
+    });
+    let releaseInit!: () => void;
+    const initGate = new Promise<void>((resolve) => {
+      releaseInit = resolve;
+    });
+
+    const controller = new MaintenanceController({
+      dataDir,
+      onDatabaseReopened: async () => {
+        initStarted();
+        await initGate;
+      },
+    });
+    try {
+      const openPromise = controller.openExistingDatabase();
+      await initStartedPromise;
+
+      // While async store initialization is still running, DB must NOT be exposed
+      expect(controller.getDatabase()).toBeNull();
+      expect(controller.getState()).toBe("restoring");
+      await expect(controller.runDbOperation(() => "too-early")).rejects.toMatchObject({
+        code: "MAINTENANCE_ACTIVE",
+      });
+      await expect(
+        controller.runDbOperation(() => "too-early-maint", { isMaintenanceRequest: true }),
+      ).rejects.toMatchObject({
+        code: "MAINTENANCE_ACTIVE",
+      });
+
+      // Release store initialization -> DB handle becomes live and idle
+      releaseInit();
+      const db = await openPromise;
+      expect(db.isClosed).toBe(false);
+      expect(controller.getDatabase()).toBe(db);
+      expect(controller.getState()).toBe("idle");
+      const ok = await controller.runDbOperation((liveDb) => liveDb.isClosed);
+      expect(ok).toBe(false);
+    } finally {
+      releaseInit?.();
+      controller.close();
+    }
+  });
+
+  test("createBackup rejects in recovery mode and when unresolved journals exist", async () => {
+    const dataDir = await makeTempDir("gmcp-34d-backup-guards-");
+    await seedSqliteFixture(dataDir);
+
+    const controller = new MaintenanceController({ dataDir });
+    try {
+      await controller.openExistingDatabase();
+
+      // 1. Recovery mode guard (even with an open DB handle)
+      controller.setRecoveryMode();
+      await expect(controller.createBackup("manual")).rejects.toMatchObject({
+        code: "MAINTENANCE_ACTIVE",
+      });
+
+      // Re-open cleanly to return to idle
+      controller.close();
+    } finally {
+      controller.close();
+    }
+
+    // 2. Unresolved journal guards (reset, restore, migration)
+    for (const journalName of [RESET_JOURNAL_FILENAME, RESTORE_JOURNAL_FILENAME, MIGRATION_JOURNAL_FILENAME]) {
+      const c = new MaintenanceController({ dataDir });
+      try {
+        await c.openExistingDatabase();
+        const journalPath = path.join(dataDir, journalName);
+        await writeFile(journalPath, "{}", "utf8");
+        try {
+          await expect(c.createBackup("manual")).rejects.toMatchObject({
+            code: "CONFLICT_JOURNAL",
+          });
+          const skipped = await c.triggerIdleDailyBackupIfEligible();
+          expect(skipped).toEqual({ ran: false, skippedReason: "unresolved_journal" });
+        } finally {
+          await rm(journalPath, { force: true });
+        }
+      } finally {
+        c.close();
+      }
+    }
+  });
+
+  test("cleanupOrphanBackupStagingDirs requires exclusive lock and prunes only .staging-* dirs on open", async () => {
+    const dataDir = await makeTempDir("gmcp-34d-staging-cleanup-");
+    await seedSqliteFixture(dataDir);
+
+    // Create a valid verified backup first
+    const seedController = new MaintenanceController({ dataDir });
+    let validGenId = "";
+    try {
+      await seedController.openExistingDatabase();
+      const backup = await seedController.createBackup("manual");
+      validGenId = backup.manifest.generationId;
+    } finally {
+      seedController.close();
+    }
+
+    const backupsRoot = path.join(dataDir, BACKUPS_DIRNAME);
+    const orphanStagingDir = path.join(backupsRoot, ".staging-crashed-generation");
+    await mkdir(orphanStagingDir, { recursive: true });
+    await writeFile(path.join(orphanStagingDir, "partial.tmp"), "partial", "utf8");
+
+    // 1. Released lock must be rejected without deleting the staging dir
+    const releasedLock = acquireDataDirLock(dataDir);
+    releasedLock.release();
+    await expect(cleanupOrphanBackupStagingDirs(dataDir, releasedLock)).rejects.toMatchObject({
+      code: "LOCK_ERROR",
+    });
+    expect(existsSync(orphanStagingDir)).toBe(true);
+
+    // 2. Opening live DB under exclusive lock cleans .staging-* while preserving verified backup
+    const controller = new MaintenanceController({ dataDir });
+    try {
+      await controller.openExistingDatabase();
+      expect(existsSync(orphanStagingDir)).toBe(false);
+      expect(existsSync(path.join(backupsRoot, validGenId))).toBe(true);
+      const backups = await listVerifiedBackups(dataDir, controller.getLock());
+      expect(backups.some((b) => b.generationId === validGenId && b.verified)).toBe(true);
     } finally {
       controller.close();
     }
