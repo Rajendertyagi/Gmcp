@@ -760,6 +760,9 @@ async function captureBootstrapConfigBytes(
       const config = parseValidatedBootstrapConfig(new TextDecoder().decode(raw), "config.json");
       return { bytes: new Uint8Array(raw), config };
     } catch (err) {
+      if (err instanceof BackupRestoreError && err.code === "UNSAFE_ARTIFACT") {
+        throw err;
+      }
       primaryErr = err;
     }
   } else {
@@ -911,6 +914,22 @@ function deriveRestoreQuarantineDir(dataDir: string, restoreId: string): string 
   return path.join(dataDir, QUARANTINE_DIRNAME, `pre-restore-${restoreId}`);
 }
 
+function assertDirChainNoSymlink(dirPath: string, dataDir: string, label: string): void {
+  const canonicalDataDir = canonicalizePath(dataDir);
+  const quarantineRoot = path.join(dataDir, QUARANTINE_DIRNAME);
+  const relFromQuarantine = path.relative(quarantineRoot, dirPath);
+  if (relFromQuarantine === "" || (!relFromQuarantine.startsWith("..") && !path.isAbsolute(relFromQuarantine))) {
+    const qRootStat = lstatOrNull(quarantineRoot);
+    if (qRootStat !== null) {
+      assertDirectoryNoSymlink(quarantineRoot, "Quarantine root directory", canonicalDataDir);
+    }
+  }
+  const dirStat = lstatOrNull(dirPath);
+  if (dirStat !== null) {
+    assertDirectoryNoSymlink(dirPath, label, canonicalDataDir);
+  }
+}
+
 function assertDerivedPathsMatch(
   dataDir: string,
   expectedStaging: string,
@@ -918,6 +937,8 @@ function assertDerivedPathsMatch(
   expectedQuarantine: string,
   actualQuarantine: string,
 ): void {
+  assertDirChainNoSymlink(expectedStaging, dataDir, "Journal staging directory");
+  assertDirChainNoSymlink(expectedQuarantine, dataDir, "Journal quarantine directory");
   const canonicalDataDir = canonicalizePath(dataDir);
   if (
     canonicalizePath(actualStaging) !== canonicalizePath(expectedStaging) ||
@@ -1395,6 +1416,7 @@ export async function executeRestore(options: {
   const restoreId = Bun.randomUUIDv7();
   const stagingDir = deriveRestoreStagingDir(dataDir, restoreId);
   const quarantineDir = deriveRestoreQuarantineDir(dataDir, restoreId);
+  assertDirChainNoSymlink(path.join(dataDir, QUARANTINE_DIRNAME), dataDir, "Quarantine root directory");
   assertNoArtifactOrSymlink(stagingDir, "Restore staging directory");
   assertNoArtifactOrSymlink(quarantineDir, "Restore quarantine directory");
 
@@ -1791,6 +1813,10 @@ async function driveResetJournalFromState(
     if (!(await verifyFileMatchesHash(stagedConfigPath, journal.stagedConfigSha256, "staged fresh config"))) {
       throw new BackupRestoreError("INTEGRITY_FAILED", "Staged fresh config.json missing or corrupted.");
     }
+    const existingBak = lstatOrNull(liveConfigBakPath);
+    if (existingBak && (existingBak.isSymbolicLink() || !existingBak.isFile())) {
+      throw new BackupRestoreError("UNSAFE_ARTIFACT", `config.json.bak at ${liveConfigBakPath} is unsafe.`);
+    }
     const cfgBytes = await readFile(stagedConfigPath);
     testHooks?.injectIoError?.("reset_config_bak_publish", liveConfigBakPath);
     await atomicWriteFile(liveConfigBakPath, cfgBytes);
@@ -1813,6 +1839,10 @@ async function driveResetJournalFromState(
         : null;
     if (!sourceCfgPath) {
       throw new BackupRestoreError("INTEGRITY_FAILED", "No valid source for fresh config.json.");
+    }
+    const existingCfg = lstatOrNull(liveConfigPath);
+    if (existingCfg && (existingCfg.isSymbolicLink() || !existingCfg.isFile())) {
+      throw new BackupRestoreError("UNSAFE_ARTIFACT", `config.json at ${liveConfigPath} is unsafe.`);
     }
     const cfgBytes = await readFile(sourceCfgPath);
     testHooks?.injectIoError?.("reset_config_publish", liveConfigPath);
@@ -1846,6 +1876,12 @@ async function driveResetJournalFromState(
     assertNoSqliteSidecars(liveDbPath);
     if (!(await verifyFileMatchesHash(liveDbPath, journal.stagedDbSha256, "committed fresh DB"))) {
       throw new BackupRestoreError("INTEGRITY_FAILED", "Committed fresh gmcp.sqlite hash mismatch.");
+    }
+    if (!(await verifyFileMatchesHash(liveConfigBakPath, journal.stagedConfigSha256, "committed fresh config.json.bak"))) {
+      throw new BackupRestoreError("INTEGRITY_FAILED", "Committed fresh config.json.bak hash mismatch.");
+    }
+    if (!(await verifyFileMatchesHash(liveConfigPath, journal.stagedConfigSha256, "committed fresh config.json"))) {
+      throw new BackupRestoreError("INTEGRITY_FAILED", "Committed fresh config.json hash mismatch.");
     }
     await removeFileSafe(path.join(dataDir, RESET_JOURNAL_FILENAME));
     await removeDirSafe(journal.stagingDir);
@@ -1902,6 +1938,7 @@ export async function executeFactoryReset(options: {
   const resetId = Bun.randomUUIDv7();
   const stagingDir = deriveResetStagingDir(dataDir, resetId);
   const quarantineDir = deriveResetQuarantineDir(dataDir, resetId);
+  assertDirChainNoSymlink(path.join(dataDir, QUARANTINE_DIRNAME), dataDir, "Quarantine root directory");
   assertNoArtifactOrSymlink(stagingDir, "Reset staging directory");
   assertNoArtifactOrSymlink(quarantineDir, "Reset quarantine directory");
 
@@ -2010,6 +2047,7 @@ export async function executeConfigBackupRecovery(options: {
       throw new BackupRestoreError("UNSAFE_ARTIFACT", `Primary config.json at ${primaryPath} is not a regular file.`);
     }
     quarantineDir = path.join(dataDir, QUARANTINE_DIRNAME, `config-recovery-${Bun.randomUUIDv7()}`);
+    assertDirChainNoSymlink(quarantineDir, dataDir, "Config recovery quarantine directory");
     await mkdir(quarantineDir, { recursive: true });
     await copyFile(primaryPath, path.join(quarantineDir, "config.json"));
   }
@@ -2257,30 +2295,34 @@ export class MaintenanceController {
     const watchdogWasRunning = this.watchdog ? !this.watchdog.isSuspended() : false;
     this.state = "maintenance_draining";
 
-    // 1. Proactively terminate passive SSE streams so they never stall drain
-    this.terminatePassiveSseStreams();
+    try {
+      // 1. Proactively terminate passive SSE streams so they never stall drain
+      this.terminatePassiveSseStreams();
 
-    // 2. Suspend TunnelWatchdog timers AND await any in-flight probeNow()
-    if (this.watchdog) {
-      await this.watchdog.suspend();
-    }
+      // 2. Suspend TunnelWatchdog timers AND await any in-flight probeNow()
+      if (this.watchdog) {
+        await this.watchdog.suspend();
+      }
 
-    // 3. Stop tunnel if active
-    if (this.stopTunnel) {
-      await this.stopTunnel();
-    }
+      // 3. Stop tunnel if active
+      if (this.stopTunnel) {
+        await this.stopTunnel();
+      }
 
-    // 4. Drain genuine in-flight DB operations (initiating maintenance request excluded)
-    const drained = await this.waitForDbOpsDrain();
-    if (!drained) {
+      // 4. Drain genuine in-flight DB operations (initiating maintenance request excluded)
+      const drained = await this.waitForDbOpsDrain();
+      if (!drained) {
+        throw new BackupRestoreError(
+          "DRAIN_TIMEOUT",
+          `Timed out after ${this.drainTimeoutMs}ms waiting for ${this.activeDbOps} active DB operations to drain.`,
+        );
+      }
+    } catch (err) {
       this.state = prevState;
       if (this.watchdog && watchdogWasRunning) {
         this.watchdog.resume(true);
       }
-      throw new BackupRestoreError(
-        "DRAIN_TIMEOUT",
-        `Timed out after ${this.drainTimeoutMs}ms waiting for ${this.activeDbOps} active DB operations to drain.`,
-      );
+      throw err;
     }
 
     this.state = "restoring";
@@ -2289,6 +2331,17 @@ export class MaintenanceController {
 
   async saveBootstrapConfig(next: BootstrapConfig): Promise<BootstrapConfig> {
     return this.withMaintenanceMutex(async () => {
+      if (this.state === "recovery") {
+        throw new BackupRestoreError(
+          "MAINTENANCE_ACTIVE",
+          "Cannot save bootstrap config while in Safe Recovery Mode.",
+        );
+      }
+      assertNoBlockingJournals(this.dataDir, "bootstrap config save", [
+        RESET_JOURNAL_FILENAME,
+        RESTORE_JOURNAL_FILENAME,
+        MIGRATION_JOURNAL_FILENAME,
+      ]);
       const canonicalDataDir = canonicalizePath(this.dataDir);
       const primaryPath = path.join(this.dataDir, "config.json");
       const backupPath = path.join(this.dataDir, "config.json.bak");
@@ -2302,6 +2355,9 @@ export class MaintenanceController {
       }
       if (primaryStat && !isPathInsideCanonicalDir(primaryPath, canonicalDataDir)) {
         throw new BackupRestoreError("UNSAFE_ARTIFACT", "config.json resolves outside dataDir.");
+      }
+      if (backupStat && !isPathInsideCanonicalDir(backupPath, canonicalDataDir)) {
+        throw new BackupRestoreError("UNSAFE_ARTIFACT", "config.json.bak resolves outside dataDir.");
       }
       return rawSaveBootstrapConfig(this.dataDir, next);
     });
@@ -2394,7 +2450,7 @@ export class MaintenanceController {
         });
 
         const shouldReopen = options.reopenAfterCommit ?? prevState !== "recovery";
-        if (result.outcome === "committed" && shouldReopen) {
+        if (shouldReopen) {
           const reopened = GmcpDatabase.open({
             dataDir: this.dataDir,
             mode: "existing",
@@ -2402,13 +2458,15 @@ export class MaintenanceController {
           });
           this.db = reopened;
           await this.onDatabaseReopened?.(reopened);
-          await this.invalidateSessions?.();
+          if (result.outcome === "committed") {
+            await this.invalidateSessions?.();
+          }
           this.state = "idle";
           if (this.watchdog && watchdogWasRunning) {
             this.watchdog.resume(true);
           }
         } else {
-          this.state = prevState;
+          this.state = !this.db || this.db.isClosed ? "recovery" : prevState;
         }
         return result;
       } catch (err) {
@@ -2446,7 +2504,7 @@ export class MaintenanceController {
         });
 
         const shouldReopen = options?.reopenAfterCommit ?? prevState !== "recovery";
-        if (result.outcome === "committed" && shouldReopen) {
+        if (shouldReopen) {
           const reopened = GmcpDatabase.open({
             dataDir: this.dataDir,
             mode: "existing",
@@ -2454,13 +2512,15 @@ export class MaintenanceController {
           });
           this.db = reopened;
           await this.onDatabaseReopened?.(reopened);
-          await this.invalidateSessions?.();
+          if (result.outcome === "committed") {
+            await this.invalidateSessions?.();
+          }
           this.state = "idle";
           if (this.watchdog && watchdogWasRunning) {
             this.watchdog.resume(true);
           }
         } else {
-          this.state = prevState;
+          this.state = !this.db || this.db.isClosed ? "recovery" : prevState;
         }
         return result;
       } catch (err) {

@@ -3973,6 +3973,14 @@ export async function recoverMigrationJournal(options: MigrateLegacyOptions): Pr
         { artifact: RESET_JOURNAL_FILENAME },
       );
     }
+    const restoreJournalPath = path.join(options.dataDir, RESTORE_JOURNAL_FILENAME);
+    if (lstatOrNull(restoreJournalPath) !== null) {
+      throw new LegacyMigrationError(
+        "PREEXISTING_ARTIFACT",
+        `Refusing migration journal recovery because "${RESTORE_JOURNAL_FILENAME}" exists in ${options.dataDir}; restore.journal recovery takes precedence over migration.journal.`,
+        { artifact: RESTORE_JOURNAL_FILENAME },
+      );
+    }
     const journalPath = path.join(options.dataDir, MIGRATION_JOURNAL_FILENAME);
     const journalStat = lstatOrNull(journalPath);
     if (!journalStat) {

@@ -80,11 +80,14 @@ function isLoopbackAddress(address: string): boolean {
 function isAllowedLoopbackHost(hostHeader: string | null, boundPort: number): boolean {
   if (!hostHeader) return false;
   const normalized = hostHeader.trim().toLowerCase();
-  return (
+  if (
     normalized === `127.0.0.1:${boundPort}` ||
     normalized === `localhost:${boundPort}` ||
     normalized === `[::1]:${boundPort}`
-  );
+  ) {
+    return true;
+  }
+  return boundPort === 80 && (normalized === "127.0.0.1" || normalized === "localhost" || normalized === "[::1]");
 }
 
 function constantTimeTokenMatch(provided: string, expected: string): boolean {
@@ -267,14 +270,19 @@ export function startRecoveryServer(options: RecoveryServerOptions): RecoverySer
 
       // 4. Loopback-only unauthenticated routes: GET /health and GET /admin
       if (req.method === "GET" && pathname === "/health") {
-        const journals = await inspectStartupJournals(options.dataDir);
-        const journalState = journals.resetJournalPresent
-          ? `reset:${journals.resetJournalState ?? "corrupt"}`
-          : journals.restoreJournalPresent
-            ? `restore:${journals.restoreJournalState ?? "corrupt"}`
-            : journals.migrationJournalPresent
-              ? "migration"
-              : "none";
+        let journalState: string;
+        try {
+          const journals = await inspectStartupJournals(options.dataDir);
+          journalState = journals.resetJournalPresent
+            ? `reset:${journals.resetJournalState ?? "corrupt"}`
+            : journals.restoreJournalPresent
+              ? `restore:${journals.restoreJournalState ?? "corrupt"}`
+              : journals.migrationJournalPresent
+                ? "migration"
+                : "none";
+        } catch {
+          journalState = "error";
+        }
         return jsonResponse(
           {
             ok: false,
@@ -306,46 +314,62 @@ export function startRecoveryServer(options: RecoveryServerOptions): RecoverySer
         }
 
         if (req.method === "GET" && pathname === "/api/recovery/status") {
-          const [journals, backups] = await Promise.all([
-            inspectStartupJournals(options.dataDir),
-            listVerifiedBackups(options.dataDir, options.controller.getLock()),
-          ]);
-          const artifacts = inspectDataDirArtifacts(options.dataDir);
-          const primaryCfg = validateBootstrapFile(path.join(options.dataDir, "config.json"));
-          const backupCfg = validateBootstrapFile(path.join(options.dataDir, "config.json.bak"));
+          try {
+            const journals = await inspectStartupJournals(options.dataDir);
+            let backups: Awaited<ReturnType<typeof listVerifiedBackups>> = [];
+            let backupsError: string | null = null;
+            try {
+              backups = await listVerifiedBackups(options.dataDir, options.controller.getLock());
+            } catch (err) {
+              backupsError = err instanceof Error ? err.message : String(err);
+            }
+            const artifacts = inspectDataDirArtifacts(options.dataDir);
+            const primaryCfg = validateBootstrapFile(path.join(options.dataDir, "config.json"));
+            const backupCfg = validateBootstrapFile(path.join(options.dataDir, "config.json.bak"));
 
-          return jsonResponse(
-            {
-              ok: true,
-              mode: "recovery",
-              reason: options.reason,
-              failureCode: options.failureCode,
-              artifacts,
-              journals: {
-                migrationJournalPresent: journals.migrationJournalPresent,
-                restoreJournalPresent: journals.restoreJournalPresent,
-                restoreJournalState: journals.restoreJournalState,
-                resetJournalPresent: journals.resetJournalPresent,
-                resetJournalState: journals.resetJournalState,
+            return jsonResponse(
+              {
+                ok: true,
+                mode: "recovery",
+                reason: options.reason,
+                failureCode: options.failureCode,
+                artifacts,
+                journals: {
+                  migrationJournalPresent: journals.migrationJournalPresent,
+                  restoreJournalPresent: journals.restoreJournalPresent,
+                  restoreJournalState: journals.restoreJournalState,
+                  resetJournalPresent: journals.resetJournalPresent,
+                  resetJournalState: journals.resetJournalState,
+                },
+                bootstrapConfig: {
+                  primaryValid: primaryCfg.valid,
+                  backupValid: backupCfg.valid,
+                },
+                backups: backups.map((b) => ({
+                  generationId: b.generationId,
+                  createdAtIso: b.createdAtIso,
+                  reason: b.reason,
+                  dbBytes: b.dbBytes,
+                  schemaVersion: b.schemaVersion,
+                  verified: b.verified,
+                })),
+                ...(backupsError ? { backupsError } : {}),
               },
-              bootstrapConfig: {
-                primaryValid: primaryCfg.valid,
-                backupValid: backupCfg.valid,
-              },
-              backups: backups.map((b) => ({
-                generationId: b.generationId,
-                createdAtIso: b.createdAtIso,
-                reason: b.reason,
-                dbBytes: b.dbBytes,
-                schemaVersion: b.schemaVersion,
-                verified: b.verified,
-              })),
-            },
-            200,
-          );
+              200,
+            );
+          } catch (err) {
+            const mapped = mapErrorStatus(err);
+            return jsonResponse({ ok: false, code: mapped.code, error: mapped.message }, mapped.status);
+          }
         }
 
         if (req.method === "POST" && pathname === "/api/recovery/restore") {
+          if (restartScheduled) {
+            return jsonResponse(
+              { ok: false, code: "MAINTENANCE_ACTIVE", error: "Recovery server is restarting." },
+              409,
+            );
+          }
           let rawBody: unknown;
           try {
             rawBody = await req.json();
@@ -378,6 +402,12 @@ export function startRecoveryServer(options: RecoveryServerOptions): RecoverySer
         }
 
         if (req.method === "POST" && pathname === "/api/recovery/reset") {
+          if (restartScheduled) {
+            return jsonResponse(
+              { ok: false, code: "MAINTENANCE_ACTIVE", error: "Recovery server is restarting." },
+              409,
+            );
+          }
           let rawBody: unknown;
           try {
             rawBody = await req.json();

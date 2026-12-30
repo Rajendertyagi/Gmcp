@@ -1405,3 +1405,171 @@ describe("Package 34-D §9.5.8 — Safe Recovery Mode isolation, reset, restart 
     lockAfter.release();
   });
 });
+
+// ---------------------------------------------------------------------------
+// 9. Self Re-Audit Hardening Regressions
+// ---------------------------------------------------------------------------
+
+describe("Package 34-D §9 hardening regressions", () => {
+  test("pre-restore safety backup rejects non-regular/symlink config.json as UNSAFE_ARTIFACT instead of falling back to .bak", async () => {
+    const dataDir = await makeTempDir("gmcp-34d-cfg-unsafe-");
+    await seedSqliteFixture(dataDir);
+
+    // Replace config.json with a directory (non-regular file) while config.json.bak remains valid
+    const cfgPath = path.join(dataDir, "config.json");
+    await rm(cfgPath, { force: true });
+    await mkdir(cfgPath);
+
+    const lock = acquireDataDirLock(dataDir);
+    const db = GmcpDatabase.open({ dataDir, mode: "existing", lock });
+    try {
+      await expect(
+        createVerifiedBackup({ dataDir, db, lock, reason: "pre-restore" }),
+      ).rejects.toMatchObject({ code: "UNSAFE_ARTIFACT" });
+    } finally {
+      db.close();
+      lock.release();
+    }
+  });
+
+  test("saveBootstrapConfig rejects in recovery mode and when unresolved journals exist", async () => {
+    const dataDir = await makeTempDir("gmcp-34d-savecfg-guard-");
+    await seedSqliteFixture(dataDir);
+
+    const controller = new MaintenanceController({ dataDir });
+    try {
+      await controller.openExistingDatabase();
+
+      // Unresolved restore.journal must block saveBootstrapConfig (Safeguard #2)
+      const restoreJournalPath = path.join(dataDir, RESTORE_JOURNAL_FILENAME);
+      await writeFile(restoreJournalPath, "{}", "utf8");
+      await expect(
+        controller.saveBootstrapConfig({ ...DEFAULT_BOOTSTRAP_CONFIG, port: 9101 }),
+      ).rejects.toMatchObject({ code: "CONFLICT_JOURNAL" });
+      await rm(restoreJournalPath, { force: true });
+
+      // Recovery mode must block saveBootstrapConfig
+      controller.setRecoveryMode();
+      await expect(
+        controller.saveBootstrapConfig({ ...DEFAULT_BOOTSTRAP_CONFIG, port: 9102 }),
+      ).rejects.toMatchObject({ code: "MAINTENANCE_ACTIVE" });
+    } finally {
+      controller.close();
+    }
+  });
+
+  test("enterExclusiveMaintenance restores state and resumes watchdog if stopTunnel throws; reopenAfterCommit:false enters recovery instead of idle with null DB", async () => {
+    const dataDir = await makeTempDir("gmcp-34d-maint-recover-");
+    await seedSqliteFixture(dataDir);
+
+    let failTunnelStop = true;
+    const watchdog = new TunnelWatchdog({
+      port: 8788,
+      instanceId: "test-inst",
+      getPublicBaseUrl: () => "",
+      intervalMs: 60_000,
+      initialDelayMs: 60_000,
+    });
+    watchdog.start();
+
+    const controller = new MaintenanceController({
+      dataDir,
+      watchdog,
+      stopTunnel: async () => {
+        if (failTunnelStop) throw new Error("tunnel stop failed");
+      },
+    });
+
+    try {
+      await controller.openExistingDatabase();
+      const backup = await controller.createBackup("manual");
+
+      // 1. stopTunnel() failure must NOT wedge state in maintenance_draining or leave watchdog suspended
+      await expect(
+        controller.restoreFromBackup({ generationId: backup.manifest.generationId, revokeTokens: false }),
+      ).rejects.toThrow("tunnel stop failed");
+      expect(controller.getState()).toBe("idle");
+      expect(watchdog.isSuspended()).toBe(false);
+
+      // 2. reopenAfterCommit: false must leave controller in "recovery", never "idle" with null DB
+      failTunnelStop = false;
+      const res = await controller.restoreFromBackup({
+        generationId: backup.manifest.generationId,
+        revokeTokens: false,
+        reopenAfterCommit: false,
+      });
+      expect(res.outcome).toBe("committed");
+      expect(controller.getDatabase()).toBeNull();
+      expect(controller.getState()).toBe("recovery");
+    } finally {
+      watchdog.stop();
+      controller.close();
+    }
+  });
+
+  test("intra-dataDir symlink/junction at data/quarantine is rejected as UNSAFE_ARTIFACT", async () => {
+    const dataDir = await makeTempDir("gmcp-34d-quarantine-link-");
+    await seedSqliteFixture(dataDir);
+
+    const controller = new MaintenanceController({ dataDir });
+    try {
+      await controller.openExistingDatabase();
+      const backup = await controller.createBackup("manual");
+
+      // Point data/quarantine at data/backups (an intra-dataDir target!)
+      const quarantineRoot = path.join(dataDir, "quarantine");
+      const backupsRoot = path.join(dataDir, BACKUPS_DIRNAME);
+      const linkType = process.platform === "win32" ? "junction" : "dir";
+      await symlink(backupsRoot, quarantineRoot, linkType);
+
+      await expect(
+        controller.restoreFromBackup({ generationId: backup.manifest.generationId, revokeTokens: false }),
+      ).rejects.toMatchObject({ code: "UNSAFE_ARTIFACT" });
+
+      await expect(controller.factoryReset()).rejects.toMatchObject({ code: "UNSAFE_ARTIFACT" });
+    } finally {
+      controller.close();
+    }
+  });
+
+  test("recoverMigrationJournal rejects when restore.journal coexists, and /api/recovery/status degrades gracefully on unsafe backups dir", async () => {
+    const dataDir = await makeTempDir("gmcp-34d-status-degrade-");
+    await seedSqliteFixture(dataDir);
+
+    // 1. recoverMigrationJournal enforces restore.journal > migration.journal precedence
+    await writeFile(path.join(dataDir, MIGRATION_JOURNAL_FILENAME), "{}", "utf8");
+    await writeFile(path.join(dataDir, RESTORE_JOURNAL_FILENAME), "{}", "utf8");
+    await expect(recoverMigrationJournal({ dataDir, quiesceConfirmed: true })).rejects.toThrow(/restore\.journal/i);
+    await rm(path.join(dataDir, MIGRATION_JOURNAL_FILENAME), { force: true });
+    await rm(path.join(dataDir, RESTORE_JOURNAL_FILENAME), { force: true });
+
+    // 2. Replace data/backups with a regular file (unsafe) and verify GET /api/recovery/status returns 200 JSON with backupsError
+    const backupsRoot = path.join(dataDir, BACKUPS_DIRNAME);
+    await rm(backupsRoot, { recursive: true, force: true });
+    await writeFile(backupsRoot, "not-a-dir", "utf8");
+
+    const controller = new MaintenanceController({ dataDir });
+    const handle = startRecoveryServer({
+      dataDir,
+      controller,
+      reason: "unsafe backups test",
+      failureCode: "UNSAFE_ARTIFACT",
+      port: 0,
+      logger: () => {},
+    });
+    try {
+      const res = await fetch(`${handle.url}/api/recovery/status`, {
+        headers: { "X-GMCP-Recovery-Token": handle.recoveryToken },
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { ok: boolean; backups: unknown[]; backupsError?: string };
+      expect(body.ok).toBe(true);
+      expect(body.backups).toEqual([]);
+      expect(typeof body.backupsError).toBe("string");
+      expect(body.backupsError!.length).toBeGreaterThan(0);
+    } finally {
+      await handle.stop(true);
+      controller.close();
+    }
+  });
+});
