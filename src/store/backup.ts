@@ -168,14 +168,28 @@ export type RestoreJournal = z.infer<typeof restoreJournalSchema>;
 
 const SAFE_ARTIFACT_NAME_RE = /^[^/\\:\0]+$/;
 
+function isReservedResetArtifactName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    name === "." ||
+    name === ".." ||
+    lower === RESET_JOURNAL_FILENAME ||
+    lower === QUARANTINE_DIRNAME ||
+    lower === ".gmcp.lock" ||
+    lower.startsWith(RESET_STAGING_PREFIX) ||
+    lower.startsWith(RESTORE_STAGING_PREFIX) ||
+    lower.startsWith(VERIFY_SCRATCH_PREFIX)
+  );
+}
+
 export const resetArtifactEntrySchema = z
   .object({
     name: z
       .string()
       .min(1)
       .regex(SAFE_ARTIFACT_NAME_RE, "Reset artifact name must be a single safe filename without path separators.")
-      .refine((n) => n !== "." && n !== ".." && n.toLowerCase() !== RESET_JOURNAL_FILENAME, {
-        message: "Reset artifact name cannot be '.', '..', or 'reset.journal'.",
+      .refine((n) => !isReservedResetArtifactName(n), {
+        message: "Reset artifact name cannot be '.', '..', or a reserved internal maintenance artifact.",
       }),
     kind: z.enum(["file", "dir"]),
     sha256: z.string().regex(SHA256_HEX_RE).optional(),
@@ -1620,9 +1634,7 @@ function resolveSafeResetArtifactPaths(
 ): { livePath: string; qPath: string } {
   if (
     !SAFE_ARTIFACT_NAME_RE.test(artifactName) ||
-    artifactName === "." ||
-    artifactName === ".." ||
-    artifactName.toLowerCase() === RESET_JOURNAL_FILENAME ||
+    isReservedResetArtifactName(artifactName) ||
     path.basename(artifactName) !== artifactName
   ) {
     throw new BackupRestoreError(
@@ -2563,9 +2575,17 @@ export class MaintenanceController {
             lock: this.lock,
           });
           this.db = reopened;
-          await this.onDatabaseReopened?.(reopened);
-          if (result.outcome === "committed") {
-            await this.invalidateSessions?.();
+          try {
+            await this.onDatabaseReopened?.(reopened);
+            if (result.outcome === "committed") {
+              await this.invalidateSessions?.();
+            }
+          } catch (reopenErr) {
+            if (!reopened.isClosed) {
+              reopened.close();
+            }
+            this.db = null;
+            throw reopenErr;
           }
           this.state = "idle";
           if (this.watchdog && watchdogWasRunning) {
@@ -2627,9 +2647,17 @@ export class MaintenanceController {
             lock: this.lock,
           });
           this.db = reopened;
-          await this.onDatabaseReopened?.(reopened);
-          if (result.outcome === "committed") {
-            await this.invalidateSessions?.();
+          try {
+            await this.onDatabaseReopened?.(reopened);
+            if (result.outcome === "committed") {
+              await this.invalidateSessions?.();
+            }
+          } catch (reopenErr) {
+            if (!reopened.isClosed) {
+              reopened.close();
+            }
+            this.db = null;
+            throw reopenErr;
           }
           this.state = "idle";
           if (this.watchdog && watchdogWasRunning) {

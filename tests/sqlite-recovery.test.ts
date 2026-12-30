@@ -1594,7 +1594,16 @@ describe("Package 34-D §9 hardening regressions", () => {
 
     const lock = acquireDataDirLock(dataDir);
     try {
-      for (const badName of ["../outside-secret.txt", "..\\outside-secret.txt", "sub/nested.txt", "..", "reset.journal"]) {
+      for (const badName of [
+        "../outside-secret.txt",
+        "..\\outside-secret.txt",
+        "sub/nested.txt",
+        "..",
+        "reset.journal",
+        "quarantine",
+        ".gmcp.lock",
+        `.reset-staging-${resetId}`,
+      ]) {
         const forged = {
           version: 1,
           operation: "factory_reset",
