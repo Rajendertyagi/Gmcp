@@ -1,10 +1,10 @@
-# GMcp — WP7 Modularization & Dependency Pinning Plan (Revision 3)
+# GMcp — WP7 Modularization & Dependency Pinning Plan (Revision 4)
 
-**Status:** Revision 3 — Independent Audit Corrections Applied (Pending Approval)  
-**Baseline Commit:** `655f7459fb721e3029393e3e4c5b830118df8fa7` (`655f745`, WP6 approved, Windows CI `#52894029767` green)  
+**Status:** Revision 4 — Full End-to-End Audit Corrections Applied (Pending Approval)  
+**Baseline Commit:** `655f7459fb721e3029393e3e4c5b830118df8fa7` (`655f745`, WP6 approved, 359/359 tests passed, Windows CI `#52894029767` green)  
 **Branch:** `feat/git-manager-live-monitor`  
 **Authoritative Parent Plan:** [`docs/FOUNDATION_STABILIZATION_PLAN.md`](./FOUNDATION_STABILIZATION_PLAN.md)  
-**Objective:** Lean, durable, behavior-preserving architectural consolidation of GMcp's two largest monolithic modules (`src/http/routes-admin-v2.ts` and `web/src/pages/RepoWorkspacePage.tsx`), exact version pinning of `@pierre/diffs` to `1.7.3`, hardened multi-repo async/SSE isolation, and execution of the final foundation stabilization verification gate (`G1`–`G13`).
+**Objective:** Lean, durable, behavior-preserving architectural consolidation of GMcp's two largest monolithic modules (`src/http/routes-admin-v2.ts` and `web/src/pages/RepoWorkspacePage.tsx`), exact version pinning of `@pierre/diffs` to `1.7.3`, commit-time multi-repo and intra-repo lifecycle guards, reproducible benchmark/CDP verification scripts, and execution of the final foundation stabilization gate (`G1`–`G13`).
 
 ---
 
@@ -19,12 +19,12 @@ WP7 is strictly a **behavior-preserving architectural refactoring** and stabiliz
 | Backend routing | Keep native `Bun.serve()` `routes` object | Official Bun HTTP Server docs endorse splitting `routes` across domain files as plain objects and composing them together (optionally typing `req: BunRequest<"/path/:param">`). Zero framework overhead. |
 | SSE connection timeout | Keep `server.timeout(req, 0)` in `createSseResponse` | Official Bun API disabling the default 10-second `idleTimeout` per SSE request without raising global timeout. `BunServer` stays a minimal structural subset of `Bun.Server<unknown>` (`{ timeout(req: Request, seconds: number): void }`) so unit-test mocks remain lightweight. |
 | Backend structure | 8 domain route modules + `admin-v2-shared.ts` + thin `routes-admin-v2.ts` composition root | Mirrors existing `createAdminGitRoutes` (`routes-git.ts`) and `createAdminMonitorRoutes` (`routes-monitor.ts`). Co-locates all WP5 `file-ops.ts` routes in `routes-admin-files.ts`, co-locates `repoTest` with `listToolsForContext()` in `routes-admin-tools.ts`, and enforces duplicate-route rejection at startup via `mergeRouteMaps()`. |
-| Frontend framework | Keep React `19.3.1` + existing shadcn/ui components | Reuse existing `FileTree`, `FileViewer`, `GitPanel`, `ConnectClientModal`, `ConfirmDialog`, `FileConflictDialog`, and `event-feeds.tsx` directly (with targeted multi-repo generation guards added to `FileTree` and `GitPanel`). |
-| SSE transport & dispatch | Preserve `subscribeRepoEvents()` authenticated streaming `fetch()` + React 19 `useEffectEvent` | `web/src/lib/api/events.ts:172` uses authenticated streaming `fetch()` (with `AbortController`, retry backoff, and `LiveRepoEvent` type — **not** browser `EventSource`). Using React 19 `useEffectEvent` (stable in React `19.2+`; repo runs `19.3.1`) plus a monotonic repo-generation guard keeps the Effect strictly bound to `[repoId]` while dropping stale chunks, stale connection-status flips, and stale 350ms refresh timers. |
-| Multi-repo async guard | Pure-TS `web/src/lib/repo-request-guard.ts` | Generalizes `web/src/lib/steer-state.ts` with a monotonic `repoGeneration` (safe across `A → B → A` switches) plus per-channel sequence tracking (safe for concurrent requests) — zero React/DOM imports so `bun test` verifies it deterministically with zero new dependencies. |
-| Editor & diff viewer | Keep `@pierre/diffs` (`@pierre/diffs/react`, `@pierre/diffs/edit`) | Already integrated in `PierreCodeView.tsx`, `GitChangesTab.tsx`, and `GitConflictBanner.tsx`. Preserving `editStateKey` and controlled item identity keeps editing, undo history, and scroll position intact. |
+| Frontend framework | Keep React `19.3.1` + existing shadcn/ui components | Reuse existing `FileTree`, `FileViewer`, `GitPanel`, `ConnectClientModal`, `ConfirmDialog`, `FileConflictDialog`, and `event-feeds.tsx` directly, adding commit-time generation/unmount guards to `FileTree`, `GitPanel`, and child Git callbacks. |
+| SSE transport & dispatch | Preserve `subscribeRepoEvents()` authenticated streaming `fetch()` + React 19 `useEffectEvent` | `web/src/lib/api/events.ts:172` uses authenticated streaming `fetch()` (with `AbortController`, retry backoff, and `LiveRepoEvent` type — **not** browser `EventSource`). Using React 19 `useEffectEvent` (stable in React `19.2+`; repo runs `19.3.1`) plus commit-time `useLayoutEffect` generation invalidation keeps the Effect strictly bound to `[repoId]` while dropping stale chunks, stale status flips, stale timers, and post-unmount callbacks. |
+| Multi-repo & intra-repo guard | Pure-TS `web/src/lib/repo-request-guard.ts` | Generalizes `web/src/lib/steer-state.ts` with commit-time monotonic `repoGeneration` (`A → B → A` safe), `mounted` lifecycle rejection, per-channel sequence tokens (concurrent-safe), and intra-repo `fileSelectionGen` / `panelTargetGen` tokens — zero React/DOM imports so `bun test` verifies every race deterministically with zero new dependencies. |
+| Editor & diff viewer | Keep `@pierre/diffs` (`@pierre/diffs/react`, `@pierre/diffs/edit`) | Already integrated in `PierreCodeView.tsx`, `GitChangesTab.tsx`, and `GitConflictBanner.tsx`. Preserving `editStateKey`, controlled item identity, and unsaved edits keeps editing, undo history, and scroll position intact. |
 | Dependency pinning | Pin `@pierre/diffs` to exact `"1.7.3"` in `web/package.json` | Already resolved to `@pierre/diffs@1.7.3` in `web/bun.lock` and `web/node_modules/@pierre/diffs/package.json`. Pinning with `bun install --lockfile-only` + `bun install --frozen-lockfile` avoids unrelated transitive churn. |
-| Browser acceptance | Direct Chrome/Edge CDP against isolated temp instance | `src/util/cdp-client.ts:64` deliberately blocks `web_debug` from targeting GMcp's own port. Keep that security restriction intact; run WP7 browser verification via direct headless Chrome/Edge CDP with `Fetch.enable` deterministic response-delay tests against an isolated temp GMcp server. |
+| Browser & benchmark harness | Committed reproducible scripts (`scripts/wp7-cdp-verify.ts`, `scripts/wp7-bench.ts`) | `src/util/cdp-client.ts:64` deliberately blocks `web_debug` from targeting GMcp's own port; keep that security restriction intact. Run direct headless Chrome/Edge CDP and compiled-executable benchmarks against strictly isolated repos, browser profiles, ports, and temp `GMCP_DATA_DIR`, simulating tunnel drops only via injected test hooks (never touching production Tailscale Funnel). |
 | Database & runtime | Keep native `bun:sqlite` (`data/gmcp.sqlite`) | Zero schema, migration, or runtime process changes. |
 
 ### 1.2 Hard Guardrails (Out of Scope)
@@ -32,23 +32,23 @@ WP7 is strictly a **behavior-preserving architectural refactoring** and stabiliz
 - Do **not** modify any API URL, HTTP method, status code, JSON shape, or error code.
 - Do **not** alter SQLite schema, migrations, backup/restore semantics, `UNGATED_ADMIN_PATHS`, or `src/util/cdp-client.ts`'s own-port block.
 - Do **not** add any root or `web/` dependency (`package.json`, `bun.lock` untouched; `web/package.json` & `web/bun.lock` change only the `@pierre/diffs` specifier).
-- Do **not** replace the running production executable (`E:\GMcp\gmcp.exe` on port `8788`), touch `data/`, `data-backup-pre-sqlite/`, `docs/NEXT_PHASE_UX_CONFIG_PLAN.md`, `origin/master`, or start AI memory development before explicit authorization.
+- Do **not** replace the running production executable (`E:\GMcp\gmcp.exe` on port `8788`), touch `data/`, `data-backup-pre-sqlite/`, `docs/NEXT_PHASE_UX_CONFIG_PLAN.md`, `origin/master`, production Tailscale Funnel, or start AI memory development before explicit authorization.
 
 ---
 
 ## 2. Source-Verified Baseline (`655f745`)
 
-Verified directly against the working tree at `655f7459fb721e3029393e3e4c5b830118df8fa7`:
+Verified directly against the working tree at `655f7459fb721e3029393e3e4c5b830118df8fa7` (359 tests passed, 0 failed; Windows CI `#52894029767` green):
 
 | Artifact | Verified Baseline State |
 | :--- | :--- |
-| `src/http/routes-admin-v2.ts` | **2,428 lines**; exports `interface AdminV2Deps` and `createAdminV2Routes(deps)`; defines **38 direct route keys** plus spreads `createAdminGitRoutes` and `createAdminMonitorRoutes`. `repoTest` (L1371–1394) directly calls `listToolsForContext(ctx)` (L1383). |
+| `src/http/routes-admin-v2.ts` | **2,428 lines**; exports `interface AdminV2Deps` and `createAdminV2Routes(deps)`; defines **38 direct route keys** and composes `createAdminGitRoutes` + `createAdminMonitorRoutes` for a verified total of **70 composed route paths and 78 HTTP method handlers**. `repoTest` (L1371–1394) directly calls `listToolsForContext(ctx)` (L1383). |
 | `src/http/routes-admin.ts` | **664 lines**; exports `guardAdminRequest`, `guardAdminPageRequest`, and `createAdminRoutes`. |
 | `src/server.ts` | **929 lines**; wraps `createAdminV2Routes(...)` with `gateRouteMap(maintenance, ..., UNGATED_ADMIN_PATHS)` and passes **live property getters** (`get repos()`, `get tokens()`, `get oauth()`, `get audit()`, `get events()`, `get snapshots()`, `get goals()`, `get steer()`, `get theme()`) so SQLite restore swaps store instances transparently. |
 | `src/util/cdp-client.ts` | Line 64: `if (ownPort && isLoopback && effectivePort === ownPort)` returns `Blocked GMcp's own port (${ownPort})`. Must remain untouched. |
 | `web/src/lib/api/events.ts` | Line 172: `subscribeRepoEvents(repoId, onEvent: (evt: LiveRepoEvent) => void, onStatus?: (connected: boolean) => void)` uses authenticated streaming `fetch()` + `AbortController` + retry backoff (not `EventSource`). |
-| `web/src/pages/RepoWorkspacePage.tsx` | **1,623 lines**; single caller (`web/src/App.tsx:78`); owns 7 inspector tabs (`file`, `tools`, `active`, `outputs`, `diffs`, `goals`, `preview`), 1 streaming SSE subscription, ~30 `useState` hooks, 6 `useRef` hooks, and 4 `useEffect` hooks. |
-| `web/src/components/file-tree.tsx` & `web/src/components/git/GitPanel.tsx` | Existing reusable components whose async fetches (`loadState` in `GitPanel.tsx:70-96` calling `onGitStateChange`, and directory fetches / `onFileMutated` in `file-tree.tsx`) currently lack repo-generation guards on repo switches. |
+| `web/src/pages/RepoWorkspacePage.tsx` | **1,623 lines**; single caller (`web/src/App.tsx:78`); owns 7 inspector tabs (`file`, `tools`, `active`, `outputs`, `diffs`, `goals`, `preview`), 1 streaming SSE subscription, ~30 `useState` hooks, 6 `useRef` hooks, and 4 `useEffect` hooks. Intra-repo async save (`L530–574`) and preview (`L286–347`) lack selection-generation tokens. |
+| `web/src/components/file-tree.tsx` & `web/src/components/git/GitPanel.tsx` | Existing reusable components whose async fetches (`loadState` in `GitPanel.tsx:70–96` calling `onGitStateChange`, child Git tab refresh callbacks, and directory fetches / `onFileMutated` in `file-tree.tsx`) lack commit-time generation and unmount guards. |
 | `web/package.json` / `web/bun.lock` | `"@pierre/diffs": "^1.7.3"`, `"react": "^19.3.1"`; `web/bun.lock:54` and `web/node_modules/@pierre/diffs/package.json` already resolve exact `1.7.3`. |
 
 ---
@@ -62,7 +62,7 @@ Verified directly against the working tree at `655f7459fb721e3029393e3e4c5b83011
 - **`repoTest`** (`POST /api/admin/repos/:repoId/test`) is placed in **`routes-admin-tools.ts`** because it directly calls `listToolsForContext(ctx)` (`routes-admin-v2.ts:1383`), avoiding both helper duplication and cross-module/circular imports.
 
 **Invariant 1 — Live Store Getters (`AdminV2Context`):**  
-`AdminV2Deps` exposes SQLite-backed stores via property getters (`src/server.ts:615-623`). Every domain factory receives `ctx: AdminV2Context`:
+`AdminV2Deps` exposes SQLite-backed stores via property getters (`src/server.ts:615–623`). Every domain factory receives `ctx: AdminV2Context`:
 ```ts
 export interface AdminV2Context {
   readonly deps: AdminV2Deps;
@@ -76,7 +76,7 @@ export interface AdminV2Context {
 **Invariant 2 — Runtime Duplicate-Route Guard (`mergeRouteMaps`):**  
 `admin-v2-shared.ts` exports `mergeRouteMaps(...maps)` which **throws at startup** if any two modules register the same route key, preventing silent overwrites from plain object spread.
 
-### 3.2 Exact Handler-to-Module Mapping (All 38 Direct Route Keys + 2 Composed Modules)
+### 3.2 Exact Handler-to-Module Mapping (38 Direct Keys → 70 Composed Paths / 78 Method Handlers)
 
 | Target Module | Approx. LOC | Route Path(s) & Method(s) | Source Lines (`routes-admin-v2.ts`) | Auth Guard | Maintenance Gate (`server.ts`) | Internal Helpers / Local State Moved | `ctx.deps` Accessed Lazily |
 | :--- | :---: | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -89,15 +89,13 @@ export interface AdminV2Context {
 | **`src/http/routes-admin-storage.ts`** | ~220 | `GET /api/admin/storage/status`<br>`POST /api/admin/storage/backups/create`<br>`POST /api/admin/storage/restore`<br>`POST /api/admin/storage/reset`<br>`POST /api/admin/storage/vacuum` | L2164–2369 | **`guardWithRecoveryFallback`:** `status`, `restore`, `reset`<br>**`guard`:** `backups/create`, `vacuum` | **UNGATED** (all 5 in `UNGATED_ADMIN_PATHS` — acquire `maintenance` mutex directly) | `mapStorageError`, `storageRestoreSchema`, `storageResetSchema` | `maintenance`, `dataDir`, `onConfigReloaded` |
 | **`src/http/routes-admin-system.ts`** | ~200 | `GET /api/admin/doctor`<br>`GET, POST /api/admin/autostart`<br>`POST /api/admin/server/restart`<br>`POST /api/admin/server/stop` | L1579–1686, L1719–1774, L1997–2020 | **`guardWithRecoveryFallback`:** `restart`, `stop`<br>**`guard`:** `doctor`, `autostart` | **UNGATED:** `restart`, `stop`<br>**Gated:** `doctor`, `autostart` | `lifecycleActionInProgress` (**shared latch between `restartServer` and `stopServer` in this single module**) | `config`, `jobObjectAttached`, `dataDir`, `repos`, `tailscale`, `getPublicBaseUrl`, `instanceId`, `watchdog`, `tokens`, `requestShutdown` |
 | **`src/http/routes-admin-config.ts`** | ~120 | `GET, POST, DELETE /api/admin/theme`<br>`GET /api/admin/export`<br>`POST /api/admin/pin/pairing-code` | L1687–1718, L2089–2163 | `guard` (all 3) | Gated (all 3) | `ALLOWED_THEME_VAR_SET`, `UNSAFE_THEME_VALUE_RE`, `filterThemeMap` | `theme`, `repos`, `version`, `config`, `oauth` |
-| **`src/http/routes-admin-v2.ts`** | ~65 | Composes all 8 domain factories + `createAdminGitRoutes` + `createAdminMonitorRoutes` via `mergeRouteMaps()` | L203–209, L2370–2427 | Builds `ctx` (`guard`, `guardWithRecoveryFallback`) once | Preserves exact route map keys for `server.ts`'s `gateRouteMap` | Re-exports `export type { AdminV2Deps } from "./admin-v2-shared.ts"` and `export function createAdminV2Routes(deps: AdminV2Deps)` | Passes `deps` by reference (zero eager getter evaluation) |
-
-**Route Count Audit:** `6 (files & snapshots) + 6 (events) + 4 (tools & repoTest) + 7 (repo) + 3 (tunnel) + 5 (storage) + 4 (system) + 3 (config)` = **38 direct route keys** (matching `src/http/routes-admin-v2.ts:2371-2425` verbatim) plus `createAdminGitRoutes` and `createAdminMonitorRoutes`.
+| **`src/http/routes-admin-v2.ts`** | ~65 | Composes all 8 domain factories + `createAdminGitRoutes` + `createAdminMonitorRoutes` via `mergeRouteMaps()` (**70 composed paths / 78 method handlers**) | L203–209, L2370–2427 | Builds `ctx` (`guard`, `guardWithRecoveryFallback`) once | Preserves exact route map keys for `server.ts`'s `gateRouteMap` | Re-exports `export type { AdminV2Deps } from "./admin-v2-shared.ts"` and `export function createAdminV2Routes(deps: AdminV2Deps)` | Passes `deps` by reference (zero eager getter evaluation) |
 
 ### 3.3 Backend Dependency Graph (Strictly Acyclic)
 
 ```
 src/server.ts
-  └── src/http/routes-admin-v2.ts (composition root; mergeRouteMaps; re-exports AdminV2Deps & createAdminV2Routes)
+  └── src/http/routes-admin-v2.ts (composition root; mergeRouteMaps; 70 paths / 78 handlers)
         ├── src/http/admin-v2-shared.ts   (types, json, param, mergeRouteMaps)
         ├── src/http/routes-admin.ts      (guardAdminRequest)
         ├── src/http/routes-admin-files.ts      ──▶ admin-v2-shared.ts + store/file-ops, file-lock, mcp/tools/fs, security/paths
@@ -116,71 +114,57 @@ No domain route module imports another domain route module or `routes-admin-v2.t
 
 ---
 
-## 4. WP7-B — Frontend Modularization & Full Multi-Repo Isolation
+## 4. WP7-B — Frontend Modularization & Commit-Time Multi-Repo / Intra-Repo Isolation
 
-### 4.1 Multi-Repo Request Guard Contract (`web/src/lib/repo-request-guard.ts`)
+### 4.1 Commit-Time Invalidation, Unmount Rejection & Intra-Repo Tokens (`web/src/lib/repo-request-guard.ts`)
 
-Simple `repoId === activeRepoId` checks fail under **`A → B → A`** switching, and single-sequence counters break **concurrent requests** (e.g., expanding two directories in `FileTree` or loading two output details simultaneously). `web/src/lib/repo-request-guard.ts` (pure TS, zero React/DOM imports) solves all cases with a two-level monotonic design:
+Waiting until passive `useEffect` cleanup to invalidate `repoGeneration` leaves a race window between React's DOM commit and passive effect execution where already-resolved promises, timers, or child callbacks can fire against the wrong repository or initiate new requests after unmount. `web/src/lib/repo-request-guard.ts` (pure TS, zero React/DOM imports) enforces **four** strict invariants:
 
-```ts
-export interface RepoGenerationToken {
-  readonly repoId: string;
-  readonly repoGeneration: number;
-}
-
-export interface ChannelRequestToken extends RepoGenerationToken {
-  readonly channel: string;
-  readonly seq: number;
-}
-```
-
-- **Monotonic `repoGeneration`:** Increments on **every** `setActiveRepo(nextRepoId)` change and on `invalidate()` (unmount). Under **`A (gen 1) → B (gen 2) → A (gen 3)`**, any in-flight request, mutation callback, conflict dialog action, or SSE callback captured at `gen 1` is rejected at `gen 3` even though `repoId` is `"A"` again.
-- **Channel-scoped latest-wins vs concurrent-safe requests:**
-  - `beginChannel(channel)` increments only that channel's sequence (`channelSeq[channel] += 1`), so concurrent requests on independent channels (e.g., `"goals"`, `"steer"`, `"tools"`, `"gitChanges"`, `"openFile"`, `"panelFile"`, `"outputDetail:<id>"`, `"dir:<relPath>"`) never cancel each other, while latest-wins channels (`"openFile"`, `"gitChanges"`, `"panelFile"`) drop older in-flight responses on the same channel.
-  - `isGenerationCurrent(token)` validates generation-scoped mutations, conflict dialogs (`saveConflict`, `revertConflict`, `discardConfirm`), and SSE callbacks.
-- **Every async surface covered:**
-  1. `useWorkspaceFiles`: `openFilePath`, `saveSelectedFile`, `saveConflict` reload/force-overwrite, `discardConfirm`.
-  2. `useWorkspaceEvents`: `subscribeRepoEvents` callbacks, 350ms debounced refresh timer, `toggleOutputDetail`, `copyOutputDetail`, `toggleCheckpointDiffDetail`, `loadOlderRepoEvents`, `revert`, `revertConflict`.
-  3. `useWorkspaceMeta`: `loadToolsCatalog`, `loadGoals`, `addGoal`, `toggleGoal`, `deleteGoal`, `loadSteerNotes` (`createSteerLoadGuard`), `addSteerNote`, `deleteSteerNote`, `clearAckedSteer`.
-  4. `useWorkspacePanel`: `loadPanelFile`, `clearPanel`, `navigatePanel`, `reloadPanel`.
-  5. **`FileTree` (`web/src/components/file-tree.tsx`)**: Guards directory-listing fetches and `onFileMutated` callbacks by `repoGeneration` (and clears cache/loading/prompt state on repo switch via `key={repoId}` + internal generation guard).
-  6. **`GitPanel` (`web/src/components/git/GitPanel.tsx`)**: Guards `loadState()` (`fetchRepoGitStatus` + `fetchRepoGitChanges`) and `onGitStateChange` callback by `repoGeneration` (and resets state on repo switch via `key={repoId}` + internal generation guard).
+1. **Commit-Time Invalidation (`useLayoutEffect`):** Every workspace hook and guarded child component (`FileTree`, `GitPanel`) synchronizes its guard inside **`useLayoutEffect`** (synchronous at React commit time, before paint and before any passive effects or microtasks):
+   ```ts
+   useLayoutEffect(() => {
+     guard.activateRepo(repoId); // increments repoGeneration synchronously if repoId changed; marks mounted = true
+     return () => {
+       guard.invalidate();       // increments repoGeneration immediately at unmount/switch commit time; marks mounted = false on unmount
+     };
+   }, [repoId]);
+   ```
+2. **Unmount Rejection (Including New-Request Initiation):** `guard.isMounted()` returns `false` once unmounted; every callback (SSE `LiveRepoEvent` handler, `onStatus`, 350ms refresh timer, `FileTree` `onFileMutated`, `GitPanel` `onGitStateChange`, and child Git tab refresh callbacks) checks `guard.isGenerationCurrent(token)` **before** mutating state **or initiating any new async request** (`loadGoals`, `loadSteerNotes`, `loadGitChanges`, `loadPanelFile`, `openFilePath`).
+3. **Full `try` / `catch` / `finally` Path Guarding:** Every async operation captures a token before `await` and checks `guard.isChannelCurrent(token)` (or `guard.isGenerationCurrent(token)`) in **all three** branches — `try` (success state updates), `catch` (error state / error toast), and `finally` (loading flags such as `setFileLoading(false)`, `setLoadingMoreEvents(null)`, `setLoading(false)`) — so a superseded request's `finally` block can never clear an active request's loading indicator.
+4. **Intra-Repo Selection, Edit, Dialog, Pagination & Cache-Eviction Tokens:**
+   - **File selection & saves (`useWorkspaceFiles`):** Maintains a monotonic `fileSelectionGen` (incremented on every file open, close, rename, delete, or repo switch) AND an `editEpoch` (incremented on every user edit inside `<FileViewer>`).
+     - `saveSelectedFile` captures `{ repoGeneration, fileSelectionGen, editEpoch, path, expectedSha256 }`. On completion, if `repoGeneration` or `fileSelectionGen` changed, it **never** overwrites the newly selected file or clears its `fileDirty` state; if `editEpoch` advanced while saving the same file, it updates `sha256` metadata only without clobbering the user's newer unsaved edits (`fileDirty` stays `true`).
+     - `saveConflict` and `discardConfirm` dialogs store `{ repoGeneration, fileSelectionGen, path }` at trigger time; confirmation and post-await completion both validate those tokens before reloading, force-overwriting, or switching files.
+     - `FileTree` rename/delete (`onFileMutated`) advances `fileSelectionGen` when the active file is affected and rejects callbacks from stale generations or unmounted trees.
+   - **Preview panel (`useWorkspacePanel`):** Maintains a monotonic `panelTargetGen` (incremented on `navigatePanel`, `clearPanel`, `reloadPanel`, snapshot/live `panel` SSE event, or repo switch) so a delayed `loadPanelFile(oldPath)` never overwrites a newer preview target or cleared panel.
+   - **Stale pagination & detail-cache eviction (`useWorkspaceEvents`):** `loadOlderRepoEvents`, `toggleOutputDetail`, `copyOutputDetail`, `toggleCheckpointDiffDetail`, and `revert` / `revertConflict` validate `repoGeneration` + per-channel tokens across `try`/`catch`/`finally`. Before writing into `outputDetails` or `checkpointDiffDetails`, verify the target `id` still exists in the current capped `outputs` / `diffs` list so delayed detail responses cannot re-populate evicted rows.
+   - **`FileTree` & `GitPanel` (including Git child tabs):** Both `web/src/components/file-tree.tsx` and `web/src/components/git/GitPanel.tsx` use commit-time `useLayoutEffect` generation guards + `mounted` checks on directory fetches, `loadState()`, `onFileMutated`, `onGitStateChange`, and child Git tab callbacks (`GitChangesTab`, `GitBranchesTab`, `GitStashTab`, `GitWorktreesTab` invoking `onGitStateChange` / refresh).
 
 ### 4.2 SSE Lifecycle Contract (`useWorkspaceEvents.ts`)
 
 `web/src/lib/api/events.ts:172` implements `subscribeRepoEvents(repoId, onEvent: (evt: LiveRepoEvent) => void, onStatus?: (connected: boolean) => void)` using **authenticated streaming `fetch()`** with an `AbortController` and reconnect backoff loop — **not** browser `EventSource`.
 
 Inside `useWorkspaceEvents`:
-1. Capture a monotonic `effectGen` when the `[repoId]` Effect starts; increment `generationRef.current` in the Effect cleanup before calling `unsub()`.
-2. Wrap event handling in React 19 **`useEffectEvent`**:
-   ```ts
-   const onSseEvent = useEffectEvent((evt: LiveRepoEvent, effectGen: number) => {
-     if (effectGen !== generationRef.current) return;
-     // dispatch snapshot / active / tool / output / diff / goals / steer / panel
-   });
-   const onSseStatus = useEffectEvent((isConnected: boolean, effectGen: number) => {
-     if (effectGen !== generationRef.current) return;
-     setConnected(isConnected);
-   });
-   const onDebouncedRefresh = useEffectEvent((effectGen: number) => {
-     if (effectGen !== generationRef.current) return;
-     onMutatingActivity();
-   });
-   ```
+1. Commit-time `useLayoutEffect` advances `guard.activateRepo(repoId)` and marks unmounted on cleanup.
+2. Wrap event handling, status flips, and debounced refresh in React 19 **`useEffectEvent`**:
+   - `onSseEvent(evt: LiveRepoEvent, token: RepoGenerationToken)`: rejects immediately if `!guard.isGenerationCurrent(token)` (blocking both stale-repo chunks and post-unmount callbacks that would otherwise call `loadGoals()` / `loadSteerNotes()` / `loadPanelFile()`).
+   - `onSseStatus(isConnected: boolean, token: RepoGenerationToken)`: rejects stale `connected` flips if `!guard.isGenerationCurrent(token)`.
+   - `onDebouncedRefresh(token: RepoGenerationToken)`: rejects if `!guard.isGenerationCurrent(token)` before firing `setTreeRefreshKey` / `loadGitChanges`.
 3. Inside `useEffect(..., [repoId])`:
-   - Pass `(evt) => onSseEvent(evt, effectGen)` and `(ok) => onSseStatus(ok, effectGen)` to `subscribeRepoEvents(repoId, ...)`.
-   - Schedule the 350ms mutating-tool/diff refresh timer with `effectGen` checked before firing and `clearTimeout(refreshTimer)` in cleanup.
-   - Because `onSseEvent`, `onSseStatus`, and `onDebouncedRefresh` are React 19 Effect Events, they are **omitted from the Effect dependency array**, **called only inside Effects**, and **never passed down** — guaranteeing `subscribeRepoEvents` tears down and reconnects **strictly on `repoId` change** (Gate `G6`) with zero stale event, status, or timer leakage across `A → B → A` switches.
+   - Capture `const token = guard.currentGenerationToken()` (matching the commit-time generation for this `repoId`).
+   - Subscribe via `subscribeRepoEvents(repoId, (evt) => onSseEvent(evt, token), (ok) => onSseStatus(ok, token))`.
+   - On cleanup: clear the 350ms refresh timer and call `unsub()` (which sets `stopped = true` and calls `currentAc?.abort()`).
+   - Because `onSseEvent`, `onSseStatus`, and `onDebouncedRefresh` are React 19 Effect Events, they are **omitted from the Effect dependency array**, **called only inside Effects**, and **never passed down** — guaranteeing strictly 1 active streaming `fetch` connection per `repoId` (Gate `G6`).
 
 ### 4.3 Lean Cohesive Module Structure
 
 ```
 web/src/
 ├── lib/
-│   └── repo-request-guard.ts                # Pure-TS monotonic repoGeneration + per-channel seq guard (tested directly by bun test)
+│   └── repo-request-guard.ts                # Pure-TS commit-time repoGeneration + mounted + per-channel seq + fileSelectionGen/panelTargetGen guard
 ├── components/
-│   ├── file-tree.tsx                        # Targeted modification: add repoGeneration guard on directory fetches & onFileMutated
-│   └── git/GitPanel.tsx                     # Targeted modification: add repoGeneration guard on loadState & onGitStateChange
+│   ├── file-tree.tsx                        # Targeted modification: commit-time repoGeneration + mounted guard on dir fetches & onFileMutated
+│   └── git/GitPanel.tsx                     # Targeted modification: commit-time repoGeneration + mounted guard on loadState, onGitStateChange & child callbacks
 ├── pages/
 │   └── RepoWorkspacePage.tsx                # Layout, repo identity, tab/URL sync, shared Git status, ConnectClientModal (~210 LOC)
 └── features/repo-workspace/
@@ -193,10 +177,10 @@ web/src/
     ├── WorkspaceGoals.tsx                   # Workspace Goals form & list (inside Goals tab)
     ├── WorkspacePanel.tsx                   # Preview tab: browser-style address bar, iframe/source toggle, binary download fallback
     └── hooks/
-        ├── useWorkspaceFiles.ts             # File open/save/dirty/rename/delete/conflict/discard + generation guards
-        ├── useWorkspaceEvents.ts            # Single streaming fetch SSE (React 19 useEffectEvent + generation guards), feeds/pagination/revert
-        ├── useWorkspaceMeta.ts              # Page-level repo-guarded Goals CRUD, Steer CRUD (createSteerLoadGuard), and Tools catalog
-        └── useWorkspacePanel.ts             # Panel state, address bar, view mode, reload key, repo-guarded loadPanelFile & mutations
+        ├── useWorkspaceFiles.ts             # File open/save/dirty/rename/delete/conflict/discard + fileSelectionGen & editEpoch guards
+        ├── useWorkspaceEvents.ts            # Single streaming fetch SSE (React 19 useEffectEvent + commit-time guard), feeds/pagination/detail-eviction/revert
+        ├── useWorkspaceMeta.ts              # Page-level commit-time guarded Goals CRUD, Steer CRUD (createSteerLoadGuard), and Tools catalog
+        └── useWorkspacePanel.ts             # Panel state, address bar, view mode, reload key, panelTargetGen-guarded loadPanelFile & mutations
 ```
 
 ### 4.4 Complete State, Ref & Effect Ownership Map
@@ -204,12 +188,12 @@ web/src/
 | Current State / Ref / Effect (`RepoWorkspacePage.tsx`) | New Owner | Shared / Lifted Props & Lifecycle Notes |
 | :--- | :--- | :--- |
 | `tab`, `diffsMode`, `initialDiffs`, URL `?tab=&diffs=` sync effect (L147, L178–179, L236–250) | `RepoWorkspacePage.tsx` | Passes `setTab` to `WorkspaceHeader`, `WorkspaceFiles` (`openGitDiffFor`), and `useWorkspaceEvents` (`onPanelEvent` switches to `"preview"`). |
-| `connectOpen` (L152), `togglePause` (L587), `testRepo` (L601) | `RepoWorkspacePage.tsx` / `WorkspaceHeader.tsx` | `togglePause` and `testRepo` guard post-await state/toasts by `repoGeneration`. |
-| `gitChanges`, `gitBranch`, `gitFocusPath`, `gitRefreshSignal`, `treeRefreshKey`, `loadGitChanges`, `handleGitStateChange`, `openGitDiffFor` (L155, L176–181, L217–234, L581–585) | `RepoWorkspacePage.tsx` (common parent for `FileTree`, `WorkspaceHeader`, `WorkspaceFiles`, `GitPanel`) | `loadGitChanges` uses `createRepoRequestGuard` (`"gitChanges"` channel); `handleGitStateChange` validates `repoId` / `repoGeneration` before updating parent state. |
-| `selectedFile`, `fileLoadVersionRef`, `fileResetGenRef`, `openFileSeqRef`, `fileLoading`, `fileDirty`, `discardConfirm`, `saveConflict`, `openFilePath`, `saveSelectedFile`, `selectedGitChange` (L156–175, L482–580) | `hooks/useWorkspaceFiles.ts` | Preserves exact `editStateKey` (`${repoId}:${path}:${sha256}:${resetGen}`); carries `repoGeneration` on `saveConflict` & `discardConfirm` so stale conflict dialogs cannot overwrite a switched repo. |
-| `connected`, `active`, `tools`, `outputs`, `diffs`, `eventsMeta`, `eventsHasMore`, `loadingMoreEvents`, `expandedOutputIds`, `outputDetails`, `expandedCheckpointDiffIds`, `checkpointDiffDetails`, `expandedTool`, `revertConflict`, SSE `useEffect` (L349–453), pruning `useEffect`s (L456–480), `killPid`, `toggleOutputDetail`, `copyOutputDetail`, `toggleCheckpointDiffDetail`, `loadOlderRepoEvents`, `revert` | `hooks/useWorkspaceEvents.ts` | Owns single `subscribeRepoEvents(repoId, ...)` streaming `fetch` subscription via React 19 `useEffectEvent` + `effectGen` guard on `LiveRepoEvent` callbacks, `onStatus`, and the 350ms refresh timer. Carries `repoGeneration` on `revertConflict` and all per-item detail/page fetches. |
-| `toolsView`, `catalog`, `expandedCatalog`, `loadToolsCatalog` + `goals`, `goalTitle`, `goalNote`, `loadGoals`, `addGoal`, `toggleGoal`, `deleteGoal` + `steerNotes`, `steerText`, `steerLoadGuardRef`, `steerSummary`, `loadSteerNotes`, `addSteerNote`, `deleteSteerNote`, `clearAckedSteer` | `hooks/useWorkspaceMeta.ts` | Mounted at page level so header tool counts, Goals tab badge counts, and SSE `"goals"` / `"steer"` refreshes stay live when tabs are unmounted. Guards all loads and mutations by `repoGeneration`. |
-| `panelState`, `panelFileContent`, `panelViewMode`, `panelAddress`, `panelReloadKey`, `loadPanelFile`, `clearPanel`, `navigatePanel`, `reloadPanel` (L210–214, L286–347) | `hooks/useWorkspacePanel.ts` | Guards `loadPanelFile`, `clearPanel`, and `navigatePanel` by `repoGeneration`; receives snapshot/live `LiveRepoEvent` panel updates from `useWorkspaceEvents`. |
+| `connectOpen` (L152), `togglePause` (L587), `testRepo` (L601) | `RepoWorkspacePage.tsx` / `WorkspaceHeader.tsx` | `togglePause` and `testRepo` guard `try`/`catch`/`finally` by `repoGeneration` + `mounted`. |
+| `gitChanges`, `gitBranch`, `gitFocusPath`, `gitRefreshSignal`, `treeRefreshKey`, `loadGitChanges`, `handleGitStateChange`, `openGitDiffFor` (L155, L176–181, L217–234, L581–585) | `RepoWorkspacePage.tsx` (common parent for `FileTree`, `WorkspaceHeader`, `WorkspaceFiles`, `GitPanel`) | `loadGitChanges` uses `createRepoRequestGuard` (`"gitChanges"` channel) across `try`/`catch`/`finally`; `handleGitStateChange` validates `repoGeneration` + `mounted`. |
+| `selectedFile`, `fileLoadVersionRef`, `fileResetGenRef`, `openFileSeqRef`, `fileLoading`, `fileDirty`, `discardConfirm`, `saveConflict`, `openFilePath`, `saveSelectedFile`, `selectedGitChange` (L156–175, L482–580) | `hooks/useWorkspaceFiles.ts` | Preserves exact `editStateKey` (`${repoId}:${path}:${sha256}:${resetGen}`); guards open/save/rename/delete/conflict/discard across `try`/`catch`/`finally` by `repoGeneration` + `fileSelectionGen` + `editEpoch` so newer unsaved edits are never clobbered. |
+| `connected`, `active`, `tools`, `outputs`, `diffs`, `eventsMeta`, `eventsHasMore`, `loadingMoreEvents`, `expandedOutputIds`, `outputDetails`, `expandedCheckpointDiffIds`, `checkpointDiffDetails`, `expandedTool`, `revertConflict`, SSE `useEffect` (L349–453), pruning `useEffect`s (L456–480), `killPid`, `toggleOutputDetail`, `copyOutputDetail`, `toggleCheckpointDiffDetail`, `loadOlderRepoEvents`, `revert` | `hooks/useWorkspaceEvents.ts` | Single streaming `fetch` SSE via React 19 `useEffectEvent` + commit-time `useLayoutEffect` generation guard on `LiveRepoEvent`, `onStatus`, and 350ms timer; guards pagination, detail fetches (with post-eviction membership check), and `revertConflict` across `try`/`catch`/`finally`. |
+| `toolsView`, `catalog`, `expandedCatalog`, `loadToolsCatalog` + `goals`, `goalTitle`, `goalNote`, `loadGoals`, `addGoal`, `toggleGoal`, `deleteGoal` + `steerNotes`, `steerText`, `steerLoadGuardRef`, `steerSummary`, `loadSteerNotes`, `addSteerNote`, `deleteSteerNote`, `clearAckedSteer` | `hooks/useWorkspaceMeta.ts` | Mounted at page level so header tool counts, Goals tab badge counts, and SSE `"goals"` / `"steer"` refreshes stay live when tabs are unmounted. Guards all loads and mutations across `try`/`catch`/`finally` by `repoGeneration` + `mounted`. |
+| `panelState`, `panelFileContent`, `panelViewMode`, `panelAddress`, `panelReloadKey`, `loadPanelFile`, `clearPanel`, `navigatePanel`, `reloadPanel` (L210–214, L286–347) | `hooks/useWorkspacePanel.ts` | Guards `loadPanelFile`, `clearPanel`, `navigatePanel`, and `reloadPanel` across `try`/`catch`/`finally` by `repoGeneration` + `panelTargetGen`; receives snapshot/live `LiveRepoEvent` panel updates from `useWorkspaceEvents`. |
 
 ### 4.5 Frontend Dependency Graph (Strictly Acyclic)
 
@@ -269,10 +253,10 @@ Verified current state:
 | **Create** | `src/http/routes-admin-system.ts` | WP7-A | Doctor, autostart, restart/stop + shared `lifecycleActionInProgress` |
 | **Create** | `src/http/routes-admin-config.ts` | WP7-A | Theme CRUD, export config, pairing code |
 | **Modify** | `src/http/routes-admin-v2.ts` | WP7-A | Reduced to pure composition root preserving public exports |
-| **Create** | `tests/wp7-route-parity.test.ts` | WP7-A | Route key/method parity, `mergeRouteMaps()` duplicate throw, recovery-fallback auth parity, live-getter swap, `lifecycleActionInProgress` latch |
-| **Create** | `web/src/lib/repo-request-guard.ts` | WP7-B | Pure-TS `repoGeneration` + per-channel sequence guard (zero React/DOM deps) |
-| **Modify** | `web/src/components/file-tree.tsx` | WP7-B | Targeted multi-repo generation guard on directory fetches & `onFileMutated` |
-| **Modify** | `web/src/components/git/GitPanel.tsx` | WP7-B | Targeted multi-repo generation guard on `loadState` & `onGitStateChange` |
+| **Create** | `tests/wp7-route-parity.test.ts` | WP7-A | Full **70-path / 78-handler** parity, `mergeRouteMaps()` duplicate throw, recovery-fallback auth, `UNGATED_ADMIN_PATHS`, live-getter swap, and post-restore SSE cleanup/reconnection |
+| **Create** | `web/src/lib/repo-request-guard.ts` | WP7-B | Pure-TS commit-time `repoGeneration`, `mounted`, per-channel seq, `fileSelectionGen`, `editEpoch`, `panelTargetGen` guard |
+| **Modify** | `web/src/components/file-tree.tsx` | WP7-B | Targeted commit-time `repoGeneration` + `mounted` guard on dir fetches & `onFileMutated` |
+| **Modify** | `web/src/components/git/GitPanel.tsx` | WP7-B | Targeted commit-time `repoGeneration` + `mounted` guard on `loadState`, `onGitStateChange`, and child Git tab callbacks |
 | **Create** | `web/src/features/repo-workspace/types.ts` | WP7-B | Shared workspace types and constants |
 | **Create** | `web/src/features/repo-workspace/WorkspaceHeader.tsx` | WP7-B | Header bar |
 | **Create** | `web/src/features/repo-workspace/WorkspaceFiles.tsx` | WP7-B | `FileTree` + `FileViewer` + discard/save-conflict dialogs |
@@ -281,14 +265,16 @@ Verified current state:
 | **Create** | `web/src/features/repo-workspace/WorkspaceSteering.tsx` | WP7-B | Mid-run Notes UI |
 | **Create** | `web/src/features/repo-workspace/WorkspaceGoals.tsx` | WP7-B | Goals form and list |
 | **Create** | `web/src/features/repo-workspace/WorkspacePanel.tsx` | WP7-B | Preview tab UI |
-| **Create** | `web/src/features/repo-workspace/hooks/useWorkspaceFiles.ts` | WP7-B | File open/save/conflict/dirty hook |
-| **Create** | `web/src/features/repo-workspace/hooks/useWorkspaceEvents.ts` | WP7-B | Single streaming `fetch` SSE (`useEffectEvent` + `effectGen`) + feeds/pagination/revert |
+| **Create** | `web/src/features/repo-workspace/hooks/useWorkspaceFiles.ts` | WP7-B | File open/save/dirty/rename/delete/conflict/discard hook |
+| **Create** | `web/src/features/repo-workspace/hooks/useWorkspaceEvents.ts` | WP7-B | Single streaming `fetch` SSE (`useEffectEvent` + commit-time guard) + feeds/pagination/eviction/revert |
 | **Create** | `web/src/features/repo-workspace/hooks/useWorkspaceMeta.ts` | WP7-B | Page-level Goals, Steering, and Tools catalog hook |
-| **Create** | `web/src/features/repo-workspace/hooks/useWorkspacePanel.ts` | WP7-B | Preview panel hook |
+| **Create** | `web/src/features/repo-workspace/hooks/useWorkspacePanel.ts` | WP7-B | Preview panel hook (`panelTargetGen`) |
 | **Modify** | `web/src/pages/RepoWorkspacePage.tsx` | WP7-B | Reduced to layout/coordinator shell |
-| **Create** | `tests/wp7-workspace-guards.test.ts` | WP7-B | Deterministic `bun test` unit suite covering `A → B → A`, concurrent channels, mutation/conflict generation checks, and SSE generation gating |
+| **Create** | `tests/wp7-workspace-guards.test.ts` | WP7-B | Deterministic `bun test` unit suite covering commit-time invalidation, unmount rejection, `A → B → A`, concurrent channels, `fileSelectionGen`/`editEpoch`/`panelTargetGen`, `try`/`catch`/`finally` guards, cache eviction, and SSE gating |
+| **Create** | `scripts/wp7-cdp-verify.ts` | WP7-B / D | Reproducible direct headless Chrome/Edge CDP verification script (isolated temp GMcp instance + isolated `--user-data-dir` + `Fetch.enable` delayed-response races + WebUI latency/JS heap metrics) |
 | **Modify** | `web/package.json`, `web/bun.lock` | WP7-C | Exact pin `@pierre/diffs` → `"1.7.3"` |
-| **Untouched** | `src/server.ts`, `src/util/cdp-client.ts`, `src/http/routes-admin.ts`, `src/http/routes-git*.ts`, `src/http/routes-monitor.ts`, `src/store/*`, `package.json`, `bun.lock`, `data/`, `data-backup-pre-sqlite/`, `docs/NEXT_PHASE_UX_CONFIG_PLAN.md`, `E:\GMcp\gmcp.exe` | All | Preserved verbatim (live `gmcp.exe` replaced only after explicit Phase 2 deployment authorization) |
+| **Create** | `scripts/wp7-bench.ts` | WP7-D | Reproducible isolated compiled-executable + WebUI benchmark script (startup, idle/active RAM, restart, shutdown, orphans, WebUI tab/file latency & browser JS heap) |
+| **Untouched** | `src/server.ts`, `src/util/cdp-client.ts`, `src/http/routes-admin.ts`, `src/http/routes-git*.ts`, `src/http/routes-monitor.ts`, `src/store/*`, `package.json`, `bun.lock`, `data/`, `data-backup-pre-sqlite/`, `docs/NEXT_PHASE_UX_CONFIG_PLAN.md`, `E:\GMcp\gmcp.exe` | All | Preserved verbatim (live `gmcp.exe` replaced only under explicit Phase 2 deployment authorization in Section 9) |
 
 ---
 
@@ -296,22 +282,26 @@ Verified current state:
 
 Each sub-package is committed, pushed, verified green on Windows CI, and **independently audited** before starting the next package:
 
-1. **Pre-WP7 Baseline Benchmark (Read-Only):** Run WP6's isolated compiled-executable benchmark harness against `655f745` in a temp `GMCP_DATA_DIR` to record the exact pre-WP7 baseline (`coldStartupMs`, `idleRamMb`, `activeRamMb`, `restartMs`, `shutdownMs`, `orphans`).
+1. **Pre-WP7 Baseline Benchmark (Read-Only, Isolated):** Run `scripts/wp7-bench.ts` (or equivalent isolated harness) against compiled `655f745` in a temp `GMCP_DATA_DIR` with isolated temp Git repos, ephemeral port, and isolated browser profile to record the exact pre-WP7 baseline (`coldStartupMs`, `idleRamMb`, `activeRamMb`, `restartMs`, `shutdownMs`, `orphans`, `webuiTabSwitchMs`, `webuiFileOpenMs`, `browserJsHeapMb`).
 2. **WP7-A — Backend Modularization:**
    - Extract `admin-v2-shared.ts` + 8 domain modules (`repoTest` in `routes-admin-tools.ts`, snapshot revert in `routes-admin-files.ts`); compose via `mergeRouteMaps()`.
-   - Add `tests/wp7-route-parity.test.ts`.
+   - Add `tests/wp7-route-parity.test.ts` covering all **70 composed paths / 78 method handlers**, auth/recovery-fallback, `UNGATED_ADMIN_PATHS`, live getter swap, and post-restore SSE cleanup/reconnection.
    - Run `bun run check`, `bun run lint`, full `bun test`, push, confirm Windows CI green, stop for independent audit.
-3. **WP7-B — Frontend Modularization & Multi-Repo Guards:**
-   - Add `web/src/lib/repo-request-guard.ts`, apply targeted generation guards to `FileTree` and `GitPanel`, extract `web/src/features/repo-workspace/` (8 components/types + 4 hooks using React 19 `useEffectEvent` + `LiveRepoEvent` + `effectGen`), and reduce `RepoWorkspacePage.tsx`.
-   - Add `tests/wp7-workspace-guards.test.ts`.
-   - Run `cd web && bun run typecheck && bun run build`, `bun run lint`, full `bun test`, and **direct Chrome/Edge CDP** browser verification against an isolated temp GMcp instance (including `Fetch.enable` delayed-response tests for `A → B → A` switching).
+3. **WP7-B — Frontend Modularization & Commit-Time Guards:**
+   - Add `web/src/lib/repo-request-guard.ts`, apply commit-time generation + unmount guards to `FileTree` and `GitPanel`, extract `web/src/features/repo-workspace/` (8 components/types + 4 hooks using React 19 `useEffectEvent` + `LiveRepoEvent` + `useLayoutEffect`), and reduce `RepoWorkspacePage.tsx`.
+   - Add `tests/wp7-workspace-guards.test.ts` and `scripts/wp7-cdp-verify.ts`.
+   - Run `cd web && bun run typecheck && bun run build`, `bun run lint`, full `bun test`, and `bun run scripts/wp7-cdp-verify.ts` against an isolated temp GMcp instance (including `Fetch.enable` delayed-response tests for `A → B → A` switching and same-repo file/preview races).
    - Push, confirm Windows CI green, stop for independent audit.
 4. **WP7-C — Dependency Stabilization:**
-   - Pin `@pierre/diffs` to exact `"1.7.3"` in `web/package.json`, sync `web/bun.lock` (`--lockfile-only` + `--frozen-lockfile`), verify zero collateral diff, typecheck + build `web/`, and run direct CDP `@pierre/diffs` editor/diff smoke test.
+   - Pin `@pierre/diffs` to exact `"1.7.3"` in `web/package.json`, sync `web/bun.lock` (`--lockfile-only` + `--frozen-lockfile`), verify zero collateral diff, typecheck + build `web/`, and run `scripts/wp7-cdp-verify.ts` `@pierre/diffs` editor/diff smoke test.
    - Push, confirm Windows CI green, stop for independent audit.
 5. **WP7-D — Final Verification (Strictly Split Into Isolated Verification vs Authorized Live Deployment):**
-   - **Phase 1 — Isolated Verification (No Production Binary/Data Touch):** Full `bun test`, direct CDP browser acceptance (`G5`–`G8`), isolated compiled `gmcp.exe` benchmarks (`G12` compared against `655f745` baseline), and 4-hour isolated Windows 11 soak test (`G13a`). **Stop for independent audit & explicit deployment authorization.**
-   - **Phase 2 — Authorized Live Deployment & Live Gemini Acceptance (`G13b`):** Only after explicit owner sign-off on Phase 1, rebuild/replace `E:\GMcp\gmcp.exe` on port `8788`, restart the live server, and execute live Gemini multi-repo acceptance before merging `feat/git-manager-live-monitor` into `master`.
+   - **Phase 1 — Isolated Verification (Zero Production Binary/Data/Funnel Touch):**
+     - Commit `scripts/wp7-bench.ts`.
+     - Run full `bun test`, `scripts/wp7-cdp-verify.ts` (`G5`–`G8`), `scripts/wp7-bench.ts` (`G12` compared against `655f745` baseline), and 4-hour isolated Windows 11 soak test (`G13a`, using isolated temp repos/ports/data-dir and injected test hooks for tunnel drops — never invoking production Tailscale Funnel).
+     - **Stop for independent audit & explicit Phase 2 deployment authorization.**
+   - **Phase 2 — Authorized Live Deployment & Complete Live Gemini Acceptance (`G13b`):**
+     - Only after explicit owner sign-off on Phase 1, execute the Section 9 deployment runbook (verified SQLite backup, retain `gmcp.exe.prev-<sha>`, graceful shutdown & lock release, replace `E:\GMcp\gmcp.exe`, health/doctor checks) and execute the complete **WP1–WP4 + WP7 Live Gemini Acceptance Gate (`G13b`)** before merging `feat/git-manager-live-monitor` into `master`.
 
 ---
 
@@ -319,36 +309,60 @@ Each sub-package is committed, pushed, verified green on Windows CI, and **indep
 
 | Gate | Requirement | Verification Method & Pass Criteria |
 | :--- | :--- | :--- |
-| **G1 — API parity** | Zero missing, duplicate, or altered route contracts across all 38 direct Admin V2 routes + Git + Monitor routes. | `tests/wp7-route-parity.test.ts` asserts exact 38-key set, HTTP methods per key, `mergeRouteMaps()` duplicate throw, `guard` vs `guardWithRecoveryFallback` parity, and `UNGATED_ADMIN_PATHS` parity; existing suites (`tests/admin-ui.test.ts`, `tests/admin-control.test.ts`, `tests/file-manage-admin.test.ts`, `tests/git-admin-routes.test.ts`, `tests/git-routes-contract.test.ts`, `tests/monitor-telemetry.test.ts`, `tests/global-events.test.ts`, `tests/theme-api.test.ts`, `tests/binaries-doctor.test.ts`) pass unmodified. |
-| **G2 — Database** | Zero SQLite schema changes; backup, restore, reset, vacuum, and post-restore live store getters remain functional. | `tests/sqlite-storage.test.ts`, `tests/sqlite-recovery.test.ts`, and `tests/wp7-route-parity.test.ts` live-getter swap test pass 100%. |
+| **G1 — API parity** | Zero missing, duplicate, or altered route contracts across the complete **70 composed paths and 78 HTTP method handlers** (38 direct Admin V2 paths + composed Git + Monitor routes). | `tests/wp7-route-parity.test.ts` asserts exact 70-path / 78-handler inventory, `mergeRouteMaps()` duplicate throw, `guard` vs `guardWithRecoveryFallback` parity, `UNGATED_ADMIN_PATHS` parity, and **SSE stream cleanup during SQLite restore drain + clean reconnection post-restore**; existing suites (`tests/admin-ui.test.ts`, `tests/admin-control.test.ts`, `tests/file-manage-admin.test.ts`, `tests/git-admin-routes.test.ts`, `tests/git-routes-contract.test.ts`, `tests/monitor-telemetry.test.ts`, `tests/global-events.test.ts`, `tests/theme-api.test.ts`, `tests/binaries-doctor.test.ts`) pass unmodified. |
+| **G2 — Database** | Zero SQLite schema changes; backup, restore, reset, vacuum, post-restore live store getters, and post-restore SSE reconnection remain functional. | `tests/sqlite-storage.test.ts`, `tests/sqlite-recovery.test.ts`, and `tests/wp7-route-parity.test.ts` live-getter swap + SSE restore-reconnect tests pass 100%. |
 | **G3 — MCP isolation** | Concurrent independent repositories remain isolated with zero cross-repo leaks. | `tests/wp1-routing-sessions.test.ts` and `tests/lifecycle-recovery.test.ts` (`G11`) pass 100% (`0` cross-repo leaks). |
 | **G4 — File ops** | Encoding round-trip, raw-byte SHA-256 `409 SHA_CONFLICT`, locks, and snapshot `ROLLBACK_CONFLICT` preserved. | `tests/wp5-file-ops.test.ts` passes 100%. |
-| **G5 — Workspace UI** | All 7 inspector tabs (`File`, `Tools`, `Active`, `Outputs`, `Diffs` Git/Checkpoints, `Goals` + Mid-run Notes, `Preview`), `FileTree`, and `ConnectClientModal` work identically in a real browser. | **Direct headless Chrome/Edge CDP** script against an isolated temp GMcp instance (`cdp-client.ts:64` untouched); zero console errors, zero uncaught page exceptions. |
-| **G6 — SSE lifecycle** | Strictly 1 active `/api/admin/repos/:repoId/events` streaming `fetch` connection per mounted workspace; zero duplicates on tab switch/re-render; clean `AbortController` teardown and zero stale `LiveRepoEvent` / `onStatus` / 350ms timer leakage on `A → B → A` switch or unmount. | Direct CDP `Network` domain inspection counting active streaming `fetch` requests to `/api/admin/repos/:repoId/events` + `tests/wp7-workspace-guards.test.ts` SSE generation-gating unit tests. |
-| **G7 — Async state** | Delayed responses from Repo A never populate Repo B (or a newer Repo A after `A → B → A`) across files, `FileTree`, `GitPanel`, git changes, tools catalog, goals, steer notes, panel file, event pagination/details, mutations, and conflict dialogs. | `tests/steer.test.ts`, `tests/wp7-workspace-guards.test.ts`, and direct CDP `Fetch.enable` delayed-response test switching `A → B → A` while Repo A responses are held and then released. |
-| **G8 — Editor** | `@pierre/diffs` editing, undo/redo, dirty indicator, discard confirmation, save, Git diff, and `409 SHA_CONFLICT` reload/force-overwrite dialogs work identically. | Direct CDP smoke test against isolated repo exercising edit → undo → save → external disk edit → `409` conflict dialog → reload & force overwrite. |
+| **G5 — Workspace UI** | All 7 inspector tabs (`File`, `Tools`, `Active`, `Outputs`, `Diffs` Git/Checkpoints, `Goals` + Mid-run Notes, `Preview`), `FileTree`, and `ConnectClientModal` work identically in a real browser. | `scripts/wp7-cdp-verify.ts` (direct headless Chrome/Edge CDP against isolated temp GMcp instance & isolated browser profile; `cdp-client.ts:64` untouched); zero console errors, zero uncaught exceptions. |
+| **G6 — SSE lifecycle** | Strictly 1 active `/api/admin/repos/:repoId/events` streaming `fetch` connection per mounted workspace; zero duplicates on tab switch/re-render; clean `AbortController` teardown; zero stale `LiveRepoEvent` / `onStatus` / 350ms timer or post-unmount callback execution. | `scripts/wp7-cdp-verify.ts` CDP `Network` domain inspection counting active streaming `fetch` requests + `tests/wp7-workspace-guards.test.ts` commit-time & unmount SSE gating tests. |
+| **G7 — Async state** | Delayed responses never populate the wrong repository (`A → B → A`) or a newer same-repo file/preview selection; newer unsaved edits are preserved; unmounted callbacks never start new requests; `try`/`catch`/`finally` paths all guarded across `FileTree`, `GitPanel`, Git child callbacks, files, previews, conflicts, pagination, and detail-cache eviction. | `tests/steer.test.ts`, `tests/wp7-workspace-guards.test.ts`, and `scripts/wp7-cdp-verify.ts` CDP `Fetch.enable` delayed-response tests (both `A → B → A` repo switch and intra-repo File 1 → File 2 save/preview/conflict races). |
+| **G8 — Editor** | `@pierre/diffs` editing, undo/redo, dirty indicator, discard confirmation, save, Git diff, and `409 SHA_CONFLICT` reload/force-overwrite dialogs work identically. | `scripts/wp7-cdp-verify.ts` smoke test against isolated repo exercising edit → undo → save → external disk edit → `409` conflict dialog → reload & force overwrite. |
 | **G9 — Lifecycle** | All WP6 acceptance gates (`G1`–`G13`) preserved (Job Objects, graceful drain, port-release check, stop/restart idempotency, watchdog recovery). | `tests/lifecycle-recovery.test.ts`, `tests/server-supervisor.test.ts`, `tests/tunnel-watchdog.test.ts` pass 100%. |
 | **G10 — Dependencies** | `@pierre/diffs` pinned to exact `"1.7.3"`; frozen lockfile installs succeed cleanly with zero unrelated dependency changes. | `git diff web/package.json web/bun.lock` audit + `bun install --frozen-lockfile` (root & `web/`). |
 | **G11 — Windows CI** | Full `windows-latest` CI workflow green on Bun `1.5.0` (frozen installs, `bun check`, `bun lint`, `web` typecheck, `build:ui`, full `bun test`, `build:exe`, isolated `--sqlite-smoke`). | GitHub Actions CI run `conclusion: "success"` after each sub-package (WP7-A, WP7-B, WP7-C, WP7-D). |
-| **G12 — Performance** | Measurable tolerances against the `655f745` isolated compiled-executable baseline:<br>• Cold startup: `≤ max(baseline + 100 ms, baseline × 1.15)` and `< 1,500 ms`<br>• Combined idle RAM: `≤ 150 MB` and `≤ baseline + 15 MB`<br>• Combined active RAM: `≤ 250 MB` and `≤ baseline + 25 MB`<br>• Restart: `< 10,000 ms` and `≤ baseline + 500 ms`<br>• Shutdown: `< 5,000 ms` and `≤ baseline + 250 ms`<br>• Orphan processes: `0`; Cross-repo leaks: `0` | Isolated compiled `gmcp.exe` benchmark harness run identically on both `655f745` (pre-WP7) and WP7-D final commit in temp `GMCP_DATA_DIR`. |
-| **G13 — Final acceptance** | **G13a (Isolated Soak — Pre-Deployment):** 4-hour Windows 11 soak test on isolated compiled `gmcp.exe` (mixed MCP traffic, streaming SSE, WebUI edits, simulated tunnel drops) — bounded RSS (`≤ 250 MB`, no monotonic leak), `0` WAL lock errors, `0` zombie processes, automatic tunnel recovery.<br>**G13b (Authorized Live Deployment):** Only after explicit deployment sign-off, deploy `gmcp.exe` to port `8788` and pass live Gemini multi-repo acceptance (concurrent chats on separate repos while switching WebUI active repo). | Recorded 4-hour isolated soak telemetry report (`G13a`), explicit owner deployment approval, then recorded live Gemini multi-repo verification log (`G13b`) before merging to `master`. |
+| **G12 — Performance** | Measurable tolerances against identical `655f745` baseline workloads via `scripts/wp7-bench.ts`:<br>• Cold startup: `≤ max(baseline + 100 ms, baseline × 1.15)` and `< 1,500 ms`<br>• Combined idle RAM: `≤ 150 MB` and `≤ baseline + 15 MB`<br>• Combined active RAM: `≤ 250 MB` and `≤ baseline + 25 MB`<br>• Restart: `< 10,000 ms` and `≤ baseline + 500 ms`<br>• Shutdown: `< 5,000 ms` and `≤ baseline + 250 ms`<br>• WebUI tab-switch & file-open interactive latency: `≤ max(baseline + 50 ms, baseline × 1.20)` and `< 500 ms`<br>• Browser JS heap (`JSHeapUsedSize`) after 20 repo/tab switches: `≤ baseline + 25 MB` (no monotonic leak after GC)<br>• Orphan processes: `0`; Cross-repo leaks: `0` | Committed `scripts/wp7-bench.ts` run identically on compiled `655f745` and WP7-D final commit using isolated temp `GMCP_DATA_DIR`, temp repos, ephemeral port, and isolated browser profile. |
+| **G13 — Final acceptance** | **G13a (Isolated Soak — Pre-Deployment):** 4-hour Windows 11 soak test on isolated compiled `gmcp.exe` with isolated temp repos, isolated browser profile, ephemeral port, and temp `GMCP_DATA_DIR` — simulating tunnel drops **only via existing injected test hooks** (zero production Tailscale Funnel interference). Pass: bounded RSS (`≤ 250 MB`, no monotonic leak), bounded browser JS heap, `0` WAL lock errors, `0` zombie processes, automatic injected tunnel recovery.<br>**G13b (Authorized Live Deployment & Full WP1–WP4/WP7 Gemini Acceptance):** Only after explicit Phase 2 deployment sign-off and Section 9 rollout on port `8788`:<br>1. Two simultaneous live Gemini chats targeting different repos while switching WebUI `activeRepoId` repeatedly (`0` cross-repo leaks).<br>2. End-to-end steering lifecycle (`pending` → `shown` → `check_notes(ackIds)` → `acked`, preserving `structuredContent`).<br>3. Full persistence across graceful server restart (goals, steering notes, audit/events, settings, repo config verified intact in `data/gmcp.sqlite`).<br>4. Isolated temp `GMCP_DATA_DIR` recovery-mode / backup-restore verification. | Recorded 4-hour isolated soak telemetry report (`G13a`), explicit owner deployment authorization, then recorded Section 9 deployment log + complete `G13b` live Gemini verification log before merging to `master`. |
 
 ---
 
-## 9. Rollback Strategy
+## 9. Production Deployment & Rollback Runbook (Phase 2 Only — Requires Explicit Authorization)
 
-- **Atomic per-package commits:** WP7-A, WP7-B, and WP7-C each land as self-contained commits on `feat/git-manager-live-monitor`. Reverting any package is a clean `git revert <sha>` with zero database migration rollback required.
-- **Public export stability:** `src/http/routes-admin-v2.ts` retains its exact `createAdminV2Routes(deps: AdminV2Deps)` signature and `web/src/pages/RepoWorkspacePage.tsx` retains its exact `<RepoWorkspacePage repoId state onRefresh />` props, keeping `src/server.ts` and `web/src/App.tsx` untouched.
-- **Production isolation:** Live `E:\GMcp\gmcp.exe` (port `8788`) and `data/` remain untouched through WP7-A–C and WP7-D Phase 1 (`G1`–`G12`, `G13a`); production binary replacement occurs only under explicit Phase 2 authorization (`G13b`).
+### 9.1 Git-Level Rollback (WP7-A, WP7-B, WP7-C)
+- Each sub-package lands as an atomic commit on `feat/git-manager-live-monitor` with zero SQLite schema changes and unchanged public exports (`createAdminV2Routes(deps: AdminV2Deps)` and `<RepoWorkspacePage repoId state onRefresh />`). Any package reverts cleanly via `git revert <sha>`.
+
+### 9.2 Production Executable Deployment Runbook (`E:\GMcp\gmcp.exe` on Port `8788`)
+Executed **only** after WP7-D Phase 1 (`G1`–`G12`, `G13a`) passes independent audit and the owner explicitly authorizes deployment:
+
+1. **Verified Pre-Deploy SQLite Backup:** Trigger `POST /api/admin/storage/backups/create` on the running server (or verified `VACUUM INTO` snapshot) and confirm the backup passes `PRAGMA integrity_check` and is recorded in `data/backups/`.
+2. **Build & Isolated Smoke Test:** Build the candidate `gmcp.exe` into a staging path (`E:\GMcp\gmcp.exe.next`) and run `gmcp.exe.next --sqlite-smoke` against a temp `GMCP_DATA_DIR` before touching the live binary.
+3. **Retain Previous Executable:** Copy the currently running `E:\GMcp\gmcp.exe` to `E:\GMcp\gmcp.exe.prev-<oldSha>` (retained until `G13b` passes and post-deploy stability is confirmed).
+4. **Graceful Shutdown & Lock Release:** Request graceful shutdown via `POST /api/admin/server/stop` (or supervisor abort), wait for clean exit (`exitCode 0`), and verify:
+   - Zero lingering GMcp supervisor/worker processes.
+   - Port `127.0.0.1:8788` is free.
+   - `data/.gmcp.lock` is released.
+5. **Atomic Binary Swap & Restart:** Move `E:\GMcp\gmcp.exe.next` → `E:\GMcp\gmcp.exe` and start the supervised server on `127.0.0.1:8788`.
+6. **Post-Deploy Health Checks:** Verify:
+   - `GET /health` returns `200 OK` with expected version/commit.
+   - `GET /api/admin/doctor` reports Windows Job Object attached, SQLite healthy (`WAL`, zero integrity errors), zero startup errors, and healthy Tailscale Funnel status.
+   - Live `data/gmcp.sqlite` repos, goals, steering notes, and settings load intact.
+
+### 9.3 Production Binary Rollback Procedure
+If any step in 9.2 (5)–(6) or `G13b` fails:
+1. Gracefully stop the new server (`POST /api/admin/server/stop` or supervisor abort) and confirm zero remaining PIDs, port `8788` free, and `data/.gmcp.lock` released.
+2. Restore `E:\GMcp\gmcp.exe.prev-<oldSha>` → `E:\GMcp\gmcp.exe`.
+3. If storage state was affected, restore the verified pre-deploy SQLite backup from Step 1 (via `POST /api/admin/storage/restore` or offline recovery).
+4. Start the restored `E:\GMcp\gmcp.exe` on `127.0.0.1:8788` and re-verify `GET /health` and `GET /api/admin/doctor`.
 
 ---
 
-## 10. Plan Self-Audit (Revision 3)
+## 10. Plan Self-Audit (Revision 4)
 
-| Audit Finding (Rev 2 → Rev 3) | Verified Resolution in Revision 3 |
+| Audit Finding (Rev 3 → Rev 4) | Verified Resolution in Revision 4 |
 | :--- | :--- |
-| **P1 — `repoTest` depends on `listToolsForContext()` (`routes-admin-v2.ts:1383`)** | Moved `repoTest` into `src/http/routes-admin-tools.ts` (4 routes in tools, 7 in repo; 38 total preserved). Zero helper duplication, zero circular imports. |
-| **P1 — Multi-repo isolation (`A → B → A`, concurrent requests, mutations, conflict dialogs, `FileTree`/`GitPanel`)** | Upgraded `web/src/lib/repo-request-guard.ts` to monotonic `repoGeneration` + per-channel sequence tokens; explicitly scoped targeted guards into `web/src/components/file-tree.tsx` and `web/src/components/git/GitPanel.tsx` plus conflict dialogs and mutation callbacks. |
-| **P1 — SSE uses authenticated streaming `fetch()` + `LiveRepoEvent`, not `EventSource`** | Corrected transport description and type (`LiveRepoEvent` from `web/src/lib/api/events.ts:172`); gated event callbacks, connection-status callbacks, and the 350ms refresh timer by `effectGen` alongside React 19 `useEffectEvent`. |
-| **P1 — `web_debug` blocks GMcp's own port (`cdp-client.ts:64`)** | Preserved `src/util/cdp-client.ts` untouched; replaced `web_debug` browser checks with direct headless Chrome/Edge CDP testing against an isolated temp GMcp instance, including `Fetch.enable` deterministic delayed-response tests. |
-| **P2 — Performance tolerances, isolated vs live deployment split, Foundation Plan pointer** | Added explicit numeric regression tolerances in `G12`, separated WP7-D Phase 1 (isolated verification + soak `G13a`) from Phase 2 (authorized live deployment + Gemini acceptance `G13b`), and updated `docs/FOUNDATION_STABILIZATION_PLAN.md` to point authoritatively to `docs/GMcp_WP7_Modularization_Plan.md`. |
+| **P1 — Commit-time invalidation & post-unmount callback rejection** | Section 4.1 mandates synchronous commit-time `useLayoutEffect` generation invalidation, `mounted` checks rejecting post-unmount callbacks (including callbacks that initiate new requests), and guarding `try`, `catch`, and `finally` paths. |
+| **P1 — Intra-repo file/preview selection, saves, dialogs, pagination & cache eviction** | Section 4.1 extends `createRepoRequestGuard` with `fileSelectionGen`, `editEpoch` (preserving newer unsaved edits), `panelTargetGen`, conflict/discard token validation, post-eviction membership checks on detail caches, and `FileTree` / `GitPanel` / child Git callback guards. |
+| **P1 — Isolated soak must not interfere with production Tailscale Funnel** | Section 1.1, §7, and `G13a` mandate isolated temp repos, isolated browser profiles, ephemeral ports, temp `GMCP_DATA_DIR`, and tunnel-drop simulation strictly via existing injected test hooks. |
+| **P1 — Complete WP1–WP4 live acceptance gate restored in `G13b`** | `G13b` explicitly restores simultaneous live Gemini chats on separate repos while switching WebUI `activeRepoId`, steering `ackIds` acknowledgement with `structuredContent` preservation, persistence across graceful restart, and isolated temp `GMCP_DATA_DIR` recovery verification. |
+| **P2 — Complete 70-path / 78-handler API parity & post-restore SSE reconnection** | Verified exact composed count (`70 paths, 78 method handlers`) against `createAdminV2Routes`; Gate `G1`/`G2` and `tests/wp7-route-parity.test.ts` cover the complete 70/78 inventory plus SSE cleanup during restore drain and post-restore reconnection. |
+| **P2 — Reproducible scripts + WebUI responsiveness & browser memory in `G12`** | Added committed `scripts/wp7-cdp-verify.ts` and `scripts/wp7-bench.ts` to File Impact Register and added explicit WebUI tab-switch/file-open latency and `JSHeapUsedSize` tolerances to Gate `G12`. |
+| **P2 — Production binary deployment & rollback runbook** | Expanded Section 9 with verified pre-deploy SQLite backup, previous executable retention (`gmcp.exe.prev-<sha>`), graceful shutdown & lock/port release, health/doctor checks, and binary rollback procedure. |
