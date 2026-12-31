@@ -400,14 +400,28 @@ export class TunnelWatchdog {
         const tsMs = this.now();
         this.lastCheckAt = new Date(tsMs).toISOString();
         if (this.allowAutoHeal && this.restartManagedTailscaleFn && this.isManagedTailscaleActive() && this.hasPendingManagedTunnelPersist()) {
-          const persisted = await this.restartManagedTailscaleFn({
-            signal: attemptAbort.signal,
-            expectedManagedOrigin: "",
-            generation: gen,
-          });
+          let persisted: { ok: boolean; cancelled?: boolean; deferred?: boolean; error?: string };
+          try {
+            persisted = await this.restartManagedTailscaleFn({
+              signal: attemptAbort.signal,
+              expectedManagedOrigin: "",
+              generation: gen,
+            });
+          } catch (err) {
+            if (isStale()) return this.getStatus();
+            const msg = err instanceof Error ? err.message : String(err);
+            this.lastHealResult = `persist failed: ${msg}`;
+            this.lastError = msg;
+            const retryDelayMs = Math.min(this.intervalMs, Math.max(this.postRestartVerifyDelayMs, 5_000));
+            this.nextRetryAt = new Date(tsMs + retryDelayMs).toISOString();
+            this.nextRetryDelayMs = retryDelayMs;
+            this.scheduleNext(retryDelayMs, gen);
+            return this.getStatus();
+          }
           if (isStale()) return this.getStatus();
           if (persisted.ok) {
             this.lastHealResult = "published";
+            this.lastError = undefined;
             this.clearRecoveryScheduleFields();
             this.scheduleNext(Math.min(this.intervalMs, this.postRestartVerifyDelayMs), gen);
             return this.getStatus();
@@ -415,6 +429,8 @@ export class TunnelWatchdog {
           if (persisted.deferred) {
             this.lastHealResult = persisted.error ?? "deferred pending tunnel URL persistence";
             const deferDelayMs = Math.min(this.intervalMs, Math.max(this.postRestartVerifyDelayMs, 5_000));
+            this.nextRetryAt = new Date(tsMs + deferDelayMs).toISOString();
+            this.nextRetryDelayMs = deferDelayMs;
             this.scheduleNext(deferDelayMs, gen);
             return this.getStatus();
           }

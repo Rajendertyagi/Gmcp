@@ -230,4 +230,94 @@ describe("TunnelWatchdog", () => {
     expect(ctrl.isManagedIntentActive()).toBe(false);
     expect(ctrl.getManagedUrl()).toBeNull();
   });
+
+  test("continues monitoring with bounded retry when pending URL persistence callback rejects", async () => {
+    const managedUrl = ["https", "://", "persist-retry.", "ts.net"].join("");
+    let publishedUrl = "";
+    let pendingPersist = true;
+    let persistCalls = 0;
+    let probeCalls = 0;
+    let nowMs = 1_700_000_000_000;
+    const scheduled: Array<{ id: number; cb: () => void; delayMs: number; cleared: boolean }> = [];
+    let nextTimerId = 1;
+
+    const wd = new TunnelWatchdog({
+      port: 8788,
+      instanceId: "inst-1",
+      intervalMs: 60_000,
+      postRestartVerifyDelayMs: 5_000,
+      initialDelayMs: 60_000,
+      now: () => nowMs,
+      getPublicBaseUrl: () => publishedUrl,
+      isManagedTailscaleActive: () => true,
+      getManagedTailscaleUrl: () => managedUrl,
+      hasPendingManagedTunnelPersist: () => pendingPersist,
+      scheduleFn: (cb, delayMs) => {
+        const entry = { id: nextTimerId++, cb, delayMs, cleared: false };
+        scheduled.push(entry);
+        return entry;
+      },
+      clearScheduleFn: (handle) => {
+        const entry = handle as { cleared: boolean } | undefined;
+        if (entry) entry.cleared = true;
+      },
+      probeFn: async (url) => {
+        probeCalls += 1;
+        expect(url).toBe(managedUrl);
+        return { configured: true, ok: true };
+      },
+      restartManagedTailscaleFn: async () => {
+        persistCalls += 1;
+        if (persistCalls === 1) {
+          throw new Error("unexpected sqlite driver fault");
+        }
+        publishedUrl = managedUrl;
+        pendingPersist = false;
+        return { ok: true };
+      },
+    });
+
+    wd.start();
+    expect(scheduled.length).toBe(1);
+
+    // Must not reject when pending-persistence callback throws; must record error and schedule bounded retry
+    const afterReject = await wd.probeNow();
+    expect(persistCalls).toBe(1);
+    expect(probeCalls).toBe(0);
+    expect(afterReject.lastHealResult).toBe("persist failed: unexpected sqlite driver fault");
+    expect(afterReject.lastError).toBe("unexpected sqlite driver fault");
+    expect(afterReject.nextRetryDelayMs).toBe(5_000);
+    expect(afterReject.nextRetryAt).toBe(new Date(nowMs + 5_000).toISOString());
+    expect(scheduled.length).toBe(2);
+    expect(scheduled[0]?.cleared).toBe(true);
+    expect(scheduled[1]?.delayMs).toBe(5_000);
+    expect(scheduled[1]?.cleared).toBe(false);
+
+    // Fire the scheduled retry timer -> persistence succeeds and schedules post-publish verification probe
+    nowMs += 5_000;
+    scheduled[1]?.cb();
+    await Bun.sleep(10);
+
+    const afterPublish = wd.getStatus();
+    expect(persistCalls).toBe(2);
+    expect(afterPublish.lastHealResult).toBe("published");
+    expect(afterPublish.lastError).toBeUndefined();
+    expect(afterPublish.nextRetryAt).toBeUndefined();
+    expect(scheduled.length).toBe(3);
+    expect(scheduled[2]?.delayMs).toBe(5_000);
+
+    // Fire verification probe timer -> watchdog converges to healthy
+    nowMs += 5_000;
+    scheduled[2]?.cb();
+    await Bun.sleep(10);
+
+    const afterVerify = wd.getStatus();
+    expect(probeCalls).toBe(1);
+    expect(afterVerify.state).toBe("healthy");
+    expect(afterVerify.lastError).toBeUndefined();
+    expect(scheduled.length).toBe(4);
+    expect(scheduled[3]?.delayMs).toBe(60_000);
+
+    wd.stop();
+  });
 });
