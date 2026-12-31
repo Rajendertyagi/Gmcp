@@ -29,8 +29,6 @@ jobs:
 
     env:
       GMCP_NO_BROWSER: "1"
-      WP7_ARTIFACTS_DIR: ${{ runner.temp }}\wp7-soak-artifacts
-      WP7_EXE_PATH: ${{ runner.temp }}\wp7-soak-bin\gmcp.exe
 
     steps:
       - name: Checkout
@@ -45,8 +43,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path $env:WP7_ARTIFACTS_DIR | Out-Null
-          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $env:WP7_EXE_PATH) | Out-Null
+          $artifactsDir = Join-Path $env:RUNNER_TEMP "wp7-soak-artifacts"
+          $exePath = Join-Path $env:RUNNER_TEMP "wp7-soak-bin\gmcp.exe"
+          "WP7_ARTIFACTS_DIR=$artifactsDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "WP7_EXE_PATH=$exePath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $env:WP7_ARTIFACTS_DIR = $artifactsDir
+          $env:WP7_EXE_PATH = $exePath
+          New-Item -ItemType Directory -Force -Path $artifactsDir | Out-Null
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $exePath) | Out-Null
           git config --global user.name "GMcp Soak CI"
           git config --global user.email "soak-ci@gmcp.local"
           @{
