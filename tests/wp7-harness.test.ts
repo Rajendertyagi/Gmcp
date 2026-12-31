@@ -181,6 +181,8 @@ describe("evaluateSoakReport", () => {
       browserErrors: 0,
       exitCode: 0,
       orphans: 0,
+      goalCleanupVerified: true,
+      postStopProcMode: "gone",
     });
     expect(result.ok).toBe(true);
     expect(result.failures).toEqual([]);
@@ -221,7 +223,7 @@ describe("evaluateSoakReport", () => {
     expect(result.failures.some((f) => f.includes("maxWalBytes"))).toBe(true);
   });
 
-  test("rejects failed samples, unsuccessful GC, missing metrics, non-tree fallback, incomplete runs, and unverified goal cleanup", () => {
+  test("rejects failed samples, unsuccessful GC, missing metrics, non-tree fallback, incomplete runs, unverified goal cleanup, and unavailable post-stop mode", () => {
     const samples = Array.from({ length: 8 }, (_, idx) =>
       makeSample({
         tick: idx + 1,
@@ -230,6 +232,7 @@ describe("evaluateSoakReport", () => {
         procCount: idx === 3 ? 1 : 2,
         procMeasurementMode: idx === 4 ? "root_fallback" : "tree",
         browserJsHeapMiB: idx === 5 ? 0 : 12,
+        dbBytes: idx === 6 ? 0 : 128 * 1024,
       }),
     );
     const result = evaluateSoakReport({
@@ -241,18 +244,19 @@ describe("evaluateSoakReport", () => {
       orphans: 0,
       durationTargetMs: 100_000,
       durationActualMs: 50_000,
-      goalCleanupVerified: false,
+      postStopProcMode: "unavailable",
     });
     expect(result.ok).toBe(false);
     expect(result.stats.failedSamples).toBe(1);
     expect(result.stats.gcFailedSamples).toBe(1);
-    expect(result.stats.missingMetricSamples).toBe(2);
+    expect(result.stats.missingMetricSamples).toBe(3);
     expect(result.stats.nonTreeSamples).toBe(1);
     expect(result.failures.some((f) => f.includes("failedSamples"))).toBe(true);
     expect(result.failures.some((f) => f.includes("gcFailedSamples"))).toBe(true);
     expect(result.failures.some((f) => f.includes("missingMetricSamples"))).toBe(true);
     expect(result.failures.some((f) => f.includes("nonTreeSamples"))).toBe(true);
     expect(result.failures.some((f) => f.includes("goalCleanupVerified"))).toBe(true);
+    expect(result.failures.some((f) => f.includes("postStopProcMode"))).toBe(true);
     expect(result.failures.some((f) => f.includes("incompleteRun"))).toBe(true);
   });
 });

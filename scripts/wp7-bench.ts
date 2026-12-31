@@ -133,7 +133,7 @@ async function main() {
       authorization: `Bearer ${adminToken}`,
     };
 
-    const stateRes = await fetch(`${baseUrl}/api/admin/state`, { headers: authHeaders });
+    const stateRes = await fetchWithTimeout(`${baseUrl}/api/admin/state`, { headers: authHeaders }, 10_000);
     if (!stateRes.ok) throw new Error(`/api/admin/state failed: ${stateRes.status}`);
     const stateJson = (await stateRes.json()) as { config?: { autoStartTailscaleFunnel?: boolean } };
     if (stateJson.config?.autoStartTailscaleFunnel !== false) {
@@ -144,7 +144,7 @@ async function main() {
       { id: "repo-alpha", name: "Repo Alpha", path: repoAlphaDir },
       { id: "repo-beta", name: "Repo Beta", path: repoBetaDir },
     ]) {
-      const r = await fetch(`${baseUrl}/api/admin/repos`, {
+      const r = await fetchWithTimeout(`${baseUrl}/api/admin/repos`, {
         method: "POST",
         headers: authHeaders,
         body: JSON.stringify({
@@ -159,7 +159,7 @@ async function main() {
             allowShell: false,
           },
         }),
-      });
+      }, 10_000);
       if (!r.ok) throw new Error(`Failed to register ${repo.id}: ${r.status}`);
     }
 
@@ -256,6 +256,7 @@ async function main() {
     }
 
     const postGcAfter = await collectPostGcMetrics(cdp);
+    await Bun.sleep(1000);
     const activeTree = getProcessTreeRamMiB(serverProc.pid);
     if (activeTree.mode !== "tree" || activeTree.count < 2) {
       throw new Error(
@@ -264,7 +265,7 @@ async function main() {
     }
     // Restart timing
     const tRestart = performance.now();
-    await fetch(`${baseUrl}/api/admin/server/restart`, { method: "POST", headers: authHeaders });
+    await fetchWithTimeout(`${baseUrl}/api/admin/server/restart`, { method: "POST", headers: authHeaders }, 10_000);
     const health2 = await waitFor(
       async () => {
         try {
@@ -284,7 +285,7 @@ async function main() {
 
     // Shutdown timing
     const tStop = performance.now();
-    await fetch(`${baseUrl}/api/admin/server/stop`, { method: "POST", headers: authHeaders }).catch(() => {});
+    await fetchWithTimeout(`${baseUrl}/api/admin/server/stop`, { method: "POST", headers: authHeaders }, 10_000).catch(() => {});
     const exitCode = await Promise.race([
       serverProc.exited,
       Bun.sleep(10_000).then(() => -999),

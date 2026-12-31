@@ -202,7 +202,7 @@ export async function connectPageCdp(profileDir: string): Promise<SimpleCdpSessi
   const debugPort = Number(portLine);
   const targets = await waitFor(
     async () => {
-      const r = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+      const r = await fetchWithTimeout(`http://127.0.0.1:${debugPort}/json/list`, {}, 10_000);
       return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
     },
     (list) => list.some((t) => t.type === "page" && Boolean(t.webSocketDebuggerUrl)),

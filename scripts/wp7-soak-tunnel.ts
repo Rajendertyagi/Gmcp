@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { startGmcpServer } from "../src/server.ts";
 import type { ManagedFunnelProcess } from "../src/tunnel/tailscale.ts";
-import { parseCliArg, waitFor } from "./wp7-cdp-shared.ts";
+import { fetchWithTimeout, parseCliArg, waitFor } from "./wp7-cdp-shared.ts";
 
 function makeFakeStream(text: string): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -283,32 +283,32 @@ async function main() {
       authorization: `Bearer ${adminToken}`,
     };
 
-    const stateRes = await fetch(`http://127.0.0.1:${srv.port}/api/admin/state`, { headers: authHeaders });
+    const stateRes = await fetchWithTimeout(`http://127.0.0.1:${srv.port}/api/admin/state`, { headers: authHeaders }, 10_000);
     const stateJson = (await stateRes.json()) as { config?: { autoStartTailscaleFunnel?: boolean } };
     const autoStartDefault = stateJson.config?.autoStartTailscaleFunnel === false;
     if (!autoStartDefault) {
       throw new Error(`Expected autoStartTailscaleFunnel === false, got ${String(stateJson.config?.autoStartTailscaleFunnel)}`);
     }
 
-    const startRes = await fetch(`http://127.0.0.1:${srv.port}/api/admin/tunnel/tailscale/start`, {
+    const startRes = await fetchWithTimeout(`http://127.0.0.1:${srv.port}/api/admin/tunnel/tailscale/start`, {
       method: "POST",
       headers: authHeaders,
       body: JSON.stringify({ httpsPort: 443 }),
-    });
+    }, 10_000);
     if (!startRes.ok) {
       throw new Error(`Mock funnel start failed: ${startRes.status} ${await startRes.text()}`);
     }
 
     // Exercise runCommandFn explicitly via clean stop + restart cycle
-    const stopRes = await fetch(`http://127.0.0.1:${srv.port}/api/admin/tunnel/tailscale/stop`, { method: "POST", headers: authHeaders });
+    const stopRes = await fetchWithTimeout(`http://127.0.0.1:${srv.port}/api/admin/tunnel/tailscale/stop`, { method: "POST", headers: authHeaders }, 10_000);
     if (!stopRes.ok) {
       throw new Error(`Mock funnel stop failed: ${stopRes.status}`);
     }
-    const restartStartRes = await fetch(`http://127.0.0.1:${srv.port}/api/admin/tunnel/tailscale/start`, {
+    const restartStartRes = await fetchWithTimeout(`http://127.0.0.1:${srv.port}/api/admin/tunnel/tailscale/start`, {
       method: "POST",
       headers: authHeaders,
       body: JSON.stringify({ httpsPort: 443 }),
-    });
+    }, 10_000);
     if (!restartStartRes.ok) {
       throw new Error(`Mock funnel restart failed: ${restartStartRes.status}`);
     }
@@ -361,9 +361,7 @@ async function main() {
         if (typeof secondHeal.nextRetryDelayMs === "number") observedBackoffDelays.push(secondHeal.nextRetryDelayMs);
         observedBackoffAttempts = secondHeal.healAttempts;
         backoffVerified =
-          observedBackoffDelays.length >= 2
-            ? observedBackoffDelays[1]! > observedBackoffDelays[0]!
-            : secondHeal.healAttempts >= healsBefore + 2;
+          observedBackoffDelays.length >= 2 && observedBackoffDelays[1]! > observedBackoffDelays[0]!;
         cycleBackoffEscalated = backoffVerified;
         probeHealthy = true;
       } else if (i === cycles) {
@@ -418,11 +416,11 @@ async function main() {
         try {
           const g9Token = await g9Srv.maintenance.runDbOperation(() => g9Srv.runtime!.stores.tokens.getAdminToken());
           const g9Headers = { "content-type": "application/json", authorization: `Bearer ${g9Token}` };
-          const g9Start = await fetch(`http://127.0.0.1:${g9Srv.port}/api/admin/tunnel/tailscale/start`, {
+          const g9Start = await fetchWithTimeout(`http://127.0.0.1:${g9Srv.port}/api/admin/tunnel/tailscale/start`, {
             method: "POST",
             headers: g9Headers,
             body: JSON.stringify({ httpsPort: 443 }),
-          });
+          }, 10_000);
           if (!g9Start.ok) throw new Error(`G9 start failed: ${g9Start.status}`);
 
           // 1st failure -> degraded
@@ -459,7 +457,7 @@ async function main() {
             recoveredAfterTimer = g9Srv.tailscale.isRunning();
           }
 
-          const g9StatusRes = await fetch(`http://127.0.0.1:${g9Srv.port}/api/admin/storage/status`, { headers: g9Headers });
+          const g9StatusRes = await fetchWithTimeout(`http://127.0.0.1:${g9Srv.port}/api/admin/storage/status`, { headers: g9Headers }, 10_000);
           const g9StatusJson = (await g9StatusRes.json()) as {
             backups?: unknown[];
             maintenance?: { state?: string; hasUnresolvedJournals?: boolean };

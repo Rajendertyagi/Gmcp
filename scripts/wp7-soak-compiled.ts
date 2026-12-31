@@ -195,6 +195,7 @@ export interface SoakEvaluationInput {
   requireProcessTree?: boolean;
   expectedMinProcCount?: number;
   goalCleanupVerified?: boolean;
+  postStopProcMode?: ProcessTreeMeasurementMode;
 }
 
 export interface SoakEvaluationResult {
@@ -238,8 +239,10 @@ export function evaluateSoakReport(input: SoakEvaluationInput): SoakEvaluationRe
       s.browserJsHeapMiB <= 0 ||
       !Number.isFinite(s.browserNodes) ||
       s.browserNodes <= 0 ||
-      !Number.isFinite(Math.max(s.dbBytes, s.diskDbBytes)) ||
-      Math.max(s.dbBytes, s.diskDbBytes) <= 0,
+      !Number.isFinite(s.dbBytes) ||
+      s.dbBytes <= 0 ||
+      !Number.isFinite(s.diskDbBytes) ||
+      s.diskDbBytes <= 0,
   ).length;
   const nonTreeSamples = requireProcessTree
     ? samples.filter((s) => s.procMeasurementMode !== "tree").length
@@ -265,7 +268,9 @@ export function evaluateSoakReport(input: SoakEvaluationInput): SoakEvaluationRe
   if (gcFailedSamples > 0) failures.push(`gcFailedSamples=${gcFailedSamples} (expected 0)`);
   if (missingMetricSamples > 0) failures.push(`missingMetricSamples=${missingMetricSamples} (expected 0)`);
   if (nonTreeSamples > 0) failures.push(`nonTreeSamples=${nonTreeSamples} (expected full process-tree measurement)`);
-  if (input.goalCleanupVerified === false) failures.push("goalCleanupVerified=false (expected true)");
+  if (input.goalCleanupVerified !== true) failures.push(`goalCleanupVerified=${String(input.goalCleanupVerified)} (expected true)`);
+  if (input.postStopProcMode !== undefined && input.postStopProcMode !== "gone") failures.push(`postStopProcMode=${input.postStopProcMode} (expected gone)`);
+  if (typeof input.durationTargetMs === "number" && input.durationTargetMs >= 4 * 60 * 60 * 1000 && input.postStopProcMode !== "gone") failures.push(`postStopProcMode=${String(input.postStopProcMode)} (expected gone for 4h soak)`);
 
   if (typeof input.durationTargetMs === "number" && input.durationTargetMs > 0) {
     const actual = input.durationActualMs ?? samples.at(-1)?.elapsedMs ?? 0;
@@ -409,7 +414,7 @@ async function main() {
       authorization: `Bearer ${adminToken}`,
     };
 
-    const stateRes = await fetch(`${baseUrl}/api/admin/state`, { headers: authHeaders });
+    const stateRes = await fetchWithTimeout(`${baseUrl}/api/admin/state`, { headers: authHeaders }, 10_000);
     const stateJson = (await stateRes.json()) as { config?: { autoStartTailscaleFunnel?: boolean } };
     if (stateJson.config?.autoStartTailscaleFunnel !== false) {
       throw new Error(`Expected autoStartTailscaleFunnel === false, got ${String(stateJson.config?.autoStartTailscaleFunnel)}`);
@@ -419,14 +424,18 @@ async function main() {
       { id: "repo-alpha", name: "Repo Alpha", path: repoAlphaDir },
       { id: "repo-beta", name: "Repo Beta", path: repoBetaDir },
     ]) {
-      const r = await fetch(`${baseUrl}/api/admin/repos`, {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({
-          action: "upsert",
-          repo: { id: repo.id, name: repo.name, path: repo.path, enabled: true, profile: "standard", allowWrite: true, allowShell: false },
-        }),
-      });
+      const r = await fetchWithTimeout(
+        `${baseUrl}/api/admin/repos`,
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            action: "upsert",
+            repo: { id: repo.id, name: repo.name, path: repo.path, enabled: true, profile: "standard", allowWrite: true, allowShell: false },
+          }),
+        },
+        10_000,
+      );
       if (!r.ok) throw new Error(`Failed to add ${repo.id}: ${r.status}`);
     }
 
@@ -484,23 +493,35 @@ async function main() {
           10_000,
           `switch to ${targetRepoId}`,
         );
-        const tabClickedOk = await cdp.eval<boolean>(`(() => {
-          const b = [...document.querySelectorAll("button")].find((el) => el.textContent?.trim().startsWith(${JSON.stringify(tabLabel)}));
-          if (!b) return false;
-          b.click();
-          return true;
-        })()`);
+        const tabClickedOk = await waitFor(
+          () =>
+            cdp!.eval<boolean>(`(() => {
+              const b = [...document.querySelectorAll("button")].find((el) => el.textContent?.trim().startsWith(${JSON.stringify(tabLabel)}));
+              if (!b) return false;
+              b.click();
+              return true;
+            })()`),
+          Boolean,
+          5_000,
+          `tab button clickable: ${tabLabel}`,
+        );
         if (!tabClickedOk) {
           throw new Error(`Tab button not found: ${tabLabel}`);
         }
         if (targetRepoId === "repo-alpha" && tabLabel === "File") {
           const fileName = tick % 4 === 0 ? "notes.md" : "README.md";
-          const clicked = await cdp.eval<boolean>(`(() => {
-            const b = [...document.querySelectorAll("button")].find((el) => el.textContent?.trim().startsWith(${JSON.stringify(fileName)}));
-            if (!b) return false;
-            b.click();
-            return true;
-          })()`);
+          const clicked = await waitFor(
+            () =>
+              cdp!.eval<boolean>(`(() => {
+                const b = [...document.querySelectorAll("button")].find((el) => el.textContent?.trim().startsWith(${JSON.stringify(fileName)}));
+                if (!b) return false;
+                b.click();
+                return true;
+              })()`),
+            Boolean,
+            5_000,
+            `FileTree entry clickable: ${fileName}`,
+          );
           if (!clicked) {
             throw new Error(`FileTree entry not found: ${fileName}`);
           }
@@ -685,6 +706,7 @@ async function main() {
       requireProcessTree: true,
       expectedMinProcCount: 2,
       goalCleanupVerified,
+      postStopProcMode: postStop.mode,
     });
 
     const report = {
