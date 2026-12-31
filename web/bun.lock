@@ -5,7 +5,7 @@
     "": {
       "name": "gmcp-web",
       "dependencies": {
-        "@pierre/diffs": "^1.7.3",
+        "@pierre/diffs": "1.7.3",
         "class-variance-authority": "^0.7.1",
         "clsx": "^2.1.1",
         "lucide-react": "^1.96.0",
