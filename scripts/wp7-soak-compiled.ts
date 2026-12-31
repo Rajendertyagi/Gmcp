@@ -1,139 +1,316 @@
 /**
- * WP7-D Gate G13a-1 — Isolated Compiled-Binary Soak Harness (default: 4 hours)
+ * WP7-D Gate G13a-1 — Isolated Compiled-Binary & Real-Browser Soak Harness (default: 4 hours)
  *
  * Spawns an isolated compiled gmcp.exe with temp GMCP_DATA_DIR, ephemeral port,
  * autoStartTailscaleFunnel: false, isolated temp Git repos, and an isolated
- * headless browser profile. Periodically exercises API, SQLite storage-status,
- * and repo-switch checks while tracking RSS, browser JS heap, WAL lock errors,
- * and surviving process count.
+ * headless Chrome/Edge browser profile reusing scripts/wp7-cdp-shared.ts.
+ *
+ * On every tick:
+ *   - Performs real browser SPA navigation between repo-alpha and repo-beta
+ *   - Clicks an inspector tab (Goals / Diffs / File) and opens a real file in Pierre FileViewer
+ *   - Captures post-GC browser metrics (JSHeapUsedSize, Nodes, JSEventListeners)
+ *   - Checks /api/admin/storage/status (structured JSON on HTTP 200 and non-2xx)
+ *   - Checks /api/admin/repos/repo-alpha/file and git/status
+ *   - Records dbBytes and walBytes (from API and disk) without forcing checkpoints
+ *   - Exercises bounded SQLite write + delete mutations (caps synthetic soak goals)
+ *   - Tracks server process-tree RSS (MiB) and process count
  *
  * Usage:
  *   bun run scripts/wp7-soak-compiled.ts --exe <path-to-gmcp.exe> [--duration-ms 14400000] [--sample-interval-ms 30000] [--out <report.json>]
  */
 
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  buildCleanEnv,
+  collectPostGcMetrics,
+  computeQuarterDrift,
+  connectPageCdp,
+  formatBinarySize,
+  getProcessTreeRamMiB,
+  initGitRepo,
+  launchIsolatedBrowser,
+  parseCliArg,
+  readAdminTokenFromDataDir,
+  SimpleCdpSession,
+  waitFor,
+} from "./wp7-cdp-shared.ts";
 
-function parseArg(name: string): string | undefined {
-  const idx = process.argv.indexOf(name);
-  if (idx === -1) return undefined;
-  return process.argv[idx + 1];
+const MIB = 1024 * 1024;
+const SQLITE_ERROR_RE = /SQLITE_BUSY|database is locked|SQLITE_CORRUPT|WAL/i;
+
+export interface SoakThresholds {
+  maxServerRamMiB: number;
+  maxServerRamDriftMiB: number;
+  maxBrowserJsHeapMiB: number;
+  maxBrowserJsHeapDriftMiB: number;
+  maxBrowserNodesDrift: number;
+  maxBrowserListenersDrift: number;
+  maxDbBytes: number;
+  maxDbGrowthBytes: number;
+  maxWalBytes: number;
+  minDriftSampleCount: number;
 }
 
-function initGitRepo(dir: string, files: Record<string, string>): void {
-  mkdirSync(dir, { recursive: true });
-  for (const [rel, content] of Object.entries(files)) {
-    const full = join(dir, rel);
-    mkdirSync(join(full, ".."), { recursive: true });
-    writeFileSync(full, content, "utf8");
-  }
-  const run = (args: string[]) => {
-    const res = Bun.spawnSync(["git", ...args], { cwd: dir, stdout: "pipe", stderr: "pipe" });
-    if (res.exitCode !== 0) {
-      throw new Error(`git ${args.join(" ")} failed: ${res.stderr.toString()}`);
+export const SOAK_THRESHOLDS: SoakThresholds = {
+  maxServerRamMiB: 250,
+  maxServerRamDriftMiB: 25,
+  maxBrowserJsHeapMiB: 60,
+  maxBrowserJsHeapDriftMiB: 15,
+  maxBrowserNodesDrift: 500,
+  maxBrowserListenersDrift: 50,
+  maxDbBytes: 10 * MIB,
+  maxDbGrowthBytes: 2 * MIB,
+  maxWalBytes: 16 * MIB,
+  minDriftSampleCount: 8,
+};
+
+export interface SoakSample {
+  tick: number;
+  elapsedMs: number;
+  serverRamMiB: number;
+  procCount: number;
+  browserJsHeapMiB: number;
+  browserNodes: number;
+  browserEventListeners: number;
+  gcCollected: boolean;
+  dbBytes: number;
+  walBytes: number;
+  diskDbBytes: number;
+  diskWalBytes: number;
+  repoVisited: string;
+  tabClicked: string;
+  fileOpened: boolean;
+  ok: boolean;
+  error?: string;
+}
+
+export interface StorageStatusCheckResult {
+  ok: boolean;
+  walError: boolean;
+  apiError: boolean;
+  dbBytes: number;
+  walBytes: number;
+  reasons: string[];
+}
+
+export function detectStorageStatusErrors(
+  httpOk: boolean,
+  httpStatus: number,
+  rawBody: string,
+): StorageStatusCheckResult {
+  const reasons: string[] = [];
+  let walError = false;
+  let apiError = false;
+  let dbBytes = 0;
+  let walBytes = 0;
+
+  if (!httpOk) {
+    apiError = true;
+    reasons.push(`HTTP ${httpStatus}`);
+    if (SQLITE_ERROR_RE.test(rawBody)) {
+      walError = true;
+      reasons.push("SQLite/WAL error text in non-2xx response");
     }
-  };
-  run(["init", "-b", "main"]);
-  run(["config", "user.email", "wp7-soak@local.test"]);
-  run(["config", "user.name", "WP7 Soak"]);
-  run(["add", "-A"]);
-  run(["commit", "-m", "initial commit"]);
-}
-
-function getProcessTreeRamMb(rootPid: number): { ramMb: number; count: number } {
-  const script = `
-    $root = ${rootPid}
-    $procs = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, WorkingSetSize
-    $ids = New-Object System.Collections.Generic.HashSet[int]
-    $queue = New-Object System.Collections.Generic.Queue[int]
-    [void]$ids.Add($root)
-    $queue.Enqueue($root)
-    while ($queue.Count -gt 0) {
-      $cur = $queue.Dequeue()
-      foreach ($p in $procs) {
-        if ($p.ParentProcessId -eq $cur -and -not $ids.Contains([int]$p.ProcessId)) {
-          [void]$ids.Add([int]$p.ProcessId)
-          $queue.Enqueue([int]$p.ProcessId)
-        }
-      }
-    }
-    $sum = 0; $cnt = 0
-    foreach ($p in $procs) {
-      if ($ids.Contains([int]$p.ProcessId)) {
-        $sum += [int64]$p.WorkingSetSize
-        $cnt++
-      }
-    }
-    Write-Output "$cnt|$([math]::Round($sum / 1MB, 2))"
-  `;
-  const res = Bun.spawnSync(["pwsh", "-NoProfile", "-Command", script], { stdout: "pipe", stderr: "pipe" });
-  const [cntStr, mbStr] = res.stdout.toString().trim().split("|");
-  const count = Number(cntStr);
-  const ramMb = Number(mbStr);
-  return { count: Number.isFinite(count) ? count : 0, ramMb: Number.isFinite(ramMb) ? ramMb : 0 };
-}
-
-function buildCleanEnv(dataDir: string, port: number): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v === undefined) continue;
-    if (k === "GMCP_SUPERVISED" || k === "GMCP_JOB_BARRIER" || k === "GMCP_NO_SUPERVISOR") continue;
-    env[k] = v;
+    return { ok: false, walError, apiError, dbBytes, walBytes, reasons };
   }
-  env.GMCP_DATA_DIR = dataDir;
-  env.GMCP_PORT = String(port);
-  env.GMCP_BIND_HOST = "127.0.0.1";
-  env.GMCP_NO_BROWSER = "1";
-  return env;
-}
 
-async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, timeoutMs = 15_000, label = "condition"): Promise<T> {
-  const start = Date.now();
-  let last!: T;
-  while (Date.now() - start < timeoutMs) {
-    last = await fn();
-    if (pred(last)) return last;
-    await Bun.sleep(100);
-  }
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label} (last=${JSON.stringify(last)})`);
-}
-
-async function readAdminTokenFromDataDir(dataDir: string): Promise<string> {
-  const { Database } = await import("bun:sqlite");
-  const db = new Database(join(dataDir, "gmcp.sqlite"), { readonly: true });
+  let parsed: Record<string, unknown>;
   try {
-    const row = db.query("SELECT value FROM app_secrets WHERE key = 'admin_token'").get() as { value?: string } | null;
-    if (row?.value) return row.value;
+    parsed = JSON.parse(rawBody) as Record<string, unknown>;
   } catch {
-    // ignore
-  } finally {
-    db.close();
+    apiError = true;
+    reasons.push("invalid JSON from storage/status");
+    return { ok: false, walError, apiError, dbBytes, walBytes, reasons };
   }
-  throw new Error(`Could not locate admin token in ${dataDir}`);
+
+  if (typeof parsed.dbBytes === "number" && Number.isFinite(parsed.dbBytes)) dbBytes = parsed.dbBytes;
+  if (typeof parsed.walBytes === "number" && Number.isFinite(parsed.walBytes)) walBytes = parsed.walBytes;
+
+  if (parsed.ok !== true) {
+    apiError = true;
+    reasons.push(`storage/status ok=${String(parsed.ok)}`);
+  }
+  if (parsed.backend !== "sqlite") {
+    apiError = true;
+    reasons.push(`unexpected backend=${String(parsed.backend)}`);
+  }
+  if (typeof parsed.backupsError === "string" && parsed.backupsError.length > 0) {
+    walError = true;
+    reasons.push(`backupsError=${parsed.backupsError}`);
+  }
+  if (typeof parsed.error === "string" && parsed.error.length > 0) {
+    apiError = true;
+    if (SQLITE_ERROR_RE.test(parsed.error)) walError = true;
+    reasons.push(`error=${parsed.error}`);
+  }
+
+  const journals = parsed.journals as Record<string, unknown> | undefined;
+  if (journals) {
+    if (journals.restoreJournalPresent === true) {
+      walError = true;
+      reasons.push("unresolved restore journal");
+    }
+    if (journals.resetJournalPresent === true) {
+      walError = true;
+      reasons.push("unresolved reset journal");
+    }
+    if (journals.migrationJournalPresent === true) {
+      walError = true;
+      reasons.push("unresolved migration journal");
+    }
+  }
+
+  const maintenance = parsed.maintenance as Record<string, unknown> | undefined;
+  if (maintenance && maintenance.hasUnresolvedJournals === true) {
+    walError = true;
+    reasons.push("maintenance.hasUnresolvedJournals=true");
+  }
+
+  return {
+    ok: !walError && !apiError,
+    walError,
+    apiError,
+    dbBytes,
+    walBytes,
+    reasons,
+  };
+}
+
+export interface SoakEvaluationInput {
+  samples: SoakSample[];
+  walErrors: number;
+  apiErrors: number;
+  browserErrors: number;
+  exitCode: number;
+  orphans: number;
+  thresholds?: SoakThresholds;
+}
+
+export interface SoakEvaluationResult {
+  ok: boolean;
+  failures: string[];
+  stats: {
+    maxServerRamMiB: number;
+    serverRamDriftMiB: number;
+    maxBrowserJsHeapMiB: number;
+    browserJsHeapDriftMiB: number;
+    browserNodesDrift: number;
+    browserListenersDrift: number;
+    maxDbBytes: number;
+    dbGrowthBytes: number;
+    maxWalBytes: number;
+    driftChecked: boolean;
+  };
+}
+
+export function evaluateSoakReport(input: SoakEvaluationInput): SoakEvaluationResult {
+  const t = input.thresholds ?? SOAK_THRESHOLDS;
+  const { samples } = input;
+  const failures: string[] = [];
+
+  const maxServerRamMiB = samples.reduce((m, s) => Math.max(m, s.serverRamMiB), 0);
+  const maxBrowserJsHeapMiB = samples.reduce((m, s) => Math.max(m, s.browserJsHeapMiB), 0);
+  const maxDbBytes = samples.reduce((m, s) => Math.max(m, s.dbBytes, s.diskDbBytes), 0);
+  const maxWalBytes = samples.reduce((m, s) => Math.max(m, s.walBytes, s.diskWalBytes), 0);
+
+  const firstDbBytes = samples.length > 0 ? Math.max(samples[0]!.dbBytes, samples[0]!.diskDbBytes) : 0;
+  const lastDbBytes = samples.length > 0 ? Math.max(samples.at(-1)!.dbBytes, samples.at(-1)!.diskDbBytes) : 0;
+  const dbGrowthBytes = Math.max(0, lastDbBytes - firstDbBytes);
+
+  const driftChecked = samples.length >= t.minDriftSampleCount;
+  const serverRamDriftMiB = driftChecked ? computeQuarterDrift(samples.map((s) => s.serverRamMiB)) : 0;
+  const browserJsHeapDriftMiB = driftChecked ? computeQuarterDrift(samples.map((s) => s.browserJsHeapMiB)) : 0;
+  const browserNodesDrift = driftChecked ? computeQuarterDrift(samples.map((s) => s.browserNodes)) : 0;
+  const browserListenersDrift = driftChecked ? computeQuarterDrift(samples.map((s) => s.browserEventListeners)) : 0;
+
+  if (samples.length === 0) failures.push("no soak samples collected");
+  if (input.walErrors > 0) failures.push(`walErrors=${input.walErrors} (expected 0)`);
+  if (input.apiErrors > 0) failures.push(`apiErrors=${input.apiErrors} (expected 0)`);
+  if (input.browserErrors > 0) failures.push(`browserErrors=${input.browserErrors} (expected 0)`);
+  if (input.exitCode !== 0) failures.push(`exitCode=${input.exitCode} (expected 0)`);
+  if (input.orphans > 0) failures.push(`orphans=${input.orphans} (expected 0)`);
+
+  if (maxServerRamMiB > t.maxServerRamMiB) {
+    failures.push(`maxServerRamMiB=${maxServerRamMiB} > ${t.maxServerRamMiB}`);
+  }
+  if (driftChecked && serverRamDriftMiB > t.maxServerRamDriftMiB) {
+    failures.push(`serverRamDriftMiB=${serverRamDriftMiB} > ${t.maxServerRamDriftMiB}`);
+  }
+  if (maxBrowserJsHeapMiB > t.maxBrowserJsHeapMiB) {
+    failures.push(`maxBrowserJsHeapMiB=${maxBrowserJsHeapMiB} > ${t.maxBrowserJsHeapMiB}`);
+  }
+  if (driftChecked && browserJsHeapDriftMiB > t.maxBrowserJsHeapDriftMiB) {
+    failures.push(`browserJsHeapDriftMiB=${browserJsHeapDriftMiB} > ${t.maxBrowserJsHeapDriftMiB}`);
+  }
+  if (driftChecked && browserNodesDrift > t.maxBrowserNodesDrift) {
+    failures.push(`browserNodesDrift=${browserNodesDrift} > ${t.maxBrowserNodesDrift}`);
+  }
+  if (driftChecked && browserListenersDrift > t.maxBrowserListenersDrift) {
+    failures.push(`browserListenersDrift=${browserListenersDrift} > ${t.maxBrowserListenersDrift}`);
+  }
+  if (maxDbBytes > t.maxDbBytes) {
+    failures.push(`maxDbBytes=${maxDbBytes} > ${t.maxDbBytes}`);
+  }
+  if (dbGrowthBytes > t.maxDbGrowthBytes) {
+    failures.push(`dbGrowthBytes=${dbGrowthBytes} > ${t.maxDbGrowthBytes}`);
+  }
+  if (maxWalBytes > t.maxWalBytes) {
+    failures.push(`maxWalBytes=${maxWalBytes} > ${t.maxWalBytes}`);
+  }
+
+  return {
+    ok: failures.length === 0,
+    failures,
+    stats: {
+      maxServerRamMiB,
+      serverRamDriftMiB,
+      maxBrowserJsHeapMiB,
+      browserJsHeapDriftMiB,
+      browserNodesDrift,
+      browserListenersDrift,
+      maxDbBytes,
+      dbGrowthBytes,
+      maxWalBytes,
+      driftChecked,
+    },
+  };
+}
+
+function getFileBytesOrZero(filePath: string): number {
+  try {
+    const st = lstatSync(filePath);
+    return st.isFile() ? st.size : 0;
+  } catch {
+    return 0;
+  }
 }
 
 async function main() {
-  const exeArg = parseArg("--exe");
+  const exeArg = parseCliArg("--exe");
   if (!exeArg) throw new Error("Missing required --exe <path-to-gmcp.exe>");
   const exePath = resolve(exeArg);
   if (!existsSync(exePath)) throw new Error(`Executable not found: ${exePath}`);
-  const durationMs = Math.max(1_000, Number(parseArg("--duration-ms") ?? String(4 * 60 * 60 * 1000)));
-  const sampleIntervalMs = Math.max(500, Number(parseArg("--sample-interval-ms") ?? "30000"));
-  const outPath = parseArg("--out");
+  const durationMs = Math.max(1_000, Number(parseCliArg("--duration-ms") ?? String(4 * 60 * 60 * 1000)));
+  const sampleIntervalMs = Math.max(500, Number(parseCliArg("--sample-interval-ms") ?? "30000"));
+  const outPath = parseCliArg("--out");
 
   const hashBytes = await Bun.file(exePath).arrayBuffer();
   const hasher = new Bun.CryptoHasher("sha256");
   hasher.update(new Uint8Array(hashBytes));
   const exeSha256 = hasher.digest("hex").toUpperCase();
+  const exeSize = formatBinarySize(hashBytes.byteLength);
 
   const workDir = mkdtempSync(join(tmpdir(), "gmcp-wp7-soak-"));
   const dataDir = join(workDir, "data");
+  const profileDir = join(workDir, "browser-profile");
   const repoAlphaDir = join(workDir, "repo-alpha");
   const repoBetaDir = join(workDir, "repo-beta");
   mkdirSync(dataDir, { recursive: true });
-  initGitRepo(repoAlphaDir, { "README.md": "# Soak Alpha\n", "counter.txt": "0\n" });
-  initGitRepo(repoBetaDir, { "README.md": "# Soak Beta\n" });
+  mkdirSync(profileDir, { recursive: true });
+  initGitRepo(repoAlphaDir, { "README.md": "# Soak Alpha\n", "notes.md": "initial notes\n" }, "WP7 Soak");
+  initGitRepo(repoBetaDir, { "README.md": "# Soak Beta\n" }, "WP7 Soak");
 
   const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") });
   const port = probe.port;
@@ -141,14 +318,18 @@ async function main() {
   const baseUrl = `http://127.0.0.1:${port}`;
 
   let serverProc: Bun.Subprocess | null = null;
-  const samples: Array<{ elapsedMs: number; ramMb: number; procCount: number; ok: boolean; error?: string }> = [];
+  let browserProc: Bun.Subprocess | null = null;
+  let cdp: SimpleCdpSession | null = null;
+  const samples: SoakSample[] = [];
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
   let walErrors = 0;
   let apiErrors = 0;
 
   try {
     serverProc = Bun.spawn([exePath], {
       cwd: workDir,
-      env: buildCleanEnv(dataDir, port),
+      env: buildCleanEnv(dataDir, port!),
       stdout: "ignore",
       stderr: "ignore",
     });
@@ -193,28 +374,133 @@ async function main() {
       if (!r.ok) throw new Error(`Failed to add ${repo.id}: ${r.status}`);
     }
 
+    // Launch isolated headless browser via shared CDP helper
+    browserProc = launchIsolatedBrowser(profileDir);
+    cdp = await connectPageCdp(profileDir);
+    cdp.on("Runtime.consoleAPICalled", (p) => {
+      if (p.type === "error") {
+        const args = (p.args as Array<{ value?: unknown; description?: string }> | undefined) ?? [];
+        consoleErrors.push(args.map((a) => String(a.value ?? a.description ?? "")).join(" "));
+      }
+    });
+    cdp.on("Runtime.exceptionThrown", (p) => {
+      const details = p.exceptionDetails as { text?: string; exception?: { description?: string } } | undefined;
+      pageErrors.push(details?.exception?.description ?? details?.text ?? "exception");
+    });
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Performance.enable");
+
+    await cdp.send("Page.navigate", { url: `${baseUrl}/admin/repos/repo-alpha` });
+    await waitFor(
+      () => cdp!.eval<boolean>(`(document.body?.innerText ?? "").includes("Repo Alpha") && (document.body?.innerText ?? "").includes("README.md")`),
+      Boolean,
+      15_000,
+      "initial Repo Alpha render",
+    );
+
+    const dbPath = join(dataDir, "gmcp.sqlite");
+    const walPath = `${dbPath}-wal`;
+    const tabCycle = ["Goals", "Diffs", "File"] as const;
     const start = Date.now();
     let tick = 0;
+    let lastGoalId: string | null = null;
+
     while (Date.now() - start < durationMs) {
       tick += 1;
       let sampleOk = true;
-      let sampleErr: string | undefined;
+      const errParts: string[] = [];
+      const targetRepoId = tick % 2 === 1 ? "repo-beta" : "repo-alpha";
+      const targetRepoName = tick % 2 === 1 ? "Repo Beta" : "Repo Alpha";
+      const tabLabel = tabCycle[(tick - 1) % tabCycle.length]!;
+      let fileOpened = false;
+      let dbBytes = 0;
+      let walBytes = 0;
+
+      // 1. Real browser interaction: switch repo, click tab, open file in Pierre FileViewer
+      try {
+        await cdp.eval(
+          `window.history.pushState(null, "", "/admin/repos/${targetRepoId}"); window.dispatchEvent(new PopStateEvent("popstate"));`,
+        );
+        await waitFor(
+          () => cdp!.eval<boolean>(`(document.body?.innerText ?? "").includes(${JSON.stringify(targetRepoName)})`),
+          Boolean,
+          10_000,
+          `switch to ${targetRepoId}`,
+        );
+        await cdp.eval<boolean>(`(() => {
+          const b = [...document.querySelectorAll("button")].find((el) => el.textContent?.trim().startsWith(${JSON.stringify(tabLabel)}));
+          if (!b) return false;
+          b.click();
+          return true;
+        })()`);
+        if (targetRepoId === "repo-alpha") {
+          const fileName = tick % 4 === 0 ? "notes.md" : "README.md";
+          const clicked = await cdp.eval<boolean>(`(() => {
+            const b = [...document.querySelectorAll("button")].find((el) => el.textContent?.trim().startsWith(${JSON.stringify(fileName)}));
+            if (!b) return false;
+            b.click();
+            return true;
+          })()`);
+          if (clicked) {
+            await waitFor(
+              () =>
+                cdp!.eval<boolean>(
+                  `[...document.querySelectorAll("span.font-mono.font-medium")].some((el) => el.textContent?.trim() === ${JSON.stringify(fileName)})`,
+                ),
+              Boolean,
+              10_000,
+              `open ${fileName}`,
+            );
+            fileOpened = true;
+          }
+        }
+      } catch (err) {
+        sampleOk = false;
+        errParts.push(`browser: ${err instanceof Error ? err.message : String(err)}`);
+      }
+
+      // 2. Collect post-GC browser metrics
+      let postGc = { jsHeapMiB: 0, nodes: 0, jsEventListeners: 0, gcCollected: false };
+      try {
+        postGc = await collectPostGcMetrics(cdp);
+      } catch (err) {
+        sampleOk = false;
+        errParts.push(`cdpMetrics: ${err instanceof Error ? err.message : String(err)}`);
+      }
+
+      // 3. Backend API + structured storage/status + bounded SQLite write/delete check
       try {
         const [storageRes, fileRes, gitRes] = await Promise.all([
           fetch(`${baseUrl}/api/admin/storage/status`, { headers: authHeaders }),
           fetch(`${baseUrl}/api/admin/repos/repo-alpha/file?path=README.md`, { headers: authHeaders }),
           fetch(`${baseUrl}/api/admin/repos/repo-alpha/git/status`, { headers: authHeaders }),
         ]);
-        const storageText = await storageRes.text();
-        if (/SQLITE_BUSY|database is locked|WAL/i.test(storageText) && !storageRes.ok) {
-          walErrors += 1;
+        const storageBody = await storageRes.text();
+        const storageCheck = detectStorageStatusErrors(storageRes.ok, storageRes.status, storageBody);
+        dbBytes = storageCheck.dbBytes;
+        walBytes = storageCheck.walBytes;
+        if (storageCheck.walError) walErrors += 1;
+        if (storageCheck.apiError) apiErrors += 1;
+        if (!storageCheck.ok) {
+          sampleOk = false;
+          errParts.push(`storage/status: ${storageCheck.reasons.join("; ")}`);
         }
-        if (!storageRes.ok || !fileRes.ok || !gitRes.ok) {
+        if (!fileRes.ok || !gitRes.ok) {
           apiErrors += 1;
           sampleOk = false;
-          sampleErr = `storage=${storageRes.status} file=${fileRes.status} git=${gitRes.status}`;
+          errParts.push(`file=${fileRes.status} git=${gitRes.status}`);
         }
-        // Lightweight periodic goal mutation to exercise SQLite writes
+
+        // Bounded SQLite write + delete cycle (keeps synthetic soak row count steady)
+        if (lastGoalId) {
+          await fetch(`${baseUrl}/api/admin/repos/repo-alpha/goals`, {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ action: "delete", id: lastGoalId }),
+          }).catch(() => {});
+          lastGoalId = null;
+        }
         const goalRes = await fetch(`${baseUrl}/api/admin/repos/repo-alpha/goals`, {
           method: "POST",
           headers: authHeaders,
@@ -223,20 +509,38 @@ async function main() {
         if (!goalRes.ok) {
           apiErrors += 1;
           sampleOk = false;
+          errParts.push(`goal add=${goalRes.status}`);
+        } else {
+          const goalJson = (await goalRes.json()) as { goal?: { id?: string } };
+          lastGoalId = goalJson.goal?.id ?? null;
         }
       } catch (err) {
         apiErrors += 1;
         sampleOk = false;
-        sampleErr = err instanceof Error ? err.message : String(err);
+        errParts.push(err instanceof Error ? err.message : String(err));
       }
-      const tree = getProcessTreeRamMb(serverProc.pid);
+
+      const tree = getProcessTreeRamMiB(serverProc.pid);
       samples.push({
+        tick,
         elapsedMs: Date.now() - start,
-        ramMb: tree.ramMb,
+        serverRamMiB: tree.ramMiB,
         procCount: tree.count,
+        browserJsHeapMiB: postGc.jsHeapMiB,
+        browserNodes: postGc.nodes,
+        browserEventListeners: postGc.jsEventListeners,
+        gcCollected: postGc.gcCollected,
+        dbBytes,
+        walBytes,
+        diskDbBytes: getFileBytesOrZero(dbPath),
+        diskWalBytes: getFileBytesOrZero(walPath),
+        repoVisited: targetRepoId,
+        tabClicked: tabLabel,
+        fileOpened,
         ok: sampleOk,
-        ...(sampleErr ? { error: sampleErr } : {}),
+        ...(errParts.length > 0 ? { error: errParts.join(" | ") } : {}),
       });
+
       const remaining = durationMs - (Date.now() - start);
       if (remaining > 0) {
         await Bun.sleep(Math.min(sampleIntervalMs, remaining));
@@ -246,24 +550,43 @@ async function main() {
     await fetch(`${baseUrl}/api/admin/server/stop`, { method: "POST", headers: authHeaders }).catch(() => {});
     const exitCode = await Promise.race([serverProc.exited, Bun.sleep(10_000).then(() => -999)]);
     await Bun.sleep(500);
-    const postStop = getProcessTreeRamMb(serverProc.pid);
+    const postStop = getProcessTreeRamMiB(serverProc.pid);
     serverProc = null;
 
-    const maxRamMb = samples.reduce((m, s) => Math.max(m, s.ramMb), 0);
+    const browserErrors = consoleErrors.length + pageErrors.length;
+    const evaluation = evaluateSoakReport({
+      samples,
+      walErrors,
+      apiErrors,
+      browserErrors,
+      exitCode,
+      orphans: postStop.count,
+      thresholds: SOAK_THRESHOLDS,
+    });
+
     const report = {
-      ok: walErrors === 0 && apiErrors === 0 && postStop.count === 0 && maxRamMb <= 250 && exitCode === 0,
+      ok: evaluation.ok,
       gate: "G13a-1",
       recordedAt: new Date().toISOString(),
       exePath,
+      exeSizeBytes: exeSize.bytes,
+      exeSizeMiB: exeSize.mib,
+      exeSizeDecimalMB: exeSize.decimalMb,
       exeSha256,
       durationTargetMs: durationMs,
       durationActualMs: samples.at(-1)?.elapsedMs ?? 0,
       fullFourHourSoak: durationMs >= 4 * 60 * 60 * 1000,
       autoStartTailscaleFunnel: false,
+      forcedCheckpoint: false,
+      thresholds: SOAK_THRESHOLDS,
+      stats: evaluation.stats,
+      failures: evaluation.failures,
       sampleCount: samples.length,
-      maxRamMb,
       walErrors,
       apiErrors,
+      browserErrors,
+      consoleErrors,
+      pageErrors,
       exitCode,
       orphans: postStop.count,
       samples,
@@ -274,7 +597,19 @@ async function main() {
       writeFileSync(resolve(outPath), `${jsonText}\n`, "utf8");
     }
     console.log(jsonText);
+    if (!evaluation.ok) {
+      process.exitCode = 1;
+    }
   } finally {
+    cdp?.close();
+    if (browserProc) {
+      try {
+        browserProc.kill();
+      } catch {
+        // ignore
+      }
+      await browserProc.exited.catch(() => {});
+    }
     if (serverProc) {
       try {
         serverProc.kill();
@@ -291,4 +626,6 @@ async function main() {
   }
 }
 
-await main();
+if (import.meta.main) {
+  await main();
+}

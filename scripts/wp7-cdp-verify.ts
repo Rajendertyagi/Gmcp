@@ -19,147 +19,19 @@
  *   bun run scripts/wp7-cdp-verify.ts
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startGmcpServer } from "../src/server.ts";
-
-interface CdpMessage {
-  id?: number;
-  method?: string;
-  params?: Record<string, unknown>;
-  result?: Record<string, unknown>;
-  error?: { code: number; message: string };
-}
-
-class SimpleCdpSession {
-  private ws: WebSocket;
-  private nextId = 1;
-  private pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
-  private listeners = new Map<string, Set<(params: Record<string, unknown>) => void>>();
-
-  private constructor(ws: WebSocket) {
-    this.ws = ws;
-    ws.onmessage = (ev) => {
-      const msg = JSON.parse(String(ev.data)) as CdpMessage;
-      if (typeof msg.id === "number") {
-        const entry = this.pending.get(msg.id);
-        if (entry) {
-          this.pending.delete(msg.id);
-          if (msg.error) entry.reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
-          else entry.resolve(msg.result ?? {});
-        }
-        return;
-      }
-      if (msg.method) {
-        const set = this.listeners.get(msg.method);
-        if (set) {
-          for (const fn of set) fn(msg.params ?? {});
-        }
-      }
-    };
-  }
-
-  static async connect(wsUrl: string): Promise<SimpleCdpSession> {
-    const ws = new WebSocket(wsUrl);
-    await new Promise<void>((resolve, reject) => {
-      ws.onopen = () => resolve();
-      ws.onerror = () => reject(new Error(`Failed to open CDP WebSocket: ${wsUrl}`));
-    });
-    return new SimpleCdpSession(ws);
-  }
-
-  send(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
-    const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-
-  on(method: string, handler: (params: Record<string, unknown>) => void): () => void {
-    let set = this.listeners.get(method);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(method, set);
-    }
-    set.add(handler);
-    return () => set!.delete(handler);
-  }
-
-  async eval<T>(expression: string): Promise<T> {
-    const res = await this.send("Runtime.evaluate", {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    const ex = res.exceptionDetails as { text?: string; exception?: { description?: string } } | undefined;
-    if (ex) {
-      throw new Error(ex.exception?.description ?? ex.text ?? "Runtime.evaluate exception");
-    }
-    const resultObj = res.result as { value?: T } | undefined;
-    return resultObj?.value as T;
-  }
-
-  close(): void {
-    try {
-      this.ws.close();
-    } catch {
-      // ignore
-    }
-  }
-}
-
-function findBrowserExecutable(): string {
-  const candidates = [
-    process.env.GMCP_CDP_BROWSER,
-    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-  ].filter(Boolean) as string[];
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
-  }
-  throw new Error("No Chrome or Edge executable found for CDP verification.");
-}
-
-function initGitRepo(dir: string, files: Record<string, string>): void {
-  mkdirSync(dir, { recursive: true });
-  for (const [rel, content] of Object.entries(files)) {
-    const full = join(dir, rel);
-    mkdirSync(join(full, ".."), { recursive: true });
-    writeFileSync(full, content, "utf8");
-  }
-  const run = (args: string[]) => {
-    const res = Bun.spawnSync(["git", ...args], { cwd: dir, stdout: "pipe", stderr: "pipe" });
-    if (res.exitCode !== 0) {
-      throw new Error(`git ${args.join(" ")} failed: ${res.stderr.toString()}`);
-    }
-  };
-  run(["init", "-b", "main"]);
-  run(["config", "user.email", "wp7-verify@local.test"]);
-  run(["config", "user.name", "WP7 Verify"]);
-  run(["add", "-A"]);
-  run(["commit", "-m", "initial commit"]);
-}
-
-async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, timeoutMs = 10_000, label = "condition"): Promise<T> {
-  const start = Date.now();
-  let last!: T;
-  while (Date.now() - start < timeoutMs) {
-    last = await fn();
-    if (pred(last)) return last;
-    await Bun.sleep(100);
-  }
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label} (last=${JSON.stringify(last)})`);
-}
-
-function median(values: number[]): number {
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid]! : Math.round(((sorted[mid - 1]! + sorted[mid]!) / 2) * 100) / 100;
-}
+import {
+  collectPostGcMetrics,
+  connectPageCdp,
+  initGitRepo,
+  launchIsolatedBrowser,
+  median,
+  SimpleCdpSession,
+  waitFor,
+} from "./wp7-cdp-shared.ts";
 
 async function main() {
   const workDir = mkdtempSync(join(tmpdir(), "gmcp-wp7-cdp-"));
@@ -251,39 +123,8 @@ async function main() {
     });
     if (!seedRes.ok) throw new Error(`Failed to seed goal: ${seedRes.status} ${await seedRes.text()}`);
 
-    const browserExe = findBrowserExecutable();
-    browserProc = Bun.spawn(
-      [
-        browserExe,
-        "--headless=new",
-        "--remote-debugging-port=0",
-        `--user-data-dir=${profileDir}`,
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-gpu",
-        "--no-sandbox",
-        "--window-size=1440,900",
-        "about:blank",
-      ],
-      { stdout: "ignore", stderr: "ignore" },
-    );
-
-    const activePortPath = join(profileDir, "DevToolsActivePort");
-    await waitFor(async () => existsSync(activePortPath), Boolean, 15_000, "DevToolsActivePort");
-    const [portLine] = (await Bun.file(activePortPath).text()).trim().split(/\r?\n/);
-    const debugPort = Number(portLine);
-
-    const targets = await waitFor(
-      async () => {
-        const r = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
-        return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
-      },
-      (list) => list.some((t) => t.type === "page" && Boolean(t.webSocketDebuggerUrl)),
-      10_000,
-      "CDP page target",
-    );
-    const pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl)!;
-    cdp = await SimpleCdpSession.connect(pageTarget.webSocketDebuggerUrl!);
+    browserProc = launchIsolatedBrowser(profileDir);
+    cdp = await connectPageCdp(profileDir);
 
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
@@ -706,11 +547,8 @@ async function main() {
     }
     const forceOverwriteVerified = true;
 
-    // Collect Performance JS heap metric
-    const perfMetrics = await cdp.send("Performance.getMetrics");
-    const metricsList = (perfMetrics.metrics as Array<{ name: string; value: number }> | undefined) ?? [];
-    const jsHeapBytes = metricsList.find((m) => m.name === "JSHeapUsedSize")?.value ?? 0;
-    const jsHeapMb = Math.round((jsHeapBytes / (1024 * 1024)) * 100) / 100;
+    // Collect post-GC browser metrics via shared CDP helper
+    const postGc = await collectPostGcMetrics(cdp);
 
     if (consoleErrors.length > 0 || pageErrors.length > 0) {
       throw new Error(`Browser errors detected: consoleErrors=${JSON.stringify(consoleErrors)}, pageErrors=${JSON.stringify(pageErrors)}`);
@@ -733,7 +571,10 @@ async function main() {
         pageErrors: pageErrors.length,
         tabSwitchMedianMs: median(tabLatencies),
         fileOpenMedianMs: median(fileOpenLatencies),
-        browserJsHeapMb: jsHeapMb,
+        browserJsHeapMiB: postGc.jsHeapMiB,
+        browserNodes: postGc.nodes,
+        browserEventListeners: postGc.jsEventListeners,
+        gcCollected: postGc.gcCollected,
       },
     };
     console.log(JSON.stringify(summary, null, 2));
@@ -764,4 +605,6 @@ async function main() {
   }
 }
 
-await main();
+if (import.meta.main) {
+  await main();
+}
