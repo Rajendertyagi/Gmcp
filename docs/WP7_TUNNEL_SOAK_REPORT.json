@@ -1,0 +1,77 @@
+{
+  "ok": true,
+  "gate": "G13a-2",
+  "recordedAt": "2026-12-31T14:37:58.313Z",
+  "isolated": true,
+  "autoStartTailscaleFunnelDefault": false,
+  "cyclesRequested": 6,
+  "cyclesRecovered": 6,
+  "hookCallCounts": {
+    "preflightCalls": 7,
+    "spawnCalls": 7,
+    "runCommandCalls": 0,
+    "probeCalls": 42
+  },
+  "finalWatchdogState": {
+    "state": "healthy",
+    "consecutiveFailures": 0,
+    "zombieFunnelSuspected": false,
+    "healAttempts": 0,
+    "maxHealAttempts": null,
+    "recovering": false,
+    "lastCheckAt": "2026-12-31T14:37:58.273Z",
+    "lastOkAt": "2026-12-31T14:37:58.273Z",
+    "lastHealAttemptAt": "2026-12-31T14:37:58.111Z",
+    "lastHealResult": "restarted"
+  },
+  "cycleResults": [
+    {
+      "cycle": 1,
+      "mode": "zombie_probe_drop",
+      "spawnDelta": 1,
+      "recoveredState": "healthy",
+      "healAttemptsAfter": 0,
+      "durationMs": 288
+    },
+    {
+      "cycle": 2,
+      "mode": "unexpected_process_crash",
+      "spawnDelta": 1,
+      "recoveredState": "healthy",
+      "healAttemptsAfter": 0,
+      "durationMs": 289
+    },
+    {
+      "cycle": 3,
+      "mode": "zombie_probe_drop",
+      "spawnDelta": 1,
+      "recoveredState": "healthy",
+      "healAttemptsAfter": 0,
+      "durationMs": 288
+    },
+    {
+      "cycle": 4,
+      "mode": "unexpected_process_crash",
+      "spawnDelta": 1,
+      "recoveredState": "healthy",
+      "healAttemptsAfter": 0,
+      "durationMs": 289
+    },
+    {
+      "cycle": 5,
+      "mode": "zombie_probe_drop",
+      "spawnDelta": 1,
+      "recoveredState": "healthy",
+      "healAttemptsAfter": 0,
+      "durationMs": 288
+    },
+    {
+      "cycle": 6,
+      "mode": "unexpected_process_crash",
+      "spawnDelta": 1,
+      "recoveredState": "healthy",
+      "healAttemptsAfter": 0,
+      "durationMs": 264
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "label": "post-wp7-8d06359",
+  "recordedAt": "2026-12-31T14:40:14.113Z",
+  "exePath": "C:\\Users\\RTPC\\AppData\\Local\\Temp\\gmcp-wp7d-post.exe",
+  "exeSizeMb": 118.67,
+  "exeSha256": "17F8B0B10BC351F2D696A3891379456CCC5042B8F53E5E252411D37D63894D44",
+  "port": 51846,
+  "instanceIdBefore": "01a2cc8b-3c27-7043-93df-d503fd914b72",
+  "instanceIdAfter": "01a2cc8b-53b1-7674-bcba-accfc729c564",
+  "autoStartTailscaleFunnel": false,
+  "metrics": {
+    "coldStartupMs": 161,
+    "idleRamMb": 74.07,
+    "idleProcCount": 2,
+    "activeRamMb": 96.92,
+    "activeProcCount": 2,
+    "restartMs": 560,
+    "shutdownMs": 271,
+    "exitCode": 0,
+    "orphans": 0,
+    "webuiTabSwitchMedianMs": 22.04,
+    "webuiTabSwitchP95Ms": 27.53,
+    "webuiFileOpenMedianMs": 67.42,
+    "webuiFileOpenP95Ms": 118.98,
+    "browserJsHeapMb": 9.03
+  },
+  "samples": {
+    "repoSwitchSamples": [
+      18.97,
+      22.1,
+      21.98,
+      27.53,
+      23,
+      20.8,
+      22.61,
+      23.37,
+      21.57,
+      20.09
+    ],
+    "fileOpenSamples": [
+      118.98,
+      76.38,
+      62.95,
+      67.42,
+      56.78
+    ]
+  }
+}
