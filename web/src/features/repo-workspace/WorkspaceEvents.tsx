@@ -160,7 +160,7 @@ export function WorkspaceDiffsTab({
 export interface WorkspaceRevertDialogProps {
   revertConflict: RevertConflictState | null;
   onClose: () => void;
-  onForceRevert: () => Promise<void>;
+  onForceRevert: () => void;
 }
 
 export function WorkspaceRevertDialog({

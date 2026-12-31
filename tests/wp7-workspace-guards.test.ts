@@ -147,13 +147,36 @@ describe("WP7-B repo-request-guard commit-time & intra-repo invariants", () => {
     // User types newer unsaved edits while save1 is in flight
     guard.advanceEditEpoch();
     expect(guard.isFileSaveCurrent(save1)).toBe(true);
+    expect(guard.isLatestFileSave(save1)).toBe(true);
     expect(guard.isEditEpochUnchanged(save1)).toBe(false);
 
-    // Switching to File 2 invalidates save1 and sel1 completely
+    // Overlapping save2 starts -> supersedes save1 so late save1 cannot overwrite SHA2 or open a stale 409 dialog
+    const save2 = guard.beginFileSave();
+    expect(guard.isFileSaveCurrent(save1)).toBe(true);
+    expect(guard.isLatestFileSave(save1)).toBe(false);
+    expect(guard.isLatestFileSave(save2)).toBe(true);
+
+    // Switching to File 2 invalidates both save1 and save2 completely
     const sel2 = guard.advanceFileSelection();
     expect(guard.isFileSelectionCurrent(sel1)).toBe(false);
     expect(guard.isFileSaveCurrent(save1)).toBe(false);
+    expect(guard.isLatestFileSave(save2)).toBe(false);
     expect(guard.isFileSelectionCurrent(sel2)).toBe(true);
+  });
+
+  test("invalidateChannel supersedes in-flight pagination without disturbing other channels", () => {
+    const guard = createRepoRequestGuard("repo-a");
+    guard.activateRepo("repo-a");
+
+    const pageTok = guard.beginChannel("page:tool", "repo-a");
+    const detailTok = guard.beginChannel("outputDetail:out-1", "repo-a");
+    expect(guard.isChannelCurrent(pageTok)).toBe(true);
+    expect(guard.isChannelCurrent(detailTok)).toBe(true);
+
+    // SSE reconnect snapshot supersedes in-flight pagination only
+    guard.invalidateChannel("page:tool");
+    expect(guard.isChannelCurrent(pageTok)).toBe(false);
+    expect(guard.isChannelCurrent(detailTok)).toBe(true);
   });
 
   test("intra-repo panelTargetGen rejects delayed loadPanelFile after navigate/clear/SSE panel update", () => {

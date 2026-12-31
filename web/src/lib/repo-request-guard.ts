@@ -40,6 +40,8 @@ export interface RepoRequestGuard {
   beginChannel(channel: string, targetRepoId?: string): ChannelRequestToken;
   /** True only while mounted, repo generation matches, and no newer request started on the same channel. */
   isChannelCurrent(token: ChannelRequestToken): boolean;
+  /** Supersede any in-flight request on a named channel without starting a new request (e.g., SSE snapshot invalidating pagination). */
+  invalidateChannel(channel: string): void;
   /** Increment the intra-repo file selection generation (open, close, rename, delete, or repo switch). */
   advanceFileSelection(): FileSelectionToken;
   /** Current intra-repo file selection token snapshot. */
@@ -141,6 +143,10 @@ export function createRepoRequestGuard(initialRepoId: string): RepoRequestGuard 
         repoGeneration === token.generation &&
         channelSeq.get(token.channel) === token.seq
       );
+    },
+
+    invalidateChannel(channel: string): void {
+      nextChannelSeq(channel);
     },
 
     advanceFileSelection(): FileSelectionToken {

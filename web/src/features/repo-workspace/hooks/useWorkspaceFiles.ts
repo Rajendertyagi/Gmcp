@@ -138,7 +138,7 @@ export function useWorkspaceFiles({
         );
         if (!guardRef.current.isGenerationCurrent(saveToken)) return;
 
-        if (guardRef.current.isFileSaveCurrent(saveToken)) {
+        if (guardRef.current.isLatestFileSave(saveToken)) {
           const noNewerEdits = guardRef.current.isEditEpochUnchanged(saveToken);
           if (noNewerEdits) {
             setSelectedFile((prev) =>
@@ -165,22 +165,20 @@ export function useWorkspaceFiles({
                 : prev,
             );
           }
+          toast.success(`Saved ${reqPath}`);
         }
-        toast.success(`Saved ${reqPath}`);
         onFilesMutated();
       } catch (err) {
-        if (!guardRef.current.isGenerationCurrent(saveToken)) return;
+        if (!guardRef.current.isLatestFileSave(saveToken)) return;
         if (isConflictError(err)) {
-          if (guardRef.current.isFileSaveCurrent(saveToken)) {
-            setSaveConflict({
-              repoId: saveToken.repoId,
-              generation: saveToken.generation,
-              fileSelectionGen: saveToken.fileSelectionGen,
-              editEpoch: saveToken.editEpoch,
-              path: reqPath,
-              content: nextContent,
-            });
-          }
+          setSaveConflict({
+            repoId: saveToken.repoId,
+            generation: saveToken.generation,
+            fileSelectionGen: saveToken.fileSelectionGen,
+            editEpoch: saveToken.editEpoch,
+            path: reqPath,
+            content: nextContent,
+          });
           return;
         }
         toast.error(err instanceof Error ? err.message : "Failed to save file");
@@ -197,6 +195,7 @@ export function useWorkspaceFiles({
       return;
     }
     guardRef.current.advanceFileSelection();
+    setFileLoading(false);
     setSaveConflict(null);
     setSelectedFile(null);
     setFileDirty(false);
@@ -214,6 +213,7 @@ export function useWorkspaceFiles({
       void openFilePath(action.path, { force: true });
     } else {
       guardRef.current.advanceFileSelection();
+      setFileLoading(false);
       setSaveConflict(null);
       setSelectedFile(null);
       setFileDirty(false);
@@ -227,10 +227,11 @@ export function useWorkspaceFiles({
     void openFilePath(conflict.path, { force: true });
   }, [saveConflict, openFilePath]);
 
-  const forceSaveConflict = useCallback(async () => {
+  const forceSaveConflict = useCallback(() => {
     const conflict = saveConflict;
+    setSaveConflict(null);
     if (!conflict || !guardRef.current.isFileSelectionCurrent(conflict)) return;
-    await saveSelectedFile(conflict.content, undefined, true, conflict);
+    void saveSelectedFile(conflict.content, undefined, true, conflict);
   }, [saveConflict, saveSelectedFile]);
 
   const handleFileMutated = useCallback(
@@ -241,6 +242,7 @@ export function useWorkspaceFiles({
         if (currentFile && (currentFile.path === ev.path || currentFile.path.startsWith(`${ev.path}/`))) {
           guardRef.current.advanceFileSelection();
           setSaveConflict(null);
+          setDiscardConfirm(null);
           setSelectedFile((cur) => {
             if (!cur) return cur;
             if (cur.path === ev.path) return { ...cur, path: ev.newPath! };
@@ -253,6 +255,7 @@ export function useWorkspaceFiles({
       } else if (ev.action === "delete") {
         if (currentFile && (currentFile.path === ev.path || currentFile.path.startsWith(`${ev.path}/`))) {
           guardRef.current.advanceFileSelection();
+          setFileLoading(false);
           setSaveConflict(null);
           setDiscardConfirm(null);
           setFileDirty(false);

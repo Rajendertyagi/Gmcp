@@ -19,7 +19,7 @@
  *   bun run scripts/wp7-cdp-verify.ts
  */
 
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startGmcpServer } from "../src/server.ts";
@@ -193,6 +193,10 @@ async function main() {
 
     srv = await startGmcpServer({
       dataDir,
+      portOverride: ephemeralPort,
+      disableBrowserOpen: true,
+      registerSignalHandlers: false,
+      disableBackgroundServices: true,
       env: {
         ...process.env,
         GMCP_PORT: String(ephemeralPort),
@@ -207,6 +211,14 @@ async function main() {
       "content-type": "application/json",
       authorization: `Bearer ${adminToken}`,
     };
+
+    // Verify tunnel isolation: autoStartTailscaleFunnel must be false in the isolated server
+    const stateRes = await fetch(`${baseUrl}/api/admin/state`, { headers: authHeaders });
+    if (!stateRes.ok) throw new Error(`Failed to fetch /api/admin/state: ${stateRes.status}`);
+    const stateJson = (await stateRes.json()) as { config?: { autoStartTailscaleFunnel?: boolean } };
+    if (stateJson.config?.autoStartTailscaleFunnel !== false) {
+      throw new Error(`Expected autoStartTailscaleFunnel === false, got ${String(stateJson.config?.autoStartTailscaleFunnel)}`);
+    }
 
     for (const repo of [
       { id: "repo-alpha", name: "Repo Alpha", path: repoAlphaDir },
@@ -249,10 +261,11 @@ async function main() {
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-gpu",
+        "--no-sandbox",
         "--window-size=1440,900",
         "about:blank",
       ],
-      { stdout: "pipe", stderr: "pipe" },
+      { stdout: "ignore", stderr: "ignore" },
     );
 
     const activePortPath = join(profileDir, "DevToolsActivePort");
@@ -557,8 +570,25 @@ async function main() {
     await cdp.send("Fetch.disable");
 
     const stillUnsavedAfterInFlightEdit = await cdp.eval<boolean>(`(document.body?.innerText ?? "").includes("Unsaved")`);
-    if (!stillUnsavedAfterInFlightEdit) {
-      throw new Error("G7(c) failed: completed save response cleared Unsaved state despite newer edits typed while saving");
+    const diskAfterFirstSave = readFileSync(join(repoAlphaDir, "alpha-1.txt"), "utf8");
+    const editorDraftContainsNewer = await cdp.eval<boolean>(`(() => {
+      const host = document.querySelector(".pierre-editor-host");
+      if (!host) return false;
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement) parts.push(node.value);
+        if (node.textContent) parts.push(node.textContent);
+        if (node.shadowRoot) walk(node.shadowRoot);
+        for (const child of node.children ?? []) walk(child);
+      };
+      walk(host);
+      return parts.join(" ").includes("NEWER_V2_");
+    })()`);
+    if (!stillUnsavedAfterInFlightEdit || !diskAfterFirstSave.includes("DRAFT_V1_") || diskAfterFirstSave.includes("NEWER_V2_") || !editorDraftContainsNewer) {
+      throw new Error(
+        `G7(c) failed: stillUnsaved=${stillUnsavedAfterInFlightEdit}, editorDraftContainsNewer=${editorDraftContainsNewer}, disk=${JSON.stringify(diskAfterFirstSave)}`,
+      );
     }
 
     // G7(d): Modify file externally on disk to trigger 409 SHA_CONFLICT dialog

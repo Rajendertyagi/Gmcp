@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Copy,
   Check,
@@ -76,9 +76,19 @@ export function FileViewer({
   const [editorStatus, setEditorStatus] = useState<PierreEditorStatus | null>(null);
   const editorHandleRef = useRef<PierreFileEditorHandle | null>(null);
   const editEpochRef = useRef(0);
+  const saveGenRef = useRef(0);
+  const mountedRef = useRef(true);
   const lastLoadIdentityRef = useRef({ path, loadVersion });
   const onEditRevisionRef = useRef(onEditRevision);
   onEditRevisionRef.current = onEditRevision;
+
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      saveGenRef.current += 1;
+    };
+  }, []);
 
   const ext = path.slice(path.lastIndexOf(".")).toLowerCase();
   const isCsv = ext === ".csv" || ext === ".tsv";
@@ -107,7 +117,9 @@ export function FileViewer({
     const fileOrLoadChanged = prev.path !== path || prev.loadVersion !== loadVersion;
     lastLoadIdentityRef.current = { path, loadVersion };
     if (fileOrLoadChanged) {
+      saveGenRef.current += 1;
       editEpochRef.current += 1;
+      setSaving(false);
       setDraft(content);
     } else if (draftRef.current === content) {
       setDraft(content);
@@ -135,14 +147,17 @@ export function FileViewer({
   };
 
   const triggerSave = async () => {
-    if (readOnlyRef.current || savingRef.current || !onSaveRef.current) return;
+    if (!mountedRef.current || readOnlyRef.current || savingRef.current || !onSaveRef.current) return;
     if (draftRef.current === contentRef.current) return;
     const saveEpoch = editEpochRef.current;
+    const thisSaveGen = ++saveGenRef.current;
     setSaving(true);
     try {
       await onSaveRef.current(draftRef.current, saveEpoch);
     } finally {
-      setSaving(false);
+      if (mountedRef.current && saveGenRef.current === thisSaveGen) {
+        setSaving(false);
+      }
     }
   };
 

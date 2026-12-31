@@ -141,6 +141,10 @@ export function useWorkspaceEvents({
     (evt: LiveRepoEvent, token: RepoGenerationToken, scheduleRefresh: () => void) => {
       if (!guardRef.current.isGenerationCurrent(token)) return;
       if (evt.type === "snapshot") {
+        guardRef.current.invalidateChannel("page:tool");
+        guardRef.current.invalidateChannel("page:output");
+        guardRef.current.invalidateChannel("page:diff");
+        setLoadingMoreEvents(null);
         setActive(evt.active);
         setTools(evt.tools);
         outputIdSetRef.current = new Set(evt.outputs.map((o) => o.id));
@@ -360,25 +364,25 @@ export function useWorkspaceEvents({
       if (!d.snapshotId) return;
       if (!guardRef.current.canStartRequest(repoId)) return;
       if (conflictToken && !guardRef.current.isGenerationCurrent(conflictToken)) return;
-      const gen = guardRef.current.currentGenerationToken();
+      const token = guardRef.current.beginChannel("revert", repoId);
       try {
         const payload = force
           ? { force: true }
           : await (async () => {
-              const state = await probeRepoFileState(gen.repoId, d.path);
+              const state = await probeRepoFileState(token.repoId, d.path);
               return state.exists
                 ? { expectedCurrentExists: true, expectedCurrentSha256: state.sha256 }
                 : { expectedCurrentExists: false };
             })();
-        if (!guardRef.current.isGenerationCurrent(gen)) return;
-        await revertRepoSnapshotApi(gen.repoId, d.snapshotId, payload);
-        if (!guardRef.current.isGenerationCurrent(gen)) return;
+        if (!guardRef.current.isChannelCurrent(token)) return;
+        await revertRepoSnapshotApi(token.repoId, d.snapshotId, payload);
+        if (!guardRef.current.isChannelCurrent(token)) return;
         toast.success(`Reverted ${d.path}`);
         onMutatingToolRefresh();
       } catch (err) {
-        if (!guardRef.current.isGenerationCurrent(gen)) return;
+        if (!guardRef.current.isChannelCurrent(token)) return;
         if (isConflictError(err)) {
-          setRevertConflict({ ...gen, diff: d });
+          setRevertConflict({ repoId: token.repoId, generation: token.generation, diff: d });
           return;
         }
         toast.error(err instanceof Error ? err.message : "Revert failed");
@@ -387,10 +391,11 @@ export function useWorkspaceEvents({
     [repoId, onMutatingToolRefresh],
   );
 
-  const forceRevertConflict = useCallback(async () => {
+  const forceRevertConflict = useCallback(() => {
     const conflict = revertConflict;
+    setRevertConflict(null);
     if (!conflict || !guardRef.current.isGenerationCurrent(conflict)) return;
-    await revert(conflict.diff, true, conflict);
+    void revert(conflict.diff, true, conflict);
   }, [revertConflict, revert]);
 
   return {

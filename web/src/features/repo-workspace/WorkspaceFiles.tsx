@@ -127,7 +127,7 @@ export interface WorkspaceFileDialogsProps {
   onConfirmDiscard: () => void;
   onCloseSaveConflict: () => void;
   onReloadSaveConflict: () => void;
-  onForceSaveConflict: () => Promise<void>;
+  onForceSaveConflict: () => void;
 }
 
 export function WorkspaceFileDialogs({
