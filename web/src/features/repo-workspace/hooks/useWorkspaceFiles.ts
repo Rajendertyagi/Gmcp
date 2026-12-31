@@ -187,6 +187,13 @@ export function useWorkspaceFiles({
     [repoId, onFilesMutated],
   );
 
+  const invalidateSelection = useCallback(() => {
+    guardRef.current.advanceFileSelection();
+    setFileLoading(false);
+    setSaveConflict(null);
+    setDiscardConfirm(null);
+  }, []);
+
   const closeSelectedFile = useCallback(() => {
     if (!guardRef.current.canStartRequest(repoId)) return;
     if (fileDirtyRef.current) {
@@ -194,12 +201,10 @@ export function useWorkspaceFiles({
       setDiscardConfirm({ kind: "close", ...selToken });
       return;
     }
-    guardRef.current.advanceFileSelection();
-    setFileLoading(false);
-    setSaveConflict(null);
+    invalidateSelection();
     setSelectedFile(null);
     setFileDirty(false);
-  }, [repoId]);
+  }, [repoId, invalidateSelection]);
 
   const confirmDiscard = useCallback(() => {
     const action = discardConfirm;
@@ -212,13 +217,11 @@ export function useWorkspaceFiles({
     if (action.kind === "open") {
       void openFilePath(action.path, { force: true });
     } else {
-      guardRef.current.advanceFileSelection();
-      setFileLoading(false);
-      setSaveConflict(null);
+      invalidateSelection();
       setSelectedFile(null);
       setFileDirty(false);
     }
-  }, [discardConfirm, openFilePath]);
+  }, [discardConfirm, openFilePath, invalidateSelection]);
 
   const reloadSaveConflict = useCallback(() => {
     const conflict = saveConflict;
@@ -240,9 +243,7 @@ export function useWorkspaceFiles({
       const currentFile = selectedFileRef.current;
       if (ev.action === "rename" && ev.newPath) {
         if (currentFile && (currentFile.path === ev.path || currentFile.path.startsWith(`${ev.path}/`))) {
-          guardRef.current.advanceFileSelection();
-          setSaveConflict(null);
-          setDiscardConfirm(null);
+          invalidateSelection();
           setSelectedFile((cur) => {
             if (!cur) return cur;
             if (cur.path === ev.path) return { ...cur, path: ev.newPath! };
@@ -254,17 +255,14 @@ export function useWorkspaceFiles({
         }
       } else if (ev.action === "delete") {
         if (currentFile && (currentFile.path === ev.path || currentFile.path.startsWith(`${ev.path}/`))) {
-          guardRef.current.advanceFileSelection();
-          setFileLoading(false);
-          setSaveConflict(null);
-          setDiscardConfirm(null);
+          invalidateSelection();
           setFileDirty(false);
           setSelectedFile(null);
         }
       }
       onFilesMutated();
     },
-    [repoId, onFilesMutated],
+    [repoId, onFilesMutated, invalidateSelection],
   );
 
   const selectedGitChange = useMemo(
