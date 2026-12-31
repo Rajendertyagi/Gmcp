@@ -1,0 +1,251 @@
+name: WP7-D Isolated 4-Hour Soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "Full compiled-binary soak duration in minutes (default: 240)"
+        required: false
+        default: "240"
+        type: string
+      sample_interval_ms:
+        description: "Sample interval in ms for the full soak (default: 30000)"
+        required: false
+        default: "30000"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wp7-soak-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  wp7-soak-windows:
+    name: WP7-D 4h Compiled Soak (Windows, Bun 1.5.0)
+    runs-on: windows-latest
+    timeout-minutes: 300
+
+    env:
+      GMCP_NO_BROWSER: "1"
+      WP7_ARTIFACTS_DIR: ${{ runner.temp }}\wp7-soak-artifacts
+      WP7_EXE_PATH: ${{ runner.temp }}\wp7-soak-bin\gmcp.exe
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun 1.5.0
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      - name: Prepare isolated directories & Git identity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path $env:WP7_ARTIFACTS_DIR | Out-Null
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $env:WP7_EXE_PATH) | Out-Null
+          git config --global user.name "GMcp Soak CI"
+          git config --global user.email "soak-ci@gmcp.local"
+          @{
+            commit = "${{ github.sha }}"
+            ref = "${{ github.ref }}"
+            runnerOs = "${{ runner.os }}"
+            durationMinutesInput = "${{ inputs.duration_minutes }}"
+            sampleIntervalMsInput = "${{ inputs.sample_interval_ms }}"
+            startedAtUtc = (Get-Date).ToUniversalTime().ToString("o")
+          } | ConvertTo-Json | Set-Content -Path (Join-Path $env:WP7_ARTIFACTS_DIR "run-metadata.json") -Encoding utf8
+
+      - name: Verify headless browser availability
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            "C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            "C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
+          )
+          $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $found) {
+            throw "No Chrome or Edge executable found on windows-latest runner."
+          }
+          $ver = (Get-Item $found).VersionInfo.ProductVersion
+          "Browser: $found (version $ver)" | Tee-Object -FilePath (Join-Path $env:WP7_ARTIFACTS_DIR "browser-info.log")
+
+      - name: Install root dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Install web dependencies (frozen lockfile)
+        working-directory: web
+        run: bun install --frozen-lockfile
+
+      - name: Build production Web UI
+        run: bun run build:ui
+
+      - name: Compile isolated Windows executable (outside repo)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          bun compile --minify --windows-icon=assets/gmcp.ico --windows-title="GMcp" --windows-description="GMcp Local MCP Server" --windows-publisher="GMcp" --windows-version=0.1.0.0 --outfile="$env:WP7_EXE_PATH" src/index.ts 2>&1 | Tee-Object -FilePath (Join-Path $env:WP7_ARTIFACTS_DIR "compile.log")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exeItem = Get-Item $env:WP7_EXE_PATH
+          $exeHash = (Get-FileHash -Path $env:WP7_EXE_PATH -Algorithm SHA256).Hash
+          @{
+            path = $env:WP7_EXE_PATH
+            bytes = $exeItem.Length
+            mib = [math]::Round($exeItem.Length / 1MB, 2)
+            decimalMB = [math]::Round($exeItem.Length / 1000000, 2)
+            sha256 = $exeHash
+          } | ConvertTo-Json | Set-Content -Path (Join-Path $env:WP7_ARTIFACTS_DIR "executable-info.json") -Encoding utf8
+
+      - name: Preflight 1 — Harness regression tests & typecheck
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = Join-Path $env:WP7_ARTIFACTS_DIR "preflight-tests.log"
+          bun run check 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          bun test tests/wp7-harness.test.ts 2>&1 | Tee-Object -FilePath $log -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Preflight 2 — Isolated benchmark (G12, Funnel disabled)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:WP7_ARTIFACTS_DIR "WP7_BENCH_CI_REPORT.json"
+          $log = Join-Path $env:WP7_ARTIFACTS_DIR "preflight-bench.log"
+          bun run scripts/wp7-bench.ts --exe "$env:WP7_EXE_PATH" --label "ci-pre-soak-${{ github.sha }}" --out "$out" 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $r = Get-Content $out -Raw | ConvertFrom-Json
+          if ($r.autoStartTailscaleFunnel -ne $false) { throw "autoStartTailscaleFunnel was not false in benchmark report" }
+          if ($r.metrics.idleProcMode -ne "tree" -or $r.metrics.idleProcCount -lt 2) { throw "idle RAM did not use full process-tree measurement" }
+          if ($r.metrics.activeProcMode -ne "tree" -or $r.metrics.activeProcCount -lt 2) { throw "active RAM did not use full process-tree measurement" }
+          if ($r.metrics.orphans -ne 0 -or $r.metrics.postStopProcMode -ne "gone") { throw "benchmark left orphans or unverified shutdown" }
+          if ($r.metrics.gcCollected -ne $true) { throw "benchmark GC collection failed" }
+
+      - name: Preflight 3 — Isolated tunnel-recovery & G9 backup-deferral soak (G13a-2)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:WP7_ARTIFACTS_DIR "WP7_TUNNEL_SOAK_CI_REPORT.json"
+          $log = Join-Path $env:WP7_ARTIFACTS_DIR "preflight-tunnel-soak.log"
+          bun run scripts/wp7-soak-tunnel.ts --cycles 6 --out "$out" 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $r = Get-Content $out -Raw | ConvertFrom-Json
+          if ($r.ok -ne $true -or $r.failures.Count -ne 0) { throw "Tunnel soak report failed: $($r.failures -join '; ')" }
+          if ($r.backupDeferral.deferredDuringBackup -ne $true -or $r.backupDeferral.recoveredAfterTimer -ne $true) { throw "G9 backup deferral proof failed" }
+
+      - name: Preflight 4 — Short compiled-binary real-browser soak smoke (45s)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:WP7_ARTIFACTS_DIR "WP7_SOAK_PREFLIGHT_REPORT.json"
+          $log = Join-Path $env:WP7_ARTIFACTS_DIR "preflight-soak.log"
+          bun run scripts/wp7-soak-compiled.ts --exe "$env:WP7_EXE_PATH" --duration-ms 45000 --sample-interval-ms 5000 --out "$out" 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $r = Get-Content $out -Raw | ConvertFrom-Json
+          if ($r.ok -ne $true -or $r.failures.Count -ne 0) { throw "Preflight soak failed: $($r.failures -join '; ')" }
+          if ($r.autoStartTailscaleFunnel -ne $false) { throw "Preflight soak did not disable Tailscale Funnel" }
+          if ($r.goalCleanupVerified -ne $true) { throw "Preflight soak goal cleanup not verified" }
+          if ($r.postStopProcMode -ne "gone" -or $r.orphans -ne 0) { throw "Preflight soak left orphans or unverified shutdown" }
+
+      - name: Full isolated compiled-binary real-browser soak (G13a-1, 240 min default)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $durationMinutes = [double]"${{ inputs.duration_minutes }}"
+          if ($durationMinutes -le 0) { throw "duration_minutes must be > 0 (got $durationMinutes)" }
+          $durationMs = [int64][math]::Round($durationMinutes * 60 * 1000)
+          $intervalMs = [int64]"${{ inputs.sample_interval_ms }}"
+          if ($intervalMs -lt 500) { throw "sample_interval_ms must be >= 500 (got $intervalMs)" }
+          $out = Join-Path $env:WP7_ARTIFACTS_DIR "WP7_SOAK_FULL_REPORT.json"
+          $log = Join-Path $env:WP7_ARTIFACTS_DIR "full-soak.log"
+          Write-Host "Starting isolated compiled-binary soak: durationMs=$durationMs ($durationMinutes min), sampleIntervalMs=$intervalMs"
+          bun run scripts/wp7-soak-compiled.ts --exe "$env:WP7_EXE_PATH" --duration-ms "$durationMs" --sample-interval-ms "$intervalMs" --out "$out" 2>&1 | Tee-Object -FilePath $log
+          $soakExit = $LASTEXITCODE
+          if ($soakExit -ne 0) {
+            throw "Full soak exited with code $soakExit"
+          }
+
+      - name: Strict verification of full soak report & elapsed duration
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:WP7_ARTIFACTS_DIR "WP7_SOAK_FULL_REPORT.json"
+          if (-not (Test-Path $out)) { throw "Missing full soak report at $out" }
+          $r = Get-Content $out -Raw | ConvertFrom-Json
+          $durationMinutes = [double]"${{ inputs.duration_minutes }}"
+          $expectedMs = [int64][math]::Round($durationMinutes * 60 * 1000)
+          $minRequiredMs = [int64][math]::Round($expectedMs * 0.90)
+
+          if ($r.ok -ne $true -or $r.failures.Count -ne 0) {
+            throw "Full soak evaluation failed: $($r.failures -join '; ')"
+          }
+          if ($r.autoStartTailscaleFunnel -ne $false) {
+            throw "Tailscale Funnel was not disabled (autoStartTailscaleFunnel=$($r.autoStartTailscaleFunnel))"
+          }
+          if ($r.forcedCheckpoint -ne $false) {
+            throw "Unexpected forcedCheckpoint=$($r.forcedCheckpoint)"
+          }
+          if ($r.durationTargetMs -lt $expectedMs) {
+            throw "durationTargetMs=$($r.durationTargetMs) < expected $expectedMs"
+          }
+          if ($r.durationActualMs -lt $minRequiredMs) {
+            throw "Incomplete soak elapsed duration: durationActualMs=$($r.durationActualMs) < $minRequiredMs (target=$expectedMs)"
+          }
+          if ($durationMinutes -ge 240 -and $r.fullFourHourSoak -ne $true) {
+            throw "fullFourHourSoak flag was not true for a 240+ minute run"
+          }
+          if ($r.stats.failedSamples -ne 0 -or $r.stats.gcFailedSamples -ne 0 -or $r.stats.missingMetricSamples -ne 0 -or $r.stats.nonTreeSamples -ne 0) {
+            throw "Sample quality gate failed: failed=$($r.stats.failedSamples), gcFailed=$($r.stats.gcFailedSamples), missing=$($r.stats.missingMetricSamples), nonTree=$($r.stats.nonTreeSamples)"
+          }
+          if ($r.goalCleanupVerified -ne $true) {
+            throw "goalCleanupVerified was not true"
+          }
+          if ($r.postStopProcMode -ne "gone" -or $r.orphans -ne 0 -or $r.exitCode -ne 0) {
+            throw "Shutdown gate failed: exitCode=$($r.exitCode), orphans=$($r.orphans), postStopProcMode=$($r.postStopProcMode)"
+          }
+          Write-Host "Strict soak verification PASSED: elapsed=$($r.durationActualMs)ms, samples=$($r.sampleCount), maxServerRamMiB=$($r.stats.maxServerRamMiB), maxWalBytes=$($r.stats.maxWalBytes)"
+
+      - name: Guaranteed process & temp cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          $cleanupLog = Join-Path $env:WP7_ARTIFACTS_DIR "cleanup.log"
+          $lines = @()
+          $targetExe = $env:WP7_EXE_PATH
+          try {
+            $procs = Get-CimInstance Win32_Process | Where-Object {
+              ($_.ExecutablePath -and ($_.ExecutablePath -eq $targetExe)) -or
+              ($_.CommandLine -and ($_.CommandLine -like "*gmcp-wp7-soak-*")) -or
+              ($_.CommandLine -and ($_.CommandLine -like "*gmcp-wp7-bench-*")) -or
+              ($_.CommandLine -and ($_.CommandLine -like "*gmcp-wp7-tunnel-soak-*"))
+            }
+            foreach ($p in $procs) {
+              $lines += "Stopping lingering PID=$($p.ProcessId) Name=$($p.Name)"
+              Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+            if (-not $procs) {
+              $lines += "No lingering soak/bench processes found."
+            }
+          } catch {
+            $lines += "Cleanup query warning: $($_.Exception.Message)"
+          }
+          $binDir = Split-Path -Parent $targetExe
+          if (Test-Path $binDir) {
+            Remove-Item -Recurse -Force $binDir -ErrorAction SilentlyContinue
+            $lines += "Removed isolated binary dir: $binDir"
+          }
+          $lines | Tee-Object -FilePath $cleanupLog
+
+      - name: Upload benchmark reports, soak reports & diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wp7-soak-evidence-${{ github.run_id }}
+          path: ${{ runner.temp }}\wp7-soak-artifacts
+          retention-days: 30
+          if-no-files-found: warn
