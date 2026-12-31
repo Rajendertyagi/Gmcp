@@ -444,9 +444,10 @@ export class TunnelWatchdog {
         const managedUrl = this.getManagedTailscaleUrl();
         const matchesManaged =
           managedActive &&
-          (managedUrl
-            ? currentOrigin === normalizeOrigin(managedUrl)
-            : !baseUrl || isTailscaleOrigin(currentOrigin));
+          (!baseUrl ||
+            (managedUrl
+              ? currentOrigin === normalizeOrigin(managedUrl)
+              : isTailscaleOrigin(currentOrigin)));
 
         this.zombieFunnelSuspected = matchesManaged;
 

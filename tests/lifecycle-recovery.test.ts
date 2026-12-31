@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { LIMIT_SPECS } from "../src/config.ts";
 import { startGmcpServer, type GmcpServerHandle } from "../src/server.ts";
+import { BackupRestoreError } from "../src/store/backup.ts";
 import { acquireDataDirLock } from "../src/store/database.ts";
 import { getCrashLogPath, RESTART_EXIT_CODE, runSupervised } from "../src/ops/supervisor.ts";
 import { waitForPortAvailable } from "../src/ops/restart-policy.ts";
@@ -1503,5 +1504,233 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
       expect(iso?.status).toBe("ok");
       expect(iso?.detail).toContain("Job Object attached");
     }
+  });
+
+  test("WP6 re-audit: config persistence failure during backup converges automatically without leaving an unpublished URL", async () => {
+    const dataDir = await makeTempDir("gmcp-wp6-persist-fail-");
+    const funnelUrl = makeHttps("persist-converge.example.ts.net");
+    let spawnCount = 0;
+
+    const h = await startGmcpServer({
+      dataDir,
+      portOverride: 0,
+      disableBackgroundServices: false,
+      disableBrowserOpen: true,
+      registerSignalHandlers: false,
+      logger: () => {},
+      tailscaleOptions: {
+        preflightFn: async () => ({
+          installed: true,
+          binPath: "tailscale",
+          backendState: "Running",
+          ready: true,
+          detail: "ok",
+        }),
+        spawnFn: (): ManagedFunnelProcess => {
+          spawnCount += 1;
+          return {
+            stdout: new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(`Available on ${funnelUrl}/\n`));
+              },
+            }),
+            stderr: new ReadableStream<Uint8Array>({ start() {} }),
+            exited: new Promise<number>(() => {}),
+            kill() {},
+          };
+        },
+      },
+      watchdogOptions: {
+        initialDelayMs: 60_000,
+        intervalMs: 60_000,
+        backoffScheduleMs: [5],
+        jitterRatio: 0,
+        probeFn: async () => ({ configured: true, ok: true, latencyMs: 5 }),
+      },
+    });
+    expect(h).not.toBeNull();
+    handles.push(h!);
+
+    const adminToken = await h!.maintenance.runDbOperation(() => h!.runtime!.stores.tokens.getAdminToken());
+    const headers = {
+      authorization: `Bearer ${adminToken}`,
+      "content-type": "application/json",
+    };
+
+    const originalUpdate = h!.runtime!.configStore.update.bind(h!.runtime!.configStore);
+    let blockWrites = true;
+    h!.runtime!.configStore.update = async (updater) => {
+      if (blockWrites) {
+        throw new BackupRestoreError("MAINTENANCE_ACTIVE", "Backup in progress");
+      }
+      return originalUpdate(updater);
+    };
+
+    const startRes = await fetch(`${h!.url}/api/admin/tunnel/tailscale/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ httpsPort: 10000 }),
+    });
+    expect(startRes.status).toBe(503);
+    const startJson = (await startRes.json()) as { ok: boolean; code: string; pendingPersist?: boolean };
+    expect(startJson.ok).toBe(false);
+    expect(startJson.code).toBe("MAINTENANCE_ACTIVE");
+    expect(startJson.pendingPersist).toBe(true);
+    expect(h!.tailscale!.isRunning()).toBe(true);
+    expect(h!.tailscale!.isManagedIntentActive()).toBe(true);
+    expect(h!.runtime!.config.publicBaseUrl).toBe("");
+    expect(spawnCount).toBe(1);
+
+    // Maintenance finishes; watchdog treats the unpublished URL as managed and publishes it without restarting Funnel.
+    blockWrites = false;
+    await h!.watchdog!.probeNow();
+    await h!.watchdog!.probeNow();
+
+    expect(spawnCount).toBe(1);
+    expect(h!.runtime!.config.publicBaseUrl).toBe(funnelUrl);
+    expect(h!.runtime!.config.tailscaleHttpsPort).toBe(10000);
+    expect(h!.runtime!.config.autoStartTailscaleFunnel).toBe(true);
+  });
+
+  test("WP6 re-audit: requested HTTPS port and auto-start preference survive transient startup failure into recovery", async () => {
+    const dataDir = await makeTempDir("gmcp-wp6-port-persist-");
+    const recoveredUrl = makeHttps("port-10000.example.ts.net");
+    let backendReady = false;
+    const spawnedArgs: string[][] = [];
+
+    const h = await startGmcpServer({
+      dataDir,
+      portOverride: 0,
+      disableBackgroundServices: false,
+      disableBrowserOpen: true,
+      registerSignalHandlers: false,
+      logger: () => {},
+      tailscaleOptions: {
+        preflightFn: async () =>
+          backendReady
+            ? { installed: true, binPath: "tailscale", backendState: "Running", ready: true, detail: "ok" }
+            : { installed: true, binPath: "tailscale", backendState: "Starting", ready: false, detail: "daemon starting" },
+        spawnFn: (_bin, args): ManagedFunnelProcess => {
+          spawnedArgs.push(args);
+          return {
+            stdout: new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(`Available on ${recoveredUrl}/\n`));
+              },
+            }),
+            stderr: new ReadableStream<Uint8Array>({ start() {} }),
+            exited: new Promise<number>(() => {}),
+            kill() {},
+          };
+        },
+      },
+      watchdogOptions: {
+        initialDelayMs: 60_000,
+        intervalMs: 60_000,
+        backoffScheduleMs: [5],
+        jitterRatio: 0,
+        probeFn: async () => ({ configured: true, ok: true, latencyMs: 5 }),
+      },
+    });
+    expect(h).not.toBeNull();
+    handles.push(h!);
+
+    const adminToken = await h!.maintenance.runDbOperation(() => h!.runtime!.stores.tokens.getAdminToken());
+    const headers = {
+      authorization: `Bearer ${adminToken}`,
+      "content-type": "application/json",
+    };
+
+    expect(h!.runtime!.config.tailscaleHttpsPort).toBe(443);
+    expect(h!.runtime!.config.autoStartTailscaleFunnel).toBe(false);
+
+    const startRes = await fetch(`${h!.url}/api/admin/tunnel/tailscale/start`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ httpsPort: 10000 }),
+    });
+    expect(startRes.status).toBe(500);
+    expect(h!.tailscale!.isManagedIntentActive()).toBe(true);
+    expect(h!.tailscale!.getDesiredHttpsPort()).toBe(10000);
+    expect(h!.runtime!.config.tailscaleHttpsPort).toBe(443);
+
+    backendReady = true;
+    await h!.watchdog!.probeNow();
+    await h!.watchdog!.probeNow();
+
+    expect(spawnedArgs.length).toBe(1);
+    expect(spawnedArgs[0]).toContain("--https=10000");
+    expect(h!.runtime!.config.publicBaseUrl).toBe(recoveredUrl);
+    expect(h!.runtime!.config.tailscaleHttpsPort).toBe(10000);
+    expect(h!.runtime!.config.autoStartTailscaleFunnel).toBe(true);
+  });
+
+  test("WP6 re-audit: explicit external URL cancels managed intent even when no Funnel process is running", async () => {
+    const dataDir = await makeTempDir("gmcp-wp6-external-cancel-");
+    const externalUrl = makeHttps("custom-cf.example.test");
+
+    const h = await startGmcpServer({
+      dataDir,
+      portOverride: 0,
+      disableBackgroundServices: false,
+      disableBrowserOpen: true,
+      registerSignalHandlers: false,
+      logger: () => {},
+      watchdogOptions: {
+        initialDelayMs: 60_000,
+        intervalMs: 60_000,
+        probeFn: async () => ({ configured: true, ok: true, latencyMs: 5 }),
+      },
+    });
+    expect(h).not.toBeNull();
+    handles.push(h!);
+
+    const adminToken = await h!.maintenance.runDbOperation(() => h!.runtime!.stores.tokens.getAdminToken());
+    const headers = {
+      authorization: `Bearer ${adminToken}`,
+      "content-type": "application/json",
+    };
+
+    await h!.runtime!.configStore.update((c) => ({ ...c, autoStartTailscaleFunnel: true }));
+    h!.runtime!.config.autoStartTailscaleFunnel = true;
+    h!.tailscale!.setManagedIntent(true, makeHttps("stale.example.ts.net"));
+    expect(h!.tailscale!.isRunning()).toBe(false);
+    expect(h!.tailscale!.isManagedIntentActive()).toBe(true);
+
+    const cfgRes = await fetch(`${h!.url}/api/admin/config`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ publicBaseUrl: externalUrl }),
+    });
+    expect(cfgRes.status).toBe(200);
+    const cfgJson = (await cfgRes.json()) as {
+      ok: boolean;
+      config: { publicBaseUrl: string; autoStartTailscaleFunnel: boolean };
+    };
+    expect(cfgJson.ok).toBe(true);
+    expect(cfgJson.config.publicBaseUrl).toBe(externalUrl);
+    expect(cfgJson.config.autoStartTailscaleFunnel).toBe(false);
+    expect(h!.tailscale!.isManagedIntentActive()).toBe(false);
+    expect(h!.tailscale!.getManagedUrl()).toBeNull();
+
+    // Also verify when managedIntent is already false and Funnel is not running, autoStartTailscaleFunnel is still cleared.
+    await h!.runtime!.configStore.update((c) => ({ ...c, autoStartTailscaleFunnel: true }));
+    h!.runtime!.config.autoStartTailscaleFunnel = true;
+    expect(h!.tailscale!.isRunning()).toBe(false);
+    expect(h!.tailscale!.isManagedIntentActive()).toBe(false);
+
+    const cfgRes2 = await fetch(`${h!.url}/api/admin/config`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ publicBaseUrl: makeHttps("other-ext.example.test") }),
+    });
+    expect(cfgRes2.status).toBe(200);
+    const cfgJson2 = (await cfgRes2.json()) as {
+      ok: boolean;
+      config: { autoStartTailscaleFunnel: boolean };
+    };
+    expect(cfgJson2.ok).toBe(true);
+    expect(cfgJson2.config.autoStartTailscaleFunnel).toBe(false);
+    expect(h!.tailscale!.isManagedIntentActive()).toBe(false);
   });
 });

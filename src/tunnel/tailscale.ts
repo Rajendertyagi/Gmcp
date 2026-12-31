@@ -517,6 +517,10 @@ export class TailscaleFunnelController {
     return { httpsPort: this.ownedHttpsPort, localPort: this.ownedLocalPort };
   }
 
+  getDesiredHttpsPort(): TailscaleHttpsPort {
+    return this.httpsPort;
+  }
+
   async getStatus(): Promise<TailscaleStatus> {
     const backend = await this.preflightFn();
     this.lastBackend = backend;
@@ -573,6 +577,7 @@ export class TailscaleFunnelController {
       const signal = opts?.signal;
       const opId = opts?.operationId ?? ++this.internalOpSeq;
       const wasAlreadyManaged = this.wantRunning;
+      const prevHttpsPort = this.httpsPort;
 
       const checkCancelledBeforeSpawn = (): TailscaleStartResult | null => {
         if (signal?.aborted) {
@@ -647,6 +652,7 @@ export class TailscaleFunnelController {
       if (postPreflightCancel) {
         if (!wasAlreadyManaged && !opts?.requireManagedIntent) {
           this.wantRunning = false;
+          this.httpsPort = prevHttpsPort;
         }
         return postPreflightCancel;
       }
@@ -713,6 +719,7 @@ export class TailscaleFunnelController {
         signal?.removeEventListener("abort", onAbort);
         if (!wasAlreadyManaged && !opts?.requireManagedIntent) {
           this.wantRunning = false;
+          this.httpsPort = prevHttpsPort;
         }
         void (async () => {
           await this.killProcInstance(child, 1_000);

@@ -1439,17 +1439,49 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
       }
       if (result.ok && result.publicUrl && deps.configStore) {
         let applied = false;
-        const saved = await deps.configStore.update((c) => {
-          if (op && !op.isCurrent()) return c;
-          applied = true;
-          return {
-            ...c,
-            tailscaleHttpsPort: httpsPort,
-            publicBaseUrl: result.publicUrl!,
-            autoStartTailscaleFunnel: true,
-          };
-        });
+        let saved: AppConfig;
+        try {
+          saved = await deps.configStore.update((c) => {
+            if (op && !op.isCurrent()) return c;
+            if (deps.maintenance && deps.maintenance.getState() !== "idle") return c;
+            applied = true;
+            return {
+              ...c,
+              tailscaleHttpsPort: httpsPort,
+              publicBaseUrl: result.publicUrl!,
+              autoStartTailscaleFunnel: true,
+            };
+          });
+        } catch (err) {
+          const isMaintenance = err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE";
+          return json(
+            {
+              ok: false,
+              code: isMaintenance ? "MAINTENANCE_ACTIVE" : "CONFIG_PERSIST_FAILED",
+              pendingPersist: true,
+              error: isMaintenance
+                ? "Tailscale Funnel started, but settings could not be saved during maintenance. The URL will be published automatically once maintenance finishes."
+                : `Tailscale Funnel started, but settings could not be saved (${err instanceof Error ? err.message : String(err)}). The watchdog will retry publishing.`,
+              tailscale: result.status,
+              publicBaseUrl: deps.config.publicBaseUrl,
+            },
+            isMaintenance ? 503 : 500,
+          );
+        }
         if (!applied) {
+          if (op && op.isCurrent() && deps.maintenance && deps.maintenance.getState() !== "idle" && tsController.isManagedIntentActive()) {
+            return json(
+              {
+                ok: false,
+                code: "MAINTENANCE_ACTIVE",
+                pendingPersist: true,
+                error: "Tailscale Funnel started, but settings could not be saved during maintenance. The URL will be published automatically once maintenance finishes.",
+                tailscale: result.status,
+                publicBaseUrl: deps.config.publicBaseUrl,
+              },
+              503,
+            );
+          }
           await tsController.stop({
             skipStatus: true,
             ...(op ? { onlyIfOperationId: op.id } : {}),

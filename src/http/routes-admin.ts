@@ -301,9 +301,11 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
           // boot auto-start, manual start, or watchdog recovery cannot overwrite this setting.
           deps.tunnelCoordinator?.begin("external_url");
           deps.watchdog?.cancelRecovery();
+          stoppedManagedTailscale = true;
           if (deps.tailscale && (deps.tailscale.isRunning() || deps.tailscale.isManagedIntentActive())) {
             await deps.tailscale.stop();
-            stoppedManagedTailscale = true;
+          } else {
+            deps.tailscale?.setManagedIntent(false, null);
           }
         }
       }

@@ -408,6 +408,61 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
   const gitService = new GitService();
   const gitApprovals = new GitApprovalQueue();
 
+  const persistManagedTunnelConfig = async (
+    op: { isCurrent(): boolean },
+    publicUrl: string,
+    httpsPort: 443 | 8443 | 10000,
+    expectedManagedOrigin?: string,
+  ): Promise<"applied" | "deferred" | "cancelled"> => {
+    let applied = false;
+    try {
+      const saved = await runtime.configStore.update((c) => {
+        const originOk =
+          !expectedManagedOrigin ||
+          !c.publicBaseUrl.trim() ||
+          normalizeOrigin(c.publicBaseUrl) === expectedManagedOrigin;
+        const stillValid =
+          op.isCurrent() &&
+          maintenance.getState() === "idle" &&
+          tailscaleController.isManagedIntentActive() &&
+          originOk;
+        if (!stillValid) return c;
+        applied = true;
+        if (
+          publicUrl === c.publicBaseUrl &&
+          c.tailscaleHttpsPort === httpsPort &&
+          c.autoStartTailscaleFunnel === true
+        ) {
+          return c;
+        }
+        return {
+          ...c,
+          publicBaseUrl: publicUrl,
+          tailscaleHttpsPort: httpsPort,
+          autoStartTailscaleFunnel: true,
+        };
+      });
+      if (applied) {
+        runtime.config.publicBaseUrl = saved.publicBaseUrl;
+        runtime.config.tailscaleHttpsPort = saved.tailscaleHttpsPort;
+        runtime.config.autoStartTailscaleFunnel = saved.autoStartTailscaleFunnel;
+        return "applied";
+      }
+      if (op.isCurrent() && maintenance.getState() !== "idle" && tailscaleController.isManagedIntentActive()) {
+        return "deferred";
+      }
+      return "cancelled";
+    } catch (err) {
+      if (err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE") {
+        return "deferred";
+      }
+      console.warn(
+        `[gmcp] failed to persist managed Tailscale settings (${err instanceof Error ? err.message : String(err)}); will retry on next recovery cycle`,
+      );
+      return "deferred";
+    }
+  };
+
   const watchdog = new TunnelWatchdog({
     port: listenPort,
     instanceId,
@@ -431,7 +486,27 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       }
       const op = tunnelCoordinator.begin("watchdog_recover", ctx.signal);
       try {
-        const res = await tailscaleController.start(boundPort, runtime.config.tailscaleHttpsPort, {
+        const targetHttpsPort = tailscaleController.getDesiredHttpsPort();
+        const runningUrl = tailscaleController.isRunning() ? tailscaleController.getPublicUrl() : null;
+        const configOutOfSync =
+          Boolean(runningUrl) &&
+          (normalizeOrigin(runtime.config.publicBaseUrl) !== normalizeOrigin(runningUrl!) ||
+            runtime.config.tailscaleHttpsPort !== targetHttpsPort ||
+            !runtime.config.autoStartTailscaleFunnel);
+        if (
+          runningUrl &&
+          configOutOfSync &&
+          (!ctx.expectedManagedOrigin || normalizeOrigin(runningUrl) === ctx.expectedManagedOrigin)
+        ) {
+          const persisted = await persistManagedTunnelConfig(op, runningUrl, targetHttpsPort, ctx.expectedManagedOrigin);
+          if (persisted === "applied") return { ok: true };
+          if (persisted === "deferred") {
+            return { ok: false, cancelled: true, deferred: true, error: "deferred pending tunnel URL persistence" };
+          }
+          return { ok: false, cancelled: true, error: "cancelled" };
+        }
+
+        const res = await tailscaleController.start(boundPort, targetHttpsPort, {
           signal: op.signal,
           expectedManagedOrigin: ctx.expectedManagedOrigin,
           requireManagedIntent: true,
@@ -448,24 +523,17 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
           return { ok: false, cancelled: true, error: res.error ?? "cancelled" };
         }
         if (res.ok && res.publicUrl) {
-          let applied = false;
-          await runtime.configStore.update((c) => {
-            const stillValid =
-              op.isCurrent() &&
-              maintenance.getState() === "idle" &&
-              tailscaleController.isManagedIntentActive() &&
-              (!ctx.expectedManagedOrigin || normalizeOrigin(c.publicBaseUrl) === ctx.expectedManagedOrigin);
-            if (!stillValid) return c;
-            applied = true;
-            return res.publicUrl === c.publicBaseUrl ? c : { ...c, publicBaseUrl: res.publicUrl! };
-          });
-          if (!applied) {
+          const persisted = await persistManagedTunnelConfig(op, res.publicUrl, res.httpsPort, ctx.expectedManagedOrigin);
+          if (persisted === "cancelled") {
             await tailscaleController.stop({
               skipStatus: true,
               onlyIfOperationId: op.id,
               preserveManagedIntent: true,
             });
             return { ok: false, cancelled: true, error: "cancelled" };
+          }
+          if (persisted === "deferred") {
+            return { ok: false, cancelled: true, deferred: true, error: "deferred pending tunnel URL persistence" };
           }
           return { ok: true };
         }
@@ -659,18 +727,17 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
             return;
           }
           if (res.ok && res.publicUrl) {
-            let applied = false;
-            await runtime.configStore.update((c) => {
-              if (!bootOp.isCurrent()) return c;
-              applied = true;
-              return res.publicUrl === c.publicBaseUrl ? c : { ...c, publicBaseUrl: res.publicUrl! };
-            });
-            if (!applied) {
+            const persisted = await persistManagedTunnelConfig(bootOp, res.publicUrl, res.httpsPort);
+            if (persisted === "cancelled") {
               await tailscale.stop({
                 skipStatus: true,
                 onlyIfOperationId: bootOp.id,
                 preserveManagedIntent: true,
               });
+              return;
+            }
+            if (persisted === "deferred") {
+              console.warn(`[gmcp] Tailscale Funnel active at ${res.publicUrl}, but settings could not be persisted yet; watchdog will retry`);
               return;
             }
             logger(`[gmcp] Tailscale Funnel active at ${res.publicUrl}`);
