@@ -27,7 +27,7 @@ Ceilings match `docs/GMcp_WP7_Modularization_Plan.md` §8 Gate `G12` verbatim.
 | `shutdownMs` (`POST /api/admin/server/stop` -> exit `0`) | **267 ms** | 262 ms | Run A (2-repo full lifecycle) | `< 5,000 ms` and `<= baseline + 250 ms` |
 | `orphans` (surviving processes after stop) | **0** | 0 | Run A & Run B | `0` (strict) |
 | `webuiTabSwitchMs` (10 `repo-alpha` <-> `repo-beta` switches) | **83 ms median** / **235 ms p95** | 69 ms median / 182 ms p95 | Run A (2-repo full lifecycle) | `<= max(baseline + 50 ms, baseline * 1.20)` and `< 500 ms` |
-| `webuiFileOpenMs` (5 file opens in Monaco `FileViewer`) | **140 ms median** / **227 ms p95** | — | Run B (1-repo 5-file open) | `<= max(baseline + 50 ms, baseline * 1.20)` and `< 500 ms` |
+| `webuiFileOpenMs` (5 file opens in Pierre `FileViewer`) | **140 ms median** / **227 ms p95** | — | Run B (1-repo 5-file open) | `<= max(baseline + 50 ms, baseline * 1.20)` and `< 500 ms` |
 | `browserJsHeapMb` (`Performance.getMetrics` `JSHeapUsedSize`) | **10.52 MB** | 10.48 MB | Run A (2-repo full lifecycle) | `<= baseline + 25 MB` (no monotonic leak after GC) |
 
 ## 3. Raw Samples
@@ -37,12 +37,12 @@ Ceilings match `docs/GMcp_WP7_Modularization_Plan.md` §8 Gate `G12` verbatim.
   - `instanceIdAfter`: `01a2cb37-6b32-72b8-832e-d14ece4b3219`
   - `exitCode`: `0`, `orphans`: `0`
   - WebUI repo switch samples (ms, 10 `repo-alpha` <-> `repo-beta` switches): `[235, 92, 98, 63, 27, 65, 73, 93, 71, 134]`
-- **Run B — Dedicated Monaco `FileViewer` open workload (1 isolated temp Git repo, 5 root files: `README.md`, `file-1.ts`..`file-4.ts`):**
+- **Run B — Dedicated Pierre (`@pierre/diffs`) `FileViewer` open workload (1 isolated temp Git repo, 5 root files: `README.md`, `file-1.ts`..`file-4.ts`):**
   - WebUI file open samples (ms): `[140, 76, 162, 227, 79]`
   - `exitCode`: `0`, `orphans`: `0`
 
 ## 4. Methodology & WP7-D Reproducibility Note
 
 1. **Run A (2-repo lifecycle, RAM, repo-switch & JS heap):** Spawned compiled `655f745` executable supervised (stripping inherited `GMCP_SUPERVISED` / `GMCP_JOB_BARRIER` / `GMCP_NO_SUPERVISOR`) against an empty temp `GMCP_DATA_DIR` and ephemeral port; measured `coldStartupMs` to `GET /health` HTTP `200`; slept 2s and summed `WorkingSet64` across supervisor + worker (`idleRamMb`); verified `autoStartTailscaleFunnel === false` via `GET /api/admin/state`; registered 2 isolated temp Git repositories (`repo-alpha`, `repo-beta`); executed 40 batched Admin API calls (`repos`, `files`, `file`, `git/status`, `git/changes`, `storage/status`); opened `/admin` in isolated headless Edge (`1440x900`) over raw CDP, measured 10 `repo-alpha` <-> `repo-beta` switches, read `JSHeapUsedSize` and `activeRamMb`; then triggered `POST /api/admin/server/restart` (`restartMs` to new `instanceId`) and `POST /api/admin/server/stop` (`shutdownMs` to exit `0` and `0` orphans).
-2. **Run B (Monaco `FileViewer` open latency):** Measured separately against the same compiled `655f745` executable with 1 isolated temp Git repo (`repo-alpha`, 5 root files) in headless Edge (`1440x900`), waiting on the `FileViewer` header + Monaco cursor indicator (`Ln 1, Col 1`) for each file click.
+2. **Run B (Pierre `FileViewer` open latency):** Measured separately against the same compiled `655f745` executable with 1 isolated temp Git repo (`repo-alpha`, 5 root files) in headless Edge (`1440x900`), waiting on the `FileViewer` header + Monaco cursor indicator (`Ln 1, Col 1`) for each file click.
 3. **WP7-D Unified Benchmark (`scripts/wp7-bench.ts`):** Temporary `%TEMP%` baseline scripts were cleaned up after recording this snapshot. In WP7-D, the committed `scripts/wp7-bench.ts` harness will execute a single unified workload identically against compiled `655f745` and compiled post-WP7 `HEAD` so Gate `G12` comparisons have zero harness drift.

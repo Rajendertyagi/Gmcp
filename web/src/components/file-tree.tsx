@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronRight,
   ChevronDown,
@@ -36,6 +36,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { createRepoRequestGuard } from "@/lib/repo-request-guard";
 import { cn, fmtBytes } from "@/lib/utils";
 
 export interface GitChangeFile {
@@ -177,19 +178,34 @@ export function FileTree({
   const [promptError, setPromptError] = useState<string | null>(null);
   const [promptBusy, setPromptBusy] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<MenuTarget | null>(null);
+  const guardRef = useRef(createRepoRequestGuard(repoId));
+
+  useLayoutEffect(() => {
+    const guard = guardRef.current;
+    guard.activateRepo(repoId);
+    return () => {
+      guard.invalidate();
+    };
+  }, [repoId]);
 
   const loadDir = useCallback(
     async (dirPath: string) => {
+      if (!guardRef.current.canStartRequest(repoId)) return;
+      const token = guardRef.current.beginChannel(`dir:${dirPath}`, repoId);
       setLoadingDir(dirPath);
       try {
         const res = await api<{ entries: FileEntry[] }>(
-          `/api/admin/repos/${encodeURIComponent(repoId)}/files?path=${encodeURIComponent(dirPath)}`,
+          `/api/admin/repos/${encodeURIComponent(token.repoId)}/files?path=${encodeURIComponent(dirPath)}`,
         );
+        if (!guardRef.current.isChannelCurrent(token)) return;
         setCache((prev) => ({ ...prev, [dirPath]: res.entries }));
       } catch {
+        if (!guardRef.current.isChannelCurrent(token)) return;
         // leave empty on failure
       } finally {
-        setLoadingDir((cur) => (cur === dirPath ? null : cur));
+        if (guardRef.current.isChannelCurrent(token)) {
+          setLoadingDir((cur) => (cur === dirPath ? null : cur));
+        }
       }
     },
     [repoId],
@@ -221,6 +237,7 @@ export function FileTree({
   }, [gitFiles]);
 
   const toggleDir = (dirPath: string) => {
+    if (!guardRef.current.canStartRequest(repoId)) return;
     setExpanded((prev) => {
       const next = new Set(prev);
       if (next.has(dirPath)) {
@@ -234,12 +251,14 @@ export function FileTree({
   };
 
   const refreshAll = () => {
+    if (!guardRef.current.canStartRequest(repoId)) return;
     const openDirs = [...expanded];
     setCache({});
     for (const d of openDirs) void loadDir(d);
   };
 
   const refreshDirs = async (dirs: string[]) => {
+    if (!guardRef.current.canStartRequest(repoId)) return;
     const unique = [...new Set(dirs.map((d) => d || "."))];
     await Promise.all(unique.map((d) => loadDir(d)));
   };
@@ -269,18 +288,25 @@ export function FileTree({
   };
 
   const runReveal = async (relPath: string) => {
+    if (!guardRef.current.canStartRequest(repoId)) return;
+    const gen = guardRef.current.currentGenerationToken();
     try {
       await callManage({ action: "reveal", path: relPath });
     } catch (err) {
+      if (!guardRef.current.isGenerationCurrent(gen)) return;
       toast.error(err instanceof Error ? err.message : "Reveal in Explorer failed");
     }
   };
 
   const runDuplicate = async (target: MenuTarget) => {
+    if (!guardRef.current.canStartRequest(repoId)) return;
+    const gen = guardRef.current.currentGenerationToken();
     try {
       const res = await callManage({ action: "duplicate", path: target.path });
+      if (!guardRef.current.isGenerationCurrent(gen)) return;
       const createdPath = res.to ?? target.path;
       await refreshDirs([parentDirOf(target.path)]);
+      if (!guardRef.current.isGenerationCurrent(gen)) return;
       toast.success(`Duplicated to ${createdPath}`);
       if (res.warning) toast.warning(res.warning);
       onFileMutated?.({
@@ -290,13 +316,17 @@ export function FileTree({
         isDir: target.isDir,
       });
     } catch (err) {
+      if (!guardRef.current.isGenerationCurrent(gen)) return;
       toast.error(err instanceof Error ? err.message : "Duplicate failed");
     }
   };
 
   const runDelete = async (target: MenuTarget) => {
+    if (!guardRef.current.canStartRequest(repoId)) return;
+    const gen = guardRef.current.currentGenerationToken();
     try {
       const res = await callManage({ action: "delete", path: target.path, recursive: target.isDir });
+      if (!guardRef.current.isGenerationCurrent(gen)) return;
       if (target.isDir) {
         setExpanded((prev) => {
           const next = new Set<string>();
@@ -314,10 +344,12 @@ export function FileTree({
         });
       }
       await refreshDirs([parentDirOf(target.path)]);
+      if (!guardRef.current.isGenerationCurrent(gen)) return;
       toast.success(res.recycled ? `Moved ${target.name} to Recycle Bin` : `Deleted ${target.name}`);
       if (res.warning) toast.warning(res.warning);
       onFileMutated?.({ action: "delete", path: target.path, isDir: target.isDir });
     } catch (err) {
+      if (!guardRef.current.isGenerationCurrent(gen)) return;
       toast.error(err instanceof Error ? err.message : "Delete failed");
     }
   };
@@ -329,31 +361,36 @@ export function FileTree({
   };
 
   const submitPrompt = async () => {
-    if (!prompt) return;
+    if (!prompt || !guardRef.current.canStartRequest(repoId)) return;
     const trimmed = promptValue.trim();
     const validationError = validateEntryName(trimmed);
     if (validationError) {
       setPromptError(validationError);
       return;
     }
+    const gen = guardRef.current.currentGenerationToken();
     setPromptError(null);
     setPromptBusy(true);
     try {
       if (prompt.kind === "create") {
         const rel = joinRelPath(prompt.parentDir, trimmed);
         const res = await callManage({ action: "create", path: rel });
+        if (!guardRef.current.isGenerationCurrent(gen)) return;
         const created = res.path ?? rel;
         setExpanded((prev) => new Set(prev).add(prompt.parentDir));
         await refreshDirs([prompt.parentDir, parentDirOf(created)]);
+        if (!guardRef.current.isGenerationCurrent(gen)) return;
         toast.success(`Created ${created}`);
         onFileMutated?.({ action: "create", path: created, isDir: false });
         onSelectFile(created);
       } else if (prompt.kind === "mkdir") {
         const rel = joinRelPath(prompt.parentDir, trimmed);
         const res = await callManage({ action: "mkdir", path: rel });
+        if (!guardRef.current.isGenerationCurrent(gen)) return;
         const created = res.path ?? rel;
         setExpanded((prev) => new Set(prev).add(prompt.parentDir));
         await refreshDirs([prompt.parentDir, parentDirOf(created)]);
+        if (!guardRef.current.isGenerationCurrent(gen)) return;
         toast.success(`Created folder ${created}`);
         onFileMutated?.({ action: "mkdir", path: created, isDir: true });
       } else {
@@ -364,6 +401,7 @@ export function FileTree({
           return;
         }
         const res = await callManage({ action: "rename", path: target.path, newPath: rel });
+        if (!guardRef.current.isGenerationCurrent(gen)) return;
         const renamedTo = res.to ?? rel;
         const dirsToRefresh = [parentDirOf(target.path), parentDirOf(renamedTo)];
         if (target.isDir) {
@@ -392,6 +430,7 @@ export function FileTree({
           });
         }
         await refreshDirs(dirsToRefresh);
+        if (!guardRef.current.isGenerationCurrent(gen)) return;
         toast.success(`Renamed to ${renamedTo}`);
         if (res.warning) toast.warning(res.warning);
         onFileMutated?.({
@@ -403,9 +442,12 @@ export function FileTree({
       }
       setPrompt(null);
     } catch (err) {
+      if (!guardRef.current.isGenerationCurrent(gen)) return;
       toast.error(err instanceof Error ? err.message : "Operation failed");
     } finally {
-      setPromptBusy(false);
+      if (guardRef.current.isGenerationCurrent(gen)) {
+        setPromptBusy(false);
+      }
     }
   };
 

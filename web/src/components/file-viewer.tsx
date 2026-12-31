@@ -50,6 +50,7 @@ export function FileViewer({
   onReload,
   onViewDiff,
   onDirtyChange,
+  onEditRevision,
   onClose,
 }: {
   path: string;
@@ -60,10 +61,11 @@ export function FileViewer({
   isBinary?: boolean;
   readOnlyReason?: string | null;
   gitChange?: GitChangeFile | undefined;
-  onSave?: (nextContent: string) => Promise<void>;
+  onSave?: (nextContent: string, editEpoch?: number) => Promise<void>;
   onReload?: () => Promise<void>;
   onViewDiff?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
+  onEditRevision?: () => void;
   onClose?: () => void;
 }) {
   const [wrap, setWrap] = useState(false);
@@ -73,6 +75,10 @@ export function FileViewer({
   const [resetGen, setResetGen] = useState(0);
   const [editorStatus, setEditorStatus] = useState<PierreEditorStatus | null>(null);
   const editorHandleRef = useRef<PierreFileEditorHandle | null>(null);
+  const editEpochRef = useRef(0);
+  const lastLoadIdentityRef = useRef({ path, loadVersion });
+  const onEditRevisionRef = useRef(onEditRevision);
+  onEditRevisionRef.current = onEditRevision;
 
   const ext = path.slice(path.lastIndexOf(".")).toLowerCase();
   const isCsv = ext === ".csv" || ext === ".tsv";
@@ -84,8 +90,28 @@ export function FileViewer({
   const readOnly = Boolean(effectiveReadOnlyReason);
   const dirty = !readOnly && draft !== content;
 
+  // Refs for stable callbacks inside Ctrl+S save handler
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const contentRef = useRef(content);
+  contentRef.current = content;
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
+  const savingRef = useRef(saving);
+  savingRef.current = saving;
+  const onSaveRef = useRef(onSave);
+  onSaveRef.current = onSave;
+
   useEffect(() => {
-    setDraft(content);
+    const prev = lastLoadIdentityRef.current;
+    const fileOrLoadChanged = prev.path !== path || prev.loadVersion !== loadVersion;
+    lastLoadIdentityRef.current = { path, loadVersion };
+    if (fileOrLoadChanged) {
+      editEpochRef.current += 1;
+      setDraft(content);
+    } else if (draftRef.current === content) {
+      setDraft(content);
+    }
   }, [path, content, loadVersion]);
 
   useEffect(() => {
@@ -102,30 +128,27 @@ export function FileViewer({
     [isCsv, draft, ext],
   );
 
-  // Refs for stable callbacks inside Ctrl+S save handler
-  const draftRef = useRef(draft);
-  draftRef.current = draft;
-  const contentRef = useRef(content);
-  contentRef.current = content;
-  const readOnlyRef = useRef(readOnly);
-  readOnlyRef.current = readOnly;
-  const savingRef = useRef(saving);
-  savingRef.current = saving;
-  const onSaveRef = useRef(onSave);
-  onSaveRef.current = onSave;
+  const handleDraftChange = (nextDraft: string) => {
+    editEpochRef.current += 1;
+    onEditRevisionRef.current?.();
+    setDraft(nextDraft);
+  };
 
   const triggerSave = async () => {
     if (readOnlyRef.current || savingRef.current || !onSaveRef.current) return;
     if (draftRef.current === contentRef.current) return;
+    const saveEpoch = editEpochRef.current;
     setSaving(true);
     try {
-      await onSaveRef.current(draftRef.current);
+      await onSaveRef.current(draftRef.current, saveEpoch);
     } finally {
       setSaving(false);
     }
   };
 
   const handleRevert = () => {
+    editEpochRef.current += 1;
+    onEditRevisionRef.current?.();
     setDraft(content);
     setResetGen((g) => g + 1);
   };
@@ -325,7 +348,7 @@ export function FileViewer({
               resetKey={`${path}:${loadVersion}:${resetGen}`}
               editStateKey={editStateKey ? `${editStateKey}:${resetGen}` : undefined}
               editorRef={editorHandleRef}
-              onChange={setDraft}
+              onChange={handleDraftChange}
               onSaveShortcut={() => void triggerSave()}
               onStatusChange={setEditorStatus}
               className={isCsv && csvMode === "table" && csvRows.length > 0 ? "hidden" : undefined}

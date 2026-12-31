@@ -477,13 +477,18 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
     const gitPol2 = await getJson("/api/admin/git/policy", "token-v2");
     expect((gitPol2.policy as { protectedBranches: string[] }).protectedBranches).toContain("main-v2");
 
-    // Verify live configStore getter on WP7-A domain module hits swapped cfg-v2 store
+    // Verify live configStore getter on WP7-A domain module AND composed git action routes hit swapped cfg-v2 store
     const toggleRes = await (routes["/api/admin/tools/toggle"] as RouteMethodMap).POST!(
       makeAdminReq("/api/admin/tools/toggle", "POST", "token-v2", { tool: "read_file", enabled: true }),
       mockServer,
     );
     expect(toggleRes.status).toBe(200);
-    expect(configStoreUpdates).toEqual(["cfg-v2"]);
+    const savePolRes = await (routes["/api/admin/git/policy"] as RouteMethodMap).POST!(
+      makeAdminReq("/api/admin/git/policy", "POST", "token-v2", { protectedBranches: ["main-v2", "release/*"] }),
+      mockServer,
+    );
+    expect(savePolRes.status).toBe(200);
+    expect(configStoreUpdates).toEqual(["cfg-v2", "cfg-v2"]);
   });
 
   test("closes SSE streams during SQLite restore drain and allows clean reconnection post-restore", async () => {

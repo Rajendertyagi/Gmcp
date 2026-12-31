@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   FileDiff,
@@ -14,6 +14,7 @@ import {
   type GitChangeFile,
   type GitRepoStatus,
 } from "@/lib/api/git";
+import { createRepoRequestGuard } from "@/lib/repo-request-guard";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { GitBranchesTab } from "./GitBranchesTab";
@@ -62,19 +63,31 @@ export function GitPanel({
   const [changeFiles, setChangeFiles] = useState<GitChangeFile[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const guardRef = useRef(createRepoRequestGuard(repoId));
+
+  useLayoutEffect(() => {
+    const guard = guardRef.current;
+    guard.activateRepo(repoId);
+    return () => {
+      guard.invalidate();
+    };
+  }, [repoId]);
 
   useEffect(() => {
     if (focusPath) setSubTab("changes");
   }, [focusPath]);
 
   const loadState = useCallback(async () => {
+    if (!guardRef.current.canStartRequest(repoId)) return;
+    const token = guardRef.current.beginChannel("gitState", repoId);
     setLoading(true);
     setError(null);
     try {
       const [statusRes, changesRes] = await Promise.all([
-        fetchRepoGitStatus(repoId),
-        fetchRepoGitChanges(repoId).catch(() => null),
+        fetchRepoGitStatus(token.repoId),
+        fetchRepoGitChanges(token.repoId).catch(() => null),
       ]);
+      if (!guardRef.current.isChannelCurrent(token)) return;
       setStatus(statusRes.status);
       setIsProtected(Boolean(statusRes.isProtected));
       const files = changesRes?.files ?? [];
@@ -85,9 +98,12 @@ export function GitPanel({
         files,
       });
     } catch (err) {
+      if (!guardRef.current.isChannelCurrent(token)) return;
       setError(err instanceof Error ? err.message : "Failed to load Git status");
     } finally {
-      setLoading(false);
+      if (guardRef.current.isChannelCurrent(token)) {
+        setLoading(false);
+      }
     }
   }, [repoId, onGitStateChange]);
 

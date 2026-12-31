@@ -644,17 +644,31 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
     });
   };
 
-  const actionRoutes = deps.config
-    ? createAdminGitActionRoutes({
-        get repos() { return deps.repos; },
-        get config() { return deps.config!; },
-        ...(deps.configStore ? { get configStore() { return deps.configStore; } } : {}),
-        ...(deps.audit ? { get audit() { return deps.audit; } } : {}),
-        gitService: deps.gitService ?? new GitService(),
-        gitApprovals: deps.gitApprovals ?? new GitApprovalQueue(),
-        guard,
-      })
-    : {};
+  let actionRoutes: Record<string, unknown> = {};
+  if (deps.config) {
+    const actionDeps: Parameters<typeof createAdminGitActionRoutes>[0] = {
+      get repos() { return deps.repos; },
+      get config() { return deps.config!; },
+      gitService: deps.gitService ?? new GitService(),
+      gitApprovals: deps.gitApprovals ?? new GitApprovalQueue(),
+      guard,
+    };
+    if (deps.configStore !== undefined) {
+      Object.defineProperty(actionDeps, "configStore", {
+        enumerable: true,
+        configurable: true,
+        get: () => deps.configStore,
+      });
+    }
+    if (deps.audit !== undefined) {
+      Object.defineProperty(actionDeps, "audit", {
+        enumerable: true,
+        configurable: true,
+        get: () => deps.audit,
+      });
+    }
+    actionRoutes = createAdminGitActionRoutes(actionDeps);
+  }
 
   return {
     ...actionRoutes,
