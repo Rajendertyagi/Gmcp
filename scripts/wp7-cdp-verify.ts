@@ -517,18 +517,37 @@ async function main() {
     );
     fileOpenLatencies.push(Math.round((performance.now() - tOpen1) * 100) / 100);
 
-    // Type into Pierre editor via real CDP mouse click + Input.insertText
-    const box = await cdp.eval<{ x: number; y: number } | null>(`(() => {
-      const host = document.querySelector(".pierre-editor-host");
-      if (!host) return null;
-      const r = host.getBoundingClientRect();
-      return { x: Math.round(r.left + Math.min(120, r.width / 2)), y: Math.round(r.top + Math.min(40, r.height / 2)) };
-    })()`);
-    if (!box) throw new Error("Could not find .pierre-editor-host bounding box");
+    const readPierreEditorText = async (): Promise<string> =>
+      cdp!.eval<string>(`(() => {
+        const host = document.querySelector(".pierre-editor-host");
+        if (!host) return "";
+        const parts = [];
+        const walk = (node) => {
+          if (!node) return;
+          if (node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement) parts.push(node.value);
+          if (node.textContent) parts.push(node.textContent);
+          if (node.shadowRoot) walk(node.shadowRoot);
+          for (const child of node.children ?? []) walk(child);
+        };
+        walk(host);
+        return parts.join(" ");
+      })()`);
 
-    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: 1 });
-    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: box.x, y: box.y, button: "left", clickCount: 1 });
-    await Bun.sleep(150);
+    const clickPierreEditor = async () => {
+      const box = await cdp!.eval<{ x: number; y: number } | null>(`(() => {
+        const host = document.querySelector(".pierre-editor-host");
+        if (!host) return null;
+        const r = host.getBoundingClientRect();
+        return { x: Math.round(r.left + Math.min(120, r.width / 2)), y: Math.round(r.top + Math.min(40, r.height / 2)) };
+      })()`);
+      if (!box) throw new Error("Could not find .pierre-editor-host bounding box");
+      await cdp!.send("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: 1 });
+      await cdp!.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: box.x, y: box.y, button: "left", clickCount: 1 });
+      await Bun.sleep(150);
+    };
+
+    // Type into Pierre editor via real CDP mouse click + Input.insertText
+    await clickPierreEditor();
     await cdp.send("Input.insertText", { text: "DRAFT_V1_" });
 
     await waitFor(
@@ -537,6 +556,52 @@ async function main() {
       5_000,
       "Unsaved badge after edit",
     );
+
+    // G8: Verify @pierre/diffs Ctrl+Z undo & Ctrl+Y / Ctrl+Shift+Z redo
+    await cdp.send("Input.dispatchKeyEvent", {
+      type: "rawKeyDown",
+      modifiers: 2,
+      key: "z",
+      code: "KeyZ",
+      windowsVirtualKeyCode: 90,
+      commands: ["undo"],
+    });
+    await cdp.send("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      modifiers: 2,
+      key: "z",
+      code: "KeyZ",
+      windowsVirtualKeyCode: 90,
+    });
+    await waitFor(
+      async () => !(await readPierreEditorText()).includes("DRAFT_V1_"),
+      Boolean,
+      5_000,
+      "G8 undo removes DRAFT_V1_",
+    );
+
+    await cdp.send("Input.dispatchKeyEvent", {
+      type: "rawKeyDown",
+      modifiers: 2,
+      key: "y",
+      code: "KeyY",
+      windowsVirtualKeyCode: 89,
+      commands: ["redo"],
+    });
+    await cdp.send("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      modifiers: 2,
+      key: "y",
+      code: "KeyY",
+      windowsVirtualKeyCode: 89,
+    });
+    await waitFor(
+      async () => (await readPierreEditorText()).includes("DRAFT_V1_"),
+      Boolean,
+      5_000,
+      "G8 redo restores DRAFT_V1_",
+    );
+    const undoRedoVerified = true;
 
     // G7(c): Newer-draft-during-save preservation (editEpoch guard)
     await cdp.send("Fetch.enable", {
@@ -571,27 +636,14 @@ async function main() {
 
     const stillUnsavedAfterInFlightEdit = await cdp.eval<boolean>(`(document.body?.innerText ?? "").includes("Unsaved")`);
     const diskAfterFirstSave = readFileSync(join(repoAlphaDir, "alpha-1.txt"), "utf8");
-    const editorDraftContainsNewer = await cdp.eval<boolean>(`(() => {
-      const host = document.querySelector(".pierre-editor-host");
-      if (!host) return false;
-      const parts = [];
-      const walk = (node) => {
-        if (!node) return;
-        if (node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement) parts.push(node.value);
-        if (node.textContent) parts.push(node.textContent);
-        if (node.shadowRoot) walk(node.shadowRoot);
-        for (const child of node.children ?? []) walk(child);
-      };
-      walk(host);
-      return parts.join(" ").includes("NEWER_V2_");
-    })()`);
+    const editorDraftContainsNewer = (await readPierreEditorText()).includes("NEWER_V2_");
     if (!stillUnsavedAfterInFlightEdit || !diskAfterFirstSave.includes("DRAFT_V1_") || diskAfterFirstSave.includes("NEWER_V2_") || !editorDraftContainsNewer) {
       throw new Error(
         `G7(c) failed: stillUnsaved=${stillUnsavedAfterInFlightEdit}, editorDraftContainsNewer=${editorDraftContainsNewer}, disk=${JSON.stringify(diskAfterFirstSave)}`,
       );
     }
 
-    // G7(d): Modify file externally on disk to trigger 409 SHA_CONFLICT dialog
+    // G7(d) / G8: Modify file externally on disk to trigger 409 SHA_CONFLICT dialog -> Reload from disk
     writeFileSync(join(repoAlphaDir, "alpha-1.txt"), "external-disk-change\n", "utf8");
     await cdp.eval(`(() => {
       const b = [...document.querySelectorAll("button")].find((el) => el.textContent?.trim() === "Save");
@@ -601,7 +653,7 @@ async function main() {
       () => cdp!.eval<boolean>(`(document.body?.innerText ?? "").includes("File changed on disk")`),
       Boolean,
       8_000,
-      "409 FileConflictDialog",
+      "409 FileConflictDialog (reload path)",
     );
     const conflictDialogVerified = true;
     // Click Reload from disk to cleanly resolve
@@ -609,7 +661,50 @@ async function main() {
       const b = [...document.querySelectorAll("button")].find((el) => el.textContent?.includes("Reload from disk"));
       b?.click();
     })()`);
-    await Bun.sleep(200);
+    await waitFor(
+      async () =>
+        (await readPierreEditorText()).includes("external-disk-change") &&
+        !(await cdp!.eval<boolean>(`(document.body?.innerText ?? "").includes("Unsaved")`)),
+      Boolean,
+      8_000,
+      "Reload from disk updates editor and clears Unsaved",
+    );
+
+    // G8: Trigger 409 SHA_CONFLICT again and verify Force Overwrite writes editor draft to disk
+    await clickPierreEditor();
+    await cdp.send("Input.insertText", { text: "FORCE_V3_" });
+    await waitFor(
+      () => cdp!.eval<boolean>(`(document.body?.innerText ?? "").includes("Unsaved")`),
+      Boolean,
+      5_000,
+      "Unsaved badge before force-overwrite conflict",
+    );
+    writeFileSync(join(repoAlphaDir, "alpha-1.txt"), "external-disk-change-2\n", "utf8");
+    await cdp.eval(`(() => {
+      const b = [...document.querySelectorAll("button")].find((el) => el.textContent?.trim() === "Save");
+      b?.click();
+    })()`);
+    await waitFor(
+      () => cdp!.eval<boolean>(`(document.body?.innerText ?? "").includes("File changed on disk")`),
+      Boolean,
+      8_000,
+      "409 FileConflictDialog (force-overwrite path)",
+    );
+    await cdp.eval(`(() => {
+      const b = [...document.querySelectorAll("button")].find((el) => el.textContent?.includes("Force Overwrite"));
+      b?.click();
+    })()`);
+    await waitFor(
+      () => cdp!.eval<boolean>(`!(document.body?.innerText ?? "").includes("Unsaved")`),
+      Boolean,
+      8_000,
+      "Force Overwrite clears Unsaved badge",
+    );
+    const diskAfterForceOverwrite = readFileSync(join(repoAlphaDir, "alpha-1.txt"), "utf8");
+    if (!diskAfterForceOverwrite.includes("FORCE_V3_") || diskAfterForceOverwrite.includes("external-disk-change-2")) {
+      throw new Error(`G8 Force Overwrite failed: disk=${JSON.stringify(diskAfterForceOverwrite)}`);
+    }
+    const forceOverwriteVerified = true;
 
     // Collect Performance JS heap metric
     const perfMetrics = await cdp.send("Performance.getMetrics");
@@ -630,6 +725,8 @@ async function main() {
         G7_intraRepoFileRace: true,
         G7_newerDraftPreservedDuringSave: stillUnsavedAfterInFlightEdit,
         G7_pierreConflictDialog: conflictDialogVerified,
+        G8_pierreUndoRedo: undoRedoVerified,
+        G8_pierreConflictForceOverwrite: forceOverwriteVerified,
       },
       metrics: {
         consoleErrors: consoleErrors.length,
