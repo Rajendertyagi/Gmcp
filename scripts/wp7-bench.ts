@@ -23,6 +23,7 @@ import {
   buildCleanEnv,
   collectPostGcMetrics,
   connectPageCdp,
+  fetchWithTimeout,
   formatBinarySize,
   getProcessTreeRamMiB,
   initGitRepo,
@@ -120,6 +121,11 @@ async function main() {
 
     await Bun.sleep(2000);
     const idleTree = getProcessTreeRamMiB(serverProc.pid);
+    if (idleTree.mode !== "tree" || idleTree.count < 2) {
+      throw new Error(
+        `Combined supervisor/worker process-tree measurement required for idle RAM (got mode=${idleTree.mode}, count=${idleTree.count})`,
+      );
+    }
 
     const adminToken = await readAdminTokenFromDataDir(dataDir);
     const authHeaders = {
@@ -170,7 +176,7 @@ async function main() {
     ];
     for (let batch = 0; batch < 5; batch++) {
       await Promise.all(
-        endpoints.map((ep) => fetch(`${baseUrl}${ep}`, { headers: authHeaders }).then((r) => r.text())),
+        endpoints.map((ep) => fetchWithTimeout(`${baseUrl}${ep}`, { headers: authHeaders }, 10_000).then((r) => r.text())),
       );
     }
 
@@ -224,12 +230,18 @@ async function main() {
     const fileOpenSamples: number[] = [];
     for (const fileName of fileNames) {
       const t0 = performance.now();
-      const clicked = await cdp.eval<boolean>(`(() => {
-        const b = [...document.querySelectorAll("button")].find((el) => el.textContent?.trim().startsWith(${JSON.stringify(fileName)}));
-        if (!b) return false;
-        b.click();
-        return true;
-      })()`);
+      const clicked = await waitFor(
+        () =>
+          cdp!.eval<boolean>(`(() => {
+            const b = [...document.querySelectorAll("button")].find((el) => el.textContent?.trim().startsWith(${JSON.stringify(fileName)}));
+            if (!b) return false;
+            b.click();
+            return true;
+          })()`),
+        Boolean,
+        5_000,
+        `FileTree entry clickable: ${fileName}`,
+      );
       if (!clicked) throw new Error(`FileTree entry not found: ${fileName}`);
       await waitFor(
         () =>
@@ -245,7 +257,11 @@ async function main() {
 
     const postGcAfter = await collectPostGcMetrics(cdp);
     const activeTree = getProcessTreeRamMiB(serverProc.pid);
-
+    if (activeTree.mode !== "tree" || activeTree.count < 2) {
+      throw new Error(
+        `Combined supervisor/worker process-tree measurement required for active RAM (got mode=${activeTree.mode}, count=${activeTree.count})`,
+      );
+    }
     // Restart timing
     const tRestart = performance.now();
     await fetch(`${baseUrl}/api/admin/server/restart`, { method: "POST", headers: authHeaders });
@@ -300,12 +316,15 @@ async function main() {
         coldStartupMs,
         idleRamMiB: idleTree.ramMiB,
         idleProcCount: idleTree.count,
+        idleProcMode: idleTree.mode,
         activeRamMiB: activeTree.ramMiB,
         activeProcCount: activeTree.count,
+        activeProcMode: activeTree.mode,
         restartMs,
         shutdownMs,
         exitCode,
         orphans: postStopTree.count,
+        postStopProcMode: postStopTree.mode,
         repoSwitchCount: G12_REPO_SWITCH_COUNT,
         webuiTabSwitchMedianMs: median(repoSwitchSamples),
         webuiTabSwitchP95Ms: p95(repoSwitchSamples),

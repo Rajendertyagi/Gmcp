@@ -16,6 +16,7 @@ function makeSample(overrides: Partial<SoakSample> = {}): SoakSample {
     elapsedMs: 1_000,
     serverRamMiB: 80,
     procCount: 2,
+    procMeasurementMode: "tree",
     browserJsHeapMiB: 12,
     browserNodes: 400,
     browserEventListeners: 30,
@@ -50,6 +51,13 @@ function makeHealthyTunnelReport(
     },
     backupDeferral: {
       verified: true,
+      deferredDuringBackup: true,
+      healAttemptsDuringBackup: 0,
+      spawnDeltaDuringBackup: 0,
+      rescheduledTimerCount: 1,
+      rescheduledDelayMs: 500,
+      recoveredAfterTimer: true,
+      backupGenerationId: "gen-test-001",
       backupCountAfter: 1,
       maintenanceStateAfter: "idle",
       hasUnresolvedJournalsAfter: false,
@@ -212,6 +220,41 @@ describe("evaluateSoakReport", () => {
     expect(result.failures.some((f) => f.includes("dbGrowthBytes"))).toBe(true);
     expect(result.failures.some((f) => f.includes("maxWalBytes"))).toBe(true);
   });
+
+  test("rejects failed samples, unsuccessful GC, missing metrics, non-tree fallback, incomplete runs, and unverified goal cleanup", () => {
+    const samples = Array.from({ length: 8 }, (_, idx) =>
+      makeSample({
+        tick: idx + 1,
+        ok: idx !== 1,
+        gcCollected: idx !== 2,
+        procCount: idx === 3 ? 1 : 2,
+        procMeasurementMode: idx === 4 ? "root_fallback" : "tree",
+        browserJsHeapMiB: idx === 5 ? 0 : 12,
+      }),
+    );
+    const result = evaluateSoakReport({
+      samples,
+      walErrors: 0,
+      apiErrors: 0,
+      browserErrors: 0,
+      exitCode: 0,
+      orphans: 0,
+      durationTargetMs: 100_000,
+      durationActualMs: 50_000,
+      goalCleanupVerified: false,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.stats.failedSamples).toBe(1);
+    expect(result.stats.gcFailedSamples).toBe(1);
+    expect(result.stats.missingMetricSamples).toBe(2);
+    expect(result.stats.nonTreeSamples).toBe(1);
+    expect(result.failures.some((f) => f.includes("failedSamples"))).toBe(true);
+    expect(result.failures.some((f) => f.includes("gcFailedSamples"))).toBe(true);
+    expect(result.failures.some((f) => f.includes("missingMetricSamples"))).toBe(true);
+    expect(result.failures.some((f) => f.includes("nonTreeSamples"))).toBe(true);
+    expect(result.failures.some((f) => f.includes("goalCleanupVerified"))).toBe(true);
+    expect(result.failures.some((f) => f.includes("incompleteRun"))).toBe(true);
+  });
 });
 
 describe("evaluateTunnelSoakReport", () => {
@@ -228,6 +271,13 @@ describe("evaluateTunnelSoakReport", () => {
         hookCallCounts: { preflightCalls: 7, spawnCalls: 7, runCommandCalls: 0, probeCalls: 30 },
         backupDeferral: {
           verified: false,
+          deferredDuringBackup: false,
+          healAttemptsDuringBackup: 1,
+          spawnDeltaDuringBackup: 1,
+          rescheduledTimerCount: 0,
+          rescheduledDelayMs: null,
+          recoveredAfterTimer: false,
+          backupGenerationId: null,
           backupCountAfter: 0,
           maintenanceStateAfter: "backup",
           hasUnresolvedJournalsAfter: true,
@@ -240,6 +290,11 @@ describe("evaluateTunnelSoakReport", () => {
     expect(res.failures.some((f) => f.includes("cyclesRecovered"))).toBe(true);
     expect(res.failures.some((f) => f.includes("runCommandCalls"))).toBe(true);
     expect(res.failures.some((f) => f.includes("backup deferral"))).toBe(true);
+    expect(res.failures.some((f) => f.includes("deferredDuringBackup"))).toBe(true);
+    expect(res.failures.some((f) => f.includes("healAttemptsDuringBackup"))).toBe(true);
+    expect(res.failures.some((f) => f.includes("spawnDeltaDuringBackup"))).toBe(true);
+    expect(res.failures.some((f) => f.includes("rescheduled timer"))).toBe(true);
+    expect(res.failures.some((f) => f.includes("recoveredAfterTimer"))).toBe(true);
     expect(res.failures.some((f) => f.includes("maintenanceStateAfter"))).toBe(true);
     expect(res.failures.some((f) => f.includes("hasUnresolvedJournalsAfter"))).toBe(true);
     expect(res.failures.some((f) => f.includes("pendingUrlPersistAfter"))).toBe(true);

@@ -21,7 +21,10 @@ export interface CdpMessage {
 export class SimpleCdpSession {
   private ws: WebSocket;
   private nextId = 1;
-  private pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
+  private pending = new Map<
+    number,
+    { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
+  >();
   private listeners = new Map<string, Set<(params: Record<string, unknown>) => void>>();
 
   private constructor(ws: WebSocket) {
@@ -31,6 +34,7 @@ export class SimpleCdpSession {
       if (typeof msg.id === "number") {
         const entry = this.pending.get(msg.id);
         if (entry) {
+          clearTimeout(entry.timer);
           this.pending.delete(msg.id);
           if (msg.error) entry.reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
           else entry.resolve(msg.result ?? {});
@@ -46,20 +50,44 @@ export class SimpleCdpSession {
     };
   }
 
-  static async connect(wsUrl: string): Promise<SimpleCdpSession> {
+  static async connect(wsUrl: string, timeoutMs = 10_000): Promise<SimpleCdpSession> {
     const ws = new WebSocket(wsUrl);
     await new Promise<void>((resolveOk, reject) => {
-      ws.onopen = () => resolveOk();
-      ws.onerror = () => reject(new Error(`Failed to open CDP WebSocket: ${wsUrl}`));
+      const timer = setTimeout(() => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        reject(new Error(`Timed out after ${timeoutMs}ms opening CDP WebSocket: ${wsUrl}`));
+      }, timeoutMs);
+      ws.onopen = () => {
+        clearTimeout(timer);
+        resolveOk();
+      };
+      ws.onerror = () => {
+        clearTimeout(timer);
+        reject(new Error(`Failed to open CDP WebSocket: ${wsUrl}`));
+      };
     });
     return new SimpleCdpSession(ws);
   }
 
-  send(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  send(method: string, params: Record<string, unknown> = {}, timeoutMs = 15_000): Promise<Record<string, unknown>> {
     const id = this.nextId++;
     return new Promise((resolveOk, reject) => {
-      this.pending.set(id, { resolve: resolveOk, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve: resolveOk, reject, timer });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -87,6 +115,11 @@ export class SimpleCdpSession {
   }
 
   close(): void {
+    for (const [id, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error("CDP session closed"));
+      this.pending.delete(id);
+    }
     try {
       this.ws.close();
     } catch {
@@ -258,7 +291,26 @@ export function computeQuarterDrift(values: number[]): number {
   return round2(median(lastQ) - median(firstQ));
 }
 
-export function getProcessTreeRamMiB(rootPid: number): { ramMiB: number; count: number } {
+export type ProcessTreeMeasurementMode = "tree" | "root_fallback" | "gone" | "unavailable";
+
+export interface ProcessTreeRamResult {
+  ramMiB: number;
+  count: number;
+  mode: ProcessTreeMeasurementMode;
+}
+
+export async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 10_000,
+): Promise<Response> {
+  const signal = init.signal
+    ? AbortSignal.any([init.signal, AbortSignal.timeout(timeoutMs)])
+    : AbortSignal.timeout(timeoutMs);
+  return fetch(url, { ...init, signal });
+}
+
+export function getProcessTreeRamMiB(rootPid: number): ProcessTreeRamResult {
   const script = `
     $root = ${rootPid}
     $ErrorActionPreference = 'Stop'
@@ -284,13 +336,17 @@ export function getProcessTreeRamMiB(rootPid: number): { ramMiB: number; count: 
           $cnt++
         }
       }
-      Write-Output "$cnt|$([math]::Round($sum / 1MB, 2))"
+      if ($cnt -eq 0) {
+        Write-Output "gone|0|0"
+      } else {
+        Write-Output "tree|$cnt|$([math]::Round($sum / 1MB, 2))"
+      }
     } catch {
       $p = Get-Process -Id $root -ErrorAction SilentlyContinue
       if ($null -eq $p) {
-        Write-Output "0|0"
+        Write-Output "gone|0|0"
       } else {
-        Write-Output "1|$([math]::Round($p.WorkingSet64 / 1MB, 2))"
+        Write-Output "root_fallback|1|$([math]::Round($p.WorkingSet64 / 1MB, 2))"
       }
     }
   `;
@@ -306,13 +362,19 @@ export function getProcessTreeRamMiB(rootPid: number): { ramMiB: number; count: 
       // Try next available PowerShell binary
     }
   }
-  const [cntStr, mbStr] = stdoutText.split("|");
+  const parts = stdoutText.split("|");
+  if (parts.length !== 3) {
+    return { ramMiB: 0, count: 0, mode: "unavailable" };
+  }
+  const [modeRaw, cntStr, mbStr] = parts;
+  const mode: ProcessTreeMeasurementMode =
+    modeRaw === "tree" || modeRaw === "root_fallback" || modeRaw === "gone" ? modeRaw : "unavailable";
   const count = Number(cntStr);
   const ramMiB = Number(mbStr);
-  return {
-    count: Number.isFinite(count) ? count : 0,
-    ramMiB: Number.isFinite(ramMiB) ? ramMiB : 0,
-  };
+  if (!Number.isFinite(count) || !Number.isFinite(ramMiB)) {
+    return { ramMiB: 0, count: 0, mode: "unavailable" };
+  }
+  return { count, ramMiB, mode };
 }
 
 export function buildCleanEnv(dataDir: string, port: number): Record<string, string> {

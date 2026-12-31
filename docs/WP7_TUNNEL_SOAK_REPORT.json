@@ -1,7 +1,7 @@
 {
   "ok": true,
   "gate": "G13a-2",
-  "recordedAt": "2026-12-31T14:59:40.841Z",
+  "recordedAt": "2026-12-31T15:15:07.843Z",
   "isolated": true,
   "autoStartTailscaleFunnelDefault": false,
   "cyclesRequested": 6,
@@ -14,6 +14,13 @@
   },
   "backupDeferral": {
     "verified": true,
+    "deferredDuringBackup": true,
+    "healAttemptsDuringBackup": 0,
+    "spawnDeltaDuringBackup": 0,
+    "rescheduledTimerCount": 1,
+    "rescheduledDelayMs": 5000,
+    "recoveredAfterTimer": true,
+    "backupGenerationId": "20261231T151507Z-manual-7f94093e",
     "backupCountAfter": 1,
     "maintenanceStateAfter": "idle",
     "hasUnresolvedJournalsAfter": false,
@@ -40,7 +47,7 @@
       "spawnDelta": 1,
       "recoveredState": "healthy",
       "healAttemptsAfter": 0,
-      "durationMs": 313
+      "durationMs": 311
     },
     {
       "cycle": 2,
@@ -48,7 +55,7 @@
       "spawnDelta": 1,
       "recoveredState": "healthy",
       "healAttemptsAfter": 0,
-      "durationMs": 1217
+      "durationMs": 1218
     },
     {
       "cycle": 3,
@@ -72,7 +79,7 @@
       "spawnDelta": 2,
       "recoveredState": "healthy",
       "healAttemptsAfter": 0,
-      "durationMs": 1321,
+      "durationMs": 1320,
       "backoffEscalated": true
     },
     {
@@ -81,7 +88,7 @@
       "spawnDelta": 0,
       "recoveredState": "healthy",
       "healAttemptsAfter": 0,
-      "durationMs": 262,
+      "durationMs": 304,
       "backupVerified": true,
       "pendingUrlPersistAfter": false
     }

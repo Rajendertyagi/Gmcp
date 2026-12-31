@@ -92,6 +92,13 @@ export interface TunnelSoakReport {
   };
   backupDeferral: {
     verified: boolean;
+    deferredDuringBackup: boolean;
+    healAttemptsDuringBackup: number;
+    spawnDeltaDuringBackup: number;
+    rescheduledTimerCount: number;
+    rescheduledDelayMs: number | null;
+    recoveredAfterTimer: boolean;
+    backupGenerationId: string | null;
     backupCountAfter: number;
     maintenanceStateAfter: string;
     hasUnresolvedJournalsAfter: boolean;
@@ -132,16 +139,32 @@ export function evaluateTunnelSoakReport(report: Omit<TunnelSoakReport, "ok" | "
   if (report.hookCallCounts.probeCalls < 1) {
     failures.push(`probeCalls=${report.hookCallCounts.probeCalls} (expected >= 1)`);
   }
-  if (!report.backupDeferral.verified || report.backupDeferral.backupCountAfter < 1) {
+  const bd = report.backupDeferral;
+  if (!bd.verified || bd.backupCountAfter < 1 || !bd.backupGenerationId) {
     failures.push("backup deferral/completion check failed");
   }
-  if (report.backupDeferral.maintenanceStateAfter !== "idle") {
-    failures.push(`maintenanceStateAfter=${report.backupDeferral.maintenanceStateAfter} (expected idle)`);
+  if (!bd.deferredDuringBackup) {
+    failures.push("deferredDuringBackup=false (recovery was not proven deferred during backup_running)");
   }
-  if (report.backupDeferral.hasUnresolvedJournalsAfter) {
+  if (bd.healAttemptsDuringBackup !== 0) {
+    failures.push(`healAttemptsDuringBackup=${bd.healAttemptsDuringBackup} (expected 0)`);
+  }
+  if (bd.spawnDeltaDuringBackup !== 0) {
+    failures.push(`spawnDeltaDuringBackup=${bd.spawnDeltaDuringBackup} (expected 0)`);
+  }
+  if (bd.rescheduledTimerCount < 1 || bd.rescheduledDelayMs === null || bd.rescheduledDelayMs > 5_000) {
+    failures.push(`invalid rescheduled timer after backup deferral: count=${bd.rescheduledTimerCount}, delayMs=${String(bd.rescheduledDelayMs)}`);
+  }
+  if (!bd.recoveredAfterTimer) {
+    failures.push("recoveredAfterTimer=false (expected automatic recovery when follow-up timer fired)");
+  }
+  if (bd.maintenanceStateAfter !== "idle") {
+    failures.push(`maintenanceStateAfter=${bd.maintenanceStateAfter} (expected idle)`);
+  }
+  if (bd.hasUnresolvedJournalsAfter) {
     failures.push("hasUnresolvedJournalsAfter=true (expected false)");
   }
-  if (report.backupDeferral.pendingUrlPersistAfter) {
+  if (bd.pendingUrlPersistAfter) {
     failures.push("pendingUrlPersistAfter=true (expected false)");
   }
   if (!report.backoffEscalation.verified) {
@@ -294,7 +317,20 @@ async function main() {
     const observedBackoffDelays: number[] = [];
     let observedBackoffAttempts = 0;
     let backoffVerified = false;
-    let backupVerified = false;
+    let g9BackupDeferralResult: TunnelSoakReport["backupDeferral"] = {
+      verified: false,
+      deferredDuringBackup: false,
+      healAttemptsDuringBackup: -1,
+      spawnDeltaDuringBackup: -1,
+      rescheduledTimerCount: 0,
+      rescheduledDelayMs: null,
+      recoveredAfterTimer: false,
+      backupGenerationId: null,
+      backupCountAfter: 0,
+      maintenanceStateAfter: "not_run",
+      hasUnresolvedJournalsAfter: true,
+      pendingUrlPersistAfter: true,
+    };
 
     for (let i = 1; i <= cycles; i++) {
       const t0 = performance.now();
@@ -331,28 +367,127 @@ async function main() {
         cycleBackoffEscalated = backoffVerified;
         probeHealthy = true;
       } else if (i === cycles) {
-        // Dedicated backup deferral + eventual completion + recovery cycle
+        // Dedicated deterministic G9 backup-deferral proof (reusing tests/lifecycle-recovery.test.ts G9 pattern)
         mode = "backup_deferral_during_recovery";
-        probeHealthy = false;
-        const backupPromise = fetch(`http://127.0.0.1:${srv.port}/api/admin/storage/backups/create`, {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({}),
+        const g9Dir = mkdtempSync(join(tmpdir(), "gmcp-wp7-g9-defer-"));
+        const g9Scheduled: Array<{ cb: () => void; delayMs: number; cleared: boolean }> = [];
+        let g9SpawnCount = 0;
+        let g9ProbeHealthy = true;
+        const g9Srv = await startGmcpServer({
+          dataDir: g9Dir,
+          portOverride: 0,
+          disableBackgroundServices: false,
+          disableBrowserOpen: true,
+          registerSignalHandlers: false,
+          logger: () => {},
+          tailscaleOptions: {
+            preflightFn: async () => ({
+              installed: true,
+              binPath: "mock-tailscale",
+              backendState: "Running",
+              ready: true,
+              detail: "ready",
+            }),
+            spawnFn: () => {
+              g9SpawnCount += 1;
+              return makeMockFunnelProcess(mockUrl).proc;
+            },
+            runCommandFn: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
+          },
+          watchdogOptions: {
+            initialDelayMs: 60_000,
+            intervalMs: 60_000,
+            postRestartVerifyDelayMs: 5_000,
+            scheduleFn: (cb, delayMs) => {
+              const entry = { cb, delayMs, cleared: false };
+              g9Scheduled.push(entry);
+              return entry;
+            },
+            clearScheduleFn: (handle) => {
+              (handle as { cleared: boolean }).cleared = true;
+            },
+            probeFn: async (publicBaseUrl, expectedInstanceId) =>
+              g9ProbeHealthy
+                ? { configured: true, ok: true, checkedUrl: `${publicBaseUrl}/health`, instanceId: expectedInstanceId, checkedAt: new Date().toISOString() }
+                : { configured: true, ok: false, checkedUrl: `${publicBaseUrl}/health`, instanceId: expectedInstanceId, error: "502 bad gateway", checkedAt: new Date().toISOString() },
+          },
         });
-        await waitFor(
-          async () => srv.watchdog!.getStatus().state,
-          (s) => s === "degraded" || s === "offline",
-          5_000,
-          `cycle ${i} degraded during backup`,
-        );
-        const backupRes = await backupPromise;
-        if (!backupRes.ok) {
-          throw new Error(`Backup during tunnel drop failed: ${backupRes.status} ${await backupRes.text()}`);
+        if (!g9Srv || !g9Srv.runtime || !g9Srv.tailscale || !g9Srv.watchdog || !g9Srv.maintenance) {
+          throw new Error("G9 deterministic backup-deferral server failed to initialize");
         }
-        const backupJson = (await backupRes.json()) as { ok?: boolean; backup?: { verified?: boolean } };
-        cycleBackupVerified = backupJson.ok === true && backupJson.backup?.verified === true;
-        backupVerified = cycleBackupVerified;
-        probeHealthy = true;
+        try {
+          const g9Token = await g9Srv.maintenance.runDbOperation(() => g9Srv.runtime!.stores.tokens.getAdminToken());
+          const g9Headers = { "content-type": "application/json", authorization: `Bearer ${g9Token}` };
+          const g9Start = await fetch(`http://127.0.0.1:${g9Srv.port}/api/admin/tunnel/tailscale/start`, {
+            method: "POST",
+            headers: g9Headers,
+            body: JSON.stringify({ httpsPort: 443 }),
+          });
+          if (!g9Start.ok) throw new Error(`G9 start failed: ${g9Start.status}`);
+
+          // 1st failure -> degraded
+          g9ProbeHealthy = false;
+          await g9Srv.watchdog.resetAndProbe();
+          const spawnsBeforeBackup = g9SpawnCount;
+
+          // Start real backup -> enters backup_running synchronously on first microtask
+          const backupPromise = g9Srv.maintenance.createBackup("manual");
+          await Promise.resolve();
+          const stateDuringBackup = g9Srv.maintenance.getState();
+          if (stateDuringBackup !== "backup_running") {
+            throw new Error(`Expected backup_running during createBackup, got ${stateDuringBackup}`);
+          }
+
+          // 2nd failure during backup_running MUST defer recovery and keep a follow-up timer scheduled
+          const deferredStatus = await g9Srv.watchdog.probeNow();
+          const spawnsAfterDeferredProbe = g9SpawnCount;
+          const activeTimersAfterBackup = g9Scheduled.filter((t) => !t.cleared);
+          const backupResult = await backupPromise;
+
+          const deferredOk = Boolean(deferredStatus.lastHealResult?.includes("deferred"));
+          const healAttemptsDuring = deferredStatus.healAttempts;
+          const spawnDeltaDuring = spawnsAfterDeferredProbe - spawnsBeforeBackup;
+          const timerDelayMs = activeTimersAfterBackup[0]?.delayMs ?? null;
+
+          // Fire the rescheduled timer now that backup completed -> MUST recover automatically!
+          let recoveredAfterTimer = false;
+          if (activeTimersAfterBackup.length > 0) {
+            const nextTimer = activeTimersAfterBackup[0]!;
+            nextTimer.cleared = true;
+            nextTimer.cb();
+            await waitFor(async () => g9SpawnCount, (c) => c === spawnsBeforeBackup + 1, 3_000, "G9 recovery after timer");
+            recoveredAfterTimer = g9Srv.tailscale.isRunning();
+          }
+
+          const g9StatusRes = await fetch(`http://127.0.0.1:${g9Srv.port}/api/admin/storage/status`, { headers: g9Headers });
+          const g9StatusJson = (await g9StatusRes.json()) as {
+            backups?: unknown[];
+            maintenance?: { state?: string; hasUnresolvedJournals?: boolean };
+          };
+          g9BackupDeferralResult = {
+            verified: Boolean(backupResult.manifest.generationId),
+            deferredDuringBackup: deferredOk,
+            healAttemptsDuringBackup: healAttemptsDuring,
+            spawnDeltaDuringBackup: spawnDeltaDuring,
+            rescheduledTimerCount: activeTimersAfterBackup.length,
+            rescheduledDelayMs: timerDelayMs,
+            recoveredAfterTimer,
+            backupGenerationId: backupResult.manifest.generationId ?? null,
+            backupCountAfter: g9StatusJson.backups?.length ?? 0,
+            maintenanceStateAfter: g9StatusJson.maintenance?.state ?? "unknown",
+            hasUnresolvedJournalsAfter: Boolean(g9StatusJson.maintenance?.hasUnresolvedJournals),
+            pendingUrlPersistAfter: g9Srv.tailscale.isPendingUrlPersist(),
+          };
+          cycleBackupVerified = g9BackupDeferralResult.verified && g9BackupDeferralResult.deferredDuringBackup && g9BackupDeferralResult.recoveredAfterTimer;
+          probeHealthy = true;
+        } finally {
+          await g9Srv.stop("wp7-g9-defer-done");
+          try {
+            rmSync(g9Dir, { recursive: true, force: true });
+          } catch {
+            // ignore Windows cleanup lock
+          }
+        }
       } else if (i % 2 === 1) {
         probeHealthy = false;
         await waitFor(
@@ -404,13 +539,6 @@ async function main() {
       });
     }
 
-    const storageStatusRes = await fetch(`http://127.0.0.1:${srv.port}/api/admin/storage/status`, { headers: authHeaders });
-    const storageStatusJson = (await storageStatusRes.json()) as {
-      backups?: unknown[];
-      maintenance?: { state?: string; hasUnresolvedJournals?: boolean };
-    };
-    const pendingUrlPersistAfter = srv.tailscale.isPendingUrlPersist();
-
     const baseReport: Omit<TunnelSoakReport, "ok" | "failures"> = {
       gate: "G13a-2",
       recordedAt: new Date().toISOString(),
@@ -424,13 +552,7 @@ async function main() {
         runCommandCalls,
         probeCalls,
       },
-      backupDeferral: {
-        verified: backupVerified,
-        backupCountAfter: storageStatusJson.backups?.length ?? 0,
-        maintenanceStateAfter: storageStatusJson.maintenance?.state ?? "unknown",
-        hasUnresolvedJournalsAfter: Boolean(storageStatusJson.maintenance?.hasUnresolvedJournals),
-        pendingUrlPersistAfter,
-      },
+      backupDeferral: g9BackupDeferralResult,
       backoffEscalation: {
         verified: backoffVerified,
         observedAttempts: observedBackoffAttempts,

@@ -27,6 +27,7 @@ import {
   collectPostGcMetrics,
   computeQuarterDrift,
   connectPageCdp,
+  fetchWithTimeout,
   formatBinarySize,
   getProcessTreeRamMiB,
   initGitRepo,
@@ -35,6 +36,7 @@ import {
   readAdminTokenFromDataDir,
   SimpleCdpSession,
   waitFor,
+  type ProcessTreeMeasurementMode,
 } from "./wp7-cdp-shared.ts";
 
 const MIB = 1024 * 1024;
@@ -71,6 +73,7 @@ export interface SoakSample {
   elapsedMs: number;
   serverRamMiB: number;
   procCount: number;
+  procMeasurementMode: ProcessTreeMeasurementMode;
   browserJsHeapMiB: number;
   browserNodes: number;
   browserEventListeners: number;
@@ -186,6 +189,12 @@ export interface SoakEvaluationInput {
   exitCode: number;
   orphans: number;
   thresholds?: SoakThresholds;
+  durationTargetMs?: number;
+  durationActualMs?: number;
+  minCompletionRatio?: number;
+  requireProcessTree?: boolean;
+  expectedMinProcCount?: number;
+  goalCleanupVerified?: boolean;
 }
 
 export interface SoakEvaluationResult {
@@ -201,6 +210,10 @@ export interface SoakEvaluationResult {
     maxDbBytes: number;
     dbGrowthBytes: number;
     maxWalBytes: number;
+    failedSamples: number;
+    gcFailedSamples: number;
+    missingMetricSamples: number;
+    nonTreeSamples: number;
     driftChecked: boolean;
   };
 }
@@ -209,6 +222,28 @@ export function evaluateSoakReport(input: SoakEvaluationInput): SoakEvaluationRe
   const t = input.thresholds ?? SOAK_THRESHOLDS;
   const { samples } = input;
   const failures: string[] = [];
+  const requireProcessTree = input.requireProcessTree ?? true;
+  const expectedMinProcCount = input.expectedMinProcCount ?? 2;
+  const minCompletionRatio = input.minCompletionRatio ?? 0.9;
+
+  const failedSamples = samples.filter((s) => !s.ok).length;
+  const gcFailedSamples = samples.filter((s) => !s.gcCollected).length;
+  const missingMetricSamples = samples.filter(
+    (s) =>
+      !Number.isFinite(s.serverRamMiB) ||
+      s.serverRamMiB <= 0 ||
+      !Number.isFinite(s.procCount) ||
+      s.procCount < expectedMinProcCount ||
+      !Number.isFinite(s.browserJsHeapMiB) ||
+      s.browserJsHeapMiB <= 0 ||
+      !Number.isFinite(s.browserNodes) ||
+      s.browserNodes <= 0 ||
+      !Number.isFinite(Math.max(s.dbBytes, s.diskDbBytes)) ||
+      Math.max(s.dbBytes, s.diskDbBytes) <= 0,
+  ).length;
+  const nonTreeSamples = requireProcessTree
+    ? samples.filter((s) => s.procMeasurementMode !== "tree").length
+    : 0;
 
   const maxServerRamMiB = samples.reduce((m, s) => Math.max(m, s.serverRamMiB), 0);
   const maxBrowserJsHeapMiB = samples.reduce((m, s) => Math.max(m, s.browserJsHeapMiB), 0);
@@ -226,6 +261,23 @@ export function evaluateSoakReport(input: SoakEvaluationInput): SoakEvaluationRe
   const browserListenersDrift = driftChecked ? computeQuarterDrift(samples.map((s) => s.browserEventListeners)) : 0;
 
   if (samples.length === 0) failures.push("no soak samples collected");
+  if (failedSamples > 0) failures.push(`failedSamples=${failedSamples} (expected 0)`);
+  if (gcFailedSamples > 0) failures.push(`gcFailedSamples=${gcFailedSamples} (expected 0)`);
+  if (missingMetricSamples > 0) failures.push(`missingMetricSamples=${missingMetricSamples} (expected 0)`);
+  if (nonTreeSamples > 0) failures.push(`nonTreeSamples=${nonTreeSamples} (expected full process-tree measurement)`);
+  if (input.goalCleanupVerified === false) failures.push("goalCleanupVerified=false (expected true)");
+
+  if (typeof input.durationTargetMs === "number" && input.durationTargetMs > 0) {
+    const actual = input.durationActualMs ?? samples.at(-1)?.elapsedMs ?? 0;
+    const minRequiredMs = input.durationTargetMs * minCompletionRatio;
+    if (actual < minRequiredMs) {
+      failures.push(`incompleteRun durationActualMs=${actual} < ${Math.round(minRequiredMs)} (target=${input.durationTargetMs})`);
+    }
+    if (input.durationTargetMs >= 4 * 60 * 60 * 1000 && samples.length < t.minDriftSampleCount) {
+      failures.push(`sampleCount=${samples.length} < minDriftSampleCount=${t.minDriftSampleCount} for 4h soak`);
+    }
+  }
+
   if (input.walErrors > 0) failures.push(`walErrors=${input.walErrors} (expected 0)`);
   if (input.apiErrors > 0) failures.push(`apiErrors=${input.apiErrors} (expected 0)`);
   if (input.browserErrors > 0) failures.push(`browserErrors=${input.browserErrors} (expected 0)`);
@@ -273,6 +325,10 @@ export function evaluateSoakReport(input: SoakEvaluationInput): SoakEvaluationRe
       maxDbBytes,
       dbGrowthBytes,
       maxWalBytes,
+      failedSamples,
+      gcFailedSamples,
+      missingMetricSamples,
+      nonTreeSamples,
       driftChecked,
     },
   };
@@ -428,13 +484,16 @@ async function main() {
           10_000,
           `switch to ${targetRepoId}`,
         );
-        await cdp.eval<boolean>(`(() => {
+        const tabClickedOk = await cdp.eval<boolean>(`(() => {
           const b = [...document.querySelectorAll("button")].find((el) => el.textContent?.trim().startsWith(${JSON.stringify(tabLabel)}));
           if (!b) return false;
           b.click();
           return true;
         })()`);
-        if (targetRepoId === "repo-alpha") {
+        if (!tabClickedOk) {
+          throw new Error(`Tab button not found: ${tabLabel}`);
+        }
+        if (targetRepoId === "repo-alpha" && tabLabel === "File") {
           const fileName = tick % 4 === 0 ? "notes.md" : "README.md";
           const clicked = await cdp.eval<boolean>(`(() => {
             const b = [...document.querySelectorAll("button")].find((el) => el.textContent?.trim().startsWith(${JSON.stringify(fileName)}));
@@ -442,18 +501,19 @@ async function main() {
             b.click();
             return true;
           })()`);
-          if (clicked) {
-            await waitFor(
-              () =>
-                cdp!.eval<boolean>(
-                  `[...document.querySelectorAll("span.font-mono.font-medium")].some((el) => el.textContent?.trim() === ${JSON.stringify(fileName)})`,
-                ),
-              Boolean,
-              10_000,
-              `open ${fileName}`,
-            );
-            fileOpened = true;
+          if (!clicked) {
+            throw new Error(`FileTree entry not found: ${fileName}`);
           }
+          await waitFor(
+            () =>
+              cdp!.eval<boolean>(
+                `[...document.querySelectorAll("span.font-mono.font-medium")].some((el) => el.textContent?.trim() === ${JSON.stringify(fileName)})`,
+              ),
+            Boolean,
+            10_000,
+            `open ${fileName}`,
+          );
+          fileOpened = true;
         }
       } catch (err) {
         sampleOk = false;
@@ -464,17 +524,21 @@ async function main() {
       let postGc = { jsHeapMiB: 0, nodes: 0, jsEventListeners: 0, gcCollected: false };
       try {
         postGc = await collectPostGcMetrics(cdp);
+        if (!postGc.gcCollected) {
+          sampleOk = false;
+          errParts.push("cdpMetrics: HeapProfiler.collectGarbage failed");
+        }
       } catch (err) {
         sampleOk = false;
         errParts.push(`cdpMetrics: ${err instanceof Error ? err.message : String(err)}`);
       }
 
-      // 3. Backend API + structured storage/status + bounded SQLite write/delete check
+      // 3. Backend API + structured storage/status + bounded SQLite write/delete check (with bounded timeouts)
       try {
         const [storageRes, fileRes, gitRes] = await Promise.all([
-          fetch(`${baseUrl}/api/admin/storage/status`, { headers: authHeaders }),
-          fetch(`${baseUrl}/api/admin/repos/repo-alpha/file?path=README.md`, { headers: authHeaders }),
-          fetch(`${baseUrl}/api/admin/repos/repo-alpha/git/status`, { headers: authHeaders }),
+          fetchWithTimeout(`${baseUrl}/api/admin/storage/status`, { headers: authHeaders }, 10_000),
+          fetchWithTimeout(`${baseUrl}/api/admin/repos/repo-alpha/file?path=README.md`, { headers: authHeaders }, 10_000),
+          fetchWithTimeout(`${baseUrl}/api/admin/repos/repo-alpha/git/status`, { headers: authHeaders }, 10_000),
         ]);
         const storageBody = await storageRes.text();
         const storageCheck = detectStorageStatusErrors(storageRes.ok, storageRes.status, storageBody);
@@ -492,27 +556,47 @@ async function main() {
           errParts.push(`file=${fileRes.status} git=${gitRes.status}`);
         }
 
-        // Bounded SQLite write + delete cycle (keeps synthetic soak row count steady)
+        // Bounded SQLite write + verified delete cycle (keeps synthetic soak row count steady)
         if (lastGoalId) {
-          await fetch(`${baseUrl}/api/admin/repos/repo-alpha/goals`, {
+          const delRes = await fetchWithTimeout(
+            `${baseUrl}/api/admin/repos/repo-alpha/goals`,
+            {
+              method: "POST",
+              headers: authHeaders,
+              body: JSON.stringify({ action: "delete", id: lastGoalId }),
+            },
+            10_000,
+          );
+          if (!delRes.ok) {
+            apiErrors += 1;
+            sampleOk = false;
+            errParts.push(`goal delete=${delRes.status}`);
+          } else {
+            lastGoalId = null;
+          }
+        }
+        const goalRes = await fetchWithTimeout(
+          `${baseUrl}/api/admin/repos/repo-alpha/goals`,
+          {
             method: "POST",
             headers: authHeaders,
-            body: JSON.stringify({ action: "delete", id: lastGoalId }),
-          }).catch(() => {});
-          lastGoalId = null;
-        }
-        const goalRes = await fetch(`${baseUrl}/api/admin/repos/repo-alpha/goals`, {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({ action: "add", title: `soak-tick-${tick}` }),
-        });
+            body: JSON.stringify({ action: "add", title: `soak-tick-${tick}` }),
+          },
+          10_000,
+        );
         if (!goalRes.ok) {
           apiErrors += 1;
           sampleOk = false;
           errParts.push(`goal add=${goalRes.status}`);
         } else {
           const goalJson = (await goalRes.json()) as { goal?: { id?: string } };
-          lastGoalId = goalJson.goal?.id ?? null;
+          if (!goalJson.goal?.id) {
+            apiErrors += 1;
+            sampleOk = false;
+            errParts.push("goal add missing id");
+          } else {
+            lastGoalId = goalJson.goal.id;
+          }
         }
       } catch (err) {
         apiErrors += 1;
@@ -526,6 +610,7 @@ async function main() {
         elapsedMs: Date.now() - start,
         serverRamMiB: tree.ramMiB,
         procCount: tree.count,
+        procMeasurementMode: tree.mode,
         browserJsHeapMiB: postGc.jsHeapMiB,
         browserNodes: postGc.nodes,
         browserEventListeners: postGc.jsEventListeners,
@@ -547,13 +632,46 @@ async function main() {
       }
     }
 
-    await fetch(`${baseUrl}/api/admin/server/stop`, { method: "POST", headers: authHeaders }).catch(() => {});
+    // Verified final goal cleanup before shutdown
+    let goalCleanupVerified = true;
+    if (lastGoalId) {
+      try {
+        const finalDel = await fetchWithTimeout(
+          `${baseUrl}/api/admin/repos/repo-alpha/goals`,
+          {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ action: "delete", id: lastGoalId }),
+          },
+          10_000,
+        );
+        if (!finalDel.ok) goalCleanupVerified = false;
+      } catch {
+        goalCleanupVerified = false;
+      }
+    }
+    try {
+      const goalsRes = await fetchWithTimeout(`${baseUrl}/api/admin/repos/repo-alpha/goals`, { headers: authHeaders }, 10_000);
+      if (!goalsRes.ok) {
+        goalCleanupVerified = false;
+      } else {
+        const goalsJson = (await goalsRes.json()) as { goals?: unknown[] };
+        if ((goalsJson.goals?.length ?? 0) !== 0) {
+          goalCleanupVerified = false;
+        }
+      }
+    } catch {
+      goalCleanupVerified = false;
+    }
+
+    await fetchWithTimeout(`${baseUrl}/api/admin/server/stop`, { method: "POST", headers: authHeaders }, 10_000).catch(() => {});
     const exitCode = await Promise.race([serverProc.exited, Bun.sleep(10_000).then(() => -999)]);
     await Bun.sleep(500);
     const postStop = getProcessTreeRamMiB(serverProc.pid);
     serverProc = null;
 
     const browserErrors = consoleErrors.length + pageErrors.length;
+    const durationActualMs = samples.at(-1)?.elapsedMs ?? 0;
     const evaluation = evaluateSoakReport({
       samples,
       walErrors,
@@ -562,6 +680,11 @@ async function main() {
       exitCode,
       orphans: postStop.count,
       thresholds: SOAK_THRESHOLDS,
+      durationTargetMs: durationMs,
+      durationActualMs,
+      requireProcessTree: true,
+      expectedMinProcCount: 2,
+      goalCleanupVerified,
     });
 
     const report = {
@@ -574,10 +697,11 @@ async function main() {
       exeSizeDecimalMB: exeSize.decimalMb,
       exeSha256,
       durationTargetMs: durationMs,
-      durationActualMs: samples.at(-1)?.elapsedMs ?? 0,
+      durationActualMs,
       fullFourHourSoak: durationMs >= 4 * 60 * 60 * 1000,
       autoStartTailscaleFunnel: false,
       forcedCheckpoint: false,
+      goalCleanupVerified,
       thresholds: SOAK_THRESHOLDS,
       stats: evaluation.stats,
       failures: evaluation.failures,
@@ -589,6 +713,7 @@ async function main() {
       pageErrors,
       exitCode,
       orphans: postStop.count,
+      postStopProcMode: postStop.mode,
       samples,
     };
 
