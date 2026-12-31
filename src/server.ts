@@ -446,19 +446,24 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
         runtime.config.publicBaseUrl = saved.publicBaseUrl;
         runtime.config.tailscaleHttpsPort = saved.tailscaleHttpsPort;
         runtime.config.autoStartTailscaleFunnel = saved.autoStartTailscaleFunnel;
+        tailscaleController.setPendingUrlPersist(false);
         return "applied";
       }
       if (op.isCurrent() && maintenance.getState() !== "idle" && tailscaleController.isManagedIntentActive()) {
+        tailscaleController.setPendingUrlPersist(true);
         return "deferred";
       }
+      tailscaleController.setPendingUrlPersist(false);
       return "cancelled";
     } catch (err) {
       if (err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE") {
+        tailscaleController.setPendingUrlPersist(true);
         return "deferred";
       }
       console.warn(
         `[gmcp] failed to persist managed Tailscale settings (${err instanceof Error ? err.message : String(err)}); will retry on next recovery cycle`,
       );
+      tailscaleController.setPendingUrlPersist(true);
       return "deferred";
     }
   };
@@ -474,6 +479,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     allowAutoHeal: true,
     isManagedTailscaleActive: () => tailscaleController.isManagedIntentActive(),
     getManagedTailscaleUrl: () => tailscaleController.getManagedUrl(),
+    hasPendingManagedTunnelPersist: () => tailscaleController.isPendingUrlPersist(),
     restartManagedTailscaleFn: async (ctx) => {
       if (ctx.signal.aborted || shutdownAbort.signal.aborted) {
         return { ok: false, cancelled: true, error: "cancelled" };

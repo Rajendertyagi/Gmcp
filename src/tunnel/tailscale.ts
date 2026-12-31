@@ -396,6 +396,7 @@ export class TailscaleFunnelController {
   private internalOpSeq = 0;
   private running = false;
   private wantRunning = false;
+  private pendingUrlPersist = false;
   private lastManagedUrl: string | null = null;
   private ownedLocalPort: number | null = null;
   private ownedHttpsPort: TailscaleHttpsPort | null = null;
@@ -495,9 +496,18 @@ export class TailscaleFunnelController {
     this.wantRunning = active;
     if (!active) {
       this.lastManagedUrl = null;
+      this.pendingUrlPersist = false;
     } else if (managedUrl !== undefined) {
       this.lastManagedUrl = managedUrl ? (normalizeOrigin(managedUrl) ?? null) : null;
     }
+  }
+
+  isPendingUrlPersist(): boolean {
+    return this.pendingUrlPersist;
+  }
+
+  setPendingUrlPersist(pending: boolean): void {
+    this.pendingUrlPersist = pending;
   }
 
   getActiveOperationId(): number | null {
@@ -952,6 +962,7 @@ export class TailscaleFunnelController {
       if (opts?.preserveManagedIntent !== true) {
         this.wantRunning = false;
         this.lastManagedUrl = null;
+        this.pendingUrlPersist = false;
       }
       this.publicUrl = undefined;
       this.ownedLocalPort = null;

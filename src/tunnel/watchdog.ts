@@ -42,6 +42,7 @@ export interface TunnelWatchdogOptions {
   allowAutoHeal?: boolean;
   isManagedTailscaleActive?: () => boolean;
   getManagedTailscaleUrl?: () => string | null;
+  hasPendingManagedTunnelPersist?: () => boolean;
   restartManagedTailscaleFn?: (
     ctx: WatchdogRestartContext,
   ) => Promise<{ ok: boolean; cancelled?: boolean; deferred?: boolean; error?: string }>;
@@ -121,6 +122,7 @@ export class TunnelWatchdog {
   private readonly allowAutoHeal: boolean;
   private readonly isManagedTailscaleActive: () => boolean;
   private readonly getManagedTailscaleUrl: () => string | null;
+  private readonly hasPendingManagedTunnelPersist: () => boolean;
   private readonly restartManagedTailscaleFn: TunnelWatchdogOptions["restartManagedTailscaleFn"];
   private readonly now: () => number;
   private readonly random: () => number;
@@ -164,6 +166,7 @@ export class TunnelWatchdog {
     this.allowAutoHeal = opts.allowAutoHeal ?? true;
     this.isManagedTailscaleActive = opts.isManagedTailscaleActive ?? (() => false);
     this.getManagedTailscaleUrl = opts.getManagedTailscaleUrl ?? (() => null);
+    this.hasPendingManagedTunnelPersist = opts.hasPendingManagedTunnelPersist ?? (() => false);
     this.restartManagedTailscaleFn = opts.restartManagedTailscaleFn;
     this.now = opts.now ?? (() => Date.now());
     this.random = opts.random ?? (() => Math.random());
@@ -396,6 +399,26 @@ export class TunnelWatchdog {
       try {
         const tsMs = this.now();
         this.lastCheckAt = new Date(tsMs).toISOString();
+        if (this.allowAutoHeal && this.restartManagedTailscaleFn && this.isManagedTailscaleActive() && this.hasPendingManagedTunnelPersist()) {
+          const persisted = await this.restartManagedTailscaleFn({
+            signal: attemptAbort.signal,
+            expectedManagedOrigin: "",
+            generation: gen,
+          });
+          if (isStale()) return this.getStatus();
+          if (persisted.ok) {
+            this.lastHealResult = "published";
+            this.clearRecoveryScheduleFields();
+            this.scheduleNext(Math.min(this.intervalMs, this.postRestartVerifyDelayMs), gen);
+            return this.getStatus();
+          }
+          if (persisted.deferred) {
+            this.lastHealResult = persisted.error ?? "deferred pending tunnel URL persistence";
+            const deferDelayMs = Math.min(this.intervalMs, Math.max(this.postRestartVerifyDelayMs, 5_000));
+            this.scheduleNext(deferDelayMs, gen);
+            return this.getStatus();
+          }
+        }
         const res: PublicHealthStatus = baseUrl
           ? await this.probeFn(baseUrl, this.instanceId, this.probeTimeoutMs, attemptAbort.signal)
           : { configured: true, ok: false, reason: "Managed Tailscale Funnel has not established a public URL yet" };

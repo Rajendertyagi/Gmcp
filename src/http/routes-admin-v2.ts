@@ -1454,6 +1454,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
           });
         } catch (err) {
           const isMaintenance = err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE";
+          tsController.setPendingUrlPersist(true);
           return json(
             {
               ok: false,
@@ -1470,6 +1471,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
         }
         if (!applied) {
           if (op && op.isCurrent() && deps.maintenance && deps.maintenance.getState() !== "idle" && tsController.isManagedIntentActive()) {
+            tsController.setPendingUrlPersist(true);
             return json(
               {
                 ok: false,
@@ -1498,6 +1500,7 @@ export function createAdminV2Routes(deps: AdminV2Deps) {
             409,
           );
         }
+        tsController.setPendingUrlPersist(false);
         deps.config.tailscaleHttpsPort = saved.tailscaleHttpsPort;
         deps.config.publicBaseUrl = saved.publicBaseUrl;
         deps.config.autoStartTailscaleFunnel = saved.autoStartTailscaleFunnel;

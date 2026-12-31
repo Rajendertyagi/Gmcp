@@ -297,6 +297,12 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         };
         const matchesManaged = Boolean(managedUrl && patch.publicBaseUrl && norm(patch.publicBaseUrl) === norm(managedUrl));
         if (!matchesManaged) {
+          if (deps.maintenance && deps.maintenance.getState() !== "idle") {
+            return Response.json(
+              { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
+              { status: 503, headers: { "Retry-After": "5" } },
+            );
+          }
           // Advance unified operation ownership BEFORE stopping/updating so any in-flight
           // boot auto-start, manual start, or watchdog recovery cannot overwrite this setting.
           deps.tunnelCoordinator?.begin("external_url");

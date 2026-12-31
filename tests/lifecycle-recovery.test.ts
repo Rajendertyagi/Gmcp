@@ -1506,9 +1506,10 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     }
   });
 
-  test("WP6 re-audit: config persistence failure during backup converges automatically without leaving an unpublished URL", async () => {
+  test("WP6 re-audit: config persistence failure during backup converges automatically without leaving an unpublished URL (including from external URL)", async () => {
     const dataDir = await makeTempDir("gmcp-wp6-persist-fail-");
     const funnelUrl = makeHttps("persist-converge.example.ts.net");
+    const priorExternalUrl = makeHttps("prior-cf.example.test");
     let spawnCount = 0;
 
     const h = await startGmcpServer({
@@ -1526,6 +1527,7 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
           ready: true,
           detail: "ok",
         }),
+        runCommandFn: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
         spawnFn: (): ManagedFunnelProcess => {
           spawnCount += 1;
           return {
@@ -1557,6 +1559,10 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
       "content-type": "application/json",
     };
 
+    // Start with a reachable external URL configured before switching to Funnel during maintenance.
+    await h!.runtime!.configStore.update((c) => ({ ...c, publicBaseUrl: priorExternalUrl }));
+    h!.runtime!.config.publicBaseUrl = priorExternalUrl;
+
     const originalUpdate = h!.runtime!.configStore.update.bind(h!.runtime!.configStore);
     let blockWrites = true;
     h!.runtime!.configStore.update = async (updater) => {
@@ -1578,15 +1584,16 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     expect(startJson.pendingPersist).toBe(true);
     expect(h!.tailscale!.isRunning()).toBe(true);
     expect(h!.tailscale!.isManagedIntentActive()).toBe(true);
-    expect(h!.runtime!.config.publicBaseUrl).toBe("");
+    expect(h!.tailscale!.isPendingUrlPersist()).toBe(true);
+    expect(h!.runtime!.config.publicBaseUrl).toBe(priorExternalUrl);
     expect(spawnCount).toBe(1);
 
-    // Maintenance finishes; watchdog treats the unpublished URL as managed and publishes it without restarting Funnel.
+    // Maintenance finishes; a SINGLE watchdog probe publishes the new Funnel URL immediately without restarting Funnel.
     blockWrites = false;
     await h!.watchdog!.probeNow();
-    await h!.watchdog!.probeNow();
 
     expect(spawnCount).toBe(1);
+    expect(h!.tailscale!.isPendingUrlPersist()).toBe(false);
     expect(h!.runtime!.config.publicBaseUrl).toBe(funnelUrl);
     expect(h!.runtime!.config.tailscaleHttpsPort).toBe(10000);
     expect(h!.runtime!.config.autoStartTailscaleFunnel).toBe(true);
@@ -1610,6 +1617,7 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
           backendReady
             ? { installed: true, binPath: "tailscale", backendState: "Running", ready: true, detail: "ok" }
             : { installed: true, binPath: "tailscale", backendState: "Starting", ready: false, detail: "daemon starting" },
+        runCommandFn: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }),
         spawnFn: (_bin, args): ManagedFunnelProcess => {
           spawnedArgs.push(args);
           return {
@@ -1665,7 +1673,7 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     expect(h!.runtime!.config.autoStartTailscaleFunnel).toBe(true);
   });
 
-  test("WP6 re-audit: explicit external URL cancels managed intent even when no Funnel process is running", async () => {
+  test("WP6 re-audit: explicit external URL cancels managed intent when idle and refuses during active maintenance", async () => {
     const dataDir = await makeTempDir("gmcp-wp6-external-cancel-");
     const externalUrl = makeHttps("custom-cf.example.test");
 
@@ -1696,6 +1704,18 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     h!.tailscale!.setManagedIntent(true, makeHttps("stale.example.ts.net"));
     expect(h!.tailscale!.isRunning()).toBe(false);
     expect(h!.tailscale!.isManagedIntentActive()).toBe(true);
+
+    // During active maintenance, switching to an external URL must return 503 WITHOUT clearing managed intent.
+    const origGetState = h!.maintenance.getState.bind(h!.maintenance);
+    h!.maintenance.getState = () => "backup_running";
+    const blockedRes = await fetch(`${h!.url}/api/admin/config`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ publicBaseUrl: externalUrl }),
+    });
+    expect(blockedRes.status).toBe(503);
+    expect(h!.tailscale!.isManagedIntentActive()).toBe(true);
+    h!.maintenance.getState = origGetState;
 
     const cfgRes = await fetch(`${h!.url}/api/admin/config`, {
       method: "POST",
