@@ -26,27 +26,29 @@ export function createAdminV2Routes(deps: AdminV2Deps): RouteMap {
     guardWithRecoveryFallback,
   };
 
-  const gitRoutes = createAdminGitRoutes({
+  const gitDeps: Parameters<typeof createAdminGitRoutes>[0] = {
     get repos() {
       return deps.repos;
     },
     get config() {
       return deps.config;
     },
-    ...(deps.configStore
-      ? {
-          get configStore() {
-            return deps.configStore;
-          },
-        }
-      : {}),
     get audit() {
       return deps.audit;
     },
     ...(deps.gitService ? { gitService: deps.gitService } : {}),
     ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),
     guard,
-  }) as RouteMap;
+  };
+  if (deps.configStore !== undefined) {
+    Object.defineProperty(gitDeps, "configStore", {
+      enumerable: true,
+      configurable: true,
+      get: () => deps.configStore,
+    });
+  }
+
+  const gitRoutes = createAdminGitRoutes(gitDeps) as RouteMap;
 
   const monitorRoutes = createAdminMonitorRoutes({
     get repos() {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createAdminV2Routes, type AdminV2Deps } from "../src/http/routes-admin-v2.ts";
@@ -210,7 +210,17 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
     expect(handlerCount).toBe(78);
     expect(actual).toEqual(EXPECTED_ROUTE_INVENTORY);
 
-    for (const ungatedPath of EXPECTED_UNGATED_ADMIN_V2_PATHS) {
+    // Verify exact parity with UNGATED_ADMIN_PATHS in src/server.ts (excluding /api/admin/config in routes-admin.ts)
+    const serverSrc = readFileSync(path.join(import.meta.dir, "..", "src", "server.ts"), "utf8");
+    const ungatedMatch = serverSrc.match(/const UNGATED_ADMIN_PATHS = new Set<string>\(\[([\s\S]*?)\]\);/);
+    expect(ungatedMatch).not.toBeNull();
+    const serverUngatedV2 = Array.from(ungatedMatch![1]!.matchAll(/"(\/api\/admin\/[^"]+)"/g))
+      .map((m) => m[1]!)
+      .filter((p) => p !== "/api/admin/config")
+      .sort();
+    expect(serverUngatedV2).toEqual([...EXPECTED_UNGATED_ADMIN_V2_PATHS].sort());
+
+    for (const ungatedPath of serverUngatedV2) {
       expect(Object.prototype.hasOwnProperty.call(routes, ungatedPath)).toBe(true);
     }
   });
@@ -291,11 +301,8 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
     }
   });
 
-  test("preserves live property getters across domain modules after store swap", async () => {
-    let activeThemeTag = "v1";
-    let activeGoalTitle = "Goal V1";
-    let activeEventTag = "ev-v1";
-    let activeToken = "token-v1";
+  test("preserves live property getters across domain and git modules after store swap", async () => {
+    const configStoreUpdates: string[] = [];
 
     const makeThemeStore = (tag: string) =>
       ({
@@ -307,6 +314,24 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
       ({
         list: async () => ({ goals: [{ id: "g1", title }], total: 1, truncated: false }),
       }) as unknown as NonNullable<AdminV2Deps["goals"]>;
+
+    const makeSteerStore = (noteText: string) =>
+      ({
+        list: async () => ({
+          notes: [{ id: "s1", text: noteText, status: "pending", createdAt: new Date().toISOString() }],
+          pendingCount: 1,
+          shownCount: 0,
+          unackedCount: 1,
+          ackedCount: 0,
+        }),
+      }) as unknown as NonNullable<AdminV2Deps["steer"]>;
+
+    const makeAuditStore = (tag: string) =>
+      ({
+        query: async () => [{ id: tag, ts: new Date().toISOString(), action: tag }],
+        dailyCounts: async () => ({ days: [], earliestTs: null, coverageDays: 0, hasFullCoverage: true }),
+        append: async () => {},
+      }) as unknown as AdminV2Deps["audit"];
 
     const makeEventsStore = (tag: string) =>
       ({
@@ -321,18 +346,48 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
         listSummaries: async () => [],
       }) as unknown as AdminV2Deps["tokens"];
 
-    const stores = {
-      theme: makeThemeStore(activeThemeTag),
-      goals: makeGoalsStore(activeGoalTitle),
-      events: makeEventsStore(activeEventTag),
-      tokens: makeTokensStore(activeToken),
-      repos: {
+    const makeReposStore = (branchOverride: string) => {
+      const entry = {
+        id: "demo",
+        name: "Demo",
+        path: os.tmpdir(),
+        enabled: true,
+        profile: "full",
+        allowWrite: true,
+        allowShell: true,
+        allowGit: true,
+        gitPolicyOverride: { protectedBranches: [branchOverride] },
+      };
+      return {
         ...makeMinimalDeps().repos,
-        getById: async (id: string) => (id === "demo" ? { id: "demo", name: "Demo", path: os.tmpdir() } : undefined),
-      } as unknown as AdminV2Deps["repos"],
+        load: async () => ({ version: 1, repos: [entry] }),
+        get: async () => [entry],
+        getById: async (id: string) => (id === "demo" ? entry : undefined),
+        listRuntime: async () => [entry],
+      } as unknown as AdminV2Deps["repos"];
     };
 
+    const makeConfigStore = (tag: string) =>
+      ({
+        update: async (fn: (c: AdminV2Deps["config"]) => AdminV2Deps["config"]) => {
+          configStoreUpdates.push(tag);
+          return fn(stores.config);
+        },
+      }) as unknown as NonNullable<AdminV2Deps["configStore"]>;
+
     const base = makeMinimalDeps();
+    const stores = {
+      theme: makeThemeStore("v1"),
+      goals: makeGoalsStore("Goal V1"),
+      steer: makeSteerStore("Steer V1"),
+      audit: makeAuditStore("audit-v1"),
+      events: makeEventsStore("ev-v1"),
+      tokens: makeTokensStore("token-v1"),
+      repos: makeReposStore("Demo V1"),
+      config: { ...base.config, gitPolicy: { protectedBranches: ["main-v1"] } } as unknown as AdminV2Deps["config"],
+      configStore: makeConfigStore("cfg-v1"),
+    };
+
     const deps: AdminV2Deps = {
       ...base,
       get theme() {
@@ -340,6 +395,12 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
       },
       get goals() {
         return stores.goals;
+      },
+      get steer() {
+        return stores.steer;
+      },
+      get audit() {
+        return stores.audit;
       },
       get events() {
         return stores.events;
@@ -349,6 +410,12 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
       },
       get repos() {
         return stores.repos;
+      },
+      get config() {
+        return stores.config;
+      },
+      get configStore() {
+        return stores.configStore;
       },
     };
 
@@ -361,25 +428,34 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
       return (await res.json()) as Record<string, unknown>;
     };
 
-    // Before swap: v1 stores
+    // Before swap: v1 stores across domain and git routes
     const theme1 = await getJson("/api/admin/theme", "token-v1");
     expect((theme1.light as Record<string, string>)["--primary"]).toBe("v1");
     const goals1 = await getJson("/api/admin/repos/:repoId/goals", "token-v1", { repoId: "demo" });
     expect((goals1.goals as Array<{ title: string }>)[0]?.title).toBe("Goal V1");
+    const steer1 = await getJson("/api/admin/repos/:repoId/steer", "token-v1", { repoId: "demo" });
+    expect((steer1.notes as Array<{ text: string }>)[0]?.text).toBe("Steer V1");
+    const act1 = await getJson("/api/admin/activity", "token-v1");
+    expect((act1.items as Array<{ id: string }>)[0]?.id).toBe("audit-v1");
     const snap1 = await getJson("/api/admin/events/snapshot", "token-v1");
     expect((snap1.tools as Array<{ id: string }>)[0]?.id).toBe("ev-v1");
+    const repoPol1 = await getJson("/api/admin/repos/:repoId/git/policy", "token-v1", { repoId: "demo" });
+    expect((repoPol1.override as { protectedBranches: string[] }).protectedBranches).toContain("Demo V1");
+    const gitPol1 = await getJson("/api/admin/git/policy", "token-v1");
+    expect((gitPol1.policy as { protectedBranches: string[] }).protectedBranches).toContain("main-v1");
 
     // Simulate SQLite restore swapping all live store instances
-    activeThemeTag = "v2";
-    activeGoalTitle = "Goal V2";
-    activeEventTag = "ev-v2";
-    activeToken = "token-v2";
-    stores.theme = makeThemeStore(activeThemeTag);
-    stores.goals = makeGoalsStore(activeGoalTitle);
-    stores.events = makeEventsStore(activeEventTag);
-    stores.tokens = makeTokensStore(activeToken);
+    stores.theme = makeThemeStore("v2");
+    stores.goals = makeGoalsStore("Goal V2");
+    stores.steer = makeSteerStore("Steer V2");
+    stores.audit = makeAuditStore("audit-v2");
+    stores.events = makeEventsStore("ev-v2");
+    stores.tokens = makeTokensStore("token-v2");
+    stores.repos = makeReposStore("Demo V2");
+    stores.config = { ...base.config, gitPolicy: { protectedBranches: ["main-v2"] } } as unknown as AdminV2Deps["config"];
+    stores.configStore = makeConfigStore("cfg-v2");
 
-    // Old token must fail; new token must hit swapped v2 stores
+    // Old token must fail; new token must hit swapped v2 stores everywhere
     const oldTokenRes = await (routes["/api/admin/theme"] as RouteMethodMap).GET!(
       makeAdminReq("/api/admin/theme", "GET", "token-v1"),
       mockServer,
@@ -390,8 +466,24 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
     expect((theme2.light as Record<string, string>)["--primary"]).toBe("v2");
     const goals2 = await getJson("/api/admin/repos/:repoId/goals", "token-v2", { repoId: "demo" });
     expect((goals2.goals as Array<{ title: string }>)[0]?.title).toBe("Goal V2");
+    const steer2 = await getJson("/api/admin/repos/:repoId/steer", "token-v2", { repoId: "demo" });
+    expect((steer2.notes as Array<{ text: string }>)[0]?.text).toBe("Steer V2");
+    const act2 = await getJson("/api/admin/activity", "token-v2");
+    expect((act2.items as Array<{ id: string }>)[0]?.id).toBe("audit-v2");
     const snap2 = await getJson("/api/admin/events/snapshot", "token-v2");
     expect((snap2.tools as Array<{ id: string }>)[0]?.id).toBe("ev-v2");
+    const repoPol2 = await getJson("/api/admin/repos/:repoId/git/policy", "token-v2", { repoId: "demo" });
+    expect((repoPol2.override as { protectedBranches: string[] }).protectedBranches).toContain("Demo V2");
+    const gitPol2 = await getJson("/api/admin/git/policy", "token-v2");
+    expect((gitPol2.policy as { protectedBranches: string[] }).protectedBranches).toContain("main-v2");
+
+    // Verify live configStore getter on WP7-A domain module hits swapped cfg-v2 store
+    const toggleRes = await (routes["/api/admin/tools/toggle"] as RouteMethodMap).POST!(
+      makeAdminReq("/api/admin/tools/toggle", "POST", "token-v2", { tool: "read_file", enabled: true }),
+      mockServer,
+    );
+    expect(toggleRes.status).toBe(200);
+    expect(configStoreUpdates).toEqual(["cfg-v2"]);
   });
 
   test("closes SSE streams during SQLite restore drain and allows clean reconnection post-restore", async () => {
