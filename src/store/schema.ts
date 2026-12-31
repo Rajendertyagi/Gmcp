@@ -1,11 +1,19 @@
 import { Database } from "bun:sqlite";
 import { closeSync, existsSync, openSync, readSync } from "node:fs";
+import {
+  MEMORY_REQUIRED_COLUMNS,
+  MEMORY_REQUIRED_CONSTRAINTS,
+  MEMORY_REQUIRED_INDEXES,
+  MEMORY_REQUIRED_TABLES,
+  SCHEMA_V2_MEMORY_DDL,
+  validateMemorySchema,
+} from "./memory-schema.ts";
 
 export const GMCP_DB_FILENAME = "gmcp.sqlite";
 export const GMCP_APP_ID = "gmcp";
 /** SQLite PRAGMA application_id (ASCII "GMCP" = 0x474d4350, header bytes 68..71). */
 export const GMCP_SQLITE_APPLICATION_ID = 0x474d4350;
-export const CURRENT_SCHEMA_VERSION = 1;
+export const CURRENT_SCHEMA_VERSION = 2;
 export const MIN_SQLITE_VERSION = [3, 51, 3] as const;
 
 export const REQUIRED_TABLES = [
@@ -24,6 +32,7 @@ export const REQUIRED_TABLES = [
   "snapshots",
   "theme",
   "migration_manifest",
+  ...MEMORY_REQUIRED_TABLES,
 ] as const;
 
 export type RequiredTableName = (typeof REQUIRED_TABLES)[number];
@@ -151,6 +160,7 @@ export const REQUIRED_TABLE_COLUMNS: Record<RequiredTableName, readonly Required
     { name: "byte_size", type: "INTEGER", notnull: 1, pk: 0 },
     { name: "record_count", type: "INTEGER", notnull: 1, pk: 0 },
   ],
+  ...MEMORY_REQUIRED_COLUMNS,
 };
 
 export const REQUIRED_INDEXES: readonly RequiredIndexSpec[] = [
@@ -173,6 +183,7 @@ export const REQUIRED_INDEXES: readonly RequiredIndexSpec[] = [
   { name: "audit_repo_time", table: "audit_events", columns: [{ name: "repo_id", desc: 0 }, { name: "generation", desc: 0 }, { name: "ts_ms", desc: 1 }, { name: "seq", desc: 1 }] },
   { name: "snapshots_repo_time", table: "snapshots", columns: [{ name: "repo_id", desc: 0 }, { name: "created_ms", desc: 1 }, { name: "id", desc: 1 }] },
   { name: "snapshots_repo_path_time", table: "snapshots", columns: [{ name: "repo_id", desc: 0 }, { name: "rel_path", desc: 0 }, { name: "created_ms", desc: 1 }, { name: "id", desc: 1 }] },
+  ...MEMORY_REQUIRED_INDEXES,
 ];
 
 const REQUIRED_TABLE_CONSTRAINTS: Partial<Record<RequiredTableName, readonly RegExp[]>> = {
@@ -228,6 +239,7 @@ const REQUIRED_TABLE_CONSTRAINTS: Partial<Record<RequiredTableName, readonly Reg
   ],
   theme: [/singleton\s*=\s*1/i, /json_valid\s*\(\s*record_json\s*\)/i],
   migration_manifest: [/byte_size\s*>=\s*0/i, /record_count\s*>=\s*0/i],
+  ...MEMORY_REQUIRED_CONSTRAINTS,
 };
 
 export const SCHEMA_V1_DDL = `
@@ -446,7 +458,10 @@ const SQLITE_HEADER_MAGIC = "SQLite format 3\0";
  * Rejects non-SQLite/corrupt headers, future user_version (> 1), and foreign/uninitialized
  * user_version (!== 1) before any read-only or WAL-recovery open occurs.
  */
-export function readSqliteHeaderInfo(dbPath: string): {
+export function readSqliteHeaderInfo(
+  dbPath: string,
+  options?: { allowSchemaV1?: boolean },
+): {
   userVersion: number;
   applicationId: number;
   isWalHeader: boolean;
@@ -493,7 +508,9 @@ export function readSqliteHeaderInfo(dbPath: string): {
       `Database application_id is 0x${applicationId.toString(16)} (expected 0x${GMCP_SQLITE_APPLICATION_ID.toString(16)}); refusing to mutate foreign database.`,
     );
   }
-  if (userVersion !== CURRENT_SCHEMA_VERSION && !hasUncheckpointedWal) {
+  const versionAllowed =
+    userVersion === CURRENT_SCHEMA_VERSION || (Boolean(options?.allowSchemaV1) && userVersion === 1);
+  if (!versionAllowed && !hasUncheckpointedWal) {
     throw new DatabaseValidationError(
       "IDENTITY_MISMATCH",
       `Database user_version is ${userVersion} (expected ${CURRENT_SCHEMA_VERSION}); refusing to mutate uninitialized or foreign database.`,
@@ -718,6 +735,14 @@ export function validateDatabaseConnection(
     }
   }
 
+  const memorySchemaErrors = validateMemorySchema(db);
+  if (memorySchemaErrors.length > 0) {
+    throw new DatabaseValidationError(
+      "SCHEMA_INCOMPLETE",
+      `Memory FTS5 schema validation failed: ${memorySchemaErrors.join(" ")}`,
+    );
+  }
+
   let metaRows: Array<{ key: string; value: string }>;
   {
     using metaStmt = db.prepare<{ key: string; value: string }, []>("SELECT key, value FROM app_meta");
@@ -787,8 +812,12 @@ export function validateDatabaseConnection(
  * Checks the 100-byte SQLite header first and refuses to open SQLite readonly when an
  * uncheckpointed WAL lacks `-shm` (preventing SQLite from creating `-shm` in the live directory).
  */
-function openValidatedReadonlyConnection(dbPath: string, actionLabel: string): Database {
-  const header = readSqliteHeaderInfo(dbPath);
+function openValidatedReadonlyConnection(
+  dbPath: string,
+  actionLabel: string,
+  options?: { allowSchemaV1?: boolean },
+): Database {
+  const header = readSqliteHeaderInfo(dbPath, options);
   if (header.isWalHeader && existsSync(`${dbPath}-wal`) && !existsSync(`${dbPath}-shm`)) {
     throw new DatabaseValidationError(
       "READONLY_RECOVERY_REQUIRED",
@@ -816,22 +845,173 @@ function openValidatedReadonlyConnection(dbPath: string, actionLabel: string): D
  * Validates an existing SQLite database on an independent readonly connection
  * BEFORE any read-write open or persistent PRAGMA is applied (Section 5 precedence).
  * Never mutates the database file. Throws READONLY_RECOVERY_REQUIRED if the 100-byte
- * header confirms schema v1 but WAL crash recovery requires a write handle.
+ * header confirms schema v2 but WAL crash recovery requires a write handle.
  */
 export function validateExistingDatabaseReadonly(dbPath: string): DatabaseIdentity {
   using db = openValidatedReadonlyConnection(dbPath, "validating");
   return validateDatabaseConnection(db, { fullIntegrity: false, dbPathForRecoveryCheck: dbPath });
 }
 
+const V1_REQUIRED_TABLES = REQUIRED_TABLES.filter(
+  (t) => !(MEMORY_REQUIRED_TABLES as readonly string[]).includes(t),
+);
+
 /**
- * Initializes Schema v1, identity markers in app_meta, audit_meta singleton,
- * and PRAGMA user_version = 1 inside a single IMMEDIATE transaction.
+ * Validates a Schema v1 database connection (quick_check, application_id, user_version=1,
+ * required v1 tables, app_meta, and audit_meta singleton) before any in-place v1->v2 upgrade.
+ */
+export function validateSchemaV1Connection(
+  db: Database,
+  options?: { dbPathForRecoveryCheck?: string },
+): DatabaseIdentity {
+  const sqliteVersion = assertSupportedSqliteVersion(db);
+  let checkRows: Array<Record<string, unknown>>;
+  try {
+    using stmt = db.prepare<Record<string, unknown>, []>("PRAGMA quick_check");
+    checkRows = stmt.all();
+  } catch (err) {
+    if (isSqliteReadonlyRecoveryError(err, options?.dbPathForRecoveryCheck)) {
+      throw new DatabaseValidationError(
+        "READONLY_RECOVERY_REQUIRED",
+        `WAL/journal crash recovery is required before validating v1 database ${options?.dbPathForRecoveryCheck ?? ""}.`,
+      );
+    }
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `PRAGMA quick_check failed on v1 database: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const checkValues = checkRows.map((row) => String(row["quick_check"] ?? "unknown"));
+  if (checkValues.length !== 1 || checkValues[0] !== "ok") {
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `Schema v1 database failed PRAGMA quick_check: ${checkValues.slice(0, 5).join("; ") || "unknown"}`,
+    );
+  }
+
+  let applicationId: number;
+  let userVersion: number;
+  {
+    using appStmt = db.prepare<{ application_id: number }, []>("PRAGMA application_id");
+    applicationId = appStmt.get()?.application_id ?? 0;
+    using uvStmt = db.prepare<{ user_version: number }, []>("PRAGMA user_version");
+    userVersion = uvStmt.get()?.user_version ?? 0;
+  }
+  if (applicationId !== GMCP_SQLITE_APPLICATION_ID || userVersion !== 1) {
+    throw new DatabaseValidationError(
+      "IDENTITY_MISMATCH",
+      `Expected GMcp Schema v1 database (application_id=0x${applicationId.toString(16)}, user_version=${userVersion}).`,
+    );
+  }
+
+  let tableNames: Set<string>;
+  {
+    using tblStmt = db.prepare<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'");
+    tableNames = new Set(tblStmt.all().map((r) => r.name));
+  }
+  const missingTables = V1_REQUIRED_TABLES.filter((t) => !tableNames.has(t));
+  if (missingTables.length > 0) {
+    throw new DatabaseValidationError(
+      "SCHEMA_INCOMPLETE",
+      `Schema v1 database is missing required tables: ${missingTables.join(", ")}`,
+    );
+  }
+
+  let metaRows: Array<{ key: string; value: string }>;
+  {
+    using metaStmt = db.prepare<{ key: string; value: string }, []>("SELECT key, value FROM app_meta");
+    metaRows = metaStmt.all();
+  }
+  const meta = new Map(metaRows.map((r) => [r.key, r.value]));
+  const appId = meta.get("app_id");
+  const schemaVersionRaw = meta.get("schema_version")?.trim() ?? "";
+  const initializedMsRaw = meta.get("initialized_ms")?.trim() ?? "";
+  const dbInstanceId = meta.get("db_instance_id")?.trim() ?? "";
+  const initializedMs = initializedMsRaw.length > 0 ? Number(initializedMsRaw) : Number.NaN;
+
+  if (
+    appId !== GMCP_APP_ID ||
+    schemaVersionRaw !== "1" ||
+    !Number.isInteger(initializedMs) ||
+    initializedMs < 0 ||
+    dbInstanceId.length === 0
+  ) {
+    throw new DatabaseValidationError(
+      "IDENTITY_MISMATCH",
+      `Schema v1 app_meta identity mismatch (app_id="${appId ?? ""}", schema_version="${schemaVersionRaw}").`,
+    );
+  }
+
+  let auditMetaRow: { current_generation: number } | null;
+  {
+    using auditStmt = db.prepare<{ current_generation: number }, []>(
+      "SELECT current_generation FROM audit_meta WHERE singleton = 1",
+    );
+    auditMetaRow = auditStmt.get();
+  }
+  if (!auditMetaRow || !Number.isInteger(auditMetaRow.current_generation) || auditMetaRow.current_generation < 0) {
+    throw new DatabaseValidationError("SCHEMA_INCOMPLETE", "Schema v1 audit_meta singleton row is missing or invalid.");
+  }
+
+  return {
+    appId,
+    schemaVersion: 1,
+    initializedMs,
+    dbInstanceId,
+    userVersion: 1,
+    sqliteVersion,
+  };
+}
+
+/**
+ * Zero-mutation readonly validation for a Schema v1 database prior to live v1->v2 upgrade.
+ */
+export function validateSchemaV1Readonly(dbPath: string): DatabaseIdentity {
+  using db = openValidatedReadonlyConnection(dbPath, "validating v1", { allowSchemaV1: true });
+  return validateSchemaV1Connection(db, { dbPathForRecoveryCheck: dbPath });
+}
+
+/**
+ * Initializes immutable Schema v1 (strictly version 1; used for v1→v2 upgrade test fixtures).
  */
 export function initializeSchemaV1(db: Database, nowMs = Date.now()): DatabaseIdentity {
   const sqliteVersion = assertSupportedSqliteVersion(db);
   const dbInstanceId = Bun.randomUUIDv7();
   const initTx = db.transaction(() => {
     db.exec(SCHEMA_V1_DDL);
+    using insertMeta = db.prepare("INSERT INTO app_meta (key, value) VALUES (?, ?)");
+    insertMeta.run("app_id", GMCP_APP_ID);
+    insertMeta.run("schema_version", "1");
+    insertMeta.run("initialized_ms", String(Math.trunc(nowMs)));
+    insertMeta.run("db_instance_id", dbInstanceId);
+    using insertAuditMeta = db.prepare("INSERT INTO audit_meta (singleton, current_generation) VALUES (1, 0)");
+    insertAuditMeta.run();
+    db.exec(`PRAGMA application_id = ${GMCP_SQLITE_APPLICATION_ID};`);
+    db.exec("PRAGMA user_version = 1;");
+  });
+  initTx.immediate();
+
+  return {
+    appId: GMCP_APP_ID,
+    schemaVersion: 1,
+    initializedMs: Math.trunc(nowMs),
+    dbInstanceId,
+    userVersion: 1,
+    sqliteVersion,
+  };
+}
+
+/**
+ * Initializes Schema v2 (base tables + memory_repo_scopes + memory_entries + memory_fts +
+ * triggers), identity markers in app_meta, audit_meta singleton, and PRAGMA user_version = 2
+ * inside a single IMMEDIATE transaction.
+ */
+export function initializeSchemaV2(db: Database, nowMs = Date.now()): DatabaseIdentity {
+  const sqliteVersion = assertSupportedSqliteVersion(db);
+  const dbInstanceId = Bun.randomUUIDv7();
+  const initTx = db.transaction(() => {
+    db.exec(SCHEMA_V1_DDL);
+    db.exec(SCHEMA_V2_MEMORY_DDL);
     using insertMeta = db.prepare("INSERT INTO app_meta (key, value) VALUES (?, ?)");
     insertMeta.run("app_id", GMCP_APP_ID);
     insertMeta.run("schema_version", String(CURRENT_SCHEMA_VERSION));

@@ -5,6 +5,14 @@ import type { AuditEntry } from "../../security/audit.ts";
 import type { GoalItem } from "../goals.ts";
 import type { SnapshotSummary } from "../snapshots.ts";
 import type { GmcpDatabase } from "../database.ts";
+import {
+  computeMemoryByteSize,
+  computeMemoryContentHash,
+  deriveTagsTextFromJson,
+  type MemoryKind,
+  type MemoryLayer,
+} from "../memory.ts";
+import { validateMemoryFtsIntegrity } from "../memory-schema.ts";
 
 export interface ConsistencyValidationResult {
   ok: boolean;
@@ -233,6 +241,77 @@ export function validateStoreRecordConsistency(db: GmcpDatabase): ConsistencyVal
           errors.push(`snapshots(${row.repo_id}/${row.id}): BLOB SHA-256 disagrees with metadata_json.originalSha256.`);
         }
       }
+    }
+  }
+
+  // 9. memory_repo_scopes & memory_entries + FTS5 external-content integrity
+  {
+    using missingScopeStmt = db.raw.prepare<{ id: string }, []>(
+      `SELECT r.id FROM repositories r
+       LEFT JOIN memory_repo_scopes s ON s.repo_id = r.id
+       WHERE s.repo_id IS NULL`,
+    );
+    for (const row of missingScopeStmt.iterate()) {
+      errors.push(`memory_repo_scopes: missing generation row for repository "${row.id}".`);
+    }
+
+    using memStmt = db.raw.prepare<
+      {
+        id: string;
+        scope_key: string;
+        repo_id: string | null;
+        layer: MemoryLayer;
+        kind: MemoryKind;
+        title: string;
+        content: string;
+        tags_json: string;
+        tags_text: string;
+        entity: string | null;
+        source_ref: string | null;
+        content_hash: string;
+        byte_size: number;
+      },
+      []
+    >(
+      "SELECT id, scope_key, repo_id, layer, kind, title, content, tags_json, tags_text, entity, source_ref, content_hash, byte_size FROM memory_entries",
+    );
+    for (const row of memStmt.iterate()) {
+      const expectedHash = computeMemoryContentHash({
+        layer: row.layer,
+        kind: row.kind,
+        title: row.title,
+        content: row.content,
+      });
+      if (expectedHash !== row.content_hash) {
+        errors.push(`memory_entries(${row.id}): content_hash mismatch.`);
+      }
+      const parsedTags = JSON.parse(row.tags_json) as unknown;
+      if (!Array.isArray(parsedTags) || !parsedTags.every((t) => typeof t === "string")) {
+        errors.push(`memory_entries(${row.id}): tags_json is not a JSON string array.`);
+      } else {
+        const expectedTagsText = deriveTagsTextFromJson(row.tags_json);
+        if (expectedTagsText !== row.tags_text) {
+          errors.push(`memory_entries(${row.id}): tags_text disagrees with tags_json.`);
+        }
+      }
+      const expectedBytes = computeMemoryByteSize({
+        title: row.title,
+        content: row.content,
+        tagsJson: row.tags_json,
+        entity: row.entity,
+        sourceRef: row.source_ref,
+      });
+      if (expectedBytes !== row.byte_size) {
+        errors.push(`memory_entries(${row.id}): byte_size=${row.byte_size} disagrees with computed ${expectedBytes}.`);
+      }
+    }
+
+    try {
+      validateMemoryFtsIntegrity(db.raw);
+    } catch (err) {
+      errors.push(
+        `memory_fts integrity-check failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 

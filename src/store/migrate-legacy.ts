@@ -1925,9 +1925,13 @@ async function populateStagingDatabase(
     using insertRepo = stagingDb.raw.prepare(
       "INSERT INTO repositories (id, sort_order, record_json) VALUES (?, ?, ?)",
     );
+    using insertRepoScope = stagingDb.raw.prepare(
+      "INSERT INTO memory_repo_scopes (repo_id, generation) VALUES (?, ?)",
+    );
     for (let i = 0; i < data.repositories.length; i++) {
       const repo = data.repositories[i]!;
       insertRepo.run(repo.id, i, JSON.stringify(repo));
+      insertRepoScope.run(repo.id, Bun.randomUUIDv7());
     }
 
     using insertClient = stagingDb.raw.prepare(

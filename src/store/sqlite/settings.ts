@@ -26,6 +26,7 @@ export const RUNTIME_SETTINGS_KEYS = [
   "allowEditsWithoutBackup",
   "limits",
   "gitPolicy",
+  "memory",
 ] as const;
 
 export type RuntimeSettingKey = (typeof RUNTIME_SETTINGS_KEYS)[number];
@@ -50,6 +51,7 @@ function extractRuntimeSettings(config: AppConfig): RuntimeSettings {
     allowEditsWithoutBackup: config.allowEditsWithoutBackup,
     limits: { ...config.limits },
     gitPolicy: structuredClone(config.gitPolicy),
+    memory: { ...config.memory },
   };
 }
 

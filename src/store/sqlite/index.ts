@@ -19,6 +19,17 @@ export {
   type SqliteEventBusOptions,
 } from "./events.ts";
 export { SqliteGoalsStore } from "./goals.ts";
+export {
+  type MemoryContextOptions,
+  type MemoryForgetResult,
+  type MemoryInspectResult,
+  type MemoryListOptions,
+  type MemoryRememberResult,
+  type MemoryScopeTarget,
+  type MemorySearchOptions,
+  type MemoryUpdateResult,
+  SqliteMemoryStore,
+} from "./memory.ts";
 export { type SqliteRepoRegistryOptions, SqliteRepoRegistryStore } from "./registry.ts";
 export {
   type AppSecretKey,

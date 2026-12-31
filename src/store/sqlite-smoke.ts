@@ -11,6 +11,7 @@ import {
   DataDirLockError,
   GmcpDatabase,
 } from "./database.ts";
+import { probeFts5Capability, validateMemoryFtsIntegrity } from "./memory-schema.ts";
 import { verifyDatabaseIntegrity } from "./schema.ts";
 import { startGmcpServer } from "../server.ts";
 
@@ -27,6 +28,7 @@ export interface SqliteSmokeReport {
   snapshotCheckEnforced: boolean;
   vacuumBackupVerified: boolean;
   reopenIdentityVerified: boolean;
+  fts5Verified: boolean;
   serverLifecycleVerified: boolean;
 }
 
@@ -85,6 +87,9 @@ export async function runSqliteSmoke(explicitTempDir?: string): Promise<SqliteSm
           .query("INSERT INTO repositories (id, sort_order, record_json) VALUES (?, ?, ?)")
           .run("smoke", 0, JSON.stringify({ id: "smoke", name: "Smoke" }));
         db.raw
+          .query("INSERT INTO memory_repo_scopes (repo_id, generation) VALUES (?, ?)")
+          .run("smoke", Bun.randomUUIDv7());
+        db.raw
           .query(
             "INSERT INTO steer_notes (repo_id, id, seq, text, status, created_at, created_ms, shown_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
           )
@@ -114,6 +119,13 @@ export async function runSqliteSmoke(explicitTempDir?: string): Promise<SqliteSm
       if (!snapshotCheckEnforced) {
         throw new Error("Expected snapshots CHECK constraint to reject existed=0 with non-null content.");
       }
+
+      // 2b. Verify FTS5 capability probe + live external-content FTS5 integrity
+      const ftsProbe = probeFts5Capability();
+      if (!ftsProbe.ok) {
+        throw new Error(`FTS5 capability probe failed: ${ftsProbe.error ?? "unknown"}`);
+      }
+      validateMemoryFtsIntegrity(db.raw);
 
       // 3. Verified VACUUM INTO backup from live WAL
       db.vacuumInto(backupPath);
@@ -283,6 +295,7 @@ export async function runSqliteSmoke(explicitTempDir?: string): Promise<SqliteSm
       snapshotCheckEnforced,
       vacuumBackupVerified: true,
       reopenIdentityVerified,
+      fts5Verified: true,
       serverLifecycleVerified,
     };
   } finally {

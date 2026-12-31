@@ -17,6 +17,7 @@ import {
   type DataDirLock,
   GmcpDatabase,
   inspectDataDirArtifacts,
+  upgradeLiveDatabaseV1ToV2IfNeeded,
 } from "./database.ts";
 import { atomicWriteFile, withWindowsRetry } from "./fs-durable.ts";
 import {
@@ -2364,6 +2365,7 @@ export class MaintenanceController {
       this.state = "restoring";
       let opened: GmcpDatabase;
       try {
+        upgradeLiveDatabaseV1ToV2IfNeeded(this.dataDir, this.lock);
         opened = GmcpDatabase.open({
           dataDir: this.dataDir,
           mode: "existing",

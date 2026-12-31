@@ -20,6 +20,7 @@ import {
   SqliteAuditLog,
   SqliteEventBus,
   SqliteGoalsStore,
+  SqliteMemoryStore,
   SqliteOAuthStore,
   SqliteRepoRegistryStore,
   SqliteSecretsStore,
@@ -44,6 +45,7 @@ export interface RuntimeStores {
   readonly goals: SqliteGoalsStore;
   readonly steer: SqliteSteerStore;
   readonly theme: SqliteThemeStore;
+  readonly memory: SqliteMemoryStore;
 }
 
 function extractRuntimeSettings(config: AppConfig): RuntimeSettings {
@@ -305,6 +307,7 @@ export class GmcpRuntime {
     const goals = new SqliteGoalsStore(nextDb);
     const steer = new SqliteSteerStore(nextDb);
     const theme = new SqliteThemeStore(nextDb);
+    const memory = new SqliteMemoryStore(nextDb, () => this.config.memory);
 
     // Ensure admin token, auth PIN, and store readiness gates complete before publishing activeStores.
     const adminToken = await secrets.loadOrCreateAdminToken();
@@ -325,6 +328,7 @@ export class GmcpRuntime {
       goals,
       steer,
       theme,
+      memory,
     };
 
     await this.configStore.syncFromStorage(bundle);

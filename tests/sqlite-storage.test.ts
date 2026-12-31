@@ -68,7 +68,7 @@ describe("Package 34-A: SQLite foundation & schema contracts", () => {
       expect(db.pragmas.journalSizeLimit).toBe(67_108_864);
       expect(db.pragmas.mmapSize).toBe(0);
       expect(db.identity.appId).toBe("gmcp");
-      expect(db.identity.userVersion).toBe(1);
+      expect(db.identity.userVersion).toBe(2);
       expect(db.identity.dbInstanceId.length).toBeGreaterThan(0);
     }
 

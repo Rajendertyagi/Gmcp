@@ -1,3 +1,4 @@
+import path from "node:path";
 import { gitPolicyPatchSchema, type GitPolicyOverride } from "../../git/types.ts";
 import { invalidateRepoSessions } from "../../mcp/transport.ts";
 import {
@@ -7,7 +8,13 @@ import {
 } from "../../repos/registry.ts";
 import type { RepoEntry, RepoRegistry } from "../../types.ts";
 import type { GmcpDatabase } from "../database.ts";
+import { MemoryError } from "../memory.ts";
 import { revokeTokensByRepoInTx } from "./auth.ts";
+
+function normalizeRepoRootForCompare(rawPath: string): string {
+  const resolved = path.resolve(rawPath).replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
 
 export interface SqliteRepoRegistryOptions {
   /**
@@ -84,9 +91,38 @@ export class SqliteRepoRegistryStore {
     const registry = await this.db.withBusyRetry(() =>
       this.db.immediate(() => {
         const existing = this.db.raw
-          .query<{ sort_order: number }, [string]>("SELECT sort_order FROM repositories WHERE id = ?")
+          .query<{ sort_order: number; record_json: string }, [string]>(
+            "SELECT sort_order, record_json FROM repositories WHERE id = ?",
+          )
           .get(parsed.id);
         if (existing) {
+          const prev = this.parseAndAssertRow({ id: parsed.id, record_json: existing.record_json });
+          const rootChanged =
+            normalizeRepoRootForCompare(prev.path) !== normalizeRepoRootForCompare(parsed.path);
+          if (rootChanged) {
+            const memCount =
+              this.db.raw
+                .query<{ c: number }, [string]>(
+                  "SELECT COUNT(*) AS c FROM memory_entries WHERE repo_id = ?",
+                )
+                .get(parsed.id)?.c ?? 0;
+            if (memCount > 0) {
+              throw new MemoryError(
+                "MEMORY_SCOPE_REBIND",
+                `Cannot repoint repository "${parsed.id}" to a different root while ${memCount} scoped memory entries exist; clear scoped memory first or create a new repository ID.`,
+                { repoId: parsed.id, memoryCount: memCount },
+              );
+            }
+            this.db.raw
+              .query(
+                "INSERT INTO memory_repo_scopes (repo_id, generation) VALUES (?, ?) ON CONFLICT(repo_id) DO UPDATE SET generation = excluded.generation",
+              )
+              .run(parsed.id, Bun.randomUUIDv7());
+          } else {
+            this.db.raw
+              .query("INSERT OR IGNORE INTO memory_repo_scopes (repo_id, generation) VALUES (?, ?)")
+              .run(parsed.id, Bun.randomUUIDv7());
+          }
           this.db.raw
             .query("UPDATE repositories SET record_json = ? WHERE id = ?")
             .run(JSON.stringify(parsed), parsed.id);
@@ -100,6 +136,9 @@ export class SqliteRepoRegistryStore {
           this.db.raw
             .query("INSERT INTO repositories (id, sort_order, record_json) VALUES (?, ?, ?)")
             .run(parsed.id, nextOrder, JSON.stringify(parsed));
+          this.db.raw
+            .query("INSERT INTO memory_repo_scopes (repo_id, generation) VALUES (?, ?)")
+            .run(parsed.id, Bun.randomUUIDv7());
         }
 
         if (!parsed.enabled) {
@@ -115,14 +154,16 @@ export class SqliteRepoRegistryStore {
   }
 
   /**
-   * Removes a repository entry and revokes all tokens pinned to it in the SAME
-   * IMMEDIATE transaction. Invalidates live MCP sessions ONLY after commit.
+   * Removes a repository entry, explicitly deletes its scoped memory entries, and revokes
+   * all tokens pinned to it in the SAME IMMEDIATE transaction. Invalidates live MCP sessions
+   * ONLY after commit.
    */
   async removeRepo(
     id: string,
   ): Promise<{ removed: boolean; revokedTokens: number; registry: RepoRegistry }> {
     const result = await this.db.withBusyRetry(() =>
       this.db.immediate(() => {
+        this.db.raw.query("DELETE FROM memory_entries WHERE repo_id = ?").run(id);
         const removed =
           this.db.raw.query("DELETE FROM repositories WHERE id = ?").run(id).changes > 0;
         const revokedTokens = removed ? revokeTokensByRepoInTx(this.db, id) : 0;

@@ -1,4 +1,5 @@
 import type { GitPolicyConfig, GitPolicyOverride } from "./git/types.ts";
+import type { MemoryPolicyConfig } from "./store/memory.ts";
 
 export type McpTransportMode = "stateless" | "stateful";
 
@@ -48,6 +49,7 @@ export interface AppConfig {
   allowEditsWithoutBackup: boolean;
   limits: AppLimits;
   gitPolicy: GitPolicyConfig;
+  memory: MemoryPolicyConfig;
 }
 
 export interface HealthResponse {

@@ -5,6 +5,7 @@ import {
   constants as fsConstants,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -19,10 +20,15 @@ import {
   type DatabaseIdentity,
   DatabaseValidationError,
   GMCP_DB_FILENAME,
-  initializeSchemaV1,
+  GMCP_SQLITE_APPLICATION_ID,
+  initializeSchemaV2,
+  readSqliteHeaderInfo,
   validateDatabaseConnection,
   validateExistingDatabaseReadonly,
+  validateSchemaV1Connection,
+  validateSchemaV1Readonly,
 } from "./schema.ts";
+import { probeFts5Capability, upgradeSchemaV1ToV2InTx } from "./memory-schema.ts";
 
 export const GMCP_LOCK_FILENAME = ".gmcp.lock";
 export const DEFAULT_BUSY_TIMEOUT_MS = 500;
@@ -713,11 +719,11 @@ export class GmcpDatabase implements Disposable {
       let raw: Database | null = null;
       try {
         raw = new Database(dbPath, { create: false, strict: true });
-        // Configure connection pragmas BEFORE running Schema v1 DDL transaction (Section 4).
+        // Configure connection pragmas BEFORE running Schema v2 DDL transaction.
         const pragmas = configureConnectionPragmas(raw, busyTimeoutMs);
-        const identity = initializeSchemaV1(raw);
-        // Checkpoint Schema v1 + application_id + user_version=1 into the main DB file
-        // immediately so the 100-byte header reflects schema v1 even if a crash occurs before close.
+        const identity = initializeSchemaV2(raw);
+        // Checkpoint Schema v2 + application_id + user_version=2 into the main DB file
+        // immediately so the 100-byte header reflects schema v2 even if a crash occurs before close.
         {
           using ckpt = raw.prepare("PRAGMA wal_checkpoint(PASSIVE)");
           ckpt.get();
@@ -856,6 +862,157 @@ export class GmcpDatabase implements Disposable {
         this.lock.lockPath,
         "Data-directory lock was released while GmcpDatabase is still open.",
       );
+    }
+  }
+}
+
+export interface LiveUpgradeV1ToV2Result {
+  upgraded: boolean;
+  seededRepos: number;
+  safetyBackupPath: string | null;
+}
+
+function validateSchemaV1InScratchCopy(dbPath: string): DatabaseIdentity {
+  const scratchDir = mkdtempSync(path.join(os.tmpdir(), "gmcp-v1-verify-"));
+  const scratchDbPath = path.join(scratchDir, GMCP_DB_FILENAME);
+  try {
+    copyFileSync(dbPath, scratchDbPath);
+    for (const suffix of ["-wal", "-shm", "-journal"] as const) {
+      const srcSidecar = `${dbPath}${suffix}`;
+      if (existsSync(srcSidecar)) {
+        copyFileSync(srcSidecar, `${scratchDbPath}${suffix}`);
+      }
+    }
+    using scratchDb = new Database(scratchDbPath, { create: false, strict: true });
+    return validateSchemaV1Connection(scratchDb);
+  } catch (err) {
+    if (err instanceof DatabaseValidationError) {
+      throw err;
+    }
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `Schema v1 scratch-copy validation failed for ${dbPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    try {
+      rmSync(scratchDir, { recursive: true, force: true });
+    } catch {
+      // best-effort scratch cleanup
+    }
+  }
+}
+
+function assertSafeUpgradeBackupsDir(resolvedDataDir: string, canonicalDataDir: string): string {
+  const backupsDir = path.join(resolvedDataDir, "backups");
+  if (existsSync(backupsDir)) {
+    const st = lstatSync(backupsDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new DatabaseValidationError(
+        "CORRUPT",
+        `Refusing v1->v2 safety backup: ${backupsDir} is a symlink or not a real directory.`,
+      );
+    }
+    if (!isPathWithinCanonicalDir(canonicalizePath(backupsDir), canonicalDataDir)) {
+      throw new DatabaseValidationError(
+        "CORRUPT",
+        `Refusing v1->v2 safety backup: ${backupsDir} resolves outside dataDir.`,
+      );
+    }
+  } else {
+    mkdirSync(backupsDir, { recursive: true });
+  }
+  return backupsDir;
+}
+
+/**
+ * One-time atomic live database upgrade (`v1 -> v2`) run under the exclusive DataDirLock
+ * before normal RuntimeStores open. Strictly preserves Section 5 zero-mutation precedence:
+ * validates the v1 database readonly (or in an isolated scratch copy on crashed WAL) BEFORE
+ * ever opening live `gmcp.sqlite` read-write or applying persistent PRAGMAs.
+ */
+export function upgradeLiveDatabaseV1ToV2IfNeeded(
+  dataDir: string,
+  lock: DataDirLock,
+  busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS,
+): LiveUpgradeV1ToV2Result {
+  if (!lock.held) {
+    throw new DataDirLockError("LOCK_FAILED", lock.lockPath, "DataDirLock must be held for v1->v2 upgrade.");
+  }
+  const resolvedDataDir = path.resolve(dataDir);
+  const dbPath = path.join(resolvedDataDir, GMCP_DB_FILENAME);
+  if (!existsSync(dbPath)) {
+    return { upgraded: false, seededRepos: 0, safetyBackupPath: null };
+  }
+
+  let header: ReturnType<typeof readSqliteHeaderInfo>;
+  try {
+    header = readSqliteHeaderInfo(dbPath, { allowSchemaV1: true });
+  } catch {
+    return { upgraded: false, seededRepos: 0, safetyBackupPath: null };
+  }
+  if (header.applicationId !== GMCP_SQLITE_APPLICATION_ID || header.userVersion !== 1) {
+    return { upgraded: false, seededRepos: 0, safetyBackupPath: null };
+  }
+
+  // Validate v1 integrity, app_meta, and required v1 tables WITHOUT mutating live files
+  try {
+    validateSchemaV1Readonly(dbPath);
+  } catch (err) {
+    if (err instanceof DatabaseValidationError && err.code === "READONLY_RECOVERY_REQUIRED") {
+      validateSchemaV1InScratchCopy(dbPath);
+    } else {
+      throw err;
+    }
+  }
+
+  // Probe FTS5 in ephemeral :memory: before touching live data/gmcp.sqlite
+  const probe = probeFts5Capability();
+  if (!probe.ok) {
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `Refusing v1->v2 upgrade: SQLite FTS5 capability probe failed (${probe.error ?? "unknown"}).`,
+    );
+  }
+
+  // Verify backups directory is not a symlink/junction before opening RW or writing safety copy
+  const backupsDir = assertSafeUpgradeBackupsDir(resolvedDataDir, lock.canonicalDataDir);
+  const tsTag = new Date().toISOString().replace(/[:.]/g, "-");
+  const uniqueTag = `${tsTag}-${Bun.randomUUIDv7().slice(0, 8)}`;
+  const safetyBackupPath = path.join(backupsDir, `pre-v2-upgrade-${uniqueTag}.sqlite`);
+
+  const raw = new Database(dbPath, { create: false, strict: true });
+  let closed = false;
+  try {
+    configureConnectionPragmas(raw, busyTimeoutMs);
+
+    // Write a timestamped, collision-free pre-upgrade safety copy via VACUUM INTO
+    {
+      using vacStmt = raw.prepare("VACUUM INTO ?");
+      vacStmt.run(safetyBackupPath);
+    }
+    const cfgPath = path.join(resolvedDataDir, "config.json");
+    if (existsSync(cfgPath)) {
+      const cfgStat = lstatSync(cfgPath);
+      if (!cfgStat.isSymbolicLink() && cfgStat.isFile()) {
+        copyFileSync(cfgPath, path.join(backupsDir, `pre-v2-upgrade-${uniqueTag}.config.json`));
+      }
+    }
+
+    const { seededRepos } = upgradeSchemaV1ToV2InTx(raw);
+    {
+      using ckpt = raw.prepare("PRAGMA wal_checkpoint(TRUNCATE)");
+      ckpt.get();
+    }
+    raw.close(true);
+    closed = true;
+    return { upgraded: true, seededRepos, safetyBackupPath };
+  } finally {
+    if (!closed) {
+      try {
+        raw.close(true);
+      } catch {
+        // ignore close error on rollback cleanup
+      }
     }
   }
 }
