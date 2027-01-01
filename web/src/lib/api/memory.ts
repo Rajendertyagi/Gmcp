@@ -171,12 +171,13 @@ export interface MemoryPurgeResponse extends MemoryScopeMeta {
 }
 
 export interface MemoryListParams {
-  status?: MemoryStatus | "all";
+  status?: MemoryStatus | "expired" | "all";
   layer?: MemoryLayer;
   kind?: MemoryKind;
   entity?: string;
   tags?: string[];
   includeExpired?: boolean;
+  expiredOnly?: boolean;
   includeStats?: boolean;
   limit?: number;
   offset?: number;
@@ -261,6 +262,7 @@ export function fetchMemoryList(
   if (params.entity?.trim()) qs.set("entity", params.entity.trim());
   if (params.tags && params.tags.length > 0) qs.set("tags", params.tags.join(","));
   if (params.includeExpired) qs.set("includeExpired", "true");
+  if (params.expiredOnly) qs.set("expiredOnly", "true");
   if (params.includeStats) qs.set("includeStats", "true");
   if (params.limit !== undefined) qs.set("limit", String(params.limit));
   if (params.offset !== undefined && params.offset > 0) qs.set("offset", String(params.offset));

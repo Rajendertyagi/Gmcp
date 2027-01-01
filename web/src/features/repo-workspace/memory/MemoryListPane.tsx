@@ -300,6 +300,7 @@ export function MemoryListPane({
                     key={row.id}
                     type="button"
                     data-memory-id={row.id}
+                    aria-current={selected ? "true" : undefined}
                     onClick={() => onSelect(row.id)}
                     className={cn(
                       "w-full text-left rounded-lg border px-2.5 py-2 transition-colors cursor-pointer space-y-1",

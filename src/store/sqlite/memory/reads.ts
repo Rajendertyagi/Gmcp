@@ -125,13 +125,19 @@ export function listMemories(
   const where: string[] = ["scope_key = ?"];
   const params: Array<string | number> = [target.scopeKey];
 
-  if (status !== "all") {
-    where.push("status = ?");
-    params.push(status);
-  }
-  if (!options.includeExpired && status === "active") {
-    where.push("(expires_ms IS NULL OR expires_ms > ?)");
+  if (options.expiredOnly) {
+    where.push("status = 'active'");
+    where.push("expires_ms IS NOT NULL AND expires_ms <= ?");
     params.push(Math.trunc(nowMs));
+  } else {
+    if (status !== "all") {
+      where.push("status = ?");
+      params.push(status);
+    }
+    if (!options.includeExpired && status === "active") {
+      where.push("(expires_ms IS NULL OR expires_ms > ?)");
+      params.push(Math.trunc(nowMs));
+    }
   }
   if (options.layer) {
     where.push("layer = ?");

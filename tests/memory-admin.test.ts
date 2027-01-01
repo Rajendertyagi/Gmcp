@@ -677,4 +677,114 @@ describe("M4: Admin Memory HTTP API, Settings Merge, SSE Invalidation & Route Ga
       console.error = origConsoleError;
     }
   });
+
+  test("7. M5.1 audit regression: server-side status=expired / expiredOnly=true finds expired rows beyond page 1 (>25 active rows)", async () => {
+    const fx = await startFixture();
+
+    const initialList = await apiJson(fx, "/api/admin/repos/repo-a/memory");
+    expect(initialList.status).toBe(200);
+    const gen = initialList.body.memoryGeneration as string;
+
+    const pastMs = Date.now() - 120_000;
+    const repoTarget = { scopeKey: "repo:repo-a" as const, repoId: "repo-a", expectedGeneration: gen };
+
+    // 1. Create the oldest memory with an expiration in the past (will be 26th in updated_ms DESC order)
+    const expired1 = await fx.runtime.stores.memory.remember(
+      repoTarget,
+      {
+        layer: "semantic",
+        title: "Oldest Expired Memory",
+        content: "This record expired before 25 newer active entries were added.",
+        expiresMs: pastMs + 1_000,
+      },
+      pastMs,
+    );
+    const expiredId1 = expired1.entry.id;
+
+    // 2. Create 25 newer non-expired active memories so expiredId1 is pushed past the 25-row page cap
+    for (let i = 1; i <= 25; i++) {
+      const created = await apiJson(fx, "/api/admin/repos/repo-a/memory", {
+        method: "POST",
+        body: {
+          layer: "semantic",
+          title: `Fresh Active Memory #${i}`,
+          content: `Active content payload ${i}`,
+          expectedGeneration: gen,
+        },
+      });
+      expect(created.status).toBe(201);
+    }
+
+    // status=expired must find the 26th (oldest) expired row with exact total=1
+    const byStatusExpired = await apiJson(fx, "/api/admin/repos/repo-a/memory?status=expired");
+    expect(byStatusExpired.status).toBe(200);
+    expect(byStatusExpired.body.total).toBe(1);
+    expect(byStatusExpired.body.hasMore).toBe(false);
+    expect((byStatusExpired.body.items as Array<{ id: string }>).map((r) => r.id)).toEqual([expiredId1]);
+
+    // expiredOnly=true alias must return the same result
+    const byExpiredOnly = await apiJson(fx, "/api/admin/repos/repo-a/memory?expiredOnly=true");
+    expect(byExpiredOnly.status).toBe(200);
+    expect(byExpiredOnly.body.total).toBe(1);
+    expect(byExpiredOnly.body.hasMore).toBe(false);
+    expect((byExpiredOnly.body.items as Array<{ id: string }>).map((r) => r.id)).toEqual([expiredId1]);
+
+    // Default active list excludes expired rows (total=25, hasMore=false)
+    const activeOnly = await apiJson(fx, "/api/admin/repos/repo-a/memory?status=active");
+    expect(activeOnly.status).toBe(200);
+    expect(activeOnly.body.total).toBe(25);
+    expect(activeOnly.body.hasMore).toBe(false);
+    expect((activeOnly.body.items as Array<{ id: string }>).some((r) => r.id === expiredId1)).toBe(false);
+
+    // status=all&includeExpired=true includes all 26 rows with hasMore=true
+    const allRows = await apiJson(fx, "/api/admin/repos/repo-a/memory?status=all&includeExpired=true");
+    expect(allRows.status).toBe(200);
+    expect(allRows.body.total).toBe(26);
+    expect(allRows.body.hasMore).toBe(true);
+
+    // Pagination on status=expired works accurately with multiple expired rows
+    const expired2 = await fx.runtime.stores.memory.remember(
+      repoTarget,
+      {
+        layer: "episodic",
+        title: "Second Expired Memory",
+        content: "Second expired record for pagination test.",
+        expiresMs: pastMs + 2_000,
+      },
+      pastMs + 1_000,
+    );
+    const expiredId2 = expired2.entry.id;
+
+    const expiredPage1 = await apiJson(fx, "/api/admin/repos/repo-a/memory?status=expired&limit=1&offset=0");
+    expect(expiredPage1.status).toBe(200);
+    expect(expiredPage1.body.total).toBe(2);
+    expect(expiredPage1.body.hasMore).toBe(true);
+    expect((expiredPage1.body.items as Array<{ id: string }>).length).toBe(1);
+
+    const expiredPage2 = await apiJson(fx, "/api/admin/repos/repo-a/memory?status=expired&limit=1&offset=1");
+    expect(expiredPage2.status).toBe(200);
+    expect(expiredPage2.body.total).toBe(2);
+    expect(expiredPage2.body.hasMore).toBe(false);
+    const seenIds = new Set([
+      ...(expiredPage1.body.items as Array<{ id: string }>).map((r) => r.id),
+      ...(expiredPage2.body.items as Array<{ id: string }>).map((r) => r.id),
+    ]);
+    expect(seenIds).toEqual(new Set([expiredId1, expiredId2]));
+
+    // Global endpoint also supports status=expired
+    const globalExpired = await fx.runtime.stores.memory.remember(
+      { scopeKey: "global" as const, repoId: null },
+      {
+        layer: "semantic",
+        title: "Global Expired Note",
+        content: "Global expired entry.",
+        expiresMs: pastMs + 1_000,
+      },
+      pastMs,
+    );
+    const globalExpiredList = await apiJson(fx, "/api/admin/memory?status=expired");
+    expect(globalExpiredList.status).toBe(200);
+    expect(globalExpiredList.body.total).toBe(1);
+    expect((globalExpiredList.body.items as Array<{ id: string }>)[0]?.id).toBe(globalExpired.entry.id);
+  });
 });

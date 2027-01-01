@@ -107,6 +107,7 @@ export interface ParsedAdminMemoryQuery {
   fromMs?: number;
   toMs?: number;
   includeExpired: boolean;
+  expiredOnly: boolean;
   includeGlobal: boolean;
   includeStats: boolean;
   limit?: number;
@@ -146,8 +147,12 @@ export function parseAdminMemoryQuery(url: URL): ParsedAdminMemoryQuery {
 
   const statusRaw = sp.get("status")?.trim();
   let status: MemoryStatus | "all" | undefined;
+  let expiredOnly = parseBoolParam(sp.get("expiredOnly"), false);
   if (statusRaw) {
-    if (statusRaw === "all" || (MEMORY_STATUSES as readonly string[]).includes(statusRaw)) {
+    if (statusRaw === "expired") {
+      status = "active";
+      expiredOnly = true;
+    } else if (statusRaw === "all" || (MEMORY_STATUSES as readonly string[]).includes(statusRaw)) {
       status = statusRaw as MemoryStatus | "all";
     } else {
       throw new MemoryError("MEMORY_VALIDATION", "Invalid status filter.");
@@ -207,6 +212,7 @@ export function parseAdminMemoryQuery(url: URL): ParsedAdminMemoryQuery {
     ...(fromMs !== undefined ? { fromMs } : {}),
     ...(toMs !== undefined ? { toMs } : {}),
     includeExpired: parseBoolParam(sp.get("includeExpired"), false),
+    expiredOnly,
     includeGlobal: parseBoolParam(sp.get("includeGlobal"), false),
     includeStats: parseBoolParam(sp.get("includeStats"), false),
     ...(limit !== undefined ? { limit } : {}),

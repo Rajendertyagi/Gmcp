@@ -162,6 +162,7 @@ export function createAdminMemoryRoutes(ctx: AdminV2Context): RouteMap {
         ...(q.entity !== undefined ? { entity: q.entity } : {}),
         ...(q.tags !== undefined ? { tags: q.tags } : {}),
         includeExpired: q.includeExpired,
+        ...(q.expiredOnly ? { expiredOnly: true } : {}),
         limit,
         offset: q.offset,
       });

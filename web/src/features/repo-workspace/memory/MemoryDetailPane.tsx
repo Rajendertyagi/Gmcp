@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -130,9 +130,15 @@ export function MemoryDetailPane({
     setSourceRef("");
   }, [createMode.active, createMode.initialKind]);
 
-  // Hydrate edit form when entering edit mode
+  // Hydrate edit form only when entering edit mode (never overwrite an active draft on background detail updates)
+  const hydratedEditRef = useRef(false);
   useEffect(() => {
-    if (!editing || !detail) return;
+    if (!editing) {
+      hydratedEditRef.current = false;
+      return;
+    }
+    if (hydratedEditRef.current || !detail) return;
+    hydratedEditRef.current = true;
     const e = detail.entry;
     setLayer(e.layer);
     setKind(e.kind);

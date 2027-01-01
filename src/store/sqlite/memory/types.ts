@@ -79,6 +79,7 @@ export interface MemoryListOptions {
   entity?: string;
   tags?: readonly string[];
   includeExpired?: boolean;
+  expiredOnly?: boolean;
   limit?: number;
   offset?: number;
 }

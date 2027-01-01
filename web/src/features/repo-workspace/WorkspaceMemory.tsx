@@ -75,6 +75,14 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
     });
   }, []);
 
+  const { loadContext } = memory;
+  const handleFetchContext = useCallback(
+    (opts: { query?: string; maxChars?: number; includeGlobal?: boolean }) => {
+      void loadContext(opts);
+    },
+    [loadContext],
+  );
+
   const handleSelectRow = useCallback(
     (id: string) => {
       lastClickedRowIdRef.current = id;
@@ -215,7 +223,7 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
             contextPack={memory.contextPack}
             loading={memory.contextLoading}
             error={memory.contextError}
-            onFetchContext={(opts) => void memory.loadContext(opts)}
+            onFetchContext={handleFetchContext}
             onOpenMemoryId={(id) => {
               setShowContextPreview(false);
               handleSelectRow(id);

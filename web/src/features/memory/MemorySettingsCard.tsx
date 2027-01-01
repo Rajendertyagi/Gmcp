@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Brain, Globe, RefreshCw, Save, ShieldAlert, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import {
   api,
   fetchMemoryStats,
   formatMemoryApiError,
+  isAbortError,
   purgeMemoryScope,
   type AdminState,
   type MemoryPolicyConfig,
@@ -63,6 +64,14 @@ export function MemorySettingsCard({
 
   const [purgeBusy, setPurgeBusy] = useState<"forgotten_expired" | "reset_scope" | null>(null);
   const [resetConfirmText, setResetConfirmText] = useState("");
+  const statsAcRef = useRef<AbortController | null>(null);
+  const scopeSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      statsAcRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     const m = state?.config.memory;
@@ -82,16 +91,24 @@ export function MemorySettingsCard({
 
   const loadStats = useCallback(
     async (scopeKey = targetScopeKey) => {
+      statsAcRef.current?.abort();
+      const ac = new AbortController();
+      statsAcRef.current = ac;
+      const seq = ++scopeSeqRef.current;
       setStatsLoading(true);
       setStatsError(null);
       try {
-        const res = await fetchMemoryStats(resolveScope(scopeKey));
+        const res = await fetchMemoryStats(resolveScope(scopeKey), ac.signal);
+        if (ac.signal.aborted || scopeSeqRef.current !== seq) return;
         setStats(res.stats);
         setStatsGeneration(res.memoryGeneration);
       } catch (err) {
+        if (ac.signal.aborted || isAbortError(err) || scopeSeqRef.current !== seq) return;
         setStatsError(formatMemoryApiError(err, "Failed to load memory usage."));
       } finally {
-        setStatsLoading(false);
+        if (scopeSeqRef.current === seq) {
+          setStatsLoading(false);
+        }
       }
     },
     [resolveScope, targetScopeKey],
@@ -153,29 +170,37 @@ export function MemorySettingsCard({
   };
 
   const runPurge = async (mode: "forgotten_expired" | "reset_scope") => {
+    const scopeKey = targetScopeKey;
+    const seq = scopeSeqRef.current;
     setPurgeBusy(mode);
     try {
-      const scope = resolveScope(targetScopeKey);
+      const scope = resolveScope(scopeKey);
       let expectedGeneration = scope.kind === "repo" ? statsGeneration : undefined;
       if (scope.kind === "repo" && !expectedGeneration) {
         const fresh = await fetchMemoryStats(scope);
         expectedGeneration = fresh.memoryGeneration;
-        setStats(fresh.stats);
-        setStatsGeneration(fresh.memoryGeneration);
+        if (scopeSeqRef.current === seq) {
+          setStats(fresh.stats);
+          setStatsGeneration(fresh.memoryGeneration);
+        }
       }
       const res = await purgeMemoryScope(scope, {
         mode,
         confirm: "PURGE_MEMORY",
         ...(expectedGeneration ? { expectedGeneration } : {}),
       });
-      if (res.memoryGeneration) setStatsGeneration(res.memoryGeneration);
+      if (scopeSeqRef.current === seq && res.memoryGeneration) {
+        setStatsGeneration(res.memoryGeneration);
+      }
       if (mode === "reset_scope") setResetConfirmText("");
       toast.success(
         mode === "reset_scope"
           ? `Cleared ${res.deletedCount} memory version${res.deletedCount === 1 ? "" : "s"} permanently`
           : `Removed ${res.deletedCount} expired/forgotten version${res.deletedCount === 1 ? "" : "s"}`,
       );
-      await loadStats(targetScopeKey);
+      if (scopeSeqRef.current === seq) {
+        await loadStats(scopeKey);
+      }
     } catch (err) {
       toast.error(formatMemoryApiError(err, "Memory cleanup failed."));
     } finally {
@@ -330,8 +355,12 @@ export function MemorySettingsCard({
                 <Select
                   value={targetScopeKey}
                   onValueChange={(next) => {
+                    statsAcRef.current?.abort();
+                    scopeSeqRef.current += 1;
                     setTargetScopeKey(next);
+                    setStats(null);
                     setStatsGeneration(undefined);
+                    setStatsError(null);
                     void loadStats(next);
                   }}
                   ariaLabel="Memory usage scope"

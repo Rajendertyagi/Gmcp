@@ -159,6 +159,8 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
   filtersRef.current = filters;
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
   const editingRef = useRef(editing);
   editingRef.current = editing;
   const isTabActiveRef = useRef(isTabActive);
@@ -213,9 +215,15 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
     };
   }, [repoId, abortAll]);
 
-  const setEditing = useCallback((next: boolean) => {
-    editingRef.current = next;
-    setEditingState(next);
+  const setCapturedGeneration = useCallback((nextGen?: string | null) => {
+    generationRef.current = nextGen ?? null;
+    setMemoryGeneration(nextGen ?? null);
+  }, []);
+
+  const applyBackgroundGeneration = useCallback((nextGen?: string) => {
+    if (!nextGen || editingRef.current) return;
+    generationRef.current = nextGen;
+    setMemoryGeneration(nextGen);
   }, []);
 
   const refreshStats = useCallback(async () => {
@@ -229,12 +237,24 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
       if (!guardRef.current.isChannelCurrent(token)) return;
       setStats(res.stats);
       if (res.policy) setPolicy(res.policy);
-      if (res.memoryGeneration) setMemoryGeneration(res.memoryGeneration);
+      applyBackgroundGeneration(res.memoryGeneration);
     } catch (err) {
       if (isAbortError(err) || !guardRef.current.isChannelCurrent(token)) return;
       // Stats badge failures stay non-blocking
     }
-  }, [repoId, scope]);
+  }, [repoId, scope, applyBackgroundGeneration]);
+
+  const setEditing = useCallback(
+    (next: boolean, opts?: { skipRefresh?: boolean }) => {
+      const wasEditing = editingRef.current;
+      editingRef.current = next;
+      setEditingState(next);
+      if (wasEditing && !next && !opts?.skipRefresh) {
+        void refreshStats();
+      }
+    },
+    [refreshStats],
+  );
 
   // Fetch active count once on repo mount/switch for the tab badge
   useEffect(() => {
@@ -278,22 +298,19 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
           setRows(res.hits.map(searchHitToRow));
           setTotal(res.count);
           setHasMore(false);
-          if (res.memoryGeneration) setMemoryGeneration(res.memoryGeneration);
+          applyBackgroundGeneration(res.memoryGeneration);
           if (res.stats) setStats(res.stats);
           setHasLoadedOnce(true);
         } else {
-          const statusParam: MemoryStatus | "all" =
-            f.status === "expired" ? "active" : f.status;
-          const includeExpired = f.status === "expired" || f.status === "all";
           const offset = append ? rowsLengthRef.current : 0;
           const res = await fetchMemoryList(
             scope,
             {
-              status: statusParam,
+              status: f.status,
               ...(f.layer ? { layer: f.layer } : {}),
               ...(f.kind ? { kind: f.kind } : {}),
               ...(tags.length > 0 ? { tags } : {}),
-              includeExpired,
+              includeExpired: f.status === "all",
               includeStats: !append,
               limit: 25,
               offset,
@@ -301,16 +318,12 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
             ac.signal,
           );
           if (!guardRef.current.isChannelCurrent(token)) return;
-          const nowMs = Date.now();
-          let mapped = res.items.map(summaryToRow);
-          if (f.status === "expired") {
-            mapped = mapped.filter((item) => item.expiresMs !== null && item.expiresMs <= nowMs);
-          }
+          const mapped = res.items.map(summaryToRow);
           setIsSearchMode(false);
           setRows((prev) => (append ? [...prev, ...mapped] : mapped));
-          setTotal(f.status === "expired" ? mapped.length : res.total);
-          setHasMore(f.status === "expired" ? false : res.hasMore);
-          if (res.memoryGeneration) setMemoryGeneration(res.memoryGeneration);
+          setTotal(res.total);
+          setHasMore(res.hasMore);
+          applyBackgroundGeneration(res.memoryGeneration);
           if (res.stats) setStats(res.stats);
           setHasLoadedOnce(true);
         }
@@ -324,7 +337,7 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
         }
       }
     },
-    [repoId, scope],
+    [repoId, scope, applyBackgroundGeneration],
   );
 
   // Load list when the Memory tab becomes active or filters change
@@ -350,7 +363,7 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
         const res = await fetchMemoryInspect(scope, id, { includeHistory: true, historyLimit: 20 }, ac.signal);
         if (!guardRef.current.isChannelCurrent(token)) return;
         setDetail(res);
-        if (res.memoryGeneration) setMemoryGeneration(res.memoryGeneration);
+        applyBackgroundGeneration(res.memoryGeneration);
       } catch (err) {
         if (isAbortError(err) || !guardRef.current.isChannelCurrent(token)) return;
         setDetail(null);
@@ -361,14 +374,14 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
         }
       }
     },
-    [repoId, scope],
+    [repoId, scope, applyBackgroundGeneration],
   );
 
   const selectItem = useCallback(
     (id: string | null) => {
       setSelectedId(id);
       setStaleBanner(null);
-      setEditing(false);
+      setEditing(false, { skipRefresh: Boolean(id) });
       if (!id) {
         detailAcRef.current?.abort();
         guardRef.current.invalidateChannel("memory:detail");
@@ -377,6 +390,10 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
         setDetailLoading(false);
         return;
       }
+      if (detailRef.current?.entry.id !== id) {
+        setDetail(null);
+        setDetailError(null);
+      }
       void inspectItem(id);
     },
     [inspectItem, setEditing],
@@ -384,7 +401,7 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
 
   const reloadSelected = useCallback(async () => {
     setStaleBanner(null);
-    setEditing(false);
+    setEditing(false, { skipRefresh: true });
     await loadList();
     const id = selectedIdRef.current;
     if (id) {
@@ -413,7 +430,7 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
         const res = await fetchMemoryContext(scope, opts, ac.signal);
         if (!guardRef.current.isChannelCurrent(token)) return;
         setContextPack(res);
-        if (res.memoryGeneration) setMemoryGeneration(res.memoryGeneration);
+        applyBackgroundGeneration(res.memoryGeneration);
       } catch (err) {
         if (isAbortError(err) || !guardRef.current.isChannelCurrent(token)) return;
         setContextError(formatMemoryApiError(err, "Failed to load context preview."));
@@ -423,18 +440,18 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
         }
       }
     },
-    [repoId, scope],
+    [repoId, scope, applyBackgroundGeneration],
   );
 
   const ensureGeneration = useCallback(async (): Promise<string | undefined> => {
     if (generationRef.current) return generationRef.current;
     const res = await fetchMemoryStats(scope);
     if (res.memoryGeneration) {
-      setMemoryGeneration(res.memoryGeneration);
+      setCapturedGeneration(res.memoryGeneration);
       return res.memoryGeneration;
     }
     return undefined;
-  }, [scope]);
+  }, [scope, setCapturedGeneration]);
 
   const createEntry = useCallback(
     async (payload: Omit<MemoryCreatePayload, "expectedGeneration">): Promise<string | null> => {
@@ -449,11 +466,11 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
           ...(expectedGeneration ? { expectedGeneration } : {}),
         });
         if (!guardRef.current.isGenerationCurrent(gen)) return null;
-        if (res.memoryGeneration) setMemoryGeneration(res.memoryGeneration);
+        if (res.memoryGeneration) setCapturedGeneration(res.memoryGeneration);
         clearContext();
         toast.success(res.deduplicated ? "Already saved (matching memory exists)" : "Saved for future chats");
         setSelectedId(res.entry.id);
-        setEditing(false);
+        setEditing(false, { skipRefresh: true });
         setStaleBanner(null);
         await Promise.all([loadList(), inspectItem(res.entry.id), refreshStats()]);
         return res.entry.id;
@@ -470,7 +487,7 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
         }
       }
     },
-    [repoId, scope, ensureGeneration, clearContext, loadList, inspectItem, refreshStats, setEditing],
+    [repoId, scope, ensureGeneration, setCapturedGeneration, clearContext, loadList, inspectItem, refreshStats, setEditing],
   );
 
   const updateEntry = useCallback(
@@ -486,9 +503,9 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
           ...(expectedGeneration ? { expectedGeneration } : {}),
         });
         if (!guardRef.current.isGenerationCurrent(gen)) return false;
-        if (res.memoryGeneration) setMemoryGeneration(res.memoryGeneration);
+        if (res.memoryGeneration) setCapturedGeneration(res.memoryGeneration);
         clearContext();
-        setEditing(false);
+        setEditing(false, { skipRefresh: true });
         setStaleBanner(null);
         setSelectedId(res.entry.id);
         toast.success(res.unchanged ? "No changes to save" : "Memory updated");
@@ -509,7 +526,7 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
         }
       }
     },
-    [repoId, scope, ensureGeneration, clearContext, loadList, inspectItem, refreshStats, setEditing],
+    [repoId, scope, ensureGeneration, setCapturedGeneration, clearContext, loadList, inspectItem, refreshStats, setEditing],
   );
 
   const forgetEntry = useCallback(
@@ -522,9 +539,9 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
         if (!guardRef.current.isGenerationCurrent(gen)) return false;
         const res = await forgetMemoryEntry(scope, id, expectedGeneration);
         if (!guardRef.current.isGenerationCurrent(gen)) return false;
-        if (res.memoryGeneration) setMemoryGeneration(res.memoryGeneration);
+        if (res.memoryGeneration) setCapturedGeneration(res.memoryGeneration);
         clearContext();
-        setEditing(false);
+        setEditing(false, { skipRefresh: true });
         setStaleBanner(null);
         toast.success(res.alreadyForgotten ? "Already forgotten" : "Memory forgotten");
         await Promise.all([loadList(), inspectItem(res.entry.id), refreshStats()]);
@@ -544,7 +561,7 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
         }
       }
     },
-    [repoId, scope, ensureGeneration, clearContext, loadList, inspectItem, refreshStats, setEditing],
+    [repoId, scope, ensureGeneration, setCapturedGeneration, clearContext, loadList, inspectItem, refreshStats, setEditing],
   );
 
   const handleMemorySignal = useCallback(() => {

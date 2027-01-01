@@ -16,7 +16,6 @@ import {
   type MemoryInspectResponse,
   type MemoryKind,
   type MemoryScope,
-  type MemoryStatus,
   type MemoryUpdatePayload,
 } from "@/lib/api/memory";
 import { Badge } from "@/components/ui/badge";
@@ -133,24 +132,21 @@ export function GlobalMemoryDialog({ open, onClose }: GlobalMemoryDialogProps) {
         setTotal(res.count);
         setHasMore(false);
       } else {
-        const statusParam: MemoryStatus | "all" = f.status === "expired" ? "active" : f.status;
-        const includeExpired = f.status === "expired" || f.status === "all";
         const res = await fetchMemoryList(
           GLOBAL_SCOPE,
           {
-            status: statusParam,
+            status: f.status,
             ...(f.layer ? { layer: f.layer } : {}),
             ...(f.kind ? { kind: f.kind } : {}),
             ...(tags.length > 0 ? { tags } : {}),
-            includeExpired,
+            includeExpired: f.status === "all",
             limit: 25,
             offset: append ? rowsLengthRef.current : 0,
           },
           ac.signal,
         );
         if (ac.signal.aborted) return;
-        const nowMs = Date.now();
-        let mapped: MemoryListRow[] = res.items.map((item) => ({
+        const mapped: MemoryListRow[] = res.items.map((item) => ({
           id: item.id,
           scopeKey: item.scopeKey,
           repoId: item.repoId,
@@ -167,13 +163,10 @@ export function GlobalMemoryDialog({ open, onClose }: GlobalMemoryDialogProps) {
           expiresMs: item.expiresMs,
           status: item.status,
         }));
-        if (f.status === "expired") {
-          mapped = mapped.filter((item) => item.expiresMs !== null && item.expiresMs <= nowMs);
-        }
         setIsSearchMode(false);
         setRows((prev) => (append ? [...prev, ...mapped] : mapped));
-        setTotal(f.status === "expired" ? mapped.length : res.total);
-        setHasMore(f.status === "expired" ? false : res.hasMore);
+        setTotal(res.total);
+        setHasMore(res.hasMore);
       }
     } catch (err) {
       if (isAbortError(err) || ac.signal.aborted) return;
@@ -212,6 +205,9 @@ export function GlobalMemoryDialog({ open, onClose }: GlobalMemoryDialogProps) {
       setEditing(false);
       setCreateMode({ active: false, initialKind: "note" });
       setStaleBanner(null);
+      setSelectedId(null);
+      setDetail(null);
+      setDetailError(null);
       return;
     }
     const delay = filters.query.trim().length > 0 ? 180 : 0;
@@ -235,6 +231,10 @@ export function GlobalMemoryDialog({ open, onClose }: GlobalMemoryDialogProps) {
     setEditing(false);
     setStaleBanner(null);
     setSelectedId(id);
+    if (detail?.entry.id !== id) {
+      setDetail(null);
+      setDetailError(null);
+    }
     void inspectItem(id);
   };
 
