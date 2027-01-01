@@ -534,12 +534,15 @@ export function parsePushRefspec(refspec: string): ParsedPushRefspec {
   const colonIdx = withoutPlus.indexOf(":");
   const dest = colonIdx >= 0 ? withoutPlus.slice(colonIdx + 1) : withoutPlus;
   const stripped = dest.replace(/^\+/, "").trim();
+  // Symbolic HEAD / @ targets depend on the currently checked-out branch, so omit targetBranch
+  // to ensure callers resolve the real checked-out branch and record it for branch-drift checks.
+  const isSymbolicHead = stripped.toUpperCase() === "HEAD" || stripped === "@";
   return {
     isForcePush,
     isDeleteBranch,
     isWildcard,
     isMatching,
-    ...(stripped ? { targetBranch: stripped } : {}),
+    ...(stripped && !isSymbolicHead ? { targetBranch: stripped } : {}),
   };
 }
 

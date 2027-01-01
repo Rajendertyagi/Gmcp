@@ -14,7 +14,7 @@ export async function resolveCurrentGitBranch(cwdAbs: string): Promise<string | 
   const gitBin = resolveGitBin();
   if (!gitBin) return null;
   try {
-    const proc = Bun.spawn([gitBin, "rev-parse", "--abbrev-ref", "HEAD"], {
+    const proc = Bun.spawn([gitBin, "symbolic-ref", "--short", "HEAD"], {
       cwd: cwdAbs,
       stdout: "pipe",
       stderr: "ignore",

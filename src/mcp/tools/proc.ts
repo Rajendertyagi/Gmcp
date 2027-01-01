@@ -267,6 +267,8 @@ export interface ManagedProcess {
   startedAt: number;
   endedAt?: number;
   stdinOpen: boolean;
+  /** Trailing incomplete stdin line buffered across appendNewline:false chunks for Git policy inspection */
+  pendingStdinLine: string;
   stdout: TailBuffer;
   stderr: TailBuffer;
   proc: ReturnType<typeof Bun.spawn<"pipe", "pipe", "pipe">>;
@@ -531,6 +533,7 @@ export function spawnManagedProcess(
     exitCode: null,
     startedAt: Date.now(),
     stdinOpen: true,
+    pendingStdinLine: "",
     stdout,
     stderr,
     proc,
@@ -770,17 +773,18 @@ export function registerProcManageTools(
             await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
+          const payload = appendNewline ? `${input}\n` : input;
+          const combinedForPolicy = entry.pendingStdinLine + payload;
           return enforceShellGitPolicy({
             toolName: "proc_manage",
-            input,
-            label: input.trim() || "(stdin)",
+            input: combinedForPolicy,
+            label: combinedForPolicy.trim() || "(stdin)",
             cwdAbs: entry.cwdAbs,
             ctx,
             exec,
             started,
             summary,
             executeAction: async () => {
-              const payload = appendNewline ? `${input}\n` : input;
               const beforeOutBytes = entry.stdout.bytesSeen;
               const beforeErrBytes = entry.stderr.bytesSeen;
               const beforeOutText = waitMs > 0 ? entry.stdout.toString() : "";
@@ -788,6 +792,9 @@ export function registerProcManageTools(
               try {
                 entry.proc.stdin.write(payload);
                 await entry.proc.stdin.flush();
+                const lastNl = combinedForPolicy.lastIndexOf("\n");
+                const trailing = lastNl >= 0 ? combinedForPolicy.slice(lastNl + 1) : combinedForPolicy;
+                entry.pendingStdinLine = trailing.length > 16_384 ? trailing.slice(-16_384) : trailing;
               } catch (err) {
                 entry.stdinOpen = false;
                 const msg = `Failed to write stdin (pipe closed): ${asErrorMessage(err)}`;
@@ -871,10 +878,24 @@ export function registerProcManageTools(
         }
 
         // restart
-        await stopManagedProcess(entry);
-        const restarted = spawnManagedProcess(entry.spec);
-        await auditTool(exec, ctx, "proc_manage", started, true, summary);
-        return textResult(JSON.stringify({ ok: true, stoppedProcessId: entry.id, ...serializeProcess(restarted) }, null, 2));
+        return enforceShellGitPolicy({
+          toolName: "proc_manage",
+          input: entry.spec.argv,
+          label: entry.label,
+          cwdAbs: entry.cwdAbs,
+          ctx,
+          exec,
+          started,
+          summary,
+          executeAction: async () => {
+            await stopManagedProcess(entry);
+            const restarted = spawnManagedProcess(entry.spec);
+            await auditTool(exec, ctx, "proc_manage", started, true, summary);
+            return textResult(
+              JSON.stringify({ ok: true, stoppedProcessId: entry.id, ...serializeProcess(restarted) }, null, 2),
+            );
+          },
+        });
       } catch (err) {
         const msg = asErrorMessage(err);
         await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);

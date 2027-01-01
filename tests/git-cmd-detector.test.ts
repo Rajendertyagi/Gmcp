@@ -232,6 +232,14 @@ describe("detectGitCommandsInShell", () => {
     expect(forceMatchingRef[0]!.mayAffectProtectedBranch).toBe(true);
     expect(forceMatchingRef[0]!.isForcePush).toBe(true);
     expect(forceMatchingRef[0]!.isDeleteBranch).toBe(false);
+
+    // Symbolic HEAD / @ targets stay unresolved so callers resolve the real checked-out branch
+    for (const ref of ["HEAD", "+HEAD", "@", "+@", "HEAD:HEAD"]) {
+      const sym = detectGitCommandsInShell(`git push origin ${ref}`);
+      expect(sym).toHaveLength(1);
+      expect(sym[0]!.targetBranch).toBeUndefined();
+      expect(sym[0]!.isForcePush).toBe(ref.startsWith("+"));
+    }
   });
 
   test("unwraps env -S / --split-string payloads (including bundled flags and inner env options) and fails closed", () => {
@@ -825,6 +833,100 @@ describe("run_cmd unified git policy integration", () => {
       });
       expect(inputBlocked.isError).toBe(true);
       expect(JSON.parse((inputBlocked.content[0] as { text: string }).text).rule).toBe("forcePush");
+
+      // Chunked stdin split across appendNewline:false calls must still be caught
+      const chunk1 = await procManage({
+        action: "input",
+        processId: procId,
+        input: "git push ",
+        appendNewline: false,
+      });
+      expect(chunk1.isError).toBeUndefined();
+      const chunk2 = await procManage({
+        action: "input",
+        processId: procId,
+        input: "--force origin feat/x",
+        appendNewline: true,
+      });
+      expect(chunk2.isError).toBe(true);
+      expect(JSON.parse((chunk2.content[0] as { text: string }).text).rule).toBe("forcePush");
+    } finally {
+      await procManage({ action: "stop", processId: procId });
+      localApprovals.dispose();
+    }
+  });
+
+  test("enforce resolves symbolic HEAD / @ push refspecs against checked-out protected branch", async () => {
+    const git = (args: string[]) => {
+      const r = Bun.spawnSync(["git", ...args], { cwd: tempDir, stdout: "pipe", stderr: "pipe" });
+      expect(r.exitCode).toBe(0);
+    };
+    git(["init", "-b", "main"]);
+
+    const h = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      push: "allow",
+      protectedPush: "deny",
+      runCmdGitPolicyMode: "enforce",
+    });
+    const resHead = await h.runCmd({ command: "git push origin HEAD" });
+    expect(resHead.isError).toBe(true);
+    expect(JSON.parse((resHead.content[0] as { text: string }).text).rule).toBe("protectedPush");
+
+    const resAt = await h.runCmd({ command: "git push origin @" });
+    expect(resAt.isError).toBe(true);
+    expect(JSON.parse((resAt.content[0] as { text: string }).text).rule).toBe("protectedPush");
+  });
+
+  test("proc_manage action=restart re-evaluates tightened Git policy", async () => {
+    let currentPolicy: GitPolicyConfig = {
+      ...DEFAULT_GIT_POLICY,
+      push: "allow",
+      forcePush: "allow",
+      runCmdGitPolicyMode: "off",
+    };
+    let procManageHandler: ((args: Record<string, unknown>) => Promise<ToolResult>) | null = null;
+    const registerTool = ((name: string, _meta: unknown, handler: unknown) => {
+      if (name === "proc_manage") {
+        procManageHandler = handler as (args: Record<string, unknown>) => Promise<ToolResult>;
+      }
+      return {};
+    }) as unknown as ToolRegistrar;
+    const ctx: RepoContext = {
+      repoId: "test-repo",
+      repoName: "Test Repo",
+      root: tempDir,
+      profile: "power",
+      readOnly: false,
+      allowWrite: true,
+      allowShell: true,
+    };
+    const localApprovals = new GitApprovalQueue();
+    const exec: ToolExecContext = {
+      requestId: "req-proc-restart-1",
+      getGitPolicy: () => currentPolicy,
+      gitApprovals: localApprovals,
+    };
+    registerProcManageTools(registerTool, ctx, limits, exec);
+    if (!procManageHandler) throw new Error("proc_manage not registered");
+    const procManage = procManageHandler as (args: Record<string, unknown>) => Promise<ToolResult>;
+
+    const started = await procManage({
+      action: "start",
+      cmd: ["git", "push", "--force"],
+    });
+    expect(started.isError).toBeUndefined();
+    const procId = (JSON.parse((started.content[0] as { text: string }).text) as { processId: string }).processId;
+    try {
+      currentPolicy = {
+        ...DEFAULT_GIT_POLICY,
+        push: "allow",
+        forcePush: "deny",
+        runCmdGitPolicyMode: "enforce",
+      };
+      const restartRes = await procManage({ action: "restart", processId: procId });
+      expect(restartRes.isError).toBe(true);
+      expect(JSON.parse((restartRes.content[0] as { text: string }).text).rule).toBe("forcePush");
     } finally {
       await procManage({ action: "stop", processId: procId });
       localApprovals.dispose();
