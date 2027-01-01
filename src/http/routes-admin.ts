@@ -17,6 +17,7 @@ import { checkOAuthDiscovery, checkPublicHealth } from "../tunnel/health-check.t
 import type { TunnelOperationCoordinator } from "../tunnel/coordinator.ts";
 import type { TailscaleFunnelController } from "../tunnel/tailscale.ts";
 import type { TunnelWatchdog } from "../tunnel/watchdog.ts";
+import type { GitApprovalQueue } from "../git/approvals.ts";
 import { invalidateSessionsForConfigChange } from "../mcp/transport.ts";
 import { isDirectLoopback } from "./loopback.ts";
 
@@ -28,6 +29,7 @@ export interface AdminRouteDeps {
   repos: RepoRegistryStore;
   audit: AuditLog;
   events?: RepoEventBus;
+  gitApprovals?: GitApprovalQueue;
   maintenance?: MaintenanceController;
   watchdog?: TunnelWatchdog;
   tailscale?: TailscaleFunnelController;
@@ -471,14 +473,22 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     try {
       if (action.action === "upsert") {
         const registry = await deps.repos.upsertRepo(action.repo);
+        deps.gitApprovals?.invalidatePending("Repository configuration updated via Admin API", action.repo.id);
         return json({ ok: true, action: "upsert", repoId: action.repo.id, repos: registry.repos });
       }
       if (action.action === "remove") {
         const result = await deps.repos.removeRepo(action.id);
+        if (result.removed) {
+          deps.gitApprovals?.invalidatePending("Repository removed via Admin API", action.id);
+        }
         return json({ ok: true, action: "remove", removed: result.removed, repos: result.registry.repos });
       }
       const result = await deps.repos.setRepoEnabled(action.id, action.enabled);
       if (!result.found) return json({ ok: false, error: "Repo not found" }, 404);
+      deps.gitApprovals?.invalidatePending(
+        `Repository ${action.enabled ? "enabled" : "disabled"} via Admin API`,
+        action.id,
+      );
       return json({ ok: true, action: "setEnabled", id: action.id, enabled: action.enabled, repos: result.registry.repos });
     } catch (err) {
       if (err instanceof MemoryError && err.code === "MEMORY_SCOPE_REBIND") {

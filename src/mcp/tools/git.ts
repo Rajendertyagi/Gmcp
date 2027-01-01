@@ -599,6 +599,13 @@ export function registerGitWriteTools(registerTool: ToolRegistrar, ctx: RepoCont
               timeoutSec: activePolicy.approvalTimeoutSec,
               ...(policyRevision !== undefined ? { expectedPolicyRevision: policyRevision } : {}),
               execute: async () => {
+                const branchNowRes = await runGit(ctx.root, ["rev-parse", "--abbrev-ref", "HEAD"], 4096, 4_000);
+                const branchNow = branchNowRes.ok ? branchNowRes.stdout.trim() : null;
+                if (branchNow !== currentBranch) {
+                  throw new Error(
+                    `Repository branch changed from "${currentBranch ?? "(detached)"}" to "${branchNow ?? "(detached)"}" while waiting for approval — commit aborted.`,
+                  );
+                }
                 const res = await executeCommit();
                 if (!res.ok) {
                   throw new Error(res.error ?? "git commit failed");

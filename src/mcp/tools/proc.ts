@@ -9,6 +9,7 @@ import type { ToolExecContext } from "./index.ts";
 import { resolveShell, type ShellKind } from "../../ops/binaries.ts";
 import { evaluateRestartBudget, waitForRestartDelay } from "../../ops/restart-policy.ts";
 import { asErrorMessage, auditTool, textResult } from "./shared.ts";
+import { enforceShellGitPolicy } from "./shell-git-gate.ts";
 
 export const DEFAULT_RUN_WAIT_MS = 10_000;
 export const MAX_RUN_WAIT_MS = 20_000;
@@ -686,35 +687,47 @@ export function registerProcManageTools(
             await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
-          const cwdRel = toRepoRelative(ctx.root, cwdAbs).replaceAll("\\", "/");
-          const entry = spawnManagedProcess({
-            repoId: ctx.repoId,
+          return enforceShellGitPolicy({
+            toolName: "proc_manage",
+            input: cmd ?? command!,
             label,
-            argv,
             cwdAbs,
-            cwdRel,
-            shell,
-            restartOnCrash,
-            maxRestarts,
-            restartDelayMs,
-            onCrash: (info) => {
-              void exec.audit?.append({
-                ts: new Date().toISOString(),
-                requestId: exec.requestId,
-                event: "tool_call",
-                repoId: info.repoId,
-                tool: "proc_manage",
-                ok: false,
-                summary: info.exhausted
-                  ? `proc_restart_limit_reached ${info.processId} (${info.attempt}/${info.maxRestarts})`
-                  : `proc_crash_restarting ${info.processId} (${info.attempt}/${info.maxRestarts})`,
-                error: info.reason,
+            ctx,
+            exec,
+            started,
+            summary,
+            executeAction: async () => {
+              const cwdRel = toRepoRelative(ctx.root, cwdAbs).replaceAll("\\", "/");
+              const entry = spawnManagedProcess({
+                repoId: ctx.repoId,
+                label,
+                argv,
+                cwdAbs,
+                cwdRel,
+                shell,
+                restartOnCrash,
+                maxRestarts,
+                restartDelayMs,
+                onCrash: (info) => {
+                  void exec.audit?.append({
+                    ts: new Date().toISOString(),
+                    requestId: exec.requestId,
+                    event: "tool_call",
+                    repoId: info.repoId,
+                    tool: "proc_manage",
+                    ok: false,
+                    summary: info.exhausted
+                      ? `proc_restart_limit_reached ${info.processId} (${info.attempt}/${info.maxRestarts})`
+                      : `proc_crash_restarting ${info.processId} (${info.attempt}/${info.maxRestarts})`,
+                    error: info.reason,
+                  });
+                },
               });
+              if (callId) exec.events?.attachPid(callId, entry.pid);
+              await auditTool(exec, ctx, "proc_manage", started, true, summary);
+              return textResult(JSON.stringify({ ok: true, ...serializeProcess(entry) }, null, 2));
             },
           });
-          if (callId) exec.events?.attachPid(callId, entry.pid);
-          await auditTool(exec, ctx, "proc_manage", started, true, summary);
-          return textResult(JSON.stringify({ ok: true, ...serializeProcess(entry) }, null, 2));
         }
 
         if (!processId) {
@@ -757,63 +770,77 @@ export function registerProcManageTools(
             await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
             return textResult(msg, true);
           }
-          const payload = appendNewline ? `${input}\n` : input;
-          const beforeOutBytes = entry.stdout.bytesSeen;
-          const beforeErrBytes = entry.stderr.bytesSeen;
-          const beforeOutText = waitMs > 0 ? entry.stdout.toString() : "";
-          const beforeErrText = waitMs > 0 ? entry.stderr.toString() : "";
-          try {
-            entry.proc.stdin.write(payload);
-            await entry.proc.stdin.flush();
-          } catch (err) {
-            entry.stdinOpen = false;
-            const msg = `Failed to write stdin (pipe closed): ${asErrorMessage(err)}`;
-            await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
-            return textResult(msg, true);
-          }
-
-          if (waitMs > 0) {
-            const deadline = Date.now() + waitMs;
-            let lastSeenTotal = beforeOutBytes + beforeErrBytes;
-            let lastChangeAt = 0;
-            while (Date.now() < deadline && entry.status === "running") {
-              await Bun.sleep(40);
-              const curTotal = entry.stdout.bytesSeen + entry.stderr.bytesSeen;
-              if (curTotal > lastSeenTotal) {
-                lastSeenTotal = curTotal;
-                lastChangeAt = Date.now();
-              } else if (lastChangeAt > 0 && Date.now() - lastChangeAt >= 150) {
-                break;
+          return enforceShellGitPolicy({
+            toolName: "proc_manage",
+            input,
+            label: input.trim() || "(stdin)",
+            cwdAbs: entry.cwdAbs,
+            ctx,
+            exec,
+            started,
+            summary,
+            executeAction: async () => {
+              const payload = appendNewline ? `${input}\n` : input;
+              const beforeOutBytes = entry.stdout.bytesSeen;
+              const beforeErrBytes = entry.stderr.bytesSeen;
+              const beforeOutText = waitMs > 0 ? entry.stdout.toString() : "";
+              const beforeErrText = waitMs > 0 ? entry.stderr.toString() : "";
+              try {
+                entry.proc.stdin.write(payload);
+                await entry.proc.stdin.flush();
+              } catch (err) {
+                entry.stdinOpen = false;
+                const msg = `Failed to write stdin (pipe closed): ${asErrorMessage(err)}`;
+                await auditTool(exec, ctx, "proc_manage", started, false, summary, msg);
+                return textResult(msg, true);
               }
-            }
-            const afterOut = entry.stdout.toString();
-            const afterErr = entry.stderr.toString();
-            const stdoutDelta = redactString(
-              afterOut.startsWith(beforeOutText) ? afterOut.slice(beforeOutText.length) : afterOut,
-            );
-            const stderrDelta = redactString(
-              afterErr.startsWith(beforeErrText) ? afterErr.slice(beforeErrText.length) : afterErr,
-            );
-            await auditTool(exec, ctx, "proc_manage", started, true, summary);
-            return textResult(
-              JSON.stringify(
-                {
-                  ok: true,
-                  processId: entry.id,
-                  bytesWritten: Buffer.byteLength(payload, "utf8"),
-                  status: entry.status,
-                  exitCode: entry.exitCode,
-                  stdoutDelta,
-                  stderrDelta,
-                },
-                null,
-                2,
-              ),
-            );
-          }
 
-          await auditTool(exec, ctx, "proc_manage", started, true, summary);
-          return textResult(JSON.stringify({ ok: true, processId: entry.id, bytesWritten: Buffer.byteLength(payload, "utf8") }, null, 2));
+              if (waitMs > 0) {
+                const deadline = Date.now() + waitMs;
+                let lastSeenTotal = beforeOutBytes + beforeErrBytes;
+                let lastChangeAt = 0;
+                while (Date.now() < deadline && entry.status === "running") {
+                  await Bun.sleep(40);
+                  const curTotal = entry.stdout.bytesSeen + entry.stderr.bytesSeen;
+                  if (curTotal > lastSeenTotal) {
+                    lastSeenTotal = curTotal;
+                    lastChangeAt = Date.now();
+                  } else if (lastChangeAt > 0 && Date.now() - lastChangeAt >= 150) {
+                    break;
+                  }
+                }
+                const afterOut = entry.stdout.toString();
+                const afterErr = entry.stderr.toString();
+                const stdoutDelta = redactString(
+                  afterOut.startsWith(beforeOutText) ? afterOut.slice(beforeOutText.length) : afterOut,
+                );
+                const stderrDelta = redactString(
+                  afterErr.startsWith(beforeErrText) ? afterErr.slice(beforeErrText.length) : afterErr,
+                );
+                await auditTool(exec, ctx, "proc_manage", started, true, summary);
+                return textResult(
+                  JSON.stringify(
+                    {
+                      ok: true,
+                      processId: entry.id,
+                      bytesWritten: Buffer.byteLength(payload, "utf8"),
+                      status: entry.status,
+                      exitCode: entry.exitCode,
+                      stdoutDelta,
+                      stderrDelta,
+                    },
+                    null,
+                    2,
+                  ),
+                );
+              }
+
+              await auditTool(exec, ctx, "proc_manage", started, true, summary);
+              return textResult(
+                JSON.stringify({ ok: true, processId: entry.id, bytesWritten: Buffer.byteLength(payload, "utf8") }, null, 2),
+              );
+            },
+          });
         }
 
         if (action === "close_stdin") {

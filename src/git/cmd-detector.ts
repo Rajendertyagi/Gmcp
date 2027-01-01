@@ -17,6 +17,7 @@ export interface ParsedPushRefspec {
   isForcePush: boolean;
   isDeleteBranch: boolean;
   isWildcard: boolean;
+  isMatching: boolean;
   targetBranch?: string;
 }
 
@@ -523,11 +524,12 @@ function hasShortFlag(token: string, flagChar: string): boolean {
 export function parsePushRefspec(refspec: string): ParsedPushRefspec {
   const cleaned = refspec.trim();
   if (!cleaned) {
-    return { isForcePush: false, isDeleteBranch: false, isWildcard: false };
+    return { isForcePush: false, isDeleteBranch: false, isWildcard: false, isMatching: false };
   }
   const isForcePush = cleaned.startsWith("+");
   const withoutPlus = isForcePush ? cleaned.slice(1) : cleaned;
-  const isDeleteBranch = withoutPlus.startsWith(":") && withoutPlus.length > 1;
+  const isMatching = withoutPlus === ":";
+  const isDeleteBranch = !isMatching && withoutPlus.startsWith(":") && withoutPlus.length > 1;
   const isWildcard = withoutPlus.includes("*");
   const colonIdx = withoutPlus.indexOf(":");
   const dest = colonIdx >= 0 ? withoutPlus.slice(colonIdx + 1) : withoutPlus;
@@ -536,6 +538,7 @@ export function parsePushRefspec(refspec: string): ParsedPushRefspec {
     isForcePush,
     isDeleteBranch,
     isWildcard,
+    isMatching,
     ...(stripped ? { targetBranch: stripped } : {}),
   };
 }
@@ -654,7 +657,7 @@ function analyzePush(
     const parsed = parsePushRefspec(refspec);
     const refIsForce = isForcePush || parsed.isForcePush;
     const refIsDelete = isDeleteBranch || parsed.isDeleteBranch;
-    const mayAffectProtected = isBulkPush || parsed.isWildcard;
+    const mayAffectProtected = isBulkPush || parsed.isWildcard || parsed.isMatching;
     return {
       subcommand: "push",
       group: "push",

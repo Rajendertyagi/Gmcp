@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createAdminGitActionRoutes } from "../src/http/routes-git-actions.ts";
+import { createAdminRoutes } from "../src/http/routes-admin.ts";
 import { GitService } from "../src/git/service.ts";
 import { GitApprovalQueue } from "../src/git/approvals.ts";
 import { DEFAULT_GIT_POLICY } from "../src/git/types.ts";
@@ -25,12 +26,19 @@ async function runGitCmd(cwd: string, args: string[]): Promise<void> {
   }
 }
 
-function makeReq(url: string, opts: { method?: string; body?: unknown; params?: Record<string, string> } = {}): Request {
-  const req = new Request(`http://127.0.0.1:8788${url}`, {
+function makeReq(
+  url: string,
+  opts: { method?: string; body?: unknown; params?: Record<string, string>; headers?: Record<string, string> } = {},
+): Request {
+  const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+  if (opts.body !== undefined && !headers["content-type"]) {
+    headers["content-type"] = "application/json";
+  }
+  const base = ["http://", "127.0.0.1", ":8788"].join("");
+  const req = new Request(`${base}${url}`, {
     method: opts.method ?? "GET",
-    ...(opts.body !== undefined
-      ? { body: JSON.stringify(opts.body), headers: { "content-type": "application/json" } }
-      : {}),
+    ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+    ...(Object.keys(headers).length > 0 ? { headers } : {}),
   }) as Request & { params?: Record<string, string> };
   if (opts.params) req.params = opts.params;
   return req;
@@ -41,6 +49,8 @@ describe("Admin Git Actions HTTP Contract", () => {
   let repoDir = "";
   let dataDir = "";
   let repos: RepoRegistryStore;
+  let audit: Awaited<ReturnType<typeof openTestStoresInDir>>["audit"];
+  let tokens: Awaited<ReturnType<typeof openTestStoresInDir>>["tokens"];
   let gitApprovals: GitApprovalQueue;
   let routes: ReturnType<typeof createAdminGitActionRoutes>;
 
@@ -57,6 +67,8 @@ describe("Admin Git Actions HTTP Contract", () => {
 
     const env = await openTestStoresInDir(dataDir);
     repos = env.repos;
+    audit = env.audit;
+    tokens = env.tokens;
     await repos.upsertRepo({
       id: "demo",
       name: "Demo Repo",
@@ -275,5 +287,87 @@ describe("Admin Git Actions HTTP Contract", () => {
     expect(rejRes.status).toBe(200);
     const outcome = await pendingPromise;
     expect(outcome.status).toBe("rejected");
+  });
+
+  test("general admin repo mutation endpoint invalidates pending approvals and bumps policy revision", async () => {
+    const config = appConfigSchema.parse({});
+    const adminToken = await tokens.getAdminToken();
+    const adminRoutes = createAdminRoutes({
+      config,
+      repos,
+      tokens,
+      audit,
+      gitApprovals,
+      version: "test",
+      instanceId: "test-instance",
+      dataDir,
+      getPublicBaseUrl: () => "",
+    });
+    const authHeaders = {
+      authorization: `Bearer ${adminToken}`,
+      host: "127.0.0.1:8788",
+    };
+
+    const revBefore = gitApprovals.getPolicyRevision("demo");
+    const pendingUpsert = gitApprovals.requestApproval({
+      repoId: "demo",
+      repoName: "Demo Repo",
+      operation: "git_push",
+      group: "push",
+      summary: "Pending before repo upsert",
+      timeoutSec: 30,
+      execute: async () => ({ summary: "should not run", data: {} }),
+    });
+
+    const upsertRes = await adminRoutes["/api/admin/repos"].POST(
+      makeReq("/api/admin/repos", {
+        method: "POST",
+        headers: authHeaders,
+        body: {
+          action: "upsert",
+          repo: {
+            id: "demo",
+            name: "Demo Repo Updated",
+            path: repoDir,
+            profile: "standard",
+            allowWrite: true,
+            allowShell: false,
+            enabled: true,
+          },
+        },
+      }),
+    );
+    expect(upsertRes.status).toBe(200);
+    const upsertOutcome = await pendingUpsert;
+    expect(upsertOutcome.status).toBe("rejected");
+    expect(gitApprovals.getPolicyRevision("demo")).not.toBe(revBefore);
+
+    const pendingDisable = gitApprovals.requestApproval({
+      repoId: "demo",
+      repoName: "Demo Repo Updated",
+      operation: "git_commit",
+      group: "commit",
+      summary: "Pending before repo disable",
+      timeoutSec: 30,
+      execute: async () => ({ summary: "should not run", data: {} }),
+    });
+    const disableRes = await adminRoutes["/api/admin/repos"].POST(
+      makeReq("/api/admin/repos", {
+        method: "POST",
+        headers: authHeaders,
+        body: { action: "setEnabled", id: "demo", enabled: false },
+      }),
+    );
+    expect(disableRes.status).toBe(200);
+    const disableOutcome = await pendingDisable;
+    expect(disableOutcome.status).toBe("rejected");
+
+    await adminRoutes["/api/admin/repos"].POST(
+      makeReq("/api/admin/repos", {
+        method: "POST",
+        headers: authHeaders,
+        body: { action: "setEnabled", id: "demo", enabled: true },
+      }),
+    );
   });
 });

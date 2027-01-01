@@ -596,6 +596,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       get repos() { return runtime.stores.repos; },
       get audit() { return runtime.stores.audit; },
       get events() { return runtime.stores.events; },
+      gitApprovals,
       maintenance,
       watchdog,
       tailscale: tailscaleController,
