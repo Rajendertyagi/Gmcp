@@ -65,6 +65,7 @@ export type LiveRepoMessage =
   | { type: "diff"; item: DiffEvent }
   | { type: "goals" }
   | { type: "steer" }
+  | { type: "memory" }
   | { type: "panel"; panel: PanelState | null };
 
 export interface OutputEventSummary {
@@ -102,6 +103,7 @@ export type RepoLiveSummaryMessage =
   | { type: "diff"; item: DiffEventSummary }
   | { type: "goals" }
   | { type: "steer" }
+  | { type: "memory" }
   | { type: "panel"; panel: PanelState | null };
 
 export type GlobalLiveMessage =

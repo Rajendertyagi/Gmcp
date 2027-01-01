@@ -10,12 +10,13 @@ import { inspectDataDirArtifacts } from "../store/database.ts";
 import { CURRENT_SCHEMA_VERSION, GMCP_DB_FILENAME } from "../store/schema.ts";
 import { json, type AdminV2Context, type RouteMap } from "./admin-v2-shared.ts";
 
-const mapStorageError = (err: unknown): { status: number; code: string; error: string } => {
+const mapStorageError = (err: unknown): { status: number; code: string; error: string; retryAfter?: string } => {
   if (err instanceof BackupRestoreError) {
     switch (err.code) {
+      case "MAINTENANCE_ACTIVE":
+        return { status: 503, code: err.code, error: err.message, retryAfter: "5" };
       case "CONFLICT_JOURNAL":
       case "JOURNAL_INVALID":
-      case "MAINTENANCE_ACTIVE":
       case "LOCK_ERROR":
       case "DRAIN_TIMEOUT":
         return { status: 409, code: err.code, error: err.message };
@@ -33,6 +34,17 @@ const mapStorageError = (err: unknown): { status: number; code: string; error: s
     code: "INTERNAL_ERROR",
     error: err instanceof Error ? err.message : String(err),
   };
+};
+
+const storageErrorResponse = (err: unknown): Response => {
+  const mapped = mapStorageError(err);
+  return Response.json(
+    { ok: false, code: mapped.code, error: mapped.error },
+    {
+      status: mapped.status,
+      ...(mapped.retryAfter ? { headers: { "Retry-After": mapped.retryAfter } } : {}),
+    },
+  );
 };
 
 const storageRestoreSchema = z.discriminatedUnion("kind", [
@@ -89,11 +101,15 @@ export function createAdminStorageRoutes(ctx: AdminV2Context): RouteMap {
       }
     }
 
+    const openedDb = maintenance?.getDatabase();
+    const schemaVersion = openedDb && !openedDb.isClosed ? openedDb.identity.userVersion : null;
+
     return json({
       ok: true,
       backend: "sqlite",
       dbPath,
-      schemaVersion: CURRENT_SCHEMA_VERSION,
+      schemaVersion,
+      supportedSchemaVersion: CURRENT_SCHEMA_VERSION,
       dbBytes: dbStat?.isFile() ? dbStat.size : 0,
       walBytes: walStat?.isFile() ? walStat.size : 0,
       maintenance: telemetry,
@@ -138,8 +154,7 @@ export function createAdminStorageRoutes(ctx: AdminV2Context): RouteMap {
         prunedGenerations: result.prunedGenerations,
       });
     } catch (err) {
-      const mapped = mapStorageError(err);
-      return json({ ok: false, code: mapped.code, error: mapped.error }, mapped.status);
+      return storageErrorResponse(err);
     }
   };
 
@@ -172,8 +187,7 @@ export function createAdminStorageRoutes(ctx: AdminV2Context): RouteMap {
       await ctx.deps.onConfigReloaded?.();
       return json({ ok: true, kind: "config_backup", result });
     } catch (err) {
-      const mapped = mapStorageError(err);
-      return json({ ok: false, code: mapped.code, error: mapped.error }, mapped.status);
+      return storageErrorResponse(err);
     }
   };
 
@@ -197,8 +211,7 @@ export function createAdminStorageRoutes(ctx: AdminV2Context): RouteMap {
       const result = await ctx.deps.maintenance.factoryReset({ reopenAfterCommit: true });
       return json({ ok: true, result });
     } catch (err) {
-      const mapped = mapStorageError(err);
-      return json({ ok: false, code: mapped.code, error: mapped.error }, mapped.status);
+      return storageErrorResponse(err);
     }
   };
 
@@ -212,8 +225,7 @@ export function createAdminStorageRoutes(ctx: AdminV2Context): RouteMap {
       const result = await ctx.deps.maintenance.runVacuum();
       return json({ ok: true, ...result });
     } catch (err) {
-      const mapped = mapStorageError(err);
-      return json({ ok: false, code: mapped.code, error: mapped.error }, mapped.status);
+      return storageErrorResponse(err);
     }
   };
 

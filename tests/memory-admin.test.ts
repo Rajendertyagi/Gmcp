@@ -1,0 +1,616 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { startGmcpServer, type GmcpServerHandle } from "../src/server.ts";
+import { CURRENT_SCHEMA_VERSION } from "../src/store/schema.ts";
+
+const SCHEME = "http";
+
+interface TestFixture {
+  server: GmcpServerHandle;
+  runtime: NonNullable<GmcpServerHandle["runtime"]>;
+  baseUrl: string;
+  adminToken: string;
+  repoDirA: string;
+  repoDirB: string;
+  altDir: string;
+  headers: Record<string, string>;
+}
+
+const tempDirs: string[] = [];
+const servers: GmcpServerHandle[] = [];
+
+afterEach(async () => {
+  for (const s of servers.splice(0)) {
+    try {
+      await s.stop();
+    } catch {
+      // ignore cleanup error
+    }
+  }
+  for (const dir of tempDirs.splice(0)) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+});
+
+async function startFixture(): Promise<TestFixture> {
+  const root = mkdtempSync(path.join(os.tmpdir(), "gmcp-m4-admin-"));
+  tempDirs.push(root);
+  const dataDir = path.join(root, "data");
+  const repoDirA = path.join(root, "repo-a");
+  const repoDirB = path.join(root, "repo-b");
+  const altDir = path.join(root, "repo-alt");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(repoDirA, { recursive: true });
+  mkdirSync(repoDirB, { recursive: true });
+  mkdirSync(altDir, { recursive: true });
+
+  const server = await startGmcpServer({
+    dataDir,
+    portOverride: 0,
+    disableBrowserOpen: true,
+    registerSignalHandlers: false,
+    disableBackgroundServices: true,
+  });
+  if (!server || !server.runtime) {
+    throw new Error("Expected startGmcpServer to return a running server with runtime");
+  }
+  servers.push(server);
+
+  await server.runtime.stores.repos.upsertRepo({
+    id: "repo-a",
+    name: "Repo A",
+    path: repoDirA,
+    enabled: true,
+    profile: "power",
+    allowWrite: true,
+    allowShell: false,
+  });
+  await server.runtime.stores.repos.upsertRepo({
+    id: "repo-b",
+    name: "Repo B",
+    path: repoDirB,
+    enabled: true,
+    profile: "power",
+    allowWrite: true,
+    allowShell: false,
+  });
+
+  const adminToken = await server.runtime.stores.tokens.getAdminToken();
+  return {
+    server,
+    runtime: server.runtime,
+    baseUrl: `${SCHEME}://127.0.0.1:${server.port}`,
+    adminToken,
+    repoDirA,
+    repoDirB,
+    altDir,
+    headers: {
+      authorization: `Bearer ${adminToken}`,
+      "content-type": "application/json",
+    },
+  };
+}
+
+async function apiJson(
+  fx: TestFixture,
+  routePath: string,
+  options: { method?: string; body?: unknown } = {},
+): Promise<{ status: number; headers: Headers; body: Record<string, unknown> }> {
+  const res = await fetch(`${fx.baseUrl}${routePath}`, {
+    method: options.method ?? "GET",
+    headers: fx.headers,
+    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+  });
+  const body = (await res.json()) as Record<string, unknown>;
+  return { status: res.status, headers: res.headers, body };
+}
+
+async function mcpCall(
+  fx: TestFixture,
+  routePath: string,
+  mcpToken: string,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<{ status: number; isError: boolean; text: string; parsed?: Record<string, unknown> | undefined }> {
+  const res = await fetch(`${fx.baseUrl}${routePath}`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${mcpToken}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    }),
+  });
+  const raw = await res.text();
+  const dataLine = raw
+    .split(/\r?\n/)
+    .filter((l) => l.startsWith("data:"))
+    .map((l) => l.slice(5).trim())
+    .find((l) => l.startsWith("{"));
+  const msg = JSON.parse(dataLine ?? raw) as {
+    result?: { isError?: boolean; content?: Array<{ text?: string }> };
+  };
+  const text = msg.result?.content?.[0]?.text ?? "";
+  let parsed: Record<string, unknown> | undefined;
+  try {
+    parsed = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    parsed = undefined;
+  }
+  return { status: res.status, isError: Boolean(msg.result?.isError), text, parsed };
+}
+
+describe("M4: Admin Memory HTTP API, Settings Merge, SSE Invalidation & Route Gaps", () => {
+  test("1. Repo-scoped admin CRUD, pagination (max 25), search, context preview, stats, history & independence from MCP/file writes", async () => {
+    const fx = await startFixture();
+
+    // Disable MCP memory and pause repo file writes — admin management must still work!
+    fx.runtime.config.memory.enabled = false;
+    await fx.runtime.stores.repos.setPausedWrites("repo-a", true);
+
+    const initialList = await apiJson(fx, "/api/admin/repos/repo-a/memory");
+    expect(initialList.status).toBe(200);
+    expect(initialList.body.ok).toBe(true);
+    expect(typeof initialList.body.memoryGeneration).toBe("string");
+    const gen = initialList.body.memoryGeneration as string;
+
+    // Missing expectedGeneration rejected with 400
+    const missingGen = await apiJson(fx, "/api/admin/repos/repo-a/memory", {
+      method: "POST",
+      body: { layer: "semantic", title: "No Gen", content: "Should fail" },
+    });
+    expect(missingGen.status).toBe(400);
+    expect(missingGen.body.code).toBe("MEMORY_VALIDATION");
+
+    // Stale expectedGeneration rejected with 409 MEMORY_SCOPE_REBIND
+    const staleGen = await apiJson(fx, "/api/admin/repos/repo-a/memory", {
+      method: "POST",
+      body: {
+        layer: "semantic",
+        title: "Stale Gen",
+        content: "Should fail",
+        expectedGeneration: "00000000-0000-7000-8000-000000000000",
+      },
+    });
+    expect(staleGen.status).toBe(409);
+    expect(staleGen.body.code).toBe("MEMORY_SCOPE_REBIND");
+
+    // Create 27 memories to test pagination cap (max 25) and compact summaries (no full content)
+    let firstId = "";
+    for (let i = 1; i <= 27; i++) {
+      const created = await apiJson(fx, "/api/admin/repos/repo-a/memory", {
+        method: "POST",
+        body: {
+          layer: i === 1 ? "procedural" : "semantic",
+          title: `Decision #${i}`,
+          content: `Detailed architecture decision body ${i} ${"X".repeat(350)}`,
+          tags: ["arch", `item-${i}`],
+          entity: "SQLite",
+          expectedGeneration: gen,
+        },
+      });
+      expect(created.status).toBe(201);
+      expect(created.body.memoryGeneration).toBe(gen);
+      if (i === 1) firstId = (created.body.entry as { id: string }).id;
+    }
+
+    // Requesting limit > 25 is rejected; default limit is 25
+    const badLimit = await apiJson(fx, "/api/admin/repos/repo-a/memory?limit=30");
+    expect(badLimit.status).toBe(400);
+
+    const page1 = await apiJson(fx, "/api/admin/repos/repo-a/memory");
+    expect(page1.status).toBe(200);
+    expect(page1.body.total).toBe(27);
+    expect((page1.body.items as Array<Record<string, unknown>>).length).toBe(25);
+    expect(page1.body.hasMore).toBe(true);
+    // Compact summaries omit full content and provide bounded excerpt
+    expect((page1.body.items as Array<Record<string, unknown>>)[0]?.content).toBeUndefined();
+    expect(typeof (page1.body.items as Array<Record<string, unknown>>)[0]?.excerpt).toBe("string");
+
+    const page2 = await apiJson(fx, "/api/admin/repos/repo-a/memory?offset=25&limit=25");
+    expect(page2.status).toBe(200);
+    expect((page2.body.items as Array<unknown>).length).toBe(2);
+    expect(page2.body.hasMore).toBe(false);
+
+    // FTS5 search view (bounded top 20)
+    const searched = await apiJson(fx, "/api/admin/repos/repo-a/memory?view=search&q=Decision&limit=20");
+    expect(searched.status).toBe(200);
+    expect((searched.body.hits as Array<unknown>).length).toBe(20);
+
+    // Context preview view (?view=context)
+    const ctxPreview = await apiJson(fx, "/api/admin/repos/repo-a/memory?view=context&q=Decision&maxChars=2000");
+    expect(ctxPreview.status).toBe(200);
+    expect(ctxPreview.body.memoryGeneration).toBe(gen);
+    expect(Array.isArray(ctxPreview.body.items)).toBe(true);
+    expect((ctxPreview.body.items as Array<unknown>).length).toBeGreaterThan(0);
+
+    // On-demand stats view (?view=stats)
+    const statsRes = await apiJson(fx, "/api/admin/repos/repo-a/memory?view=stats");
+    expect(statsRes.status).toBe(200);
+    expect((statsRes.body.stats as { activeCount: number }).activeCount).toBe(27);
+
+    // PATCH update creates new version and supersedes old version
+    const updated = await apiJson(fx, `/api/admin/repos/repo-a/memory/${firstId}`, {
+      method: "PATCH",
+      body: {
+        title: "Decision #1 Revised",
+        content: "Revised procedural rule body",
+        expectedGeneration: gen,
+      },
+    });
+    expect(updated.status).toBe(200);
+    expect(updated.body.supersededId).toBe(firstId);
+    const revisedId = (updated.body.entry as { id: string }).id;
+
+    // Stale ID PATCH returns 409 MEMORY_CONFLICT
+    const stalePatch = await apiJson(fx, `/api/admin/repos/repo-a/memory/${firstId}`, {
+      method: "PATCH",
+      body: { title: "Conflict", expectedGeneration: gen },
+    });
+    expect(stalePatch.status).toBe(409);
+    expect(stalePatch.body.code).toBe("MEMORY_CONFLICT");
+
+    // GET /:id returns full content + history, and can inspect superseded inactive records
+    const inspected = await apiJson(fx, `/api/admin/repos/repo-a/memory/${revisedId}`);
+    expect(inspected.status).toBe(200);
+    expect((inspected.body.entry as { content: string }).content).toBe("Revised procedural rule body");
+    expect((inspected.body.history as Array<{ id: string }>).map((h) => h.id)).toEqual([firstId]);
+
+    const inspectSuperseded = await apiJson(fx, `/api/admin/repos/repo-a/memory/${firstId}`);
+    expect(inspectSuperseded.status).toBe(200);
+    expect((inspectSuperseded.body.entry as { status: string }).status).toBe("superseded");
+
+    // Foreign repo cannot inspect repo-a ID (404)
+    const crossRepo = await apiJson(fx, `/api/admin/repos/repo-b/memory/${revisedId}`);
+    expect(crossRepo.status).toBe(404);
+    expect(crossRepo.body.code).toBe("MEMORY_NOT_FOUND");
+
+    // DELETE soft-forgets entry (with expectedGeneration)
+    const forgotten = await apiJson(fx, `/api/admin/repos/repo-a/memory/${revisedId}`, {
+      method: "DELETE",
+      body: { expectedGeneration: gen },
+    });
+    expect(forgotten.status).toBe(200);
+    expect((forgotten.body.entry as { status: string }).status).toBe("forgotten");
+
+    // Purge forgotten_expired requires explicit confirm="PURGE_MEMORY"
+    const badConfirm = await apiJson(fx, "/api/admin/repos/repo-a/memory/purge", {
+      method: "POST",
+      body: { mode: "forgotten_expired", confirm: "NOPE", expectedGeneration: gen },
+    });
+    expect(badConfirm.status).toBe(400);
+
+    const purgedForgotten = await apiJson(fx, "/api/admin/repos/repo-a/memory/purge", {
+      method: "POST",
+      body: { mode: "forgotten_expired", confirm: "PURGE_MEMORY", expectedGeneration: gen },
+    });
+    expect(purgedForgotten.status).toBe(200);
+    expect(purgedForgotten.body.deletedCount).toBe(2); // revisedId + superseded firstId chain
+
+    // Purge reset_scope rotates memoryGeneration; subsequent write with old gen fails 409
+    const resetRes = await apiJson(fx, "/api/admin/repos/repo-a/memory/purge", {
+      method: "POST",
+      body: { mode: "reset_scope", confirm: "PURGE_MEMORY", expectedGeneration: gen },
+    });
+    expect(resetRes.status).toBe(200);
+    expect(resetRes.body.deletedCount).toBe(26);
+    const nextGen = resetRes.body.memoryGeneration as string;
+    expect(nextGen).not.toBe(gen);
+
+    const afterResetStale = await apiJson(fx, "/api/admin/repos/repo-a/memory", {
+      method: "POST",
+      body: { layer: "semantic", title: "Late", content: "Late body", expectedGeneration: gen },
+    });
+    expect(afterResetStale.status).toBe(409);
+    expect(afterResetStale.body.code).toBe("MEMORY_SCOPE_REBIND");
+  });
+
+  test("2. Global memory CRUD/purge (no memoryGeneration) and zero repo SSE leakage", async () => {
+    const fx = await startFixture();
+
+    const repoEvents: unknown[] = [];
+    const unsub = fx.runtime.stores.events.subscribeSummary("repo-a", (msg) => {
+      if (msg.type === "memory") repoEvents.push(msg);
+    });
+
+    const list0 = await apiJson(fx, "/api/admin/memory");
+    expect(list0.status).toBe(200);
+    expect(list0.body.memoryGeneration).toBeUndefined();
+
+    const created = await apiJson(fx, "/api/admin/memory", {
+      method: "POST",
+      body: {
+        layer: "procedural",
+        title: "Global Style Rule",
+        content: "Always run bun check before push.",
+      },
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.memoryGeneration).toBeUndefined();
+    const globalId = (created.body.entry as { id: string }).id;
+
+    const updated = await apiJson(fx, `/api/admin/memory/${globalId}`, {
+      method: "PATCH",
+      body: { content: "Always run bun check and bun lint before push." },
+    });
+    expect(updated.status).toBe(200);
+    const nextGlobalId = (updated.body.entry as { id: string }).id;
+
+    const del = await apiJson(fx, `/api/admin/memory/${nextGlobalId}`, { method: "DELETE" });
+    expect(del.status).toBe(200);
+
+    const purge = await apiJson(fx, "/api/admin/memory/purge", {
+      method: "POST",
+      body: { mode: "forgotten_expired", confirm: "PURGE_MEMORY" },
+    });
+    expect(purge.status).toBe(200);
+    expect(purge.body.deletedCount).toBe(2);
+
+    unsub();
+    expect(repoEvents.length).toBe(0);
+  });
+
+  test("3. Partial no-default memory settings merge via POST /api/admin/config", async () => {
+    const fx = await startFixture();
+
+    // First set custom non-default values
+    const first = await apiJson(fx, "/api/admin/config", {
+      method: "POST",
+      body: {
+        memory: {
+          enabled: false,
+          maxActivePerScope: 321,
+          defaultMaxChars: 4500,
+        },
+      },
+    });
+    expect(first.status).toBe(200);
+    expect(fx.runtime.config.memory.enabled).toBe(false);
+    expect(fx.runtime.config.memory.maxActivePerScope).toBe(321);
+    expect(fx.runtime.config.memory.defaultMaxChars).toBe(4500);
+
+    // Partial patch touching ONLY allowSharedGlobal must NOT overwrite enabled/maxActivePerScope/defaultMaxChars with defaults
+    const second = await apiJson(fx, "/api/admin/config", {
+      method: "POST",
+      body: {
+        memory: {
+          allowSharedGlobal: true,
+        },
+      },
+    });
+    expect(second.status).toBe(200);
+    const cfgMem = (second.body.config as { memory: Record<string, unknown> }).memory;
+    expect(cfgMem.allowSharedGlobal).toBe(true);
+    expect(cfgMem.enabled).toBe(false);
+    expect(cfgMem.maxActivePerScope).toBe(321);
+    expect(cfgMem.defaultMaxChars).toBe(4500);
+    expect(fx.runtime.config.memory.enabled).toBe(false);
+    expect(fx.runtime.config.memory.allowSharedGlobal).toBe(true);
+    expect(fx.runtime.config.memory.maxActivePerScope).toBe(321);
+  });
+
+  test("4. Live SSE { type: 'memory' } invalidation from both MCP writes and admin routes (no content over SSE)", async () => {
+    const fx = await startFixture();
+
+    const ac = new AbortController();
+    const sse = await fetch(`${fx.baseUrl}/api/admin/repos/repo-a/events`, {
+      headers: { authorization: `Bearer ${fx.adminToken}` },
+      signal: ac.signal,
+    });
+    expect(sse.status).toBe(200);
+    const reader = sse.body!.getReader();
+    const decoder = new TextDecoder();
+
+    const receivedChunks: string[] = [];
+    const readLoop = (async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          receivedChunks.push(decoder.decode(value));
+        }
+      } catch {
+        // aborted at end of test
+      }
+    })();
+
+    const waitForMemoryEvents = async (minCount: number): Promise<string> => {
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        const joined = receivedChunks.join("");
+        const matches = joined.match(/"type":"memory"/g) ?? [];
+        if (matches.length >= minCount) return joined;
+        await Bun.sleep(25);
+      }
+      return receivedChunks.join("");
+    };
+
+    // 1. Trigger via MCP memory_remember (using a valid scoped MCP token)
+    const issuedToken = await fx.runtime.stores.tokens.issueToken({
+      clientId: "manual-api-token",
+      repoId: "repo-a",
+      readOnly: false,
+      resource: null,
+      scope: "mcp",
+      accessTtlMs: 60_000,
+      refreshTtlMs: 60_000,
+    });
+    const secretPayloadMarker = "UniqueBodyMarkerShouldNeverAppearInSSE";
+    const mcpRes = await mcpCall(fx, "/mcp/repo-a", issuedToken.accessToken, "memory_remember", {
+      layer: "semantic",
+      title: "SSE MCP Test",
+      content: secretPayloadMarker,
+    });
+    expect(mcpRes.status).toBe(200);
+    expect(mcpRes.isError).toBe(false);
+
+    const afterMcp = await waitForMemoryEvents(1);
+    expect((afterMcp.match(/"type":"memory"/g) ?? []).length).toBeGreaterThanOrEqual(1);
+    expect(afterMcp).not.toContain(secretPayloadMarker);
+
+    // 2. Trigger via Admin POST /api/admin/repos/repo-a/memory
+    const list = await apiJson(fx, "/api/admin/repos/repo-a/memory");
+    const gen = list.body.memoryGeneration as string;
+    const adminCreate = await apiJson(fx, "/api/admin/repos/repo-a/memory", {
+      method: "POST",
+      body: {
+        layer: "semantic",
+        title: "SSE Admin Test",
+        content: "AdminBodyMarkerShouldNeverAppearInSSE",
+        expectedGeneration: gen,
+      },
+    });
+    expect(adminCreate.status).toBe(201);
+
+    const afterAdmin = await waitForMemoryEvents(2);
+    expect((afterAdmin.match(/"type":"memory"/g) ?? []).length).toBeGreaterThanOrEqual(2);
+    expect(afterAdmin).not.toContain("AdminBodyMarkerShouldNeverAppearInSSE");
+
+    ac.abort();
+    await reader.cancel().catch(() => {});
+    await readLoop;
+  });
+
+  test("5. Standardized errors: 400 secret guard, 409 quota, 409 reposPost MEMORY_SCOPE_REBIND, storage schemaVersion, 503 MAINTENANCE_ACTIVE, and backup/restore swap", async () => {
+    const fx = await startFixture();
+
+    const list = await apiJson(fx, "/api/admin/repos/repo-a/memory");
+    const gen = list.body.memoryGeneration as string;
+
+    // 400 MEMORY_SECRET_DETECTED without echoing secret text
+    const fakeSecret = "sk-proj-AdminSecretTestValue9876543210";
+    const secretRes = await apiJson(fx, "/api/admin/repos/repo-a/memory", {
+      method: "POST",
+      body: {
+        layer: "semantic",
+        title: "Secret Attempt",
+        content: `Token is ${fakeSecret}`,
+        expectedGeneration: gen,
+      },
+    });
+    expect(secretRes.status).toBe(400);
+    expect(secretRes.body.code).toBe("MEMORY_SECRET_DETECTED");
+    expect(JSON.stringify(secretRes.body)).not.toContain(fakeSecret);
+
+    // Create 1 valid entry for repo-a
+    const valid = await apiJson(fx, "/api/admin/repos/repo-a/memory", {
+      method: "POST",
+      body: {
+        layer: "semantic",
+        title: "Baseline Fact",
+        content: "Persisted before backup.",
+        expectedGeneration: gen,
+      },
+    });
+    expect(valid.status).toBe(201);
+    const baselineId = (valid.body.entry as { id: string }).id;
+
+    // 409 MEMORY_QUOTA when active cap reached
+    fx.runtime.config.memory.maxActivePerScope = 1;
+    const quotaRes = await apiJson(fx, "/api/admin/repos/repo-a/memory", {
+      method: "POST",
+      body: {
+        layer: "semantic",
+        title: "Over Quota",
+        content: "Should trigger 409 MEMORY_QUOTA",
+        expectedGeneration: gen,
+      },
+    });
+    expect(quotaRes.status).toBe(409);
+    expect(quotaRes.body.code).toBe("MEMORY_QUOTA");
+    fx.runtime.config.memory.maxActivePerScope = 2000;
+
+    // 409 MEMORY_SCOPE_REBIND on POST /api/admin/repos repoint while memory exists
+    const repoint = await apiJson(fx, "/api/admin/repos", {
+      method: "POST",
+      body: {
+        action: "upsert",
+        repo: {
+          id: "repo-a",
+          name: "Repo A",
+          path: fx.altDir,
+          enabled: true,
+          profile: "power",
+          allowWrite: true,
+          allowShell: false,
+        },
+      },
+    });
+    expect(repoint.status).toBe(409);
+    expect(repoint.body.code).toBe("MEMORY_SCOPE_REBIND");
+
+    // Storage status reports real opened DB schemaVersion + supportedSchemaVersion
+    const storageStatus = await apiJson(fx, "/api/admin/storage/status");
+    expect(storageStatus.status).toBe(200);
+    expect(storageStatus.body.schemaVersion).toBe(CURRENT_SCHEMA_VERSION);
+    expect(storageStatus.body.supportedSchemaVersion).toBe(CURRENT_SCHEMA_VERSION);
+
+    // Backup -> mutate -> restore verifies live memory getter swap
+    const backup = await apiJson(fx, "/api/admin/storage/backups/create", { method: "POST" });
+    expect(backup.status).toBe(200);
+    const generationId = (backup.body.backup as { generationId: string }).generationId;
+
+    const postBackup = await apiJson(fx, "/api/admin/repos/repo-a/memory", {
+      method: "POST",
+      body: {
+        layer: "semantic",
+        title: "Post Backup Fact",
+        content: "Will disappear after restore.",
+        expectedGeneration: gen,
+      },
+    });
+    expect(postBackup.status).toBe(201);
+
+    const restored = await apiJson(fx, "/api/admin/storage/restore", {
+      method: "POST",
+      body: { kind: "backup", generationId, revokeTokens: false, confirm: "RESTORE" },
+    });
+    expect(restored.status).toBe(200);
+
+    const afterRestore = await apiJson(fx, "/api/admin/repos/repo-a/memory");
+    expect(afterRestore.status).toBe(200);
+    expect(afterRestore.body.total).toBe(1);
+    expect((afterRestore.body.items as Array<{ id: string }>)[0]?.id).toBe(baselineId);
+
+    // 503 MAINTENANCE_ACTIVE + Retry-After: 5 when maintenance controller is draining
+    fx.runtime.maintenance.beginShutdownDrain();
+    const duringMaint = await apiJson(fx, "/api/admin/repos/repo-a/memory");
+    expect(duringMaint.status).toBe(503);
+    expect(duringMaint.body.code).toBe("MAINTENANCE_ACTIVE");
+    expect(duringMaint.headers.get("retry-after")).toBe("5");
+
+    const reposMaint = await apiJson(fx, "/api/admin/repos", {
+      method: "POST",
+      body: { action: "setEnabled", id: "repo-a", enabled: false },
+    });
+    expect(reposMaint.status).toBe(503);
+    expect(reposMaint.body.code).toBe("MAINTENANCE_ACTIVE");
+    expect(reposMaint.headers.get("retry-after")).toBe("5");
+
+    // Direct storage route MAINTENANCE_ACTIVE mapping returns 503 + Retry-After: 5
+    const origRunVacuum = fx.runtime.maintenance.runVacuum.bind(fx.runtime.maintenance);
+    (fx.runtime.maintenance as unknown as { runVacuum: () => Promise<never> }).runVacuum = async () => {
+      const { BackupRestoreError } = await import("../src/store/backup.ts");
+      throw new BackupRestoreError("MAINTENANCE_ACTIVE", "Backup already running");
+    };
+    try {
+      const storageVacuumMaint = await apiJson(fx, "/api/admin/storage/vacuum", { method: "POST" });
+      expect(storageVacuumMaint.status).toBe(503);
+      expect(storageVacuumMaint.body.code).toBe("MAINTENANCE_ACTIVE");
+      expect(storageVacuumMaint.headers.get("retry-after")).toBe("5");
+    } finally {
+      fx.runtime.maintenance.runVacuum = origRunVacuum;
+    }
+  });
+});

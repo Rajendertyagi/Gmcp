@@ -914,6 +914,10 @@ export class SqliteEventBus {
     this.emit(repoId, { type: "steer" });
   }
 
+  notifyMemoryChanged(repoId: string): void {
+    this.emit(repoId, { type: "memory" });
+  }
+
   async enablePersistence(_dataDir: string, _options?: { minIntervalMs?: number }): Promise<void> {
     // SQLite writes are committed synchronously on every record* call.
   }

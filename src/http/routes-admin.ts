@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import { BackupRestoreError, type MaintenanceController } from "../store/backup.ts";
+import { MEMORY_MAX_CONTEXT_CHARS, MemoryError } from "../store/memory.ts";
 import type { AppConfig } from "../types.ts";
 import { appConfigSchema, clampLimitsPatch, LIMIT_SPECS, limitsPatchSchema, type AppConfigStore } from "../config.ts";
 import type { OAuthStore } from "../auth/oauth.ts";
@@ -135,6 +136,18 @@ function mcpUrls(publicBaseUrl: string, repoId: string): { mcpUrl: string | null
   };
 }
 
+// Explicit no-default patch schema so Zod v4 never injects defaults for omitted keys.
+const memoryPatchSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    allowSharedGlobal: z.boolean().optional(),
+    maxActivePerScope: z.number().int().min(10).max(50_000).optional(),
+    maxTotalVersions: z.number().int().min(50).max(200_000).optional(),
+    maxTotalBytes: z.number().int().min(1_048_576).max(536_870_912).optional(),
+    defaultMaxChars: z.number().int().min(1_000).max(MEMORY_MAX_CONTEXT_CHARS).optional(),
+  })
+  .strict();
+
 const configUpdateSchema = z.object({
   port: appConfigSchema.shape.port.unwrap().optional(),
   bindHost: appConfigSchema.shape.bindHost.unwrap().optional(),
@@ -149,6 +162,7 @@ const configUpdateSchema = z.object({
   allowedRedirectHosts: appConfigSchema.shape.allowedRedirectHosts.unwrap().optional(),
   allowedCorsOrigins: appConfigSchema.shape.allowedCorsOrigins.unwrap().optional(),
   limits: limitsPatchSchema.optional(),
+  memory: memoryPatchSchema.optional(),
 });
 
 const repoActionSchema = z.discriminatedUnion("action", [
@@ -322,6 +336,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         blockedCommandPatterns: [...deps.config.blockedCommandPatterns],
         limits: { ...deps.config.limits },
         gitPolicy: { ...deps.config.gitPolicy },
+        memory: { ...deps.config.memory },
       };
       let restartRequired = false;
 
@@ -332,6 +347,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
           blockedCommandPatterns: [...current.blockedCommandPatterns],
           limits: { ...current.limits },
           gitPolicy: { ...current.gitPolicy },
+          memory: { ...current.memory },
         };
         const merged = appConfigSchema.parse({
           ...current,
@@ -361,6 +377,27 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
             ...current.limits,
             ...clampedResult.limits,
           },
+          ...(patch.memory
+            ? {
+                memory: {
+                  ...current.memory,
+                  ...(patch.memory.enabled !== undefined ? { enabled: patch.memory.enabled } : {}),
+                  ...(patch.memory.allowSharedGlobal !== undefined
+                    ? { allowSharedGlobal: patch.memory.allowSharedGlobal }
+                    : {}),
+                  ...(patch.memory.maxActivePerScope !== undefined
+                    ? { maxActivePerScope: patch.memory.maxActivePerScope }
+                    : {}),
+                  ...(patch.memory.maxTotalVersions !== undefined
+                    ? { maxTotalVersions: patch.memory.maxTotalVersions }
+                    : {}),
+                  ...(patch.memory.maxTotalBytes !== undefined ? { maxTotalBytes: patch.memory.maxTotalBytes } : {}),
+                  ...(patch.memory.defaultMaxChars !== undefined
+                    ? { defaultMaxChars: patch.memory.defaultMaxChars }
+                    : {}),
+                },
+              }
+            : {}),
         });
         restartRequired = merged.port !== current.port || merged.bindHost !== current.bindHost;
         return merged;
@@ -379,6 +416,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         deps.config.allowedRedirectHosts = [...saved.allowedRedirectHosts];
         deps.config.allowedCorsOrigins = [...saved.allowedCorsOrigins];
         deps.config.limits = { ...saved.limits };
+        deps.config.memory = { ...saved.memory };
       }
       deps.onConfigUpdated?.(saved);
       await invalidateSessionsForConfigChange(prevConfigSnapshot, saved);
@@ -442,17 +480,30 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     }
 
     const action = parsed.data;
-    if (action.action === "upsert") {
-      const registry = await deps.repos.upsertRepo(action.repo);
-      return json({ ok: true, action: "upsert", repoId: action.repo.id, repos: registry.repos });
+    try {
+      if (action.action === "upsert") {
+        const registry = await deps.repos.upsertRepo(action.repo);
+        return json({ ok: true, action: "upsert", repoId: action.repo.id, repos: registry.repos });
+      }
+      if (action.action === "remove") {
+        const result = await deps.repos.removeRepo(action.id);
+        return json({ ok: true, action: "remove", removed: result.removed, repos: result.registry.repos });
+      }
+      const result = await deps.repos.setRepoEnabled(action.id, action.enabled);
+      if (!result.found) return json({ ok: false, error: "Repo not found" }, 404);
+      return json({ ok: true, action: "setEnabled", id: action.id, enabled: action.enabled, repos: result.registry.repos });
+    } catch (err) {
+      if (err instanceof MemoryError && err.code === "MEMORY_SCOPE_REBIND") {
+        return json({ ok: false, code: err.code, error: err.message }, 409);
+      }
+      if (err instanceof BackupRestoreError && err.code === "MAINTENANCE_ACTIVE") {
+        return Response.json(
+          { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
+          { status: 503, headers: { "Retry-After": "5" } },
+        );
+      }
+      throw err;
     }
-    if (action.action === "remove") {
-      const result = await deps.repos.removeRepo(action.id);
-      return json({ ok: true, action: "remove", removed: result.removed, repos: result.registry.repos });
-    }
-    const result = await deps.repos.setRepoEnabled(action.id, action.enabled);
-    if (!result.found) return json({ ok: false, error: "Repo not found" }, 404);
-    return json({ ok: true, action: "setEnabled", id: action.id, enabled: action.enabled, repos: result.registry.repos });
   };
 
   const oauthGet = async (req: Request): Promise<Response> => {

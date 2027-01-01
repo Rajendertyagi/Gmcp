@@ -280,6 +280,13 @@ export function registerMemoryWriteTools(
             beforeWrite: () => validateMemoryAccess(exec, ctx, "memory_remember"),
           },
         );
+        if (!res.deduplicated) {
+          try {
+            exec.events?.notifyMemoryChanged?.(ctx.repoId);
+          } catch {
+            // Notification failures must never falsify committed writes.
+          }
+        }
         await auditTool(
           exec,
           ctx,
@@ -350,6 +357,13 @@ export function registerMemoryWriteTools(
             beforeWrite: () => validateMemoryAccess(exec, ctx, "memory_update"),
           },
         );
+        if (!res.unchanged) {
+          try {
+            exec.events?.notifyMemoryChanged?.(ctx.repoId);
+          } catch {
+            // Notification failures must never falsify committed writes.
+          }
+        }
         await auditTool(
           exec,
           ctx,
@@ -401,6 +415,13 @@ export function registerMemoryWriteTools(
         const res = await store.forget(target, id, Date.now(), {
           beforeWrite: () => validateMemoryAccess(exec, ctx, "memory_forget"),
         });
+        if (!res.alreadyForgotten) {
+          try {
+            exec.events?.notifyMemoryChanged?.(ctx.repoId);
+          } catch {
+            // Notification failures must never falsify committed writes.
+          }
+        }
         await auditTool(
           exec,
           ctx,

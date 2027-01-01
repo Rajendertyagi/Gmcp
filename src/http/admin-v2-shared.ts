@@ -10,6 +10,7 @@ import type { RepoEventBus } from "../mcp/events.ts";
 import type { SnapshotStore } from "../store/snapshots.ts";
 import type { GoalsStore } from "../store/goals.ts";
 import type { SteerStore } from "../store/steer.ts";
+import type { SqliteMemoryStore } from "../store/sqlite/memory.ts";
 import type { TunnelOperationCoordinator } from "../tunnel/coordinator.ts";
 import type { TunnelWatchdog } from "../tunnel/watchdog.ts";
 import type { TailscaleFunnelController } from "../tunnel/tailscale.ts";
@@ -31,6 +32,7 @@ export interface AdminV2Deps {
   snapshots: SnapshotStore;
   goals?: GoalsStore;
   steer?: SteerStore;
+  memory?: SqliteMemoryStore;
   theme?: SqliteThemeStore;
   maintenance?: MaintenanceController;
   watchdog?: TunnelWatchdog;

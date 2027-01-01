@@ -10,6 +10,7 @@ import { createAdminTunnelRoutes } from "./routes-admin-tunnel.ts";
 import { createAdminStorageRoutes } from "./routes-admin-storage.ts";
 import { createAdminSystemRoutes } from "./routes-admin-system.ts";
 import { createAdminConfigRoutes } from "./routes-admin-config.ts";
+import { createAdminMemoryRoutes } from "./routes-admin-memory.ts";
 
 export type { AdminV2Deps } from "./admin-v2-shared.ts";
 
@@ -74,6 +75,7 @@ export function createAdminV2Routes(deps: AdminV2Deps): RouteMap {
     gitRoutes,
     monitorRoutes,
     createAdminRepoRoutes(ctx),
+    createAdminMemoryRoutes(ctx),
     createAdminTunnelRoutes(ctx),
     createAdminSystemRoutes(ctx),
   );

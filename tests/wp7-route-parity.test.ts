@@ -22,6 +22,9 @@ const EXPECTED_ROUTE_INVENTORY: Array<[string, string[]]> = [
   ["/api/admin/git/approvals/:id/approve", ["POST"]],
   ["/api/admin/git/approvals/:id/reject", ["POST"]],
   ["/api/admin/git/policy", ["GET", "POST"]],
+  ["/api/admin/memory", ["GET", "POST"]],
+  ["/api/admin/memory/:id", ["DELETE", "GET", "PATCH"]],
+  ["/api/admin/memory/purge", ["DELETE", "GET", "PATCH", "POST", "PUT"]],
   ["/api/admin/monitor/fetch-all", ["POST"]],
   ["/api/admin/monitor/fleet", ["GET"]],
   ["/api/admin/monitor/telemetry", ["GET"]],
@@ -57,6 +60,9 @@ const EXPECTED_ROUTE_INVENTORY: Array<[string, string[]]> = [
   ["/api/admin/repos/:repoId/git/worktree", ["POST"]],
   ["/api/admin/repos/:repoId/git/worktrees", ["GET"]],
   ["/api/admin/repos/:repoId/goals", ["GET", "POST"]],
+  ["/api/admin/repos/:repoId/memory", ["GET", "POST"]],
+  ["/api/admin/repos/:repoId/memory/:id", ["DELETE", "GET", "PATCH"]],
+  ["/api/admin/repos/:repoId/memory/purge", ["DELETE", "GET", "PATCH", "POST", "PUT"]],
   ["/api/admin/repos/:repoId/panel/clear", ["POST"]],
   ["/api/admin/repos/:repoId/panel/raw", ["GET"]],
   ["/api/admin/repos/:repoId/panel/set", ["POST"]],
@@ -144,6 +150,7 @@ function makeMinimalDeps(overrides: Partial<AdminV2Deps> = {}): AdminV2Deps {
       setPanelState: () => {},
       notifyGoalsChanged: () => {},
       notifySteerChanged: () => {},
+      notifyMemoryChanged: () => {},
     } as unknown as AdminV2Deps["events"],
     snapshots: {} as AdminV2Deps["snapshots"],
     version: "0.1.0-test",
@@ -196,7 +203,7 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
     }
   });
 
-  test("preserves exact 70 composed route paths and 78 HTTP method handlers", () => {
+  test("preserves exact 76 composed route paths and 98 HTTP method handlers", () => {
     const routes = createAdminV2Routes(makeMinimalDeps());
     const actual: Array<[string, string[]]> = Object.entries(routes)
       .map(([routePath, entry]): [string, string[]] => [
@@ -206,8 +213,8 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
       .sort((a, b) => a[0].localeCompare(b[0]));
 
     const handlerCount = actual.reduce((sum, [, methods]) => sum + methods.length, 0);
-    expect(actual.length).toBe(70);
-    expect(handlerCount).toBe(78);
+    expect(actual.length).toBe(76);
+    expect(handlerCount).toBe(98);
     expect(actual).toEqual(EXPECTED_ROUTE_INVENTORY);
 
     // Verify exact parity with UNGATED_ADMIN_PATHS in src/server.ts (excluding /api/admin/config in routes-admin.ts)
@@ -326,6 +333,38 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
         }),
       }) as unknown as NonNullable<AdminV2Deps["steer"]>;
 
+    const makeMemoryStore = (title: string, gen: string) =>
+      ({
+        getRepoGeneration: (id: string) => (id === "demo" ? gen : null),
+        list: () => ({
+          items: [
+            {
+              id: `mem-${gen}`,
+              scopeKey: "repo:demo",
+              repoId: "demo",
+              layer: "semantic",
+              kind: "note",
+              title,
+              content: `Body for ${title}`,
+              tags: [],
+              entity: null,
+              sourceRef: null,
+              importance: 50,
+              confidence: 80,
+              createdMs: 1,
+              updatedMs: 1,
+              eventMs: null,
+              expiresMs: null,
+              status: "active",
+              supersedesId: null,
+              contentHash: "0".repeat(64),
+              byteSize: 16,
+            },
+          ],
+          total: 1,
+        }),
+      }) as unknown as NonNullable<AdminV2Deps["memory"]>;
+
     const makeAuditStore = (tag: string) =>
       ({
         query: async () => [{ id: tag, ts: new Date().toISOString(), action: tag }],
@@ -380,6 +419,7 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
       theme: makeThemeStore("v1"),
       goals: makeGoalsStore("Goal V1"),
       steer: makeSteerStore("Steer V1"),
+      memory: makeMemoryStore("Mem V1", "gen-v1"),
       audit: makeAuditStore("audit-v1"),
       events: makeEventsStore("ev-v1"),
       tokens: makeTokensStore("token-v1"),
@@ -398,6 +438,9 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
       },
       get steer() {
         return stores.steer;
+      },
+      get memory() {
+        return stores.memory;
       },
       get audit() {
         return stores.audit;
@@ -435,6 +478,9 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
     expect((goals1.goals as Array<{ title: string }>)[0]?.title).toBe("Goal V1");
     const steer1 = await getJson("/api/admin/repos/:repoId/steer", "token-v1", { repoId: "demo" });
     expect((steer1.notes as Array<{ text: string }>)[0]?.text).toBe("Steer V1");
+    const mem1 = await getJson("/api/admin/repos/:repoId/memory", "token-v1", { repoId: "demo" });
+    expect((mem1.items as Array<{ title: string }>)[0]?.title).toBe("Mem V1");
+    expect(mem1.memoryGeneration).toBe("gen-v1");
     const act1 = await getJson("/api/admin/activity", "token-v1");
     expect((act1.items as Array<{ id: string }>)[0]?.id).toBe("audit-v1");
     const snap1 = await getJson("/api/admin/events/snapshot", "token-v1");
@@ -448,6 +494,7 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
     stores.theme = makeThemeStore("v2");
     stores.goals = makeGoalsStore("Goal V2");
     stores.steer = makeSteerStore("Steer V2");
+    stores.memory = makeMemoryStore("Mem V2", "gen-v2");
     stores.audit = makeAuditStore("audit-v2");
     stores.events = makeEventsStore("ev-v2");
     stores.tokens = makeTokensStore("token-v2");
@@ -468,6 +515,9 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
     expect((goals2.goals as Array<{ title: string }>)[0]?.title).toBe("Goal V2");
     const steer2 = await getJson("/api/admin/repos/:repoId/steer", "token-v2", { repoId: "demo" });
     expect((steer2.notes as Array<{ text: string }>)[0]?.text).toBe("Steer V2");
+    const mem2 = await getJson("/api/admin/repos/:repoId/memory", "token-v2", { repoId: "demo" });
+    expect((mem2.items as Array<{ title: string }>)[0]?.title).toBe("Mem V2");
+    expect(mem2.memoryGeneration).toBe("gen-v2");
     const act2 = await getJson("/api/admin/activity", "token-v2");
     expect((act2.items as Array<{ id: string }>)[0]?.id).toBe("audit-v2");
     const snap2 = await getJson("/api/admin/events/snapshot", "token-v2");
@@ -578,5 +628,37 @@ describe("WP7-A route parity, merge guard, live getters & SSE restore", () => {
     expect(decoder.decode(reconnectChunk.value)).toContain('"type":"snapshot"');
     ac2.abort();
     await reader2.cancel().catch(() => {});
+  });
+
+  test("Bun 1.5.0 route specificity: GET /api/admin/memory/purge returns 405 and never resolves as id=purge", async () => {
+    const dataDir = mkdtempSync(path.join(os.tmpdir(), "gmcp-wp7-purge-spec-"));
+    tempDirs.push(dataDir);
+
+    const running = await startGmcpServer({
+      dataDir,
+      portOverride: 0,
+      disableBrowserOpen: true,
+      registerSignalHandlers: false,
+      disableBackgroundServices: true,
+    });
+    expect(running).not.toBeNull();
+    if (!running || !running.runtime) throw new Error("Expected running GMcp server with runtime");
+    servers.push(running);
+
+    const baseUrl = `${SCHEME}://127.0.0.1:${running.port}`;
+    const adminToken = await running.runtime.stores.tokens.getAdminToken();
+    const authHeaders = { authorization: `Bearer ${adminToken}` };
+
+    const globalGet = await fetch(`${baseUrl}/api/admin/memory/purge`, { headers: authHeaders });
+    expect(globalGet.status).toBe(405);
+    expect(globalGet.headers.get("allow")).toBe("POST");
+    const globalBody = (await globalGet.json()) as { code?: string };
+    expect(globalBody.code).toBe("METHOD_NOT_ALLOWED");
+
+    const repoGet = await fetch(`${baseUrl}/api/admin/repos/demo/memory/purge`, { headers: authHeaders });
+    expect(repoGet.status).toBe(405);
+    expect(repoGet.headers.get("allow")).toBe("POST");
+    const repoBody = (await repoGet.json()) as { code?: string };
+    expect(repoBody.code).toBe("METHOD_NOT_ALLOWED");
   });
 });
