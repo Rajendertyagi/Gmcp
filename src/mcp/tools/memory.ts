@@ -8,11 +8,12 @@ import {
   MEMORY_MAX_CONTEXT_BYTES,
   MEMORY_MAX_CONTEXT_CHARS,
   MEMORY_MAX_ENTITY_CHARS,
-  MEMORY_MAX_SOURCE_REF_CHARS,
   MEMORY_MAX_TAGS,
   MEMORY_MAX_TAG_CHARS,
   MEMORY_MAX_TITLE_CHARS,
   MemoryError,
+  memoryRememberFieldsSchema,
+  memoryUpdateFieldsSchema,
   repoScopeKey,
   type MemoryRecord,
   type MemorySearchHit,
@@ -24,8 +25,8 @@ import { getToolPermissionDenial, type ToolExecContext, type ToolRegistrar } fro
 import { asErrorMessage, auditTool, textResult } from "./shared.ts";
 
 const MAX_EPOCH_MS = 8_640_000_000_000_000;
-const ISO_DATE_RE =
-  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:\d{2}))?$/;
+const isoDateOrDateTimeSchema = z.union([z.iso.datetime({ offset: true }), z.iso.date()]);
+const epochMsSchema = z.number().int().min(0).max(MAX_EPOCH_MS);
 
 const dateInputSchema = z.union([z.string(), z.number()]);
 const nullableDateInputSchema = z.union([z.string(), z.number(), z.null()]);
@@ -56,42 +57,34 @@ const memoryInspectSchema = z.object({
   includeGlobal: z.boolean().default(false).describe("Allow inspecting a shared global memory ID when server policy allows"),
 });
 
-const memoryRememberSchema = z.object({
-  layer: z.enum(MEMORY_LAYERS).describe("Memory layer: episodic, semantic, procedural, or resource"),
-  kind: z.enum(MEMORY_KINDS).default("note").describe("Memory kind: note or handoff (handoff requires layer='episodic')"),
-  title: z.string().min(1).max(MEMORY_MAX_TITLE_CHARS * 2).describe("Concise memory title (1..160 chars after trim)"),
-  content: z.string().min(1).max(MEMORY_MAX_CONTENT_BYTES).describe("Memory content (1..16384 UTF-8 bytes after trim; never store secrets)"),
-  tags: z.array(z.string().max(MEMORY_MAX_TAG_CHARS)).max(MEMORY_MAX_TAGS).optional().describe("Optional tags (up to 12)"),
-  entity: z.string().max(MEMORY_MAX_ENTITY_CHARS).optional().describe("Optional entity or subsystem name"),
-  sourceRef: z.string().max(MEMORY_MAX_SOURCE_REF_CHARS).optional().describe("Optional source file/commit/issue reference"),
-  confidence: z.number().int().min(0).max(100).default(80).describe("Confidence score in 0..100"),
-  importance: z.number().int().min(0).max(100).default(50).describe("Importance score in 0..100"),
-  eventAt: dateInputSchema.optional().describe("Optional event timestamp (ISO-8601 date/datetime or epoch ms)"),
-  expiresAt: dateInputSchema.optional().describe("Optional expiry timestamp (ISO-8601 date/datetime or epoch ms)"),
-});
+const memoryRememberSchema = memoryRememberFieldsSchema
+  .omit({ eventMs: true, expiresMs: true })
+  .extend({
+    title: z.string().min(1).max(MEMORY_MAX_TITLE_CHARS * 2).describe("Concise memory title (1..160 chars after trim)"),
+    content: z.string().min(1).max(MEMORY_MAX_CONTENT_BYTES).describe("Memory content (1..16384 UTF-8 bytes after trim; never store secrets)"),
+    tags: z.array(z.string().max(MEMORY_MAX_TAG_CHARS)).max(MEMORY_MAX_TAGS).optional().describe("Optional tags (up to 12)"),
+    eventAt: dateInputSchema.optional().describe("Optional event timestamp (ISO-8601 date/datetime or epoch ms)"),
+    expiresAt: dateInputSchema.optional().describe("Optional expiry timestamp (ISO-8601 date/datetime or epoch ms)"),
+  });
 
-const memoryUpdateSchema = z.object({
-  id: z.string().trim().min(1).max(64).describe("Expected current active memory ID (optimistic concurrency guard)"),
-  layer: z.enum(MEMORY_LAYERS).optional().describe("Updated memory layer"),
-  kind: z.enum(MEMORY_KINDS).optional().describe("Updated memory kind"),
-  title: z.string().min(1).max(MEMORY_MAX_TITLE_CHARS * 2).optional().describe("Updated title"),
-  content: z.string().min(1).max(MEMORY_MAX_CONTENT_BYTES).optional().describe("Updated content (never store secrets)"),
-  tags: z.array(z.string().max(MEMORY_MAX_TAG_CHARS)).max(MEMORY_MAX_TAGS).optional().describe("Replacement tag list"),
-  entity: z.string().max(MEMORY_MAX_ENTITY_CHARS).nullable().optional().describe("Updated entity name (null to clear)"),
-  sourceRef: z.string().max(MEMORY_MAX_SOURCE_REF_CHARS).nullable().optional().describe("Updated source reference (null to clear)"),
-  confidence: z.number().int().min(0).max(100).optional().describe("Updated confidence score in 0..100"),
-  importance: z.number().int().min(0).max(100).optional().describe("Updated importance score in 0..100"),
-  eventAt: nullableDateInputSchema.optional().describe("Updated event timestamp (ISO-8601, epoch ms, or null to clear)"),
-  expiresAt: nullableDateInputSchema.optional().describe("Updated expiry timestamp (ISO-8601, epoch ms, or null to clear)"),
-});
+const memoryUpdateSchema = memoryUpdateFieldsSchema
+  .omit({ eventMs: true, expiresMs: true })
+  .extend({
+    id: z.string().trim().min(1).max(64).describe("Expected current active memory ID (optimistic concurrency guard)"),
+    title: z.string().min(1).max(MEMORY_MAX_TITLE_CHARS * 2).optional().describe("Updated title"),
+    content: z.string().min(1).max(MEMORY_MAX_CONTENT_BYTES).optional().describe("Updated content (never store secrets)"),
+    tags: z.array(z.string().max(MEMORY_MAX_TAG_CHARS)).max(MEMORY_MAX_TAGS).optional().describe("Replacement tag list"),
+    eventAt: nullableDateInputSchema.optional().describe("Updated event timestamp (ISO-8601, epoch ms, or null to clear)"),
+    expiresAt: nullableDateInputSchema.optional().describe("Updated expiry timestamp (ISO-8601, epoch ms, or null to clear)"),
+  });
 
 const memoryForgetSchema = z.object({
   id: z.string().trim().min(1).max(64).describe("Expected current active memory ID to soft-forget"),
 });
 
 /**
- * Strictly parses an ISO-8601 date/datetime string (rejecting calendar rollovers
- * like 2026-02-30) or finite non-negative epoch milliseconds.
+ * Strictly parses an ISO-8601 date/datetime string (using Zod v4's built-in ISO
+ * validators, rejecting calendar rollovers like 2026-02-30) or finite non-negative epoch ms.
  */
 export function parseMemoryDateInput(
   raw: string | number | null | undefined,
@@ -104,7 +97,7 @@ export function parseMemoryDateInput(
     throw new MemoryError("MEMORY_VALIDATION", `${fieldName} cannot be null.`);
   }
   if (typeof raw === "number") {
-    if (!Number.isFinite(raw) || !Number.isInteger(raw) || raw < 0 || raw > MAX_EPOCH_MS) {
+    if (!epochMsSchema.safeParse(raw).success) {
       throw new MemoryError(
         "MEMORY_VALIDATION",
         `${fieldName} must be a valid non-negative integer epoch timestamp in milliseconds.`,
@@ -113,41 +106,13 @@ export function parseMemoryDateInput(
     return raw;
   }
   const trimmed = raw.trim();
-  const match = ISO_DATE_RE.exec(trimmed);
-  if (!match) {
+  if (!isoDateOrDateTimeSchema.safeParse(trimmed).success) {
     throw new MemoryError(
       "MEMORY_VALIDATION",
       `${fieldName} must be a valid ISO-8601 date/datetime (YYYY-MM-DD or YYYY-MM-DDTHH:mm:ssZ) or epoch ms.`,
     );
   }
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const checkDate = new Date(Date.UTC(year, month - 1, day));
-  if (
-    checkDate.getUTCFullYear() !== year ||
-    checkDate.getUTCMonth() !== month - 1 ||
-    checkDate.getUTCDate() !== day
-  ) {
-    throw new MemoryError("MEMORY_VALIDATION", `${fieldName} is not a valid calendar date.`);
-  }
-  if (match[4] !== undefined) {
-    const hour = Number(match[4]);
-    const minute = Number(match[5]);
-    const second = match[6] !== undefined ? Number(match[6]) : 0;
-    const tz = match[8] ?? "Z";
-    if (hour > 23 || minute > 59 || second > 59) {
-      throw new MemoryError("MEMORY_VALIDATION", `${fieldName} contains an out-of-range time component.`);
-    }
-    if (tz !== "Z") {
-      const tzHour = Number(tz.slice(1, 3));
-      const tzMin = Number(tz.slice(4, 6));
-      if (tzHour > 23 || tzMin > 59) {
-        throw new MemoryError("MEMORY_VALIDATION", `${fieldName} contains an out-of-range timezone offset.`);
-      }
-    }
-  }
-  const parsedMs = Date.parse(match[4] !== undefined ? trimmed : `${trimmed}T00:00:00.000Z`);
+  const parsedMs = Date.parse(trimmed.includes("T") ? trimmed : `${trimmed}T00:00:00.000Z`);
   if (!Number.isFinite(parsedMs) || parsedMs < 0) {
     throw new MemoryError("MEMORY_VALIDATION", `${fieldName} could not be parsed as a valid timestamp.`);
   }
@@ -158,6 +123,15 @@ function buildCompactExcerpt(content: string, maxChars = 280): string {
   const collapsed = content.replace(/\s+/g, " ").trim();
   if (collapsed.length <= maxChars) return collapsed;
   return `${collapsed.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+function sliceWithoutSplitSurrogate(text: string, maxCodeUnits: number): string {
+  if (maxCodeUnits <= 0) return "";
+  if (maxCodeUnits >= text.length) return text;
+  const code = text.charCodeAt(maxCodeUnits - 1);
+  // Avoid cutting between a UTF-16 high surrogate (0xD800..0xDBFF) and its low surrogate
+  const end = code >= 0xd800 && code <= 0xdbff ? maxCodeUnits - 1 : maxCodeUnits;
+  return text.slice(0, end);
 }
 
 function formatMemoryError(err: unknown): string {
@@ -205,81 +179,45 @@ function validateMemoryAccess(exec: ToolExecContext, ctx: RepoContext, toolName:
   resolveScopeTarget(ctx);
 }
 
-function serializeBoundedSearchResponse(
-  repoId: string,
-  scopeKey: string,
-  includeGlobal: boolean,
-  hits: readonly MemorySearchHit[],
-): string {
-  const compactHits: Array<{
-    id: string;
-    scopeKey: string;
-    repoId: string | null;
-    layer: MemoryRecord["layer"];
-    kind: MemoryRecord["kind"];
-    title: string;
-    snippet: string;
-    tags: string[];
-    entity: string | null;
-    sourceRef: string | null;
-    importance: number;
-    confidence: number;
-    createdMs: number;
-    updatedMs: number;
-    eventMs: number | null;
-    expiresMs: number | null;
-    score: number;
-    stale: boolean;
-  }> = [];
+/**
+ * Single O(N) UTF-8 budget serializer shared by memory_context, memory_search, and memory_inspect.
+ * Serializes each list item once and accumulates UTF-8 bytes against the remaining envelope budget
+ * so the final JSON payload is guaranteed <= maxBytes.
+ */
+function serializeWithinUtf8Budget<T>(options: {
+  items: readonly T[];
+  initialTruncated?: boolean;
+  maxBytes?: number;
+  buildEnvelope: (included: T[], truncated: boolean) => Record<string, unknown>;
+}): { payload: string; count: number; truncated: boolean } {
+  const maxBytes = options.maxBytes ?? MEMORY_MAX_CONTEXT_BYTES;
+  // Reserve worst-case envelope overhead (truncated: true + max digits for count)
+  const emptyWorstCase = JSON.stringify(options.buildEnvelope([], true));
+  const countSlackBytes = Math.max(2, String(options.items.length).length);
+  const baseBytes = Buffer.byteLength(emptyWorstCase, "utf8") + countSlackBytes;
 
-  let truncated = false;
-  for (const hit of hits) {
-    const candidate = {
-      id: hit.entry.id,
-      scopeKey: hit.entry.scopeKey,
-      repoId: hit.entry.repoId,
-      layer: hit.entry.layer,
-      kind: hit.entry.kind,
-      title: hit.entry.title,
-      snippet: hit.snippet,
-      tags: hit.entry.tags,
-      entity: hit.entry.entity,
-      sourceRef: hit.entry.sourceRef,
-      importance: hit.entry.importance,
-      confidence: hit.entry.confidence,
-      createdMs: hit.entry.createdMs,
-      updatedMs: hit.entry.updatedMs,
-      eventMs: hit.entry.eventMs,
-      expiresMs: hit.entry.expiresMs,
-      score: hit.score,
-      stale: hit.stale,
-    };
-    compactHits.push(candidate);
-    const serialized = JSON.stringify({
-      ok: true,
-      repoId,
-      scopeKey,
-      includeGlobal,
-      count: compactHits.length,
-      truncated: false,
-      hits: compactHits,
-    });
-    if (Buffer.byteLength(serialized, "utf8") > MEMORY_MAX_CONTEXT_BYTES) {
-      compactHits.pop();
+  const included: T[] = [];
+  let usedBytes = baseBytes;
+  let truncated = options.initialTruncated ?? false;
+
+  for (const item of options.items) {
+    const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8") + (included.length > 0 ? 1 : 0);
+    if (usedBytes + itemBytes > maxBytes) {
       truncated = true;
       break;
     }
+    included.push(item);
+    usedBytes += itemBytes;
   }
 
-  return JSON.stringify({
-    ok: true,
-    repoId,
-    scopeKey,
-    includeGlobal,
-    count: compactHits.length,
-    truncated,
-    hits: compactHits,
-  });
+  let payload = JSON.stringify(options.buildEnvelope(included, truncated));
+  while (included.length > 0 && Buffer.byteLength(payload, "utf8") > maxBytes) {
+    included.pop();
+    truncated = true;
+    payload = JSON.stringify(options.buildEnvelope(included, truncated));
+  }
+
+  return { payload, count: included.length, truncated };
 }
 
 function serializeBoundedInspectResponse(
@@ -288,89 +226,106 @@ function serializeBoundedInspectResponse(
   rawHistory: readonly MemoryRecord[],
   initialHistoryTruncated: boolean,
 ): string {
-  const historySummaries: Array<{
-    id: string;
-    status: MemoryRecord["status"];
-    layer: MemoryRecord["layer"];
-    kind: MemoryRecord["kind"];
-    title: string;
-    snippet: string;
-    createdMs: number;
-    updatedMs: number;
-    supersedesId: string | null;
-    importance: number;
-    confidence: number;
-  }> = [];
+  let boundedEntry = entry;
+  let contentTruncated = false;
 
-  let historyTruncated = initialHistoryTruncated;
-  for (const item of rawHistory) {
-    historySummaries.push({
-      id: item.id,
-      status: item.status,
-      layer: item.layer,
-      kind: item.kind,
-      title: item.title,
-      snippet: buildCompactExcerpt(item.content, 280),
-      createdMs: item.createdMs,
-      updatedMs: item.updatedMs,
-      supersedesId: item.supersedesId,
-      importance: item.importance,
-      confidence: item.confidence,
-    });
-    const serialized = JSON.stringify({
-      ok: true,
-      repoId,
-      entry,
-      history: historySummaries,
-      historyTruncated,
-    });
-    if (Buffer.byteLength(serialized, "utf8") > MEMORY_MAX_CONTEXT_BYTES) {
-      historySummaries.pop();
-      historyTruncated = true;
-      break;
-    }
-  }
-
-  return JSON.stringify({
+  const buildInspectEnvelope = (
+    targetEntry: MemoryRecord,
+    clipped: boolean,
+    history: readonly Record<string, unknown>[],
+    historyTruncated: boolean,
+  ): Record<string, unknown> => ({
     ok: true,
     repoId,
-    entry,
-    history: historySummaries,
+    entry: targetEntry,
+    ...(clipped ? { contentTruncated: true } : {}),
+    history,
     historyTruncated,
   });
-}
 
-function serializeBoundedContextResponse(
-  repoId: string,
-  pack: ReturnType<SqliteMemoryStore["context"]>,
-): string {
-  const items = [...pack.items];
-  let truncated = pack.truncated;
-
-  while (items.length > 0) {
-    const serialized = JSON.stringify({
-      ok: true,
-      repoId,
-      scopeKey: pack.scopeKey,
-      includeGlobal: pack.includeGlobal,
-      truncated,
-      items,
-    });
-    if (Buffer.byteLength(serialized, "utf8") <= MEMORY_MAX_CONTEXT_BYTES) {
-      return serialized;
+  // Ensure entry itself fits within MEMORY_MAX_CONTEXT_BYTES (handles 16 KiB raw content
+  // expanding to 32-98 KiB after JSON escaping of quotes or control characters).
+  const entryOnlyWorstCase = JSON.stringify(buildInspectEnvelope(boundedEntry, true, [], true));
+  if (Buffer.byteLength(entryOnlyWorstCase, "utf8") > MEMORY_MAX_CONTEXT_BYTES) {
+    let lo = 0;
+    let hi = entry.content.length;
+    let bestContent = "";
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const prefix = sliceWithoutSplitSurrogate(entry.content, mid);
+      const candidateContent = prefix.length < entry.content.length ? `${prefix}…` : prefix;
+      const candidateJson = JSON.stringify(
+        buildInspectEnvelope({ ...entry, content: candidateContent }, true, [], true),
+      );
+      if (Buffer.byteLength(candidateJson, "utf8") <= MEMORY_MAX_CONTEXT_BYTES) {
+        bestContent = candidateContent;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
     }
-    items.pop();
-    truncated = true;
+    boundedEntry = { ...entry, content: bestContent };
+    contentTruncated = true;
   }
 
-  return JSON.stringify({
-    ok: true,
-    repoId,
-    scopeKey: pack.scopeKey,
-    includeGlobal: pack.includeGlobal,
-    truncated,
-    items,
+  const historySummaries = contentTruncated
+    ? []
+    : rawHistory.map((item) => ({
+        id: item.id,
+        status: item.status,
+        layer: item.layer,
+        kind: item.kind,
+        title: item.title,
+        snippet: buildCompactExcerpt(item.content, 280),
+        createdMs: item.createdMs,
+        updatedMs: item.updatedMs,
+        supersedesId: item.supersedesId,
+        importance: item.importance,
+        confidence: item.confidence,
+      }));
+
+  const { payload } = serializeWithinUtf8Budget({
+    items: historySummaries,
+    initialTruncated: initialHistoryTruncated || (contentTruncated && rawHistory.length > 0),
+    buildEnvelope: (history, historyTruncated) =>
+      buildInspectEnvelope(boundedEntry, contentTruncated, history, historyTruncated),
   });
+
+  return payload;
+}
+
+function toCompactSearchHit(hit: MemorySearchHit) {
+  return {
+    id: hit.entry.id,
+    scopeKey: hit.entry.scopeKey,
+    repoId: hit.entry.repoId,
+    layer: hit.entry.layer,
+    kind: hit.entry.kind,
+    title: hit.entry.title,
+    snippet: hit.snippet,
+    tags: hit.entry.tags,
+    entity: hit.entry.entity,
+    sourceRef: hit.entry.sourceRef,
+    importance: hit.entry.importance,
+    confidence: hit.entry.confidence,
+    createdMs: hit.entry.createdMs,
+    updatedMs: hit.entry.updatedMs,
+    eventMs: hit.entry.eventMs,
+    expiresMs: hit.entry.expiresMs,
+    score: hit.score,
+    stale: hit.stale,
+  };
+}
+
+function toMemoryWriteReceipt(entry: MemoryRecord) {
+  return {
+    id: entry.id,
+    scopeKey: entry.scopeKey,
+    status: entry.status,
+    updatedMs: entry.updatedMs,
+    byteSize: entry.byteSize,
+    contentHash: entry.contentHash,
+  };
 }
 
 export function registerMemoryReadTools(
@@ -405,8 +360,19 @@ export function registerMemoryReadTools(
           ...(maxChars !== undefined ? { maxChars } : {}),
           limit,
         });
-        const payload = serializeBoundedContextResponse(ctx.repoId, pack);
-        await auditTool(exec, ctx, "memory_context", started, true, `${summary} items=${pack.items.length}`);
+        const { payload, count } = serializeWithinUtf8Budget({
+          items: pack.items,
+          initialTruncated: pack.truncated,
+          buildEnvelope: (items, truncated) => ({
+            ok: true,
+            repoId: ctx.repoId,
+            scopeKey: pack.scopeKey,
+            includeGlobal: pack.includeGlobal,
+            truncated,
+            items,
+          }),
+        });
+        await auditTool(exec, ctx, "memory_context", started, true, `${summary} items=${count}`);
         return textResult(payload);
       } catch (err) {
         const msg = formatMemoryError(err);
@@ -444,8 +410,6 @@ export function registerMemoryReadTools(
         }
         const store = getLiveMemoryStore(exec);
         const target = resolveScopeTarget(ctx);
-        const policy = exec.getMemoryPolicy?.() ?? DEFAULT_MEMORY_POLICY;
-        const effectiveIncludeGlobal = Boolean(includeGlobal && policy.allowSharedGlobal);
         const hits = store.search(target, {
           ...(query !== undefined ? { query } : {}),
           ...(layer !== undefined ? { layer } : {}),
@@ -454,11 +418,22 @@ export function registerMemoryReadTools(
           ...(tags !== undefined ? { tags } : {}),
           ...(fromMs !== undefined ? { fromMs } : {}),
           ...(toMs !== undefined ? { toMs } : {}),
-          includeGlobal: effectiveIncludeGlobal,
+          includeGlobal,
           limit,
         });
-        const payload = serializeBoundedSearchResponse(ctx.repoId, target.scopeKey, effectiveIncludeGlobal, hits);
-        await auditTool(exec, ctx, "memory_search", started, true, `${summary} hits=${hits.length}`);
+        const compactHits = hits.map(toCompactSearchHit);
+        const { payload, count } = serializeWithinUtf8Budget({
+          items: compactHits,
+          buildEnvelope: (included, truncated) => ({
+            ok: true,
+            repoId: ctx.repoId,
+            scopeKey: target.scopeKey,
+            count: included.length,
+            truncated,
+            hits: included,
+          }),
+        });
+        await auditTool(exec, ctx, "memory_search", started, true, `${summary} hits=${count}`);
         return textResult(payload);
       } catch (err) {
         const msg = formatMemoryError(err);
@@ -538,6 +513,7 @@ export function registerMemoryWriteTools(
       const summary = `memory_remember (${layer}/${kind})`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "memory_remember", summary });
       try {
+        validateMemoryAccess(exec, ctx, "memory_remember");
         const eventMs = parseMemoryDateInput(eventAt, "eventAt") as number | undefined;
         const expiresMs = parseMemoryDateInput(expiresAt, "expiresAt") as number | undefined;
         const store = getLiveMemoryStore(exec);
@@ -570,7 +546,14 @@ export function registerMemoryWriteTools(
           true,
           `${summary} id=${res.entry.id} dedup=${res.deduplicated}`,
         );
-        return textResult(JSON.stringify({ ok: true, repoId: ctx.repoId, ...res }));
+        return textResult(
+          JSON.stringify({
+            ok: true,
+            repoId: ctx.repoId,
+            ...toMemoryWriteReceipt(res.entry),
+            deduplicated: res.deduplicated,
+          }),
+        );
       } catch (err) {
         const msg = formatMemoryError(err);
         await auditTool(exec, ctx, "memory_remember", started, false, summary, msg);
@@ -599,6 +582,7 @@ export function registerMemoryWriteTools(
       const summary = `memory_update (id=${id.slice(0, 36)})`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "memory_update", summary });
       try {
+        validateMemoryAccess(exec, ctx, "memory_update");
         const eventMs = parseMemoryDateInput(eventAt, "eventAt", true);
         const expiresMs = parseMemoryDateInput(expiresAt, "expiresAt", true);
         const store = getLiveMemoryStore(exec);
@@ -632,7 +616,15 @@ export function registerMemoryWriteTools(
           true,
           `${summary} newId=${res.entry.id} unchanged=${res.unchanged}`,
         );
-        return textResult(JSON.stringify({ ok: true, repoId: ctx.repoId, ...res }));
+        return textResult(
+          JSON.stringify({
+            ok: true,
+            repoId: ctx.repoId,
+            ...toMemoryWriteReceipt(res.entry),
+            unchanged: res.unchanged,
+            supersededId: res.supersededId,
+          }),
+        );
       } catch (err) {
         const msg = formatMemoryError(err);
         await auditTool(exec, ctx, "memory_update", started, false, summary, msg);
@@ -661,6 +653,7 @@ export function registerMemoryWriteTools(
       const summary = `memory_forget (id=${id.slice(0, 36)})`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "memory_forget", summary });
       try {
+        validateMemoryAccess(exec, ctx, "memory_forget");
         const store = getLiveMemoryStore(exec);
         const target = resolveScopeTarget(ctx);
         const res = await store.forget(target, id, Date.now(), {
@@ -674,7 +667,14 @@ export function registerMemoryWriteTools(
           true,
           `${summary} alreadyForgotten=${res.alreadyForgotten}`,
         );
-        return textResult(JSON.stringify({ ok: true, repoId: ctx.repoId, ...res }));
+        return textResult(
+          JSON.stringify({
+            ok: true,
+            repoId: ctx.repoId,
+            ...toMemoryWriteReceipt(res.entry),
+            alreadyForgotten: res.alreadyForgotten,
+          }),
+        );
       } catch (err) {
         const msg = formatMemoryError(err);
         await auditTool(exec, ctx, "memory_forget", started, false, summary, msg);

@@ -792,6 +792,14 @@ export class SqliteMemoryStore {
     nowMs = Date.now(),
   ): MemorySearchHit[] {
     this.assertScopeValidInTx(target);
+    return this.searchValidated(target, options, nowMs);
+  }
+
+  private searchValidated(
+    target: MemoryScopeTarget,
+    options: MemorySearchOptions,
+    nowMs: number,
+  ): MemorySearchHit[] {
     const ts = Math.trunc(nowMs);
     const limit = Math.max(1, Math.min(options.limit ?? 8, 20));
     const includeGlobal = Boolean(options.includeGlobal && this.policy().allowSharedGlobal);
@@ -896,26 +904,26 @@ export class SqliteMemoryStore {
     const tokens = options.query ? extractSanitizedTokens(options.query) : [];
 
     // Always include latest repo handoffs and top procedural rules regardless of query
-    const handoffs = this.search(
+    const handoffs = this.searchValidated(
       target,
       { layer: "episodic", kind: "handoff", includeGlobal: false, limit: 3 },
       ts,
     ).map((h) => h.entry);
 
-    const procedural = this.search(
+    const procedural = this.searchValidated(
       target,
       { layer: "procedural", includeGlobal: false, limit: 6 },
       ts,
     ).map((h) => h.entry);
 
-    const relevant = this.search(
+    const relevant = this.searchValidated(
       target,
       { query: options.query, includeGlobal: false, limit: 12 },
       ts,
     ).map((h) => h.entry);
 
     const globalEntries = includeGlobal
-      ? this.search(
+      ? this.searchValidated(
           { scopeKey: "global", repoId: null },
           { query: options.query, includeGlobal: false, limit: 5 },
           ts,

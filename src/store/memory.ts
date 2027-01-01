@@ -255,20 +255,21 @@ export function detectSecretInMemoryCandidate(candidate: {
   return null;
 }
 
-export const memoryRememberInputSchema = z
-  .object({
-    layer: z.enum(MEMORY_LAYERS),
-    kind: z.enum(MEMORY_KINDS).default("note"),
-    title: z.string().min(1),
-    content: z.string().min(1),
-    tags: z.array(z.string()).max(MEMORY_MAX_TAGS).optional(),
-    entity: z.string().max(MEMORY_MAX_ENTITY_CHARS).nullable().optional(),
-    sourceRef: z.string().max(MEMORY_MAX_SOURCE_REF_CHARS).nullable().optional(),
-    importance: z.number().int().min(0).max(100).default(50),
-    confidence: z.number().int().min(0).max(100).default(80),
-    eventMs: z.number().int().nonnegative().nullable().optional(),
-    expiresMs: z.number().int().nonnegative().nullable().optional(),
-  })
+export const memoryRememberFieldsSchema = z.object({
+  layer: z.enum(MEMORY_LAYERS),
+  kind: z.enum(MEMORY_KINDS).default("note"),
+  title: z.string().min(1),
+  content: z.string().min(1),
+  tags: z.array(z.string()).max(MEMORY_MAX_TAGS).optional(),
+  entity: z.string().max(MEMORY_MAX_ENTITY_CHARS).nullable().optional(),
+  sourceRef: z.string().max(MEMORY_MAX_SOURCE_REF_CHARS).nullable().optional(),
+  importance: z.number().int().min(0).max(100).default(50),
+  confidence: z.number().int().min(0).max(100).default(80),
+  eventMs: z.number().int().nonnegative().nullable().optional(),
+  expiresMs: z.number().int().nonnegative().nullable().optional(),
+});
+
+export const memoryRememberInputSchema = memoryRememberFieldsSchema
   .strict()
   .refine((v) => v.kind !== "handoff" || v.layer === "episodic", {
     message: 'kind "handoff" requires layer "episodic".',
@@ -276,20 +277,20 @@ export const memoryRememberInputSchema = z
 
 export type MemoryRememberInput = z.input<typeof memoryRememberInputSchema>;
 
-export const memoryUpdatePatchSchema = z
-  .object({
-    layer: z.enum(MEMORY_LAYERS).optional(),
-    kind: z.enum(MEMORY_KINDS).optional(),
-    title: z.string().min(1).optional(),
-    content: z.string().min(1).optional(),
-    tags: z.array(z.string()).max(MEMORY_MAX_TAGS).optional(),
-    entity: z.string().max(MEMORY_MAX_ENTITY_CHARS).nullable().optional(),
-    sourceRef: z.string().max(MEMORY_MAX_SOURCE_REF_CHARS).nullable().optional(),
-    importance: z.number().int().min(0).max(100).optional(),
-    confidence: z.number().int().min(0).max(100).optional(),
-    eventMs: z.number().int().nonnegative().nullable().optional(),
-    expiresMs: z.number().int().nonnegative().nullable().optional(),
-  })
-  .strict();
+export const memoryUpdateFieldsSchema = z.object({
+  layer: z.enum(MEMORY_LAYERS).optional(),
+  kind: z.enum(MEMORY_KINDS).optional(),
+  title: z.string().min(1).optional(),
+  content: z.string().min(1).optional(),
+  tags: z.array(z.string()).max(MEMORY_MAX_TAGS).optional(),
+  entity: z.string().max(MEMORY_MAX_ENTITY_CHARS).nullable().optional(),
+  sourceRef: z.string().max(MEMORY_MAX_SOURCE_REF_CHARS).nullable().optional(),
+  importance: z.number().int().min(0).max(100).optional(),
+  confidence: z.number().int().min(0).max(100).optional(),
+  eventMs: z.number().int().nonnegative().nullable().optional(),
+  expiresMs: z.number().int().nonnegative().nullable().optional(),
+});
+
+export const memoryUpdatePatchSchema = memoryUpdateFieldsSchema.strict();
 
 export type MemoryUpdatePatch = z.input<typeof memoryUpdatePatchSchema>;

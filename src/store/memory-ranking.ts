@@ -263,24 +263,37 @@ export function packMemoryContext(options: {
 
     const comma = items.length > 0 ? 1 : 0;
     let item = makeItem(entry, section, 600);
-    let itemJson = JSON.stringify(item);
+    const itemJson = JSON.stringify(item);
     let itemChars = itemJson.length + comma;
     let itemBytes = Buffer.byteLength(itemJson, "utf8") + comma;
 
-    // If the first item overflows with a 600-char snippet, shrink snippet to fit within remaining budget
+    // If the first item overflows with a 600-char snippet (including heavily JSON-escaped content),
+    // binary-search the largest snippet length measured directly on JSON.stringify(item).
     if (
       items.length === 0 &&
       (usedChars + itemChars > maxChars || usedBytes + itemBytes > MEMORY_MAX_CONTEXT_BYTES)
     ) {
-      const charOverage = usedChars + itemChars - maxChars;
-      const byteOverage = usedBytes + itemBytes - MEMORY_MAX_CONTEXT_BYTES;
-      const shrinkBy = Math.max(charOverage, byteOverage) + 16;
-      const nextSnippetMax = item.snippet.length - shrinkBy;
-      if (nextSnippetMax >= 32) {
-        item = makeItem(entry, section, nextSnippetMax);
-        itemJson = JSON.stringify(item);
-        itemChars = itemJson.length + comma;
-        itemBytes = Buffer.byteLength(itemJson, "utf8") + comma;
+      let lo = 16;
+      let hi = Math.min(600, item.snippet.length) - 1;
+      let best: { item: MemoryContextPack["items"][number]; chars: number; bytes: number } | null = null;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const candidate = makeItem(entry, section, mid);
+        const candJson = JSON.stringify(candidate);
+        const candChars = candJson.length + comma;
+        const candBytes = Buffer.byteLength(candJson, "utf8") + comma;
+        if (usedChars + candChars <= maxChars && usedBytes + candBytes <= MEMORY_MAX_CONTEXT_BYTES) {
+          best = { item: candidate, chars: candChars, bytes: candBytes };
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (best) {
+        item = best.item;
+        itemChars = best.chars;
+        itemBytes = best.bytes;
+        truncated = true;
       }
     }
 

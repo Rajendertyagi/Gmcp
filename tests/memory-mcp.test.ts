@@ -8,7 +8,8 @@ import { createAdminV2Routes } from "../src/http/routes-admin-v2.ts";
 import { closeAllSessions, computeSessionFingerprint } from "../src/mcp/transport.ts";
 import { toRepoContext } from "../src/repos/registry.ts";
 import { MaintenanceController } from "../src/store/backup.ts";
-import { MEMORY_MAX_CONTEXT_BYTES, repoScopeKey } from "../src/store/memory.ts";
+import { MEMORY_MAX_CONTENT_BYTES, MEMORY_MAX_CONTEXT_BYTES, repoScopeKey, type MemoryRecord } from "../src/store/memory.ts";
+import { packMemoryContext } from "../src/store/memory-ranking.ts";
 import { DEFAULT_BOOTSTRAP_CONFIG, saveBootstrapConfig } from "../src/store/bootstrap-config.ts";
 import { acquireDataDirLock, GmcpDatabase, type DataDirLock } from "../src/store/database.ts";
 import { GmcpRuntime } from "../src/store/runtime.ts";
@@ -321,8 +322,8 @@ describe("M3: Native AI Memory MCP Tools", () => {
     expect(wA.isError).toBe(false);
     expect(wB.isError).toBe(false);
     expect(wC.isError).toBe(false);
-    const idA = (wA.parsed?.entry as { id: string }).id;
-    const idB = (wB.parsed?.entry as { id: string }).id;
+    const idA = wA.parsed?.id as string;
+    const idB = wB.parsed?.id as string;
 
     // Second independent chat on repo-a recalls repo-a memory but NEVER sees repo-b or repo-c
     const [sA, sB, sC] = await Promise.all([
@@ -501,7 +502,7 @@ describe("M3: Native AI Memory MCP Tools", () => {
       ),
     );
     expect(results.every((r) => !r.isError)).toBe(true);
-    const ids = new Set(results.map((r) => (r.parsed?.entry as { id: string }).id));
+    const ids = new Set(results.map((r) => r.parsed?.id as string));
     expect(ids.size).toBe(1);
     const originalId = [...ids][0]!;
 
@@ -549,7 +550,7 @@ describe("M3: Native AI Memory MCP Tools", () => {
       content: "Persisted inside v2 backup snapshot.",
     });
     expect(pre.isError).toBe(false);
-    const preId = (pre.parsed?.entry as { id: string }).id;
+    const preId = pre.parsed?.id as string;
 
     // Create verified v2 backup via MaintenanceController
     const backup = await fx.maintenance.createBackup("manual");
@@ -562,7 +563,7 @@ describe("M3: Native AI Memory MCP Tools", () => {
       content: "Ephemeral note created after snapshot and expected to vanish on restore.",
     });
     expect(post.isError).toBe(false);
-    const postId = (post.parsed?.entry as { id: string }).id;
+    const postId = post.parsed?.id as string;
 
     // Confirm MAINTENANCE_ACTIVE (503) rejects requests while restore holds exclusive maintenance
     let duringMaintStatus = 0;
@@ -690,7 +691,7 @@ describe("M3: Native AI Memory MCP Tools", () => {
     expect(parseMemoryDateInput("2026-01-15", "from")).toBe(Date.parse("2026-01-15T00:00:00.000Z"));
     expect(parseMemoryDateInput("2026-01-15T12:30:00Z", "eventAt")).toBe(Date.parse("2026-01-15T12:30:00Z"));
     expect(parseMemoryDateInput(null, "expiresAt", true)).toBeNull();
-    expect(() => parseMemoryDateInput("2026-02-30", "from")).toThrow("valid calendar date");
+    expect(() => parseMemoryDateInput("2026-02-30", "from")).toThrow("ISO-8601");
     expect(() => parseMemoryDateInput("not-a-date", "from")).toThrow("ISO-8601");
     expect(() => parseMemoryDateInput(-5, "from")).toThrow("epoch");
 
@@ -708,7 +709,7 @@ describe("M3: Native AI Memory MCP Tools", () => {
       title: "Chain Entry v1",
       content: `Version 1 ${largeChunk}`,
     });
-    let currentId = (v1.parsed?.entry as { id: string }).id;
+    let currentId = v1.parsed?.id as string;
     const v1Id = currentId;
     for (let i = 2; i <= 5; i++) {
       const upd = await mcpCall(fx.base, "/mcp/repo-a", "memory_update", {
@@ -717,7 +718,9 @@ describe("M3: Native AI Memory MCP Tools", () => {
         content: `Version ${i} ${largeChunk}`,
       });
       expect(upd.isError).toBe(false);
-      currentId = (upd.parsed?.entry as { id: string }).id;
+      expect(upd.parsed?.content).toBeUndefined();
+      expect(upd.parsed?.supersededId).toBe(currentId);
+      currentId = upd.parsed?.id as string;
     }
 
     // Superseded v1 is excluded from normal inspect (includeHistory=false) and visible with includeHistory=true
@@ -749,9 +752,11 @@ describe("M3: Native AI Memory MCP Tools", () => {
       title: "ForgottenMarkerUnique",
       content: "Will be forgotten right away.",
     });
-    const forgetId = (toForget.parsed?.entry as { id: string }).id;
+    const forgetId = toForget.parsed?.id as string;
     const forgot = await mcpCall(fx.base, "/mcp/repo-a", "memory_forget", { id: forgetId });
     expect(forgot.isError).toBe(false);
+    expect(forgot.parsed?.content).toBeUndefined();
+    expect(forgot.parsed?.status).toBe("forgotten");
 
     const searchForgotten = await mcpCall(fx.base, "/mcp/repo-a", "memory_search", { query: "ForgottenMarkerUnique" });
     expect((searchForgotten.parsed?.hits as Array<unknown>).length).toBe(0);
@@ -766,6 +771,90 @@ describe("M3: Native AI Memory MCP Tools", () => {
     expect(withSteer.contentBlocks.length).toBe(2);
     expect(Buffer.byteLength(withSteer.contentBlocks[0]!.text!, "utf8")).toBeLessThanOrEqual(MEMORY_MAX_CONTEXT_BYTES);
     expect(withSteer.contentBlocks[1]!.text).toContain("Focus on latency checks first");
+
+    // Audit P1 #1 regression: 16 KiB entry with quotes + control chars (expands >32 KiB after JSON escaping)
+    // must return a compact write receipt and stay <= 32 KiB on memory_inspect (includeHistory=false)
+    const escapedHeavyContent = `"\u0001`.repeat(Math.floor(MEMORY_MAX_CONTENT_BYTES / 2));
+    expect(Buffer.byteLength(escapedHeavyContent, "utf8")).toBeLessThanOrEqual(MEMORY_MAX_CONTENT_BYTES);
+    const heavyWrite = await mcpCall(fx.base, "/mcp/repo-a", "memory_remember", {
+      layer: "resource",
+      title: "Heavy Escaped Content",
+      content: escapedHeavyContent,
+    });
+    expect(heavyWrite.isError).toBe(false);
+    expect(Buffer.byteLength(heavyWrite.text, "utf8")).toBeLessThanOrEqual(MEMORY_MAX_CONTEXT_BYTES);
+    expect(heavyWrite.parsed?.content).toBeUndefined();
+    const heavyId = heavyWrite.parsed?.id as string;
+
+    const heavyInspect = await mcpCall(fx.base, "/mcp/repo-a", "memory_inspect", {
+      id: heavyId,
+      includeHistory: false,
+    });
+    expect(heavyInspect.isError).toBe(false);
+    expect(Buffer.byteLength(heavyInspect.text, "utf8")).toBeLessThanOrEqual(MEMORY_MAX_CONTEXT_BYTES);
+    expect(heavyInspect.parsed?.contentTruncated).toBe(true);
+
+    // Audit P1 #2 regression: write tools validate access before date/input parsing
+    // (memory.enabled=false + bad eventAt must return MEMORY_DISABLED, not MEMORY_VALIDATION)
+    fx.runtime.config.memory.enabled = false;
+    const disabledRemember = await mcpCall(fx.base, "/mcp/repo-a", "memory_remember", {
+      layer: "semantic",
+      title: "Disabled Precedence",
+      content: "Should fail with MEMORY_DISABLED before date validation.",
+      eventAt: "not-a-date",
+    });
+    expect(disabledRemember.isError).toBe(true);
+    expect(disabledRemember.text.startsWith("MEMORY_DISABLED")).toBe(true);
+
+    const disabledUpdate = await mcpCall(fx.base, "/mcp/repo-a", "memory_update", {
+      id: currentId,
+      eventAt: "not-a-date",
+    });
+    expect(disabledUpdate.isError).toBe(true);
+    expect(disabledUpdate.text.startsWith("MEMORY_DISABLED")).toBe(true);
+    fx.runtime.config.memory.enabled = true;
+
+    // Audit P2 #5 regression: packMemoryContext binary-search trims heavily escaped first item
+    // instead of dropping it to items: []
+    const now = Date.now();
+    const escapedEntry: MemoryRecord = {
+      id: "mem_escaped_first",
+      scopeKey: repoScopeKey("repo-a"),
+      repoId: "repo-a",
+      layer: "semantic",
+      kind: "note",
+      title: "Escaped First Item",
+      content: `"\u0001`.repeat(500),
+      tags: [],
+      entity: null,
+      sourceRef: null,
+      importance: 80,
+      confidence: 90,
+      createdMs: now,
+      updatedMs: now,
+      eventMs: null,
+      expiresMs: null,
+      status: "active",
+      supersedesId: null,
+      contentHash: "abc",
+      byteSize: 1000,
+    };
+    const packed = packMemoryContext({
+      scopeKey: repoScopeKey("repo-a"),
+      includeGlobal: false,
+      handoffs: [],
+      procedural: [],
+      relevant: [escapedEntry],
+      globalEntries: [],
+      tokens: [],
+      nowMs: now,
+      maxChars: 600,
+      limit: 8,
+    });
+    expect(packed.items.length).toBe(1);
+    expect(packed.truncated).toBe(true);
+    expect(packed.charCount).toBeLessThanOrEqual(600);
+    expect(packed.byteCount).toBeLessThanOrEqual(MEMORY_MAX_CONTEXT_BYTES);
   });
 
   test("10. G9 benchmark on 10,000-entry multi-repo corpus: indexed query plan and warm recall/context/write latencies", async () => {
