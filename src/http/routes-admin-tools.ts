@@ -21,6 +21,7 @@ function classifyToolGroup(name: string, availableOnRo: boolean): string {
     return "Media";
   }
   if (name === "run_cmd" || name === "proc_manage") return "Shell";
+  if (name.startsWith("memory_")) return "Memory";
   if (name.startsWith("git_")) return "Git";
   if (name.startsWith("search_")) return "Search";
   if (name.startsWith("fs_")) return availableOnRo ? "Files (Read)" : "Files (Write)";

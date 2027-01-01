@@ -20,6 +20,9 @@ import { mergeGitPolicy } from "../git/policy.ts";
 import type { GitService } from "../git/service.ts";
 import type { GitApprovalQueue } from "../git/approvals.ts";
 import { BackupRestoreError, type MaintenanceController } from "../store/backup.ts";
+import { MemoryError } from "../store/memory.ts";
+import type { SqliteMemoryStore } from "../store/sqlite/memory.ts";
+import { canonicalizePathSync } from "../security/paths.ts";
 
 type BunServer = {
   timeout(req: Request, seconds: number): void;
@@ -37,9 +40,47 @@ export interface McpRouteDeps {
   snapshots?: SnapshotStore;
   goals?: GoalsStore;
   steer?: SteerStore;
+  memory?: SqliteMemoryStore;
   gitService?: GitService;
   gitApprovals?: GitApprovalQueue;
   maintenance?: MaintenanceController;
+}
+
+function createLiveMemoryValidator(deps: McpRouteDeps, routeReadOnly: boolean) {
+  return (toolName: string, capturedCtx: RepoContext): void => {
+    if (!deps.config.memory.enabled) {
+      throw new MemoryError("MEMORY_DISABLED", "Memory is disabled by server configuration.");
+    }
+    const resolved = deps.registry.getByIdWithMemoryGenerationSync(capturedCtx.repoId);
+    if (!resolved || !resolved.repo.enabled) {
+      throw new MemoryError(
+        "MEMORY_NOT_FOUND",
+        `Repository "${capturedCtx.repoId}" is unknown or disabled.`,
+      );
+    }
+    const liveRoot = canonicalizePathSync(resolved.repo.path);
+    if (liveRoot !== capturedCtx.root) {
+      throw new MemoryError(
+        "MEMORY_SCOPE_REBIND",
+        `Repository "${capturedCtx.repoId}" root changed; retry with fresh repo context.`,
+      );
+    }
+    if (
+      !capturedCtx.memoryGeneration ||
+      !resolved.memoryGeneration ||
+      resolved.memoryGeneration !== capturedCtx.memoryGeneration
+    ) {
+      throw new MemoryError(
+        "MEMORY_SCOPE_REBIND",
+        `Repository "${capturedCtx.repoId}" memory scope generation changed; retry with fresh repo context.`,
+      );
+    }
+    const liveCtx = toRepoContext(resolved.repo, routeReadOnly, resolved.memoryGeneration);
+    const denial = getToolPermissionDenial(toolName, liveCtx, deps.config.disabledTools);
+    if (denial) {
+      throw new MemoryError("MEMORY_VALIDATION", denial);
+    }
+  };
 }
 
 function jsonError(
@@ -420,7 +461,8 @@ async function handleRepoMcpRequest(
     return withCors(bodyResult.response, origin);
   }
 
-  const repo = await deps.registry.getById(repoId);
+  const resolved = await deps.registry.getByIdWithMemoryGeneration(repoId);
+  const repo = resolved?.repo;
   if (!repo || !repo.enabled) {
     console.warn(`[gmcp] mcp request rejected requestId=${requestId} repoId=${repoId} reason=not_found`);
     return withCors(jsonError(404, "Unknown or disabled repo", requestId, { repoId }), origin);
@@ -440,7 +482,7 @@ async function handleRepoMcpRequest(
     );
   }
 
-  const repoCtx = toRepoContext(repo, readOnly);
+  const repoCtx = toRepoContext(repo, readOnly, resolved?.memoryGeneration);
   const routePath = `/mcp/${repoId}${readOnly ? "/ro" : ""}`;
   try {
     const res = await withMcpDiagnostics(
@@ -464,11 +506,11 @@ async function handleRepoMcpRequest(
           routePath,
           grantKey,
           validateFreshInit: async () => {
-            const latest = await deps.registry.getById(repoId);
-            if (!latest || !latest.enabled) return { valid: false };
-            const latestAvail = await checkRepoAvailability(latest);
+            const latest = await deps.registry.getByIdWithMemoryGeneration(repoId);
+            if (!latest || !latest.repo.enabled) return { valid: false };
+            const latestAvail = await checkRepoAvailability(latest.repo);
             if (!latestAvail.available) return { valid: false };
-            const latestCtx = toRepoContext(latest, readOnly);
+            const latestCtx = toRepoContext(latest.repo, readOnly, latest.memoryGeneration);
             return {
               valid: true,
               configFingerprint: computeSessionFingerprint(deps.config, latestCtx),
@@ -483,6 +525,9 @@ async function handleRepoMcpRequest(
           ...(deps.gitService ? { gitService: deps.gitService } : {}),
           ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),
           ...(deps.maintenance ? { maintenance: deps.maintenance } : {}),
+          getMemory: () => deps.memory,
+          getMemoryPolicy: () => deps.config.memory,
+          validateMemoryAccessSync: createLiveMemoryValidator(deps, readOnly),
           getGitPolicy: async () => {
             const latest = await deps.registry.getById(repoId);
             return mergeGitPolicy(deps.config.gitPolicy, latest?.gitPolicyOverride);
@@ -606,7 +651,8 @@ async function handleUniversalMcpRequest(
       universalToolError =
         "Missing required argument 'repo'. Call list_repos to list enabled repositories and pass repo:\"<id>\" explicitly.";
     } else {
-      const found = await deps.registry.getById(requestedRepoId);
+      const resolved = await deps.registry.getByIdWithMemoryGeneration(requestedRepoId);
+      const found = resolved?.repo;
       if (!found) {
         universalToolError = `Unknown repository "${requestedRepoId}". Call list_repos to list enabled repositories.`;
       } else if (!found.enabled) {
@@ -616,7 +662,7 @@ async function handleUniversalMcpRequest(
         if (!availability.available) {
           universalToolError = `Repository "${requestedRepoId}" is unavailable: ${availability.reason ?? "unavailable"}.`;
         } else {
-          const candidateCtx = toRepoContext(found, readOnly);
+          const candidateCtx = toRepoContext(found, readOnly, resolved?.memoryGeneration);
           const permissionDenial = getToolPermissionDenial(toolName, candidateCtx, deps.config.disabledTools);
           if (permissionDenial) {
             universalToolError = permissionDenial;
@@ -662,6 +708,9 @@ async function handleUniversalMcpRequest(
           ...(deps.gitService ? { gitService: deps.gitService } : {}),
           ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),
           ...(deps.maintenance ? { maintenance: deps.maintenance } : {}),
+          getMemory: () => deps.memory,
+          getMemoryPolicy: () => deps.config.memory,
+          validateMemoryAccessSync: createLiveMemoryValidator(deps, readOnly),
           getGitPolicy: async () => {
             const latest = await deps.registry.getById(repoCtx.repoId);
             return mergeGitPolicy(deps.config.gitPolicy, latest?.gitPolicyOverride);

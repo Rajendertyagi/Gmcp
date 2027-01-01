@@ -85,4 +85,5 @@ export interface RepoContext {
   pausedWrites?: boolean;
   repoName?: string;
   gitPolicyOverride?: GitPolicyOverride;
+  memoryGeneration?: string;
 }

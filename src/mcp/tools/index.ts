@@ -10,6 +10,8 @@ import type { SteerStore } from "../../store/steer.ts";
 import type { GitPolicyConfig } from "../../git/types.ts";
 import type { GitService } from "../../git/service.ts";
 import type { GitApprovalQueue } from "../../git/approvals.ts";
+import type { MemoryPolicyConfig } from "../../store/memory.ts";
+import type { SqliteMemoryStore } from "../../store/sqlite/memory.ts";
 import { registerFsTools, registerFsWriteTools } from "./fs.ts";
 import { registerSearchTools } from "./search.ts";
 import { registerCmdTools } from "./cmd.ts";
@@ -23,6 +25,7 @@ import { registerProcManageTools } from "./proc.ts";
 import { registerOpenFileTool, registerPanelReadTools, registerShowInPanelTool } from "./panel.ts";
 import { registerWebDebugTools } from "./web-debug.ts";
 import { registerMediaTools } from "./media.ts";
+import { registerMemoryReadTools, registerMemoryWriteTools } from "./memory.ts";
 
 export interface RepoToolConfig<TInput extends z.ZodObject<z.ZodRawShape>> {
   title?: string;
@@ -51,6 +54,9 @@ export interface ToolExecContext {
   getGitPolicy?: () => Promise<GitPolicyConfig> | GitPolicyConfig;
   gitService?: GitService;
   gitApprovals?: GitApprovalQueue;
+  getMemory?: () => SqliteMemoryStore | undefined;
+  getMemoryPolicy?: () => MemoryPolicyConfig;
+  validateMemoryAccessSync?: (toolName: string, ctx: RepoContext) => void;
 }
 
 const PANEL_ONLY_TOOLS = new Set(["show_in_panel", "web_debug"]);
@@ -63,6 +69,9 @@ const WRITE_GATED_TOOLS = new Set([
   "update_goal",
   "complete_goal",
   "delete_goal",
+  "memory_remember",
+  "memory_update",
+  "memory_forget",
 ]);
 const SHELL_GATED_TOOLS = new Set(["run_cmd", "proc_manage", "open_file"]);
 
@@ -82,7 +91,7 @@ export function getToolPermissionDenial(
   if (PANEL_ONLY_TOOLS.has(toolName) && (ctx.readOnly || ctx.pausedWrites)) {
     return `Tool "${toolName}" is unavailable on repo "${ctx.repoId}" (read-only route or writes paused).`;
   }
-  if (WRITE_GATED_TOOLS.has(toolName) && (ctx.readOnly || !ctx.allowWrite)) {
+  if (WRITE_GATED_TOOLS.has(toolName) && (ctx.readOnly || !ctx.allowWrite || ctx.pausedWrites)) {
     return `Tool "${toolName}" requires write permissions on repo "${ctx.repoId}" (blocked by read-only route, allowWrite=false, or pausedWrites).`;
   }
   if (SHELL_GATED_TOOLS.has(toolName) && (ctx.readOnly || !ctx.allowShell)) {
@@ -105,6 +114,7 @@ export function registerRepoTools(
   registerGitTools(registerTool, ctx, limits, exec);
   registerCheckpointTools(registerTool, ctx, exec);
   registerGoalReadTools(registerTool, ctx, exec);
+  registerMemoryReadTools(registerTool, ctx, exec);
   registerSteerTools(registerTool, ctx, exec);
   registerPanelReadTools(registerTool, ctx, exec);
   registerMediaTools(registerTool, ctx, limits, exec);
@@ -116,10 +126,11 @@ export function registerRepoTools(
   }
 
   // Mutating tools are hard-gated.
-  if (!ctx.readOnly && ctx.allowWrite) {
+  if (!ctx.readOnly && ctx.allowWrite && !ctx.pausedWrites) {
     registerFsWriteTools(registerTool, ctx, limits, exec);
     registerGitWriteTools(registerTool, ctx, limits, exec);
     registerGoalWriteTools(registerTool, ctx, exec);
+    registerMemoryWriteTools(registerTool, ctx, exec);
   }
   if (!ctx.readOnly && ctx.allowShell) {
     registerCmdTools(registerTool, ctx, limits, exec);

@@ -74,7 +74,11 @@ export function resolveActiveRepo(repos: RepoEntry[], activeRepoId: string): Rep
   return enabled[0] ?? null;
 }
 
-export function toRepoContext(repo: RepoEntry, readOnlyRoute: boolean): RepoContext {
+export function toRepoContext(
+  repo: RepoEntry,
+  readOnlyRoute: boolean,
+  memoryGeneration?: string | null,
+): RepoContext {
   const paused = Boolean(repo.pausedWrites);
   const readOnly = readOnlyRoute || paused || repo.profile === "readonly" || !repo.allowWrite;
   return {
@@ -87,5 +91,6 @@ export function toRepoContext(repo: RepoEntry, readOnlyRoute: boolean): RepoCont
     pausedWrites: paused,
     repoName: repo.name,
     ...(repo.gitPolicyOverride ? { gitPolicyOverride: repo.gitPolicyOverride } : {}),
+    ...(memoryGeneration ? { memoryGeneration } : {}),
   };
 }

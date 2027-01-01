@@ -80,6 +80,38 @@ export class SqliteRepoRegistryStore {
   }
 
   /**
+   * Synchronously resolves a repository entry and its current `memory_repo_scopes.generation`
+   * in a single SQLite JOIN query (safe to invoke inside synchronous `BEGIN IMMEDIATE` transactions).
+   */
+  getByIdWithMemoryGenerationSync(
+    id: string,
+  ): { repo: RepoEntry; memoryGeneration: string | null } | undefined {
+    const row = this.db.raw
+      .query<{ id: string; record_json: string; memory_generation: string | null }, [string]>(
+        `SELECT r.id, r.record_json, s.generation AS memory_generation
+         FROM repositories r
+         LEFT JOIN memory_repo_scopes s ON s.repo_id = r.id
+         WHERE r.id = ?`,
+      )
+      .get(id);
+    if (!row) return undefined;
+    return {
+      repo: this.parseAndAssertRow(row),
+      memoryGeneration: row.memory_generation ?? null,
+    };
+  }
+
+  /**
+   * Resolves a repository entry and its current `memory_repo_scopes.generation`
+   * atomically in a single SQLite JOIN query.
+   */
+  async getByIdWithMemoryGeneration(
+    id: string,
+  ): Promise<{ repo: RepoEntry; memoryGeneration: string | null } | undefined> {
+    return this.getByIdWithMemoryGenerationSync(id);
+  }
+
+  /**
    * Upserts a repository entry. If `!entry.enabled`, revokes all tokens pinned to
    * that repo in the SAME IMMEDIATE transaction. Invalidates live MCP sessions ONLY
    * after commit.

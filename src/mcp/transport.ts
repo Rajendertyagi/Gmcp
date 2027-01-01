@@ -13,6 +13,8 @@ import type { GitPolicyConfig } from "../git/types.ts";
 import type { GitService } from "../git/service.ts";
 import type { GitApprovalQueue } from "../git/approvals.ts";
 import type { MaintenanceController } from "../store/backup.ts";
+import type { MemoryPolicyConfig } from "../store/memory.ts";
+import type { SqliteMemoryStore } from "../store/sqlite/memory.ts";
 
 export interface McpHandleOptions {
   config: AppConfig;
@@ -38,6 +40,9 @@ export interface McpHandleOptions {
   gitApprovals?: GitApprovalQueue;
   getGitPolicy?: () => Promise<GitPolicyConfig> | GitPolicyConfig;
   maintenance?: MaintenanceController;
+  getMemory?: () => SqliteMemoryStore | undefined;
+  getMemoryPolicy?: () => MemoryPolicyConfig;
+  validateMemoryAccessSync?: (toolName: string, ctx: RepoContext) => void;
 }
 
 /** Internal memory-safety ceiling for stateful MCP sessions. */
@@ -103,6 +108,7 @@ export function computeSessionFingerprint(config: AppConfig, repo: RepoContext):
     blockedCommandPatterns: config.blockedCommandPatterns ?? [],
     limits: config.limits,
     gitPolicy: config.gitPolicy,
+    memory: config.memory,
     repo: {
       id: repo.repoId,
       root: repo.root,
@@ -112,6 +118,7 @@ export function computeSessionFingerprint(config: AppConfig, repo: RepoContext):
       allowShell: repo.allowShell,
       pausedWrites: Boolean(repo.pausedWrites),
       gitPolicyOverride: repo.gitPolicyOverride ?? null,
+      memoryGeneration: repo.memoryGeneration ?? null,
     },
   });
 }
@@ -221,7 +228,8 @@ export async function invalidateSessionsForConfigChange(
     JSON.stringify(prev.disabledTools) !== JSON.stringify(next.disabledTools) ||
     JSON.stringify(prev.blockedCommandPatterns) !== JSON.stringify(next.blockedCommandPatterns) ||
     JSON.stringify(prev.limits) !== JSON.stringify(next.limits) ||
-    JSON.stringify(prev.gitPolicy) !== JSON.stringify(next.gitPolicy);
+    JSON.stringify(prev.gitPolicy) !== JSON.stringify(next.gitPolicy) ||
+    JSON.stringify(prev.memory) !== JSON.stringify(next.memory);
   if (!affectsMcp) return 0;
   return await invalidateAllSessions();
 }
@@ -363,6 +371,9 @@ async function createConnected(
     ...(options.gitService ? { gitService: options.gitService } : {}),
     ...(options.gitApprovals ? { gitApprovals: options.gitApprovals } : {}),
     ...(options.maintenance ? { maintenance: options.maintenance } : {}),
+    ...(options.getMemory ? { getMemory: options.getMemory } : {}),
+    getMemoryPolicy: options.getMemoryPolicy ?? (() => options.config.memory),
+    ...(options.validateMemoryAccessSync ? { validateMemoryAccessSync: options.validateMemoryAccessSync } : {}),
   });
   ref.server = server;
 

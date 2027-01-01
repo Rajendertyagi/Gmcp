@@ -93,6 +93,7 @@ export interface MemoryForgetResult {
 export interface MemoryInspectResult {
   entry: MemoryRecord;
   history: MemoryRecord[];
+  historyTruncated: boolean;
 }
 
 export interface MemoryListOptions {
@@ -359,6 +360,7 @@ export class SqliteMemoryStore {
     target: MemoryScopeTarget,
     rawInput: MemoryRememberInput,
     nowMs = Date.now(),
+    options?: { beforeWrite?: () => void },
   ): Promise<MemoryRememberResult> {
     const parsed = parseOrValidationError(memoryRememberInputSchema, rawInput);
     const ts = Math.trunc(nowMs);
@@ -376,6 +378,7 @@ export class SqliteMemoryStore {
 
     return this.db.withBusyRetry(() =>
       this.db.immediate(() => {
+        options?.beforeWrite?.();
         this.assertScopeValidInTx(target);
 
         // Atomic dedup within same scope, layer, kind, active & non-expired only
@@ -448,12 +451,14 @@ export class SqliteMemoryStore {
     expectedCurrentId: string,
     rawPatch: MemoryUpdatePatch,
     nowMs = Date.now(),
+    options?: { beforeWrite?: () => void },
   ): Promise<MemoryUpdateResult> {
     const patch = parseOrValidationError(memoryUpdatePatchSchema, rawPatch);
     const ts = Math.trunc(nowMs);
 
     return this.db.withBusyRetry(() =>
       this.db.immediate(() => {
+        options?.beforeWrite?.();
         this.assertScopeValidInTx(target);
 
         const currentRow = this.db.raw
@@ -602,10 +607,12 @@ export class SqliteMemoryStore {
     target: MemoryScopeTarget,
     expectedCurrentId: string,
     nowMs = Date.now(),
+    options?: { beforeWrite?: () => void },
   ): Promise<MemoryForgetResult> {
     const ts = Math.trunc(nowMs);
     return this.db.withBusyRetry(() =>
       this.db.immediate(() => {
+        options?.beforeWrite?.();
         this.assertScopeValidInTx(target);
         const row = this.db.raw
           .query<MemoryEntryRow, [string, string]>(
@@ -645,9 +652,16 @@ export class SqliteMemoryStore {
   inspect(
     target: MemoryScopeTarget,
     id: string,
-    options?: { includeHistory?: boolean; includeGlobal?: boolean },
+    options?: {
+      includeHistory?: boolean;
+      historyLimit?: number;
+      includeGlobal?: boolean;
+      includeInactive?: boolean;
+    },
+    nowMs = Date.now(),
   ): MemoryInspectResult {
     this.assertScopeValidInTx(target);
+    const ts = Math.trunc(nowMs);
     const scopes =
       options?.includeGlobal && this.policy().allowSharedGlobal && target.scopeKey !== "global"
         ? [target.scopeKey, "global"]
@@ -669,11 +683,33 @@ export class SqliteMemoryStore {
       throw new MemoryError("MEMORY_NOT_FOUND", `Memory "${id}" not found.`);
     }
 
+    const allowInactive = Boolean(options?.includeHistory || options?.includeInactive);
+    const isExpired = found.expires_ms !== null && found.expires_ms <= ts;
+    if (!allowInactive && (found.status !== "active" || isExpired)) {
+      throw new MemoryError("MEMORY_NOT_FOUND", `Memory "${id}" not found.`);
+    }
+
     const history: MemoryRecord[] = [];
+    let historyTruncated = false;
     if (options?.includeHistory) {
+      const maxHistory = Math.max(
+        1,
+        Math.min(Math.trunc(options.historyLimit ?? MAX_HISTORY_CHAIN), MAX_HISTORY_CHAIN),
+      );
       const visited = new Set<string>([found.id]);
       let prevId = found.supersedes_id;
-      while (prevId && history.length < MAX_HISTORY_CHAIN && !visited.has(prevId)) {
+      while (prevId && !visited.has(prevId)) {
+        if (history.length >= maxHistory) {
+          const nextPrev = this.db.raw
+            .query<{ id: string }, [string, string]>(
+              "SELECT id FROM memory_entries WHERE scope_key = ? AND id = ?",
+            )
+            .get(found.scope_key, prevId);
+          if (nextPrev) {
+            historyTruncated = true;
+          }
+          break;
+        }
         visited.add(prevId);
         const prev = this.db.raw
           .query<MemoryEntryRow, [string, string]>(
@@ -686,7 +722,7 @@ export class SqliteMemoryStore {
       }
     }
 
-    return { entry: rowToRecord(found), history };
+    return { entry: rowToRecord(found), history, historyTruncated };
   }
 
   /**

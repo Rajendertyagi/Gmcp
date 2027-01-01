@@ -12,6 +12,8 @@ import type { GitPolicyConfig } from "../git/types.ts";
 import type { GitService } from "../git/service.ts";
 import type { GitApprovalQueue } from "../git/approvals.ts";
 import { BackupRestoreError, type MaintenanceController } from "../store/backup.ts";
+import type { MemoryPolicyConfig } from "../store/memory.ts";
+import type { SqliteMemoryStore } from "../store/sqlite/memory.ts";
 
 export interface UniversalRepoSummary {
   id: string;
@@ -46,6 +48,9 @@ export interface ServerBuildOptions {
   gitService?: GitService;
   gitApprovals?: GitApprovalQueue;
   maintenance?: MaintenanceController;
+  getMemory?: () => SqliteMemoryStore | undefined;
+  getMemoryPolicy?: () => MemoryPolicyConfig;
+  validateMemoryAccessSync?: (toolName: string, ctx: RepoContext) => void;
 }
 
 const MISSING_REPO_MESSAGE =
@@ -253,6 +258,9 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
     ...(options.gitService ? { gitService: options.gitService } : {}),
     ...(options.gitApprovals ? { gitApprovals: options.gitApprovals } : {}),
     ...(options.maintenance ? { maintenance: options.maintenance } : {}),
+    ...(options.getMemory ? { getMemory: options.getMemory } : {}),
+    ...(options.getMemoryPolicy ? { getMemoryPolicy: options.getMemoryPolicy } : {}),
+    ...(options.validateMemoryAccessSync ? { validateMemoryAccessSync: options.validateMemoryAccessSync } : {}),
   });
   return server;
 }

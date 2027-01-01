@@ -580,6 +580,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     get snapshots() { return runtime.stores.snapshots; },
     get goals() { return runtime.stores.goals; },
     get steer() { return runtime.stores.steer; },
+    get memory() { return runtime.stores.memory; },
     gitService,
     gitApprovals,
     maintenance,
