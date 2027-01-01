@@ -8,7 +8,7 @@ describe("git policy", () => {
     expect(DEFAULT_GIT_POLICY.commit).toBe("allow");
     expect(DEFAULT_GIT_POLICY.localBranch).toBe("deny");
     expect(DEFAULT_GIT_POLICY.remoteSync).toBe("deny");
-    expect(DEFAULT_GIT_POLICY.push).toBe("deny");
+    expect(DEFAULT_GIT_POLICY.push).toBe("allow");
     expect(DEFAULT_GIT_POLICY.mergeAndDelete).toBe("deny");
     expect(DEFAULT_GIT_POLICY.forcePush).toBe("deny");
     expect(DEFAULT_GIT_POLICY.protectedBranches).toEqual(["main", "master"]);

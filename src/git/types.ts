@@ -27,7 +27,7 @@ export const gitPolicySchema = z.object({
   commit: gitPolicyDecisionSchema.default("allow"),
   localBranch: gitPolicyDecisionSchema.default("deny"),
   remoteSync: gitPolicyDecisionSchema.default("deny"),
-  push: gitPolicyDecisionSchema.default("deny"),
+  push: gitPolicyDecisionSchema.default("allow"),
   mergeAndDelete: gitPolicyDecisionSchema.default("deny"),
   forcePush: gitPolicyDecisionSchema.default("deny"),
   protectedBranches: protectedBranchesField.default([...DEFAULT_PROTECTED_BRANCHES]),
