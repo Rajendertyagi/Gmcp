@@ -38,7 +38,7 @@ import { WorkspaceSteering } from "@/features/repo-workspace/WorkspaceSteering";
 import { WorkspaceGoals } from "@/features/repo-workspace/WorkspaceGoals";
 import { WorkspacePanel } from "@/features/repo-workspace/WorkspacePanel";
 import { WorkspaceMemory } from "@/features/repo-workspace/WorkspaceMemory";
-
+import { PageContainer } from "@/components/layout/page-layout";
 export function RepoWorkspacePage({
   repoId,
   state,
@@ -205,7 +205,7 @@ export function RepoWorkspacePage({
   const totalDiffCount = diffsMode === "checkpoints" ? events.diffs.length : gitChanges.length || events.diffs.length;
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
+    <PageContainer variant="full">
       <WorkspaceHeader
         repo={repo}
         gitBranch={gitBranch}
@@ -234,7 +234,7 @@ export function RepoWorkspacePage({
           />
         </Panel>
 
-        <Separator className="w-[1px] bg-border hover:bg-primary/60 transition-colors cursor-col-resize" />
+        <Separator className="w-px bg-border hover:bg-primary/60 transition-colors cursor-col-resize" />
 
         <Panel defaultSize="68%" minSize="30%" className="flex flex-col min-h-0 min-w-0 bg-card/20">
           <UnderlineTabBar
@@ -396,6 +396,6 @@ export function RepoWorkspacePage({
         onClose={() => events.setRevertConflict(null)}
         onForceRevert={events.forceRevertConflict}
       />
-    </div>
+    </PageContainer>
   );
 }

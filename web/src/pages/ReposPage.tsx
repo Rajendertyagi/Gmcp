@@ -22,7 +22,7 @@ import { Switch } from "@/components/ui/switch";
 import { ConfirmDialog, Dialog } from "@/components/ui/dialog";
 import { FolderPicker, type FolderPickResult } from "@/components/folder-picker";
 import { ConnectClientModal } from "@/components/connect-client-modal";
-
+import { PageContainer, PageHeader } from "@/components/layout/page-layout";
 type Preset = "readonly" | "readwrite" | "full";
 
 function presetToFlags(preset: Preset): { profile: "readonly" | "standard" | "power"; allowWrite: boolean; allowShell: boolean } {
@@ -192,19 +192,17 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
   };
 
   return (
-    <div className="p-6 max-w-6xl mx-auto space-y-5">
-      <div className="flex items-center justify-between gap-4 flex-wrap">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">Repositories</h1>
-          <p className="text-xs text-muted-foreground mt-0.5">
-            Each repository gets its own isolated MCP endpoints, live workspace, file explorer, diffs, and tokens.
-          </p>
-        </div>
-        <Button size="sm" onClick={openAdd}>
-          <Plus className="h-3.5 w-3.5" />
-          Add repo
-        </Button>
-      </div>
+    <PageContainer variant="fluid">
+      <PageHeader
+        title="Repositories"
+        description="Each repository gets its own isolated MCP endpoints, live workspace, file explorer, diffs, and tokens."
+        actions={
+          <Button size="sm" onClick={openAdd}>
+            <Plus className="h-3.5 w-3.5" />
+            Add repo
+          </Button>
+        }
+      />
 
       {repos.length === 0 ? (
         <Card className="p-10 text-center space-y-3">
@@ -241,7 +239,7 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
                     </Link>
                     <div className="text-xs font-mono text-muted-foreground">{r.id}</div>
                   </TableCell>
-                  <TableCell className="font-mono text-xs text-muted-foreground max-w-xs truncate">
+                  <TableCell className="font-mono text-xs text-muted-foreground min-w-[14rem] max-w-xl truncate" title={r.path}>
                     {r.path}
                   </TableCell>
                   <TableCell>
@@ -401,6 +399,6 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
           if (removeTarget) await remove(removeTarget);
         }}
       />
-    </div>
+    </PageContainer>
   );
 }

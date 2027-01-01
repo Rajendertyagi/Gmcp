@@ -16,22 +16,25 @@ const LONG_REPO_PATH =
   "E:\\Workspaces\\Organization\\Division\\Subdivision\\enterprise-monorepo-with-an-extremely-long-path-segment-for-overflow-testing";
 
 const VIEWPORTS = [
+  { name: "ultrawide-1920x1080", width: 1920, height: 1080 },
   { name: "desktop-1440x900", width: 1440, height: 900 },
   { name: "laptop-1280x720", width: 1280, height: 720 },
   { name: "narrow-1024x600", width: 1024, height: 600 },
 ] as const;
 
-const ROUTES = [
-  "/admin",
-  "/admin/repos",
-  `/admin/repos/${encodeURIComponent(LONG_REPO_ID)}`,
-  "/admin/tools",
-  "/admin/activity",
-  "/admin/tunnel",
-  "/admin/auth",
-  "/admin/theme",
-  "/admin/settings",
-] as const;
+const ROUTES: ReadonlyArray<{ path: string; variant: "fluid" | "form" | "full" }> = [
+  { path: "/admin", variant: "fluid" },
+  { path: "/admin/repos", variant: "fluid" },
+  { path: `/admin/repos/${encodeURIComponent(LONG_REPO_ID)}`, variant: "full" },
+  { path: "/admin/tools", variant: "fluid" },
+  { path: "/admin/activity", variant: "fluid" },
+  { path: "/admin/tunnel", variant: "form" },
+  { path: "/admin/auth", variant: "fluid" },
+  { path: "/admin/theme", variant: "fluid" },
+  { path: "/admin/settings", variant: "form" },
+];
+
+const WORKSPACE_TABS = ["File", "Tools", "Active", "Outputs", "Diffs", "Goals", "Preview", "Memory"] as const;
 
 class ShellCdpBrowser {
   private proc: ReturnType<typeof Bun.spawn> | null = null;
@@ -251,6 +254,23 @@ class ShellCdpBrowser {
     throw new Error(`Timed out waiting for ${label}`);
   }
 
+  async dispatchKey(key: string, code: string, windowsVirtualKeyCode: number): Promise<void> {
+    await this.send(
+      "Input.dispatchKeyEvent",
+      { type: "rawKeyDown", key, code, windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode },
+      this.sessionId,
+    );
+    await this.send(
+      "Input.dispatchKeyEvent",
+      { type: "keyUp", key, code, windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode },
+      this.sessionId,
+    );
+  }
+
+  async moveMouse(x: number, y: number): Promise<void> {
+    await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: Math.round(x), y: Math.round(y) }, this.sessionId);
+  }
+
   async close(): Promise<void> {
     for (const [, p] of this.pending) clearTimeout(p.timer);
     this.pending.clear();
@@ -284,9 +304,18 @@ interface LayoutMetrics {
   docClientHeight: number;
   mainScrollWidth: number;
   mainClientWidth: number;
+  mainScrollHeight: number;
+  mainClientHeight: number;
+  mainLeft: number;
+  mainHeight: number;
   asideWidth: number;
   collapseBottom: number;
   collapseTop: number;
+  pageVariant: string | null;
+  pageLeft: number;
+  pageWidth: number;
+  pageHeight: number;
+  settingsRowCols: number[];
   overflowing: Array<{ tag: string; cls: string; right: number; mainRight: number }>;
   tallDebug?: string;
 }
@@ -761,9 +790,16 @@ async function measureLayout(browser: ShellCdpBrowser): Promise<LayoutMetrics> {
     const de = document.documentElement;
     const main = document.querySelector("main");
     const aside = document.querySelector("aside");
+    const pageEl = main ? main.querySelector("[data-page-variant]") : null;
     const collapseBtn = aside ? aside.querySelector("button[title*='sidebar']") : null;
     const collapseRect = collapseBtn ? collapseBtn.getBoundingClientRect() : { top: -1, bottom: -1 };
-    const mainRect = main ? main.getBoundingClientRect() : { right: window.innerWidth };
+    const mainRect = main ? main.getBoundingClientRect() : { left: 0, right: window.innerWidth, height: window.innerHeight };
+    const pageRect = pageEl ? pageEl.getBoundingClientRect() : { left: 0, width: 0, height: 0 };
+    const settingsRowCols = Array.from(document.querySelectorAll("[data-settings-row]")).map((el) => {
+      const cols = getComputedStyle(el).gridTemplateColumns.trim();
+      if (!cols || cols === "none") return 1;
+      return cols.split(/\\s+/).length;
+    });
     const overflowing = [];
     if (main) {
       const hasLocalXScroll = (el) => {
@@ -796,9 +832,18 @@ async function measureLayout(browser: ShellCdpBrowser): Promise<LayoutMetrics> {
       docClientHeight: de.clientHeight,
       mainScrollWidth: main ? main.scrollWidth : 0,
       mainClientWidth: main ? main.clientWidth : 0,
+      mainScrollHeight: main ? main.scrollHeight : 0,
+      mainClientHeight: main ? main.clientHeight : 0,
+      mainLeft: Math.round(mainRect.left),
+      mainHeight: Math.round(mainRect.height),
       asideWidth: aside ? Math.round(aside.getBoundingClientRect().width) : 0,
       collapseTop: Math.round(collapseRect.top),
       collapseBottom: Math.round(collapseRect.bottom),
+      pageVariant: pageEl ? pageEl.getAttribute("data-page-variant") : null,
+      pageLeft: Math.round(pageRect.left),
+      pageWidth: Math.round(pageRect.width),
+      pageHeight: Math.round(pageRect.height),
+      settingsRowCols,
       overflowing: overflowing.slice(0, 5),
       tallDebug: de.scrollHeight > de.clientHeight ? JSON.stringify({
         htmlOverflow: getComputedStyle(de).overflow,
@@ -814,7 +859,12 @@ async function measureLayout(browser: ShellCdpBrowser): Promise<LayoutMetrics> {
   `);
 }
 
-function assertShellMetrics(m: LayoutMetrics, label: string): void {
+function assertShellMetrics(
+  m: LayoutMetrics,
+  label: string,
+  expectedVariant?: "fluid" | "form" | "full",
+  expectedSidebar: "expanded" | "collapsed" = "expanded",
+): void {
   expect(
     m.docScrollWidth,
     `${label}: docScrollWidth (${m.docScrollWidth}) > docClientWidth (${m.docClientWidth})`,
@@ -835,6 +885,46 @@ function assertShellMetrics(m: LayoutMetrics, label: string): void {
     m.collapseBottom,
     `${label}: Collapse button stranded above bottom edge (${m.collapseBottom} vs ${m.innerHeight})`,
   ).toBeGreaterThanOrEqual(m.innerHeight - 64);
+
+  if (expectedSidebar === "expanded") {
+    expect(m.asideWidth, `${label}: expanded sidebar width (${m.asideWidth}) should be ~240px`).toBeGreaterThanOrEqual(236);
+    expect(m.asideWidth, `${label}: expanded sidebar width (${m.asideWidth}) should be ~240px`).toBeLessThanOrEqual(244);
+  } else {
+    expect(m.asideWidth, `${label}: collapsed sidebar width (${m.asideWidth}) should be ~56px`).toBeGreaterThanOrEqual(52);
+    expect(m.asideWidth, `${label}: collapsed sidebar width (${m.asideWidth}) should be ~56px`).toBeLessThanOrEqual(60);
+  }
+
+  if (expectedVariant) {
+    expect(m.pageVariant, `${label}: expected data-page-variant=${expectedVariant}`).toBe(expectedVariant);
+    if (expectedVariant === "fluid") {
+      expect(
+        m.pageWidth,
+        `${label}: fluid pageWidth (${m.pageWidth}) < mainClientWidth - 2 (${m.mainClientWidth - 2})`,
+      ).toBeGreaterThanOrEqual(m.mainClientWidth - 2);
+    } else if (expectedVariant === "form") {
+      expect(
+        Math.abs(m.pageLeft - m.mainLeft),
+        `${label}: form pageLeft (${m.pageLeft}) not left-aligned with mainLeft (${m.mainLeft})`,
+      ).toBeLessThanOrEqual(2);
+      expect(
+        m.pageWidth,
+        `${label}: form pageWidth (${m.pageWidth}) exceeds 1024 + 2`,
+      ).toBeLessThanOrEqual(1026);
+    } else if (expectedVariant === "full") {
+      expect(
+        Math.abs(m.pageWidth - m.mainClientWidth),
+        `${label}: full pageWidth (${m.pageWidth}) != mainClientWidth (${m.mainClientWidth})`,
+      ).toBeLessThanOrEqual(2);
+      expect(
+        Math.abs(m.pageHeight - m.mainHeight),
+        `${label}: full pageHeight (${m.pageHeight}) != mainHeight (${m.mainHeight})`,
+      ).toBeLessThanOrEqual(2);
+      expect(
+        m.mainScrollHeight,
+        `${label}: full page should not cause outer main scroll (${m.mainScrollHeight} vs ${m.mainClientHeight})`,
+      ).toBeLessThanOrEqual(m.mainClientHeight + 2);
+    }
+  }
 }
 
 const describeBrowser = HAS_BROWSER ? describe : describe.skip;
@@ -860,60 +950,178 @@ describeBrowser("AppShell Layout & Overflow Regressions (Headless CDP)", () => {
     server?.stop(true);
   });
 
-  test("all 9 routes + workspace tabs have zero document/main horizontal overflow and pinned Collapse button across 3 viewports", async () => {
+  test("G2/G3: all 9 routes, all 8 workspace tabs, and page geometry hold across all 4 viewports", async () => {
     for (const vp of VIEWPORTS) {
       await browser.setViewport(vp.width, vp.height);
 
       for (const route of ROUTES) {
-        await browser.navigate(`${baseUrl}${route}`);
+        await browser.navigate(`${baseUrl}${route.path}`);
         await browser.waitFor(
-          `Boolean(document.querySelector("aside") && document.querySelector("main"))`,
+          `Boolean(document.querySelector("aside") && document.querySelector("main [data-page-variant]"))`,
           6_000,
-          `shell on ${route}`,
+          `shell on ${route.path}`,
         );
-        await Bun.sleep(150);
+        await Bun.sleep(120);
 
         const metrics = await measureLayout(browser);
-        expect(browser.consoleErrors, `${vp.name} ${route}: consoleErrors`).toEqual([]);
-        assertShellMetrics(metrics, `${vp.name} ${route}`);
+        expect(browser.consoleErrors, `${vp.name} ${route.path}: consoleErrors`).toEqual([]);
+        assertShellMetrics(metrics, `${vp.name} ${route.path}`, route.variant, "expanded");
 
-        if (route.startsWith("/admin/repos/")) {
-          const clickedMemory = await browser.evalJson<boolean>(`
-            const btns = Array.from(document.querySelectorAll("button"));
-            const memBtn = btns.find((b) => (b.textContent || "").trim().startsWith("Memory"));
-            if (!memBtn) return false;
-            memBtn.click();
-            return true;
-          `);
-          expect(clickedMemory).toBe(true);
-          await Bun.sleep(200);
-          const memMetrics = await measureLayout(browser);
-          expect(browser.consoleErrors, `${vp.name} ${route} [Memory tab]: consoleErrors`).toEqual([]);
-          assertShellMetrics(memMetrics, `${vp.name} ${route} [Memory tab]`);
+        if (route.path === "/admin/settings") {
+          expect(metrics.settingsRowCols.length, `${vp.name} /admin/settings: expected SettingsRow elements`).toBeGreaterThan(0);
+          const expectedCols = metrics.pageWidth >= 896 ? 2 : 1;
+          for (const cols of metrics.settingsRowCols) {
+            expect(
+              cols,
+              `${vp.name} /admin/settings: SettingsRow cols (${cols}) expected ${expectedCols} for pageWidth=${metrics.pageWidth}`,
+            ).toBe(expectedCols);
+          }
+        }
+
+        if (route.path.startsWith("/admin/repos/")) {
+          for (const tabLabel of WORKSPACE_TABS) {
+            const clicked = await browser.evalJson<boolean>(`
+              const btns = Array.from(document.querySelectorAll("button"));
+              const btn = btns.find((b) => (b.textContent || "").trim().startsWith(${JSON.stringify(tabLabel)}));
+              if (!btn) return false;
+              btn.click();
+              return true;
+            `);
+            expect(clicked, `${vp.name} ${route.path}: failed to click workspace tab ${tabLabel}`).toBe(true);
+            await Bun.sleep(100);
+            const tabMetrics = await measureLayout(browser);
+            expect(browser.consoleErrors, `${vp.name} ${route.path} [${tabLabel} tab]: consoleErrors`).toEqual([]);
+            assertShellMetrics(tabMetrics, `${vp.name} ${route.path} [${tabLabel} tab]`, "full", "expanded");
+          }
         }
       }
     }
-  }, 45_000);
+  }, 60_000);
 
-  test("collapsing and expanding the sidebar preserves all shell containment invariants across viewports", async () => {
+  test("G3/G4: collapsed sidebar persists across reload, supports keyboard Tab, aria-label, hover/focus Radix tooltips, and Escape", async () => {
+    await browser.setViewport(1280, 720);
     await browser.navigate(`${baseUrl}/admin/settings`);
     await browser.waitFor(`Boolean(document.querySelector("aside button[title*='sidebar']"))`, 6_000, "settings shell");
 
+    // Fresh profile defaults to expanded
+    const initialStorage = await browser.evalJson<string | null>(`return window.localStorage.getItem("gmcp.ui.sidebarCollapsed.v1");`);
+    expect(initialStorage).toBeNull();
+    const initialMetrics = await measureLayout(browser);
+    assertShellMetrics(initialMetrics, "fresh /admin/settings [expanded]", "form", "expanded");
+
+    // Collapse sidebar and verify localStorage + geometry
+    await browser.evalJson(`document.querySelector("aside button[title='Collapse sidebar']")?.click();`);
+    await Bun.sleep(220);
+    const storedAfterCollapse = await browser.evalJson<string | null>(`return window.localStorage.getItem("gmcp.ui.sidebarCollapsed.v1");`);
+    expect(storedAfterCollapse).toBe("true");
+    const collapsedMetrics = await measureLayout(browser);
+    assertShellMetrics(collapsedMetrics, "1280x720 /admin/settings [collapsed]", "form", "collapsed");
+
+    // Full-page reload preserves collapsed state
+    await browser.navigate(`${baseUrl}/admin/settings`);
+    await browser.waitFor(`Boolean(document.querySelector("aside button[title='Expand sidebar']"))`, 6_000, "reloaded collapsed shell");
+    await Bun.sleep(150);
+    const reloadedMetrics = await measureLayout(browser);
+    assertShellMetrics(reloadedMetrics, "reloaded /admin/settings [collapsed]", "form", "collapsed");
+
+    // Verify every collapsed nav link has exact aria-label and active link has aria-current="page"
+    const navMeta = await browser.evalJson<{
+      count: number;
+      missingAriaLabel: number;
+      activeCurrentLabels: string[];
+      labels: string[];
+    }>(`
+      const links = Array.from(document.querySelectorAll("aside nav a"));
+      return {
+        count: links.length,
+        missingAriaLabel: links.filter((a) => !a.getAttribute("aria-label")).length,
+        activeCurrentLabels: links.filter((a) => a.getAttribute("aria-current") === "page").map((a) => a.getAttribute("aria-label") || ""),
+        labels: links.map((a) => a.getAttribute("aria-label") || ""),
+      };
+    `);
+    expect(navMeta.count).toBeGreaterThanOrEqual(8);
+    expect(navMeta.missingAriaLabel).toBe(0);
+    expect(navMeta.activeCurrentLabels).toEqual(["Settings"]);
+
+    // Hover a collapsed nav link -> opens Radix tooltip -> Escape dismisses it
+    const firstLinkRect = await browser.evalJson<{ x: number; y: number; label: string }>(`
+      const a = document.querySelector("aside nav a");
+      const r = a.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, label: a.getAttribute("aria-label") || "" };
+    `);
+    await browser.moveMouse(firstLinkRect.x, firstLinkRect.y);
+    await browser.waitFor(
+      `Boolean(document.querySelector("[role='tooltip']"))`,
+      3_000,
+      "hover Radix tooltip on collapsed nav link",
+    );
+    const hoverTooltipText = await browser.evalJson<string>(
+      `return (document.querySelector("[role='tooltip']")?.textContent || "").trim();`,
+    );
+    expect(hoverTooltipText).toContain(firstLinkRect.label);
+
+    await browser.dispatchKey("Escape", "Escape", 27);
+    await browser.waitFor(`!document.querySelector("[role='tooltip']")`, 3_000, "Escape dismisses hover tooltip");
+
+    // Move mouse away before testing keyboard Tab + focus tooltip
+    await browser.moveMouse(600, 400);
+    await Bun.sleep(100);
+
+    // Keyboard Tab reaches every collapsed nav link and keyboard focus opens tooltip
+    await browser.evalJson(`document.body.focus();`);
+    const focusedNavLabels = new Set<string>();
+    let sawFocusTooltip = false;
+    for (let step = 0; step < navMeta.count + 12; step++) {
+      await browser.dispatchKey("Tab", "Tab", 9);
+      await Bun.sleep(30);
+      const activeInfo = await browser.evalJson<{ inAsideNav: boolean; label: string }>(`
+        const el = document.activeElement;
+        const inAsideNav = Boolean(el && el.matches("aside nav a"));
+        return { inAsideNav, label: inAsideNav ? (el.getAttribute("aria-label") || "") : "" };
+      `);
+      if (activeInfo.inAsideNav && activeInfo.label) {
+        focusedNavLabels.add(activeInfo.label);
+        if (!sawFocusTooltip) {
+          await browser.waitFor(
+            `Boolean(document.querySelector("[role='tooltip']"))`,
+            3_000,
+            `keyboard focus tooltip on ${activeInfo.label}`,
+          );
+          const focusTip = await browser.evalJson<string>(
+            `return (document.querySelector("[role='tooltip']")?.textContent || "").trim();`,
+          );
+          expect(focusTip).toContain(activeInfo.label);
+          await browser.dispatchKey("Escape", "Escape", 27);
+          await browser.waitFor(`!document.querySelector("[role='tooltip']")`, 3_000, "Escape dismisses focus tooltip");
+          sawFocusTooltip = true;
+        }
+      }
+      if (focusedNavLabels.size === navMeta.count) break;
+    }
+    expect(focusedNavLabels.size, `Keyboard Tab reached ${focusedNavLabels.size}/${navMeta.count} collapsed nav links`).toBe(navMeta.count);
+    expect(sawFocusTooltip).toBe(true);
+
+    // Verify collapsed + expanded invariants across all 4 viewports
     for (const vp of VIEWPORTS) {
       await browser.setViewport(vp.width, vp.height);
       await Bun.sleep(100);
 
-      await browser.evalJson(`document.querySelector("aside button[title='Collapse sidebar']")?.click();`);
-      await Bun.sleep(220);
       const collapsed = await measureLayout(browser);
-      expect(collapsed.asideWidth).toBeLessThanOrEqual(64);
-      assertShellMetrics(collapsed, `${vp.name} /admin/settings [collapsed]`);
+      assertShellMetrics(collapsed, `${vp.name} /admin/settings [collapsed]`, "form", "collapsed");
 
       await browser.evalJson(`document.querySelector("aside button[title='Expand sidebar']")?.click();`);
       await Bun.sleep(220);
       const expanded = await measureLayout(browser);
-      expect(expanded.asideWidth).toBeGreaterThanOrEqual(200);
-      assertShellMetrics(expanded, `${vp.name} /admin/settings [expanded]`);
+      assertShellMetrics(expanded, `${vp.name} /admin/settings [expanded]`, "form", "expanded");
+
+      // Re-collapse for next viewport iteration except after last
+      if (vp !== VIEWPORTS[VIEWPORTS.length - 1]) {
+        await browser.evalJson(`document.querySelector("aside button[title='Collapse sidebar']")?.click();`);
+        await Bun.sleep(220);
+      }
     }
-  }, 30_000);
+
+    const storedAfterExpand = await browser.evalJson<string | null>(`return window.localStorage.getItem("gmcp.ui.sidebarCollapsed.v1");`);
+    expect(storedAfterExpand).toBe("false");
+  }, 45_000);
 });

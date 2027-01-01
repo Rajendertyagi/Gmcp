@@ -25,7 +25,23 @@ import { api, fetchServerInstanceId, waitForServerRestart, type AdminState, type
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/dialog";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import {
+  SIDEBAR_STORAGE_KEY,
+  SIDEBAR_WIDTH_CLASS,
+  TOPBAR_HEIGHT_CLASS,
+} from "@/components/layout/layout-contract";
 
+function readInitialSidebarCollapsed(): boolean {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_STORAGE_KEY);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+    return false;
+  } catch {
+    return false;
+  }
+}
 const NAV_ITEMS = [
   { href: "/admin", label: "Overview", icon: LayoutDashboard, exact: true },
   { href: "/admin/repos", label: "Repos", icon: FolderGit2 },
@@ -52,10 +68,21 @@ export function AppShell({
 }) {
   const [location] = useLocation();
   const { preference, toggle } = useTheme();
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState<boolean>(readInitialSidebarCollapsed);
   const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
   const [powerBusy, setPowerBusy] = useState<"restart" | "stop" | null>(null);
 
+  const toggleCollapsed = () => {
+    setCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage errors (private mode / quota / blocked storage)
+      }
+      return next;
+    });
+  };
   const restartServer = async () => {
     if (powerBusy) return;
     setPowerBusy("restart");
@@ -96,16 +123,17 @@ export function AppShell({
   const degradedCount = enabledRepos.filter((r) => !r.available).length;
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-background text-foreground">
-      {/* Sidebar */}
-      <aside
-        className={cn(
-          "flex flex-col h-full min-h-0 shrink-0 bg-sidebar shadow-elev-sm transition-all motion-reduce:transition-none duration-150",
-          collapsed ? "w-14" : "w-60",
-        )}
-      >
-        <div className="flex h-14 shrink-0 items-center justify-between px-4">
-          {!collapsed ? (
+    <TooltipProvider delayDuration={250}>
+      <div className="flex h-full w-full overflow-hidden bg-background text-foreground">
+        {/* Sidebar */}
+        <aside
+          className={cn(
+            "flex flex-col h-full min-h-0 shrink-0 bg-sidebar shadow-elev-sm transition-all motion-reduce:transition-none duration-150",
+            collapsed ? SIDEBAR_WIDTH_CLASS.collapsed : SIDEBAR_WIDTH_CLASS.expanded,
+          )}
+        >
+          <div className={cn("flex shrink-0 items-center justify-between px-4", TOPBAR_HEIGHT_CLASS)}>
+            {!collapsed ? (
             <div className="flex items-center gap-2 min-w-0 font-semibold text-sm tracking-tight">
               <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
                 <Terminal className="h-3.5 w-3.5" />
@@ -128,10 +156,11 @@ export function AppShell({
               ? location === "/admin" || location === "/admin/" || location === "/"
               : location.startsWith(item.href);
             const Icon = item.icon;
-            return (
+            const linkEl = (
               <Link
-                key={item.href}
                 href={item.href}
+                aria-current={active ? "page" : undefined}
+                aria-label={collapsed ? item.label : undefined}
                 className={cn(
                   "flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors",
                   active
@@ -144,6 +173,15 @@ export function AppShell({
                 {!collapsed ? <span className="truncate">{item.label}</span> : null}
               </Link>
             );
+            if (collapsed) {
+              return (
+                <Tooltip key={item.href}>
+                  <TooltipTrigger asChild>{linkEl}</TooltipTrigger>
+                  <TooltipContent side="right">{item.label}</TooltipContent>
+                </Tooltip>
+              );
+            }
+            return <div key={item.href}>{linkEl}</div>;
           })}
 
           {!collapsed && enabledRepos.length > 0 ? (
@@ -159,6 +197,7 @@ export function AppShell({
                     <Link
                       key={r.id}
                       href={href}
+                      aria-current={active ? "page" : undefined}
                       className={cn(
                         "flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-colors",
                         active
@@ -183,7 +222,10 @@ export function AppShell({
 
         <div className="shrink-0 p-2">
           <button
-            onClick={() => setCollapsed((c) => !c)}
+            type="button"
+            onClick={toggleCollapsed}
+            aria-expanded={!collapsed}
+            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
             className="flex w-full items-center justify-center gap-2 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
             title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
           >
@@ -196,7 +238,7 @@ export function AppShell({
       {/* Main area */}
       <div className="flex flex-1 flex-col min-w-0 min-h-0 h-full overflow-hidden">
         {/* Top bar */}
-        <header className="flex h-14 shrink-0 min-w-0 items-center justify-between gap-4 bg-background/85 px-6 backdrop-blur-md">
+        <header className={cn("flex shrink-0 min-w-0 items-center justify-between gap-4 bg-background/85 px-6 backdrop-blur-md", TOPBAR_HEIGHT_CLASS)}>
           <div className="flex items-center gap-4 text-xs min-w-0 flex-1 overflow-hidden tabular-nums">
             <div className="flex items-center gap-1.5 shrink-0">
               <span className={cn("h-2 w-2 rounded-full shrink-0", state ? "bg-success" : "bg-warning")} />
@@ -315,6 +357,7 @@ export function AppShell({
         onClose={() => setStopConfirmOpen(false)}
         onConfirm={stopServer}
       />
-    </div>
+      </div>
+    </TooltipProvider>
   );
 }

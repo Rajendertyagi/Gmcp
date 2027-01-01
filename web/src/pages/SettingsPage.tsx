@@ -38,6 +38,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
+import { PageContainer, PageHeader, SettingsRow, SettingsSection } from "@/components/layout/page-layout";
 import { Switch } from "@/components/ui/switch";
 import { ConfirmDialog } from "@/components/ui/dialog";
 import { GitPolicyEditor } from "@/components/git/GitPolicyEditor";
@@ -566,11 +567,11 @@ export function SettingsPage({
   const effectiveBudgetMb = Number(limits.eventTotalByteBudgetMb) || state?.config.limits.eventTotalByteBudgetMb || 16;
 
   return (
-    <div className="p-6 max-w-6xl mx-auto space-y-5">
-      <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div className="min-w-0">
-          <h1 className="text-xl font-semibold tracking-tight">Settings</h1>
-          <div className="flex items-center gap-2 flex-wrap text-xs text-muted-foreground mt-1">
+    <PageContainer variant="form">
+      <PageHeader
+        title="Settings"
+        description={
+          <span className="inline-flex items-center gap-2 flex-wrap">
             <span>
               Data folder: <code className="font-mono break-all">{state?.dataDir ?? "-"}</code>
             </span>
@@ -588,19 +589,21 @@ export function SettingsPage({
                 {openingDataDir ? "Opening..." : "Open folder"}
               </Button>
             ) : null}
-          </div>
-        </div>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={() => void exportBackup()}>
-            <Download className="h-3.5 w-3.5" />
-            Export backup
-          </Button>
-          <Button variant="outline" size="sm" disabled={doctorBusy} onClick={() => void runDoctor()}>
-            <Stethoscope className="h-3.5 w-3.5" />
-            {doctorBusy ? "Running..." : "Run Doctor"}
-          </Button>
-        </div>
-      </div>
+          </span>
+        }
+        actions={
+          <>
+            <Button variant="outline" size="sm" onClick={() => void exportBackup()}>
+              <Download className="h-3.5 w-3.5" />
+              Export backup
+            </Button>
+            <Button variant="outline" size="sm" disabled={doctorBusy} onClick={() => void runDoctor()}>
+              <Stethoscope className="h-3.5 w-3.5" />
+              {doctorBusy ? "Running..." : "Run Doctor"}
+            </Button>
+          </>
+        }
+      />
 
       {doctorChecks ? (
         <Card>
@@ -609,7 +612,7 @@ export function SettingsPage({
           </CardHeader>
           <CardContent className="space-y-2 text-xs">
             {doctorChecks.map((c) => (
-              <div key={c.name} className="flex items-center gap-2.5 rounded-md border border-border bg-background px-3 py-2">
+              <div key={c.name} className="flex items-center gap-2.5 rounded-md border border-border bg-background px-3 py-2 min-w-0">
                 {c.status === "ok" ? (
                   <CheckCircle2 className="h-4 w-4 text-success shrink-0" />
                 ) : c.status === "warn" ? (
@@ -618,7 +621,7 @@ export function SettingsPage({
                   <XCircle className="h-4 w-4 text-destructive shrink-0" />
                 )}
                 <span className="font-medium w-40 shrink-0">{c.name}</span>
-                <span className="text-muted-foreground truncate">{c.detail}</span>
+                <span className="text-muted-foreground truncate min-w-0">{c.detail}</span>
               </div>
             ))}
           </CardContent>
@@ -626,74 +629,106 @@ export function SettingsPage({
       ) : null}
 
       <form onSubmit={handleSubmit} noValidate className="space-y-5">
-        <Card>
-          <CardHeader>
-            <CardTitle>Common Settings</CardTitle>
-            <CardDescription>
-              Core server, tunnel, timeout, file size, and retention controls. Badges show whether each setting applies live, on next startup, or after restarting gmcp.exe.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-5">
-            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-xs font-medium">Server port</label>
+        <SettingsSection
+          title="Common Settings"
+          description="Core server, tunnel, timeout, file size, and retention controls. Badges show whether each setting applies live, on next startup, or after restarting gmcp.exe."
+        >
+          <div className="space-y-4">
+            <SettingsRow
+              htmlFor="settings-server-port"
+              title={
+                <span className="inline-flex items-center gap-2 flex-wrap">
+                  <span>Server port</span>
                   <Badge variant="warning">Restart required</Badge>
-                </div>
-                <Input type="number" min={1} max={65535} value={port} onChange={(e) => setPort(Number(e.target.value))} required />
-              </div>
-              <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-xs font-medium">Bind host</label>
-                  <Badge variant="warning">Restart required</Badge>
-                </div>
-                <Input value={bindHost} onChange={(e) => setBindHost(e.target.value)} required className="font-mono text-xs" />
-              </div>
-              <div className="space-y-1 sm:col-span-2 lg:col-span-1">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-xs font-medium">Public HTTPS URL</label>
-                  <Badge variant="success">Applies live</Badge>
-                </div>
-                <Input value={publicBaseUrl} onChange={(e) => setPublicBaseUrl(e.target.value)} placeholder="https://your-host.ts.net" className="font-mono text-xs" />
-              </div>
-            </div>
+                </span>
+              }
+              description="Local HTTP listener port (1–65535)."
+            >
+              <Input
+                id="settings-server-port"
+                type="number"
+                min={1}
+                max={65535}
+                value={port}
+                onChange={(e) => setPort(Number(e.target.value))}
+                required
+              />
+            </SettingsRow>
 
-            <div className="grid sm:grid-cols-2 gap-3 pt-2 border-t border-border">
-              <div className="flex items-center justify-between gap-4 rounded-md border border-border bg-background p-3">
-                <div className="min-w-0 space-y-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-xs font-medium">Tailscale auto-start</span>
-                    <Badge variant="outline">On next startup</Badge>
-                  </div>
-                  <div className="text-xs text-muted-foreground">
-                    Automatically start managed Tailscale Funnel when GMcp boots.
-                  </div>
-                </div>
-                <Switch
-                  checked={autoStartTailscaleFunnel}
-                  onChange={setAutoStartTailscaleFunnel}
-                  label={autoStartTailscaleFunnel ? "Enabled" : "Off"}
-                  ariaLabel="Tailscale auto-start"
-                />
-              </div>
-              <div className="flex items-center justify-between gap-4 rounded-md border border-border bg-background p-3">
-                <div className="min-w-0 space-y-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-xs font-medium">Allow edits without backup</span>
-                    <Badge variant="success">Applies live</Badge>
-                  </div>
-                  <div className="text-xs text-muted-foreground">
-                    Off by default. Allow edits/overwrites to proceed even if a backup snapshot cannot be created.
-                  </div>
-                </div>
-                <Switch
-                  checked={allowEditsWithoutBackup}
-                  onChange={setAllowEditsWithoutBackup}
-                  label={allowEditsWithoutBackup ? "Allowed" : "Blocked"}
-                  ariaLabel="Allow edits without backup"
-                />
-              </div>
-            </div>
+            <SettingsRow
+              htmlFor="settings-bind-host"
+              title={
+                <span className="inline-flex items-center gap-2 flex-wrap">
+                  <span>Bind host</span>
+                  <Badge variant="warning">Restart required</Badge>
+                </span>
+              }
+              description="Loopback interface address for GMcp."
+            >
+              <Input
+                id="settings-bind-host"
+                value={bindHost}
+                onChange={(e) => setBindHost(e.target.value)}
+                required
+                className="font-mono text-xs"
+              />
+            </SettingsRow>
+
+            <SettingsRow
+              htmlFor="settings-public-url"
+              title={
+                <span className="inline-flex items-center gap-2 flex-wrap">
+                  <span>Public HTTPS URL</span>
+                  <Badge variant="success">Applies live</Badge>
+                </span>
+              }
+              description="External HTTPS base URL for cloud MCP clients."
+            >
+              <Input
+                id="settings-public-url"
+                value={publicBaseUrl}
+                onChange={(e) => setPublicBaseUrl(e.target.value)}
+                placeholder="https://your-host.ts.net"
+                className="font-mono text-xs"
+              />
+            </SettingsRow>
+          </div>
+
+          <div className="space-y-4 pt-3 border-t border-border">
+            <SettingsRow
+              title={
+                <span className="inline-flex items-center gap-2 flex-wrap">
+                  <span>Tailscale auto-start</span>
+                  <Badge variant="outline">On next startup</Badge>
+                </span>
+              }
+              description="Automatically start managed Tailscale Funnel when GMcp boots."
+            >
+              <Switch
+                checked={autoStartTailscaleFunnel}
+                onChange={setAutoStartTailscaleFunnel}
+                label={autoStartTailscaleFunnel ? "Enabled" : "Off"}
+                ariaLabel="Tailscale auto-start"
+              />
+            </SettingsRow>
+
+            <SettingsRow
+              title={
+                <span className="inline-flex items-center gap-2 flex-wrap">
+                  <span>Allow edits without backup</span>
+                  <Badge variant="success">Applies live</Badge>
+                </span>
+              }
+              description="Off by default. Allow edits/overwrites to proceed even if a backup snapshot cannot be created."
+            >
+              <Switch
+                checked={allowEditsWithoutBackup}
+                onChange={setAllowEditsWithoutBackup}
+                label={allowEditsWithoutBackup ? "Allowed" : "Blocked"}
+                ariaLabel="Allow edits without backup"
+              />
+            </SettingsRow>
+          </div>
 
             {commonLimitSpecs.length > 0 ? (
               <div className="grid sm:grid-cols-2 gap-3 pt-2 border-t border-border">
@@ -772,8 +807,7 @@ export function SettingsPage({
                 })}
               </div>
             ) : null}
-          </CardContent>
-        </Card>
+        </SettingsSection>
 
         <Card>
           <CardHeader
@@ -1226,29 +1260,31 @@ export function SettingsPage({
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Background Service &amp; Power</CardTitle>
-          <CardDescription>
-            Keep GMcp running independently of terminals/IDEs and auto-restart across Windows logins.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="flex items-center justify-between gap-4 flex-wrap">
-            <div>
-              <div className="text-xs font-medium">Start GMcp automatically at Windows login</div>
-              <div className="text-xs text-muted-foreground font-mono">
-                {autostart ? `${autostart.taskName} → ${autostart.targetPath}` : "Checking..."}
-              </div>
-            </div>
-            <Switch
-              checked={Boolean(autostart?.enabled)}
-              disabled={autostartBusy || !autostart?.supported}
-              onChange={(next) => void toggleAutostart(next)}
-              label={autostart?.enabled ? "Enabled" : "Disabled"}
-            />
-          </div>
-          <div className="flex items-center gap-2 pt-2 border-t border-border">
+      <SettingsSection
+        title="Background Service & Power"
+        description="Keep GMcp running independently of terminals/IDEs and auto-restart across Windows logins."
+      >
+        <SettingsRow
+          title="Start GMcp automatically at Windows login"
+          description={
+            <span className="font-mono break-all">
+              {autostart ? `${autostart.taskName} → ${autostart.targetPath}` : "Checking..."}
+            </span>
+          }
+        >
+          <Switch
+            checked={Boolean(autostart?.enabled)}
+            disabled={autostartBusy || !autostart?.supported}
+            onChange={(next) => void toggleAutostart(next)}
+            label={autostart?.enabled ? "Enabled" : "Disabled"}
+          />
+        </SettingsRow>
+        <SettingsRow
+          title="Server power controls"
+          description="Restart or cleanly stop the local GMcp background process."
+          className="pt-3 border-t border-border"
+        >
+          <div className="flex items-center gap-2 flex-wrap">
             <Button variant="outline" size="sm" onClick={() => void restartServer()}>
               <RotateCw className="h-3.5 w-3.5" />
               Restart GMcp
@@ -1258,8 +1294,8 @@ export function SettingsPage({
               Stop GMcp
             </Button>
           </div>
-        </CardContent>
-      </Card>
+        </SettingsRow>
+      </SettingsSection>
 
       <ConfirmDialog
         open={pruneConfirmOpen}
@@ -1283,6 +1319,6 @@ export function SettingsPage({
         onClose={() => setStopConfirmOpen(false)}
         onConfirm={stopServer}
       />
-    </div>
+    </PageContainer>
   );
 }

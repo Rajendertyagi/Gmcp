@@ -19,7 +19,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-
+import { PageContainer, PageHeader } from "@/components/layout/page-layout";
 const HTTPS_PORTS: Array<{ value: 443 | 8443 | 10000; label: string }> = [
   { value: 443, label: "443 (Default)" },
   { value: 8443, label: "8443" },
@@ -208,26 +208,28 @@ export function TunnelPage({
         : "destructive";
 
   return (
-    <div className="p-6 max-w-6xl mx-auto space-y-5">
-      <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">Tunnel</h1>
-          <p className="text-xs text-muted-foreground mt-0.5">
+    <PageContainer variant="form">
+      <PageHeader
+        title="Tunnel"
+        description={
+          <>
             Expose your single local GMcp port (<code>{localTarget}</code>) over HTTPS for remote cloud clients.
-          </p>
-        </div>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => {
-            void loadTs();
-            onRefresh();
-          }}
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          Check now
-        </Button>
-      </div>
+          </>
+        }
+        actions={
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              void loadTs();
+              onRefresh();
+            }}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Check now
+          </Button>
+        }
+      />
 
       {/* Top Status & Diagnostics Card */}
       <Card>
@@ -240,10 +242,10 @@ export function TunnelPage({
         </CardHeader>
         <CardContent className="space-y-3 text-xs">
           <div className="grid sm:grid-cols-2 gap-3 rounded-md border border-border bg-background p-3">
-            <div>
+            <div className="min-w-0">
               <div className="text-xs text-muted-foreground">Active Public URL</div>
-              <div className="font-mono flex items-center gap-1.5 mt-0.5">
-                <span className="truncate">{activeUrl || "(local-only mode)"}</span>
+              <div className="font-mono flex items-center gap-1.5 mt-0.5 min-w-0">
+                <span className="truncate min-w-0">{activeUrl || "(local-only mode)"}</span>
                 {activeUrl ? (
                   <>
                     <button
@@ -266,7 +268,7 @@ export function TunnelPage({
                 ) : null}
               </div>
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="text-xs text-muted-foreground">Public /health Probe</div>
               <div className="flex items-center gap-1.5 mt-0.5">
                 {!tunnel?.configured ? (
@@ -284,7 +286,7 @@ export function TunnelPage({
                 )}
               </div>
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="text-xs text-muted-foreground">OAuth Discovery (Gemini / Claude)</div>
               <div className="flex items-center gap-1.5 mt-0.5">
                 {!tunnel?.configured || !tunnel.ok ? (
@@ -302,7 +304,7 @@ export function TunnelPage({
                 )}
               </div>
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="text-xs text-muted-foreground">Watchdog</div>
               <div className="mt-0.5 font-mono text-xs space-y-0.5">
                 {wd ? (
@@ -674,6 +676,6 @@ export function TunnelPage({
           </form>
         </CardContent>
       </Card>
-    </div>
+    </PageContainer>
   );
 }

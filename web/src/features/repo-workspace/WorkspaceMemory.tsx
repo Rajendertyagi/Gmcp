@@ -281,7 +281,7 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
                 onStartCreate={() => startCreate("note")}
               />
             </Panel>
-            <Separator className="w-[1px] bg-border hover:bg-primary/60 transition-colors cursor-col-resize" />
+            <Separator className="w-px bg-border hover:bg-primary/60 transition-colors cursor-col-resize" />
             <Panel defaultSize="58%" minSize="38%" className="flex flex-col min-h-0 bg-card">
               <MemoryDetailPane
                 scopeLabel="This repository only"

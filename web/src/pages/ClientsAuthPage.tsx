@@ -19,7 +19,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Switch } from "@/components/ui/switch";
 import { ConfirmDialog } from "@/components/ui/dialog";
 import { fmtDateTime } from "@/lib/utils";
-
+import { FORM_SECTION_MAX_CLASS } from "@/components/layout/layout-contract";
+import { PageContainer, PageHeader } from "@/components/layout/page-layout";
 function detectClientLabel(client: OAuthClientSummary): string {
   const name = client.clientName?.trim();
   const uris = client.redirectUris.join(" ").toLowerCase();
@@ -207,27 +208,25 @@ export function ClientsAuthPage({ state, tunnel }: { state: AdminState | null; t
   const pairingExpired = pairing !== null && pairingRemainingMs <= 0;
 
   return (
-    <div className="p-6 max-w-6xl mx-auto space-y-5">
-      <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">Clients &amp; Auth</h1>
-          <p className="text-xs text-muted-foreground mt-0.5">
-            Manage OAuth approvals, 2-minute pairing codes, static Bearer tokens, and connected clients.
-          </p>
-        </div>
-        <Button variant="outline" size="sm" onClick={() => void load()}>
-          <RefreshCw className="h-3.5 w-3.5" />
-          Refresh
-        </Button>
-      </div>
+    <PageContainer variant="fluid">
+      <PageHeader
+        title="Clients & Auth"
+        description="Manage OAuth approvals, 2-minute pairing codes, static Bearer tokens, and connected clients."
+        actions={
+          <Button variant="outline" size="sm" onClick={() => void load()}>
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </Button>
+        }
+      />
 
       {/* Tunnel & OAuth Readiness Strip */}
-      <div className="flex items-center justify-between gap-3 flex-wrap rounded-lg border border-border bg-card px-4 py-2.5 text-xs">
-        <div className="flex items-center gap-3 flex-wrap">
-          <div className="flex items-center gap-1.5">
-            <span className="text-muted-foreground">Public URL:</span>
+      <div className="flex items-center justify-between gap-3 flex-wrap rounded-lg border border-border bg-card px-4 py-2.5 text-xs min-w-0">
+        <div className="flex items-center gap-3 flex-wrap min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="text-muted-foreground shrink-0">Public URL:</span>
             {activePublicUrl ? (
-              <code className="font-mono text-xs">{activePublicUrl}</code>
+              <code className="font-mono text-xs min-w-0 break-all">{activePublicUrl}</code>
             ) : (
               <Link href="/admin/tunnel" className="text-warning hover:underline flex items-center gap-1">
                 <AlertTriangle className="h-3.5 w-3.5" /> Local-only mode
@@ -338,7 +337,7 @@ export function ClientsAuthPage({ state, tunnel }: { state: AdminState | null; t
       </div>
 
       {/* Mint Static API Token */}
-      <Card>
+      <Card className={FORM_SECTION_MAX_CLASS}>
         <CardHeader>
           <CardTitle className="flex items-center gap-1.5"><KeyRound className="h-4 w-4" /> Mint Static Bearer Token</CardTitle>
           <CardDescription>For local MCP clients (Cursor, VS Code, Claude Code, MCP Inspector) without OAuth</CardDescription>
@@ -525,6 +524,6 @@ export function ClientsAuthPage({ state, tunnel }: { state: AdminState | null; t
         onClose={() => setRotateAdminOpen(false)}
         onConfirm={rotateAdmin}
       />
-    </div>
+    </PageContainer>
   );
 }

@@ -87,4 +87,50 @@ describe("UI token guard", () => {
 
     expect(violations).toEqual([]);
   });
+
+  test("components and pages follow unified layout contract static bans", async () => {
+    const files = await listFiles(WEB_SRC);
+    const violations: string[] = [];
+
+    const VIEWPORT_BAN_RE = /\b(?:w-screen|h-screen|100vw)\b/g;
+    const ARBITRARY_HAIRLINE_RE = /\b(?:before:|after:)?w-\[1px\]/g;
+    const LEGACY_VH_RE = /\b(?:min-|max-)?h-\[[^\]]*?(?<![dls])vh\]/g;
+    const DUPLICATED_PAGE_WRAPPER_RE = /\bp-6\s+max-w-6xl\b/g;
+
+    for (const file of files) {
+      const rel = path.relative(WEB_SRC, file).replace(/\\/g, "/");
+      const text = await readFile(file, "utf8");
+      const lines = text.split(/\r?\n/);
+
+      lines.forEach((line, idx) => {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("//") || trimmed.startsWith("*")) return;
+
+        for (const [label, re] of [
+          ["viewport-unit-ban", VIEWPORT_BAN_RE],
+          ["arbitrary-1px-ban", ARBITRARY_HAIRLINE_RE],
+          ["legacy-vh-ban", LEGACY_VH_RE],
+        ] as const) {
+          re.lastIndex = 0;
+          const m = re.exec(line);
+          if (m) violations.push(`${rel}:${idx + 1} [${label}] ${m[0]}`);
+        }
+
+        if (rel.startsWith("pages/")) {
+          DUPLICATED_PAGE_WRAPPER_RE.lastIndex = 0;
+          const m = DUPLICATED_PAGE_WRAPPER_RE.exec(line);
+          if (m) violations.push(`${rel}:${idx + 1} [duplicated-page-wrapper] ${m[0]}`);
+        }
+      });
+
+      if (rel === "components/app-shell.tsx") {
+        const mainTagMatch = text.match(/<main\b[^>]*>/s);
+        if (mainTagMatch && /\boverflow-x-hidden\b/.test(mainTagMatch[0])) {
+          violations.push(`${rel} [main-overflow-x-hidden] <main> must not use overflow-x-hidden`);
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
 });

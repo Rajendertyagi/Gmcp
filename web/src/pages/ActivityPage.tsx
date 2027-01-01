@@ -38,6 +38,8 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
+import { PAGE_GRID_CLASS } from "@/components/layout/layout-contract";
+import { PageContainer, PageHeader } from "@/components/layout/page-layout";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ConfirmDialog, FileConflictDialog } from "@/components/ui/dialog";
 import { isConflictError, probeRepoFileState, revertRepoSnapshotApi } from "@/lib/api/files";
@@ -526,56 +528,56 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
   );
 
   return (
-    <div className="p-6 max-w-6xl mx-auto space-y-5">
-      <div className="flex items-start justify-between gap-3 flex-wrap">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
-            <h1 className="text-xl font-semibold tracking-tight">Activity</h1>
-            {feedStatusBadge}
-          </div>
-          <p className="text-xs text-muted-foreground mt-0.5">
+    <PageContainer variant="fluid">
+      <PageHeader
+        title="Activity"
+        badge={feedStatusBadge}
+        description={
+          <>
             Live tool calls, active runs, outputs, MCP edit diffs, and persisted history across all repositories (up to{" "}
             {meta?.retentionDays ?? state?.config.limits.eventRetentionDays ?? 7} days, limited by size
             {meta?.evictedBySize ? " — oldest items trimmed to stay within budget" : ""}).
-          </p>
-        </div>
-        <div className="flex items-center gap-2 flex-wrap">
-          <Button variant={paused ? "default" : "outline"} size="sm" onClick={() => setPaused((p) => !p)}>
-            {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-            {paused ? "Resume" : "Pause"}
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              void loadSnapshot();
-              if (tab === "history") void loadHistory();
-            }}
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            Refresh
-          </Button>
-          {tab === "history" ? (
-            <>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setHistoryMode(historyMode === "table" ? "raw" : "table")}
-              >
-                {historyMode === "table" ? <FileText className="h-3.5 w-3.5" /> : <ListFilter className="h-3.5 w-3.5" />}
-                {historyMode === "table" ? "Raw JSONL" : "Table"}
-              </Button>
-              <Button variant="destructive" size="sm" onClick={() => setClearOpen(true)}>
-                <Trash2 className="h-3.5 w-3.5" />
-                Clear
-              </Button>
-            </>
-          ) : null}
-        </div>
-      </div>
+          </>
+        }
+        actions={
+          <>
+            <Button variant={paused ? "default" : "outline"} size="sm" onClick={() => setPaused((p) => !p)}>
+              {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+              {paused ? "Resume" : "Pause"}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                void loadSnapshot();
+                if (tab === "history") void loadHistory();
+              }}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh
+            </Button>
+            {tab === "history" ? (
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setHistoryMode(historyMode === "table" ? "raw" : "table")}
+                >
+                  {historyMode === "table" ? <FileText className="h-3.5 w-3.5" /> : <ListFilter className="h-3.5 w-3.5" />}
+                  {historyMode === "table" ? "Raw JSONL" : "Table"}
+                </Button>
+                <Button variant="destructive" size="sm" onClick={() => setClearOpen(true)}>
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Clear
+                </Button>
+              </>
+            ) : null}
+          </>
+        }
+      />
 
       {/* Tab-aware KPIs */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className={PAGE_GRID_CLASS.kpiStrip}>
         {kpiCards.map((kpi) => (
           <Card key={kpi.label}>
             <CardHeader className="pb-1">
@@ -777,7 +779,10 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
                                 </Badge>
                               )}
                             </TableCell>
-                            <TableCell className="text-muted-foreground max-w-md truncate">
+                            <TableCell
+                              className="text-muted-foreground min-w-[16rem] max-w-2xl truncate"
+                              title={item.summary || item.error || undefined}
+                            >
                               {item.summary || item.error || "-"}
                             </TableCell>
                             <TableCell className="font-mono text-xs text-muted-foreground text-right whitespace-nowrap tabular-nums">
@@ -866,6 +871,6 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
         }}
         onClose={() => setRevertConflict(null)}
       />
-    </div>
+    </PageContainer>
   );
 }

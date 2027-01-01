@@ -343,7 +343,7 @@ export function GlobalMemoryDialog({ open, onClose }: GlobalMemoryDialogProps) {
       description="Global cross-repository memories stored under /api/admin/memory. Only read by agents when Shared memory opt-in is enabled."
       className="max-w-5xl"
     >
-      <div className="flex flex-col gap-3 h-[70vh] min-h-[420px]">
+      <div className="flex flex-col gap-3 h-[70dvh] min-h-[420px]">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <Globe className="h-3.5 w-3.5 text-primary" />
@@ -395,7 +395,7 @@ export function GlobalMemoryDialog({ open, onClose }: GlobalMemoryDialogProps) {
                 }}
               />
             </Panel>
-            <Separator className="w-[1px] bg-border hover:bg-primary/60 transition-colors cursor-col-resize" />
+            <Separator className="w-px bg-border hover:bg-primary/60 transition-colors cursor-col-resize" />
             <Panel defaultSize="58%" minSize="38%" className="flex flex-col min-h-0 bg-card">
               <MemoryDetailPane
                 scopeLabel="Shared memory"

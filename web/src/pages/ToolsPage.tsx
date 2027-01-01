@@ -28,7 +28,8 @@ import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToolParamsList, extractSchemaParams } from "@/components/tool-schema";
-
+import { PAGE_GRID_CLASS } from "@/components/layout/layout-contract";
+import { PageContainer, PageHeader } from "@/components/layout/page-layout";
 function groupIcon(group: string) {
   if (group === "Shell") return Terminal;
   if (group === "Git") return GitBranch;
@@ -148,22 +149,24 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
   };
 
   return (
-    <div className="p-6 max-w-6xl mx-auto space-y-5">
-      <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">MCP Tools</h1>
-          <p className="text-xs text-muted-foreground mt-0.5">
+    <PageContainer variant="fluid">
+      <PageHeader
+        title="MCP Tools"
+        description={
+          <>
             Live tool catalog read directly from the MCP server (<code>tools/list</code>) — never hardcoded.
-          </p>
-        </div>
-        <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-          Refresh
-        </Button>
-      </div>
+          </>
+        }
+        actions={
+          <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            Refresh
+          </Button>
+        }
+      />
 
       {/* KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className={PAGE_GRID_CLASS.kpiStrip}>
         <Card>
           <CardHeader className="pb-1">
             <CardDescription>Total Tools</CardDescription>
@@ -230,7 +233,7 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
           {loading ? "Loading MCP tool catalog..." : "No matching MCP tools found."}
         </Card>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className={PAGE_GRID_CLASS.toolCards}>
           {filteredTools.map((tool) => {
             const Icon = groupIcon(tool.group);
             const params = extractSchemaParams(tool.inputSchema);
@@ -412,6 +415,6 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
           </Table>
         </Card>
       ) : null}
-    </div>
+    </PageContainer>
   );
 }

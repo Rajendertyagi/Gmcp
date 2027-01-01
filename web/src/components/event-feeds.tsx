@@ -231,7 +231,7 @@ export function ToolCallsList({
   }
 
   return (
-    <div className="relative pl-6 space-y-2 before:absolute before:left-[11px] before:top-2 before:bottom-2 before:w-[1px] before:bg-border">
+    <div className="relative pl-6 space-y-2 before:absolute before:left-[11px] before:top-2 before:bottom-2 before:w-px before:bg-border">
       {items.map((item) => {
         const Icon = toolIcon(item.tool);
         const open = expandedId === item.id;

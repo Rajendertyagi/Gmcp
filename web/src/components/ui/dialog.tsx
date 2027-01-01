@@ -31,7 +31,7 @@ export function Dialog({
         <DialogPrimitive.Content
           className={cn(
             "fixed left-1/2 top-1/2 z-modal w-[calc(100%-2rem)] max-w-xl -translate-x-1/2 -translate-y-1/2",
-            "rounded-2xl bg-card text-card-foreground shadow-elev-2xl overflow-hidden flex flex-col max-h-[90vh]",
+            "rounded-2xl bg-card text-card-foreground shadow-elev-2xl overflow-hidden flex flex-col max-h-[90dvh]",
             "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
             className,
           )}

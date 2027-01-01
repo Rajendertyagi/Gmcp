@@ -20,7 +20,8 @@ import { ApprovalQueueBar } from "@/components/monitor/ApprovalQueueBar";
 import { FleetTable } from "@/components/monitor/FleetTable";
 import { SystemHealthStrip } from "@/components/monitor/SystemHealthStrip";
 import { fmtDuration, fmtTime } from "@/lib/utils";
-
+import { PAGE_GRID_CLASS } from "@/components/layout/layout-contract";
+import { PageContainer, PageHeader } from "@/components/layout/page-layout";
 function formatLocalWeekday(dateKey: string): string {
   // Use local noon to avoid timezone/DST midnight shifts when formatting YYYY-MM-DD.
   const d = new Date(`${dateKey}T12:00:00`);
@@ -201,23 +202,19 @@ export function OverviewPage({
       : 0;
 
   return (
-    <div className="p-6 max-w-6xl mx-auto space-y-5">
-      <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">Overview</h1>
-          <p className="text-sm text-muted-foreground mt-0.5">
-            Live host telemetry, repository fleet status, Git approvals, public tunnel, and recent MCP tool calls.
-          </p>
-        </div>
-        <div className="flex gap-2">
+    <PageContainer variant="fluid">
+      <PageHeader
+        title="Overview"
+        description="Live host telemetry, repository fleet status, Git approvals, public tunnel, and recent MCP tool calls."
+        actions={
           <Link href="/admin/repos">
             <Button size="sm">
               <FolderGit2 className="h-3.5 w-3.5" />
               Manage repos
             </Button>
           </Link>
-        </div>
-      </div>
+        }
+      />
 
       {/* Pending Git Approvals Bar (visible only when approvals are queued) */}
       <ApprovalQueueBar
@@ -230,8 +227,8 @@ export function OverviewPage({
 
       {/* Tunnel banner when not configured or offline */}
       {!tunnel?.configured ? (
-        <div className="flex items-center justify-between gap-3 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-xs">
-          <div className="flex items-center gap-2 text-warning">
+        <div className="flex flex-wrap min-w-0 items-center justify-between gap-3 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-xs">
+          <div className="flex items-center gap-2 min-w-0 text-warning">
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>
               <strong>Local-only mode.</strong> Configure Tailscale Funnel or a public HTTPS URL to connect cloud clients (Gemini, Claude, ChatGPT).
@@ -244,8 +241,8 @@ export function OverviewPage({
           </Link>
         </div>
       ) : tunnel?.watchdog?.zombieFunnelSuspected ? (
-        <div className="flex items-center justify-between gap-3 rounded-lg border border-warning/40 bg-warning/10 px-4 py-3 text-xs">
-          <div className="flex items-center gap-2 text-warning">
+        <div className="flex flex-wrap min-w-0 items-center justify-between gap-3 rounded-lg border border-warning/40 bg-warning/10 px-4 py-3 text-xs">
+          <div className="flex items-center gap-2 min-w-0 text-warning">
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>
               Tailscale Funnel reports ON, but public <code>/health</code> is unreachable — toggle Tailscale or check internet.
@@ -258,8 +255,8 @@ export function OverviewPage({
           </Link>
         </div>
       ) : !tunnel.ok ? (
-        <div className="flex items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-xs">
-          <div className="flex items-center gap-2 text-destructive">
+        <div className="flex flex-wrap min-w-0 items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-xs">
+          <div className="flex items-center gap-2 min-w-0 text-destructive">
             <XCircle className="h-4 w-4 shrink-0" />
             <span>Public tunnel check failed: {tunnel.reason || "unreachable"}</span>
           </div>
@@ -280,7 +277,7 @@ export function OverviewPage({
       />
 
       {/* KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className={PAGE_GRID_CLASS.kpiStrip}>
         <Card>
           <CardHeader className="pb-2">
             <CardDescription className="flex items-center gap-1.5 text-xs font-medium">
@@ -343,9 +340,9 @@ export function OverviewPage({
       {/* Live Repository Fleet Table */}
       <FleetTable refreshSignal={fleetRefreshSignal} />
 
-      <div className="grid lg:grid-cols-5 gap-4">
+      <div className={PAGE_GRID_CLASS.overviewSplit}>
         {/* 7-day trend */}
-        <Card className="lg:col-span-2 min-w-0">
+        <Card className="@4xl/page:col-span-2 min-w-0">
           <CardHeader>
             <CardTitle>7-day activity</CardTitle>
             <CardDescription>Tool calls (failed shown in red)</CardDescription>
@@ -356,7 +353,7 @@ export function OverviewPage({
         </Card>
 
         {/* Recent tool calls */}
-        <Card className="lg:col-span-3 min-w-0">
+        <Card className="@4xl/page:col-span-3 min-w-0">
           <CardHeader className="flex-row items-center justify-between gap-2">
             <div className="min-w-0">
               <CardTitle>Recent tool calls</CardTitle>
@@ -398,6 +395,6 @@ export function OverviewPage({
           </CardContent>
         </Card>
       </div>
-    </div>
+    </PageContainer>
   );
 }

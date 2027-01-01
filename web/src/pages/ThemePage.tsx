@@ -12,7 +12,8 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/input";
-
+import { PAGE_GRID_CLASS } from "@/components/layout/layout-contract";
+import { PageContainer, PageHeader } from "@/components/layout/page-layout";
 const PREVIEW_TOKENS = [
   { key: "--background", label: "Background" },
   { key: "--sidebar", label: "Sidebar" },
@@ -140,29 +141,34 @@ export function ThemePage() {
   const previewDark = parsed?.ok ? parsed.data.dark : saved.dark;
 
   return (
-    <div className="p-6 max-w-6xl mx-auto space-y-5">
-      <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight flex items-center gap-2">
+    <PageContainer variant="fluid">
+      <PageHeader
+        title={
+          <span className="inline-flex items-center gap-2">
             <Palette className="h-5 w-5 text-primary" />
             Theme
-          </h1>
-          <p className="text-xs text-muted-foreground mt-0.5">
+          </span>
+        }
+        description={
+          <>
             Paste tweakcn JSON or <code>:root</code> / <code>.dark</code> CSS. Saved to SQLite (<code>gmcp.sqlite</code>) and applied live with no restart.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Badge variant={hasSaved ? "success" : "outline"} className="text-xs">
-            {hasSaved ? `Custom (${savedLightCount} light / ${savedDarkCount} dark)` : "Built-in default"}
-          </Badge>
-          <Button variant="outline" size="sm" onClick={() => void handleReset()} disabled={!hasSaved || resetting}>
-            <RotateCcw className="h-3.5 w-3.5" />
-            Reset to Default
-          </Button>
-        </div>
-      </div>
+          </>
+        }
+        actions={
+          <>
+            <Badge variant={hasSaved ? "success" : "outline"} className="text-xs">
+              {hasSaved ? `Custom (${savedLightCount} light / ${savedDarkCount} dark)` : "Built-in default"}
+            </Badge>
+            <Button variant="outline" size="sm" onClick={() => void handleReset()} disabled={!hasSaved || resetting}>
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset to Default
+            </Button>
+          </>
+        }
+      />
 
-      <Card>
+      <div className={PAGE_GRID_CLASS.themeSplit}>
+      <Card className="min-w-0">
         <CardHeader className="pb-2">
           <CardTitle className="text-sm">Import from tweakcn</CardTitle>
           <CardDescription>
@@ -213,7 +219,7 @@ export function ThemePage() {
         </CardContent>
       </Card>
 
-      <Card>
+      <Card className="min-w-0">
         <CardHeader className="pb-2">
           <CardTitle className="text-sm">{parsed?.ok ? "Preview (unsaved)" : "Active Theme Tokens"}</CardTitle>
           <CardDescription>
@@ -225,6 +231,7 @@ export function ThemePage() {
           <SwatchGrid title="Dark Mode (.dark)" tokens={previewDark} />
         </CardContent>
       </Card>
-    </div>
+      </div>
+    </PageContainer>
   );
 }
