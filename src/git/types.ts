@@ -6,6 +6,9 @@ export type GitPolicyDecision = z.infer<typeof gitPolicyDecisionSchema>;
 export const gitReadDecisionSchema = z.enum(["allow", "deny"]);
 export type GitReadDecision = z.infer<typeof gitReadDecisionSchema>;
 
+export const runCmdGitPolicyModeSchema = z.enum(["off", "log-only", "enforce"]);
+export type RunCmdGitPolicyMode = z.infer<typeof runCmdGitPolicyModeSchema>;
+
 export type GitOperationGroup =
   | "read"
   | "commit"
@@ -23,6 +26,7 @@ export const gitPolicySchema = z.object({
   remoteSync: gitPolicyDecisionSchema.default("deny"),
   push: gitPolicyDecisionSchema.default("deny"),
   mergeAndDelete: gitPolicyDecisionSchema.default("deny"),
+  forcePush: gitPolicyDecisionSchema.default("deny"),
   protectedBranches: z
     .array(z.string().trim().min(1).max(120))
     .max(50)
@@ -30,6 +34,8 @@ export const gitPolicySchema = z.object({
   protectedCommit: gitPolicyDecisionSchema.default("allow"),
   protectedPush: gitPolicyDecisionSchema.default("deny"),
   protectedMergeAndDelete: gitPolicyDecisionSchema.default("deny"),
+  protectedDeleteBranch: gitPolicyDecisionSchema.default("deny"),
+  runCmdGitPolicyMode: runCmdGitPolicyModeSchema.default("enforce"),
   approvalTimeoutSec: z.number().int().min(15).max(600).default(120),
 });
 

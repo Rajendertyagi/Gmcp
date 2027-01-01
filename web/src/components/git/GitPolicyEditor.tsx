@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Shield, Plus, X, RotateCcw, Save, Lock } from "lucide-react";
+import { Shield, Plus, X, RotateCcw, Save, Lock, Terminal } from "lucide-react";
 import { toast } from "sonner";
 import {
   fetchGlobalGitPolicy,
@@ -9,6 +9,7 @@ import {
   type GitPolicyConfig,
   type GitPolicyDecision,
   type GitPolicyOverride,
+  type RunCmdGitPolicyMode,
 } from "@/lib/api";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -28,9 +29,11 @@ type PolicyFieldKey =
   | "remoteSync"
   | "push"
   | "mergeAndDelete"
+  | "forcePush"
   | "protectedCommit"
   | "protectedPush"
-  | "protectedMergeAndDelete";
+  | "protectedMergeAndDelete"
+  | "protectedDeleteBranch";
 
 const GENERAL_ROWS: Array<{ key: PolicyFieldKey; label: string; hint: string }> = [
   {
@@ -51,12 +54,17 @@ const GENERAL_ROWS: Array<{ key: PolicyFieldKey; label: string; hint: string }> 
   {
     key: "push",
     label: "Push to Remote",
-    hint: "Upload local commits to non-protected branches. Force push is always blocked.",
+    hint: "Upload local commits to non-protected branches.",
   },
   {
     key: "mergeAndDelete",
     label: "Merge & Delete Branch",
     hint: "Merge one branch into another or delete non-protected branches.",
+  },
+  {
+    key: "forcePush",
+    label: "Force Push",
+    hint: "Rewrite remote branch history (--force, -f, --force-with-lease). Always audit-logged when executed.",
   },
 ];
 
@@ -74,7 +82,12 @@ const PROTECTED_ROWS: Array<{ key: PolicyFieldKey; label: string; hint: string }
   {
     key: "protectedMergeAndDelete",
     label: "Merge into Protected Branch",
-    hint: "Merging into protected branches (deleting them is always blocked).",
+    hint: "Merging into protected branches.",
+  },
+  {
+    key: "protectedDeleteBranch",
+    label: "Delete Protected Branch",
+    hint: "Deleting a branch matching the protected list above. Always audit-logged when executed.",
   },
 ];
 
@@ -82,6 +95,12 @@ const DECISION_OPTIONS: Array<{ value: GitPolicyDecision; label: string }> = [
   { value: "allow", label: "Allow" },
   { value: "ask", label: "Ask Me" },
   { value: "deny", label: "Deny" },
+];
+
+const RUN_CMD_MODE_OPTIONS: Array<{ value: RunCmdGitPolicyMode; label: string }> = [
+  { value: "enforce", label: "Enforce" },
+  { value: "log-only", label: "Log Only" },
+  { value: "off", label: "Off" },
 ];
 
 function clampTimeout(raw: string, fallback: number): number {
@@ -112,6 +131,41 @@ function DecisionToggle({
                 ? opt.value === "allow"
                   ? "bg-primary text-primary-foreground"
                   : opt.value === "ask"
+                    ? "bg-warning text-warning-foreground"
+                    : "bg-destructive text-destructive-foreground"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function RunCmdModeToggle({
+  value,
+  onChange,
+}: {
+  value: RunCmdGitPolicyMode;
+  onChange: (next: RunCmdGitPolicyMode) => void;
+}) {
+  return (
+    <div className="inline-flex rounded-md border border-border bg-muted p-0.5 shrink-0">
+      {RUN_CMD_MODE_OPTIONS.map((opt) => {
+        const active = value === opt.value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            onClick={() => onChange(opt.value)}
+            className={cn(
+              "px-2.5 py-1 text-xs font-medium rounded-sm transition-colors",
+              active
+                ? opt.value === "enforce"
+                  ? "bg-primary text-primary-foreground"
+                  : opt.value === "log-only"
                     ? "bg-warning text-warning-foreground"
                     : "bg-destructive text-destructive-foreground"
                 : "text-muted-foreground hover:text-foreground",
@@ -209,10 +263,13 @@ export function GitPolicyEditor({ mode, repoId, compact = false }: GitPolicyEdit
         remoteSync: policy.remoteSync,
         push: policy.push,
         mergeAndDelete: policy.mergeAndDelete,
+        forcePush: policy.forcePush,
         protectedBranches: policy.protectedBranches,
         protectedCommit: policy.protectedCommit,
         protectedPush: policy.protectedPush,
         protectedMergeAndDelete: policy.protectedMergeAndDelete,
+        protectedDeleteBranch: policy.protectedDeleteBranch,
+        runCmdGitPolicyMode: policy.runCmdGitPolicyMode,
         approvalTimeoutSec: timeoutSec,
       };
       if (mode === "global") {
@@ -398,6 +455,31 @@ export function GitPolicyEditor({ mode, repoId, compact = false }: GitPolicyEdit
                 <DecisionToggle value={policy[row.key]} onChange={(next) => setField(row.key, next)} />
               </div>
             ))}
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            <Terminal className="h-3.5 w-3.5" />
+            Shell Command Git Policy
+          </div>
+          <div className="rounded-lg border border-border bg-card p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-4 flex-wrap">
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-foreground">Shell Git Command Enforcement</div>
+                <div className="text-xs text-muted-foreground">
+                  Apply these Git policy rules when agents run <code>git</code> inside <code>run_cmd</code>.
+                </div>
+              </div>
+              <RunCmdModeToggle
+                value={policy.runCmdGitPolicyMode}
+                onChange={(next) => setField("runCmdGitPolicyMode", next)}
+              />
+            </div>
+            <div className="rounded-md border border-border bg-muted px-3 py-2 text-xs text-muted-foreground">
+              Best-effort detection for shell commands. Disabling shell access (<code>allowShell</code>) for a repo
+              profile is the real boundary.
+            </div>
           </div>
         </div>
 

@@ -1,12 +1,16 @@
 import { stat } from "node:fs/promises";
+import { resolve as resolvePath } from "node:path";
 import { z } from "zod";
 import type { ToolRegistrar } from "./index.ts";
 import type { AppLimits, RepoContext } from "../../types.ts";
 import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import { checkBlockedCommand } from "../../security/command-guard.ts";
 import { redactString } from "../../security/redact.ts";
+import { resolveGitBin } from "../../ops/binaries.ts";
+import { detectGitCommandsInShell, type DetectedGitCommand } from "../../git/cmd-detector.ts";
+import { evaluateGitPolicy, type GitPolicyEvalResult } from "../../git/policy.ts";
 import type { ToolExecContext } from "./index.ts";
-import { asErrorMessage, auditTool, textResult } from "./shared.ts";
+import { asErrorMessage, auditTool, textResult, type ToolResult } from "./shared.ts";
 import {
   DEFAULT_OUTPUT_BYTES,
   DEFAULT_RUN_WAIT_MS,
@@ -31,6 +35,27 @@ const runCmdInputSchema = z.object({
   timeoutMs: z.number().int().positive().optional().describe("Legacy timeout alias (used as hard kill timeout when autoHandoff:false, or capped waitMs)"),
   autoHandoff: z.boolean().default(true).describe("If still running after waitMs, promote cleanly to proc_manage instead of killing"),
 });
+
+async function resolveCurrentGitBranch(cwdAbs: string): Promise<string | null> {
+  const gitBin = resolveGitBin();
+  if (!gitBin) return null;
+  try {
+    const proc = Bun.spawn([gitBin, "rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd: cwdAbs,
+      stdout: "pipe",
+      stderr: "ignore",
+      stdin: "ignore",
+      windowsHide: true,
+    });
+    const out = await new Response(proc.stdout).text();
+    const exit = await proc.exited.catch(() => -1);
+    if (exit !== 0) return null;
+    const branch = out.trim();
+    return branch && branch !== "HEAD" ? branch : null;
+  } catch {
+    return null;
+  }
+}
 
 const activePids = new Set<number>();
 const activePidRepo = new Map<number, string>();
@@ -109,154 +134,344 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
         return textResult(msg, true);
       }
 
-      const inFlight = (repoInFlight.get(ctx.repoId) ?? 0) + 1;
-      if (inFlight > limits.maxConcurrentCmdPerRepo) {
-        const msg = `Repo command concurrency limit reached (${limits.maxConcurrentCmdPerRepo})`;
-        await auditTool(exec, ctx, "run_cmd", started, false, summary, msg);
-        return textResult(msg, true);
-      }
-
-      incRepo(ctx.repoId);
-      let trackedPid: number | undefined;
-      const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "run_cmd", summary });
+      let cwdAbs: string;
       try {
-        const cwdAbs = cwd ? await resolveRepoPath(ctx.root, cwd) : ctx.root;
+        cwdAbs = cwd ? await resolveRepoPath(ctx.root, cwd) : ctx.root;
         const st = await stat(cwdAbs);
         if (!st.isDirectory()) {
           const msg = "cwd is not a directory";
           await auditTool(exec, ctx, "run_cmd", started, false, summary, msg);
           return textResult(msg, true);
         }
-
-        let argv: string[];
-        let shell: ShellKind | null = null;
-        if (cmd) {
-          argv = cmd;
-        } else {
-          const detected = detectShell();
-          if (!detected) {
-            const msg = "No supported shell (pwsh/powershell/cmd/sh) found in PATH";
-            await auditTool(exec, ctx, "run_cmd", started, false, summary, msg);
-            return textResult(msg, true);
-          }
-          argv = buildShellArgv(detected, command!);
-          shell = detected.kind;
-        }
-
-        const cwdRel = toRepoRelative(ctx.root, cwdAbs).replaceAll("\\", "/");
-        const bufCap = Math.min(limits.maxCmdOutputBytes, DEFAULT_OUTPUT_BYTES);
-        const headCap = Math.max(1, Math.floor(bufCap / 6));
-        const tailCap = Math.max(1, bufCap - headCap);
-        const entry = spawnManagedProcess({
-          repoId: ctx.repoId,
-          label,
-          argv,
-          cwdAbs,
-          cwdRel,
-          shell,
-          stdout: new TailBuffer(headCap, tailCap),
-          stderr: new TailBuffer(headCap, tailCap),
-        });
-
-        trackedPid = entry.pid;
-        trackActivePid(entry.pid, ctx.repoId);
-        if (callId) exec.events?.attachPid(callId, entry.pid);
-
-        const effectiveWait = autoHandoff
-          ? Math.max(100, Math.min(waitMs ?? timeoutMs ?? DEFAULT_RUN_WAIT_MS, MAX_RUN_WAIT_MS))
-          : Math.max(1, Math.min(timeoutMs ?? waitMs ?? limits.cmdTimeoutMs, MAX_RUN_WAIT_MS));
-
-        const raced = await Promise.race([
-          entry.drainPromise.then(() => "exited" as const),
-          Bun.sleep(effectiveWait).then(() => "timeout" as const),
-        ]);
-
-        if (raced === "timeout" && autoHandoff) {
-          // Promote cleanly to proc_manage without killing.
-          untrackActivePid(entry.pid);
-          const stdoutSoFar = redactString(entry.stdout.toString());
-          const stderrSoFar = redactString(entry.stderr.toString());
-          await auditTool(exec, ctx, "run_cmd", started, true, `${summary} (handed off -> ${entry.id})`);
-          return textResult(
-            JSON.stringify(
-              {
-                ok: true,
-                handedOff: true,
-                ...serializeProcess(entry),
-                status: "running",
-                stdoutSoFar,
-                stderrSoFar,
-                hint: `Command is still running after ${effectiveWait}ms. Use proc_manage (logs/input/close_stdin/stop) with processId="${entry.id}".`,
-              },
-              null,
-              2,
-            ),
-          );
-        }
-
-        let timedOut = false;
-        if (raced === "timeout" && !autoHandoff) {
-          timedOut = true;
-          await stopManagedProcess(entry);
-        }
-        untrackActivePid(entry.pid);
-
-        const stdoutText = redactString(entry.stdout.toString());
-        const stderrText = redactString(entry.stderr.toString());
-        const overflow = entry.stdout.truncated || entry.stderr.truncated;
-        const ok = !timedOut && entry.exitCode === 0;
-        const durationMs = Date.now() - started;
-
-        exec.events?.recordOutput({
-          requestId: exec.requestId,
-          repoId: ctx.repoId,
-          command: label,
-          cwd: cwdRel,
-          exitCode: entry.exitCode,
-          timedOut,
-          overflow,
-          stdout: stdoutText,
-          stderr: stderrText,
-          durationMs,
-        });
-        await auditTool(
-          exec,
-          ctx,
-          "run_cmd",
-          started,
-          ok,
-          summary,
-          timedOut ? "timeout" : entry.exitCode !== 0 ? `exit_${entry.exitCode}` : undefined,
-        );
-
-        return textResult(
-          JSON.stringify(
-            {
-              ok,
-              status: "exited",
-              shell,
-              exitCode: entry.exitCode,
-              timedOut,
-              overflow,
-              outputTruncated: overflow,
-              durationMs,
-              stdout: stdoutText,
-              stderr: stderrText,
-            },
-            null,
-            2,
-          ),
-          !ok,
-        );
       } catch (err) {
         const msg = asErrorMessage(err);
         await auditTool(exec, ctx, "run_cmd", started, false, summary, msg);
         return textResult(msg, true);
-      } finally {
-        if (trackedPid !== undefined) untrackActivePid(trackedPid);
-        decRepo(ctx.repoId);
-        if (callId) exec.events?.endCall(callId);
       }
+
+      const executeShellCommand = async (): Promise<ToolResult> => {
+        const inFlight = (repoInFlight.get(ctx.repoId) ?? 0) + 1;
+        if (inFlight > limits.maxConcurrentCmdPerRepo) {
+          const msg = `Repo command concurrency limit reached (${limits.maxConcurrentCmdPerRepo})`;
+          await auditTool(exec, ctx, "run_cmd", started, false, summary, msg);
+          return textResult(msg, true);
+        }
+
+        incRepo(ctx.repoId);
+        let trackedPid: number | undefined;
+        const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "run_cmd", summary });
+        try {
+          let argv: string[];
+          let shell: ShellKind | null = null;
+          if (cmd) {
+            argv = cmd;
+          } else {
+            const detected = detectShell();
+            if (!detected) {
+              const msg = "No supported shell (pwsh/powershell/cmd/sh) found in PATH";
+              await auditTool(exec, ctx, "run_cmd", started, false, summary, msg);
+              return textResult(msg, true);
+            }
+            argv = buildShellArgv(detected, command!);
+            shell = detected.kind;
+          }
+
+          const cwdRel = toRepoRelative(ctx.root, cwdAbs).replaceAll("\\", "/");
+          const bufCap = Math.min(limits.maxCmdOutputBytes, DEFAULT_OUTPUT_BYTES);
+          const headCap = Math.max(1, Math.floor(bufCap / 6));
+          const tailCap = Math.max(1, bufCap - headCap);
+          const entry = spawnManagedProcess({
+            repoId: ctx.repoId,
+            label,
+            argv,
+            cwdAbs,
+            cwdRel,
+            shell,
+            stdout: new TailBuffer(headCap, tailCap),
+            stderr: new TailBuffer(headCap, tailCap),
+          });
+
+          trackedPid = entry.pid;
+          trackActivePid(entry.pid, ctx.repoId);
+          if (callId) exec.events?.attachPid(callId, entry.pid);
+
+          const effectiveWait = autoHandoff
+            ? Math.max(100, Math.min(waitMs ?? timeoutMs ?? DEFAULT_RUN_WAIT_MS, MAX_RUN_WAIT_MS))
+            : Math.max(1, Math.min(timeoutMs ?? waitMs ?? limits.cmdTimeoutMs, MAX_RUN_WAIT_MS));
+
+          const raced = await Promise.race([
+            entry.drainPromise.then(() => "exited" as const),
+            Bun.sleep(effectiveWait).then(() => "timeout" as const),
+          ]);
+
+          if (raced === "timeout" && autoHandoff) {
+            // Promote cleanly to proc_manage without killing.
+            untrackActivePid(entry.pid);
+            const stdoutSoFar = redactString(entry.stdout.toString());
+            const stderrSoFar = redactString(entry.stderr.toString());
+            await auditTool(exec, ctx, "run_cmd", started, true, `${summary} (handed off -> ${entry.id})`);
+            return textResult(
+              JSON.stringify(
+                {
+                  ok: true,
+                  handedOff: true,
+                  ...serializeProcess(entry),
+                  status: "running",
+                  stdoutSoFar,
+                  stderrSoFar,
+                  hint: `Command is still running after ${effectiveWait}ms. Use proc_manage (logs/input/close_stdin/stop) with processId="${entry.id}".`,
+                },
+                null,
+                2,
+              ),
+            );
+          }
+
+          let timedOut = false;
+          if (raced === "timeout" && !autoHandoff) {
+            timedOut = true;
+            await stopManagedProcess(entry);
+          }
+          untrackActivePid(entry.pid);
+
+          const stdoutText = redactString(entry.stdout.toString());
+          const stderrText = redactString(entry.stderr.toString());
+          const overflow = entry.stdout.truncated || entry.stderr.truncated;
+          const ok = !timedOut && entry.exitCode === 0;
+          const durationMs = Date.now() - started;
+
+          exec.events?.recordOutput({
+            requestId: exec.requestId,
+            repoId: ctx.repoId,
+            command: label,
+            cwd: cwdRel,
+            exitCode: entry.exitCode,
+            timedOut,
+            overflow,
+            stdout: stdoutText,
+            stderr: stderrText,
+            durationMs,
+          });
+          await auditTool(
+            exec,
+            ctx,
+            "run_cmd",
+            started,
+            ok,
+            summary,
+            timedOut ? "timeout" : entry.exitCode !== 0 ? `exit_${entry.exitCode}` : undefined,
+          );
+
+          return textResult(
+            JSON.stringify(
+              {
+                ok,
+                status: "exited",
+                shell,
+                exitCode: entry.exitCode,
+                timedOut,
+                overflow,
+                outputTruncated: overflow,
+                durationMs,
+                stdout: stdoutText,
+                stderr: stderrText,
+              },
+              null,
+              2,
+            ),
+            !ok,
+          );
+        } catch (err) {
+          const msg = asErrorMessage(err);
+          await auditTool(exec, ctx, "run_cmd", started, false, summary, msg);
+          return textResult(msg, true);
+        } finally {
+          if (trackedPid !== undefined) untrackActivePid(trackedPid);
+          decRepo(ctx.repoId);
+          if (callId) exec.events?.endCall(callId);
+        }
+      };
+
+      const activePolicy = exec.getGitPolicy ? await exec.getGitPolicy() : exec.gitPolicy;
+      if (activePolicy && activePolicy.runCmdGitPolicyMode !== "off") {
+        const detectedGit = detectGitCommandsInShell(cmd ?? command!);
+        if (detectedGit.length > 0) {
+          if (activePolicy.runCmdGitPolicyMode === "log-only") {
+            if (exec.audit) {
+              const ops = detectedGit
+                .map(
+                  (d) =>
+                    `${d.subcommand}(${d.group}${d.isForcePush ? ",force" : ""}${d.isDeleteBranch ? ",delete" : ""})`,
+                )
+                .join(", ");
+              void exec.audit
+                .append({
+                  ts: new Date().toISOString(),
+                  requestId: exec.requestId,
+                  event: "git_policy_warning",
+                  repoId: ctx.repoId,
+                  tool: "run_cmd",
+                  summary: `Git policy log-only warning: ${ops} | ${summary}`,
+                  ok: true,
+                  durationMs: Date.now() - started,
+                  mode: "log-only",
+                })
+                .catch(() => {});
+            }
+            return executeShellCommand();
+          }
+
+          // enforce mode
+          const branchCache = new Map<string, string | null>();
+          const getBranchForDir = async (dir: string): Promise<string | null> => {
+            if (!branchCache.has(dir)) {
+              branchCache.set(dir, await resolveCurrentGitBranch(dir));
+            }
+            return branchCache.get(dir) ?? null;
+          };
+
+          const evaluated: Array<{
+            cmd: DetectedGitCommand;
+            targetBranch: string | null;
+            eval: GitPolicyEvalResult;
+          }> = [];
+
+          for (const det of detectedGit) {
+            let targetBranch: string | null = det.targetBranch ?? null;
+            if (!targetBranch && (det.group === "commit" || det.group === "push" || det.group === "mergeAndDelete")) {
+              const effectiveDir = det.cwdOverride ? resolvePath(cwdAbs, det.cwdOverride) : cwdAbs;
+              targetBranch = await getBranchForDir(effectiveDir);
+            }
+            const evalRes = evaluateGitPolicy({
+              policy: activePolicy,
+              group: det.group,
+              targetBranch,
+              isForcePush: det.isForcePush,
+              isDeleteBranch: det.isDeleteBranch,
+            });
+            evaluated.push({ cmd: det, targetBranch, eval: evalRes });
+          }
+
+          const denied = evaluated.find((item) => item.eval.decision === "deny");
+          if (denied) {
+            await auditTool(exec, ctx, "run_cmd", started, false, summary, denied.eval.reason);
+            return textResult(
+              JSON.stringify(
+                {
+                  ok: false,
+                  policyBlocked: true,
+                  rule: denied.eval.rule,
+                  group: denied.cmd.group,
+                  gitCommand: denied.cmd.raw,
+                  error: denied.eval.reason,
+                },
+                null,
+                2,
+              ),
+              true,
+            );
+          }
+
+          const riskyItems = evaluated.filter(
+            (item) => item.cmd.isForcePush || (item.cmd.isDeleteBranch && item.eval.isProtectedBranch),
+          );
+          const logRiskyExecution = async (viaApproval: boolean, approvalId?: string): Promise<void> => {
+            if (riskyItems.length === 0 || !exec.audit) return;
+            const rules = [...new Set(riskyItems.map((r) => r.eval.rule))].join(", ");
+            await exec.audit
+              .append({
+                ts: new Date().toISOString(),
+                requestId: exec.requestId,
+                event: "git_policy_risky_action",
+                repoId: ctx.repoId,
+                tool: "run_cmd",
+                summary: `Risky git action executed (${rules}${viaApproval ? ", approved" : ""}): ${summary}`,
+                ok: true,
+                durationMs: Date.now() - started,
+                ...(approvalId ? { approvalId } : {}),
+              })
+              .catch(() => {});
+          };
+
+          const askItem = evaluated.find((item) => item.eval.decision === "ask");
+          if (askItem) {
+            if (!exec.gitApprovals) {
+              const reason = `${askItem.eval.reason} Approval queue is unavailable.`;
+              await auditTool(exec, ctx, "run_cmd", started, false, summary, reason);
+              return textResult(
+                JSON.stringify(
+                  {
+                    ok: false,
+                    policyBlocked: true,
+                    rule: askItem.eval.rule,
+                    error: reason,
+                  },
+                  null,
+                  2,
+                ),
+                true,
+              );
+            }
+
+            const approval = await exec.gitApprovals.requestApproval({
+              repoId: ctx.repoId,
+              repoName: ctx.repoName ?? ctx.repoId,
+              operation: `run_cmd:git_${askItem.cmd.subcommand}`,
+              group: askItem.cmd.group,
+              summary: `Shell Git command (${askItem.eval.rule}): ${label.slice(0, 120)}`,
+              ...(askItem.targetBranch ? { targetBranch: askItem.targetBranch } : {}),
+              details: {
+                command: label,
+                rule: askItem.eval.rule,
+                detectedGit: evaluated.map((item) => ({
+                  subcommand: item.cmd.subcommand,
+                  group: item.cmd.group,
+                  rule: item.eval.rule,
+                  decision: item.eval.decision,
+                  isForcePush: item.cmd.isForcePush,
+                  isDeleteBranch: item.cmd.isDeleteBranch,
+                  ...(item.targetBranch ? { targetBranch: item.targetBranch } : {}),
+                })),
+              },
+              timeoutSec: activePolicy.approvalTimeoutSec,
+              execute: async () => {
+                const res = await executeShellCommand();
+                return {
+                  summary: `Executed shell git command: ${label.slice(0, 80)}`,
+                  data: res,
+                };
+              },
+            });
+
+            if (!approval.approved || approval.status !== "executed" || !approval.data) {
+              const errMsg = approval.error ?? `Approval ${approval.status}`;
+              await auditTool(exec, ctx, "run_cmd", started, false, summary, errMsg);
+              return textResult(
+                JSON.stringify(
+                  {
+                    ok: false,
+                    approvalStatus: approval.status,
+                    approvalId: approval.record.id,
+                    rule: askItem.eval.rule,
+                    error: errMsg,
+                  },
+                  null,
+                  2,
+                ),
+                true,
+              );
+            }
+
+            await logRiskyExecution(true, approval.record.id);
+            return approval.data;
+          }
+
+          await logRiskyExecution(false);
+          return executeShellCommand();
+        }
+      }
+
+      return executeShellCommand();
     },
   );
 }

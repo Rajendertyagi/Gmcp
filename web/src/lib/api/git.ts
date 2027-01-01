@@ -93,6 +93,7 @@ export interface GitRangeDiffResponse {
 }
 
 export type GitPolicyDecision = "allow" | "ask" | "deny";
+export type RunCmdGitPolicyMode = "off" | "log-only" | "enforce";
 
 export interface GitPolicyConfig {
   read: "allow" | "deny";
@@ -101,10 +102,13 @@ export interface GitPolicyConfig {
   remoteSync: GitPolicyDecision;
   push: GitPolicyDecision;
   mergeAndDelete: GitPolicyDecision;
+  forcePush: GitPolicyDecision;
   protectedBranches: string[];
   protectedCommit: GitPolicyDecision;
   protectedPush: GitPolicyDecision;
   protectedMergeAndDelete: GitPolicyDecision;
+  protectedDeleteBranch: GitPolicyDecision;
+  runCmdGitPolicyMode: RunCmdGitPolicyMode;
   approvalTimeoutSec: number;
 }
 

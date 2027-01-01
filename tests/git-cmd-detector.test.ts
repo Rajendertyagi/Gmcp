@@ -1,0 +1,337 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { detectGitCommandsInShell } from "../src/git/cmd-detector.ts";
+import { GitApprovalQueue } from "../src/git/approvals.ts";
+import { DEFAULT_GIT_POLICY, type GitPolicyConfig } from "../src/git/types.ts";
+import { registerCmdTools } from "../src/mcp/tools/cmd.ts";
+import type { ToolExecContext, ToolRegistrar } from "../src/mcp/tools/index.ts";
+import type { ToolResult } from "../src/mcp/tools/shared.ts";
+import type { AuditEntry, AuditLog } from "../src/security/audit.ts";
+import type { AppLimits, RepoContext } from "../src/types.ts";
+
+describe("detectGitCommandsInShell", () => {
+  test("detects git with global flags (-C, -c) and --force push", () => {
+    const res = detectGitCommandsInShell("git -C sub/dir -c user.name=Bot push --force origin feat/x");
+    expect(res).toHaveLength(1);
+    expect(res[0]!.subcommand).toBe("push");
+    expect(res[0]!.group).toBe("push");
+    expect(res[0]!.isForcePush).toBe(true);
+    expect(res[0]!.isDeleteBranch).toBe(false);
+    expect(res[0]!.targetBranch).toBe("feat/x");
+    expect(res[0]!.cwdOverride).toBe("sub/dir");
+  });
+
+  test("detects git push -f, --force-with-lease, and +refspec", () => {
+    const a = detectGitCommandsInShell("git push -f");
+    expect(a).toHaveLength(1);
+    expect(a[0]!.group).toBe("push");
+    expect(a[0]!.isForcePush).toBe(true);
+
+    const b = detectGitCommandsInShell("git push --force-with-lease origin feat/a");
+    expect(b).toHaveLength(1);
+    expect(b[0]!.isForcePush).toBe(true);
+    expect(b[0]!.targetBranch).toBe("feat/a");
+
+    const c = detectGitCommandsInShell("git push origin +HEAD:main");
+    expect(c).toHaveLength(1);
+    expect(c[0]!.isForcePush).toBe(true);
+    expect(c[0]!.targetBranch).toBe("main");
+  });
+
+  test("detects git branch -D main and multi-branch deletes", () => {
+    const single = detectGitCommandsInShell("git branch -D main");
+    expect(single).toHaveLength(1);
+    expect(single[0]!.subcommand).toBe("branch");
+    expect(single[0]!.group).toBe("mergeAndDelete");
+    expect(single[0]!.isDeleteBranch).toBe(true);
+    expect(single[0]!.targetBranch).toBe("main");
+
+    const multi = detectGitCommandsInShell("git branch -D feat/a main");
+    expect(multi).toHaveLength(2);
+    expect(multi.map((m) => m.targetBranch)).toEqual(["feat/a", "main"]);
+    expect(multi.every((m) => m.isDeleteBranch && m.group === "mergeAndDelete")).toBe(true);
+  });
+
+  test("detects chained commands across &&, ||, ;, |, and newlines", () => {
+    const script = [
+      "git status && git fetch origin",
+      "git checkout -b feat/one || git branch -D main; git push -f origin feat/one | cat",
+    ].join("\n");
+    const res = detectGitCommandsInShell(script);
+    expect(res.map((r) => `${r.subcommand}:${r.group}`)).toEqual([
+      "status:read",
+      "fetch:remoteSync",
+      "checkout:localBranch",
+      "branch:mergeAndDelete",
+      "push:push",
+    ]);
+    expect(res[3]!.isDeleteBranch).toBe(true);
+    expect(res[3]!.targetBranch).toBe("main");
+    expect(res[4]!.isForcePush).toBe(true);
+  });
+
+  test("does not produce false positives for quoted git text in non-git commands", () => {
+    expect(detectGitCommandsInShell('echo "git push --force"')).toEqual([]);
+    expect(detectGitCommandsInShell("echo 'git branch -D main'")).toEqual([]);
+    expect(detectGitCommandsInShell('rg "git push -f && git branch -D main" src/')).toEqual([]);
+  });
+
+  test("supports argv arrays including wrapped shell invocations", () => {
+    const direct = detectGitCommandsInShell(["git", "-C", "repo", "push", "-f"]);
+    expect(direct).toHaveLength(1);
+    expect(direct[0]!.isForcePush).toBe(true);
+    expect(direct[0]!.cwdOverride).toBe("repo");
+
+    const wrapped = detectGitCommandsInShell(["pwsh", "-NoProfile", "-Command", "git status && git branch -D main"]);
+    expect(wrapped).toHaveLength(2);
+    expect(wrapped[1]!.isDeleteBranch).toBe(true);
+    expect(wrapped[1]!.targetBranch).toBe("main");
+  });
+
+  test("distinguishes read-only git branch listing from branch creation", () => {
+    const list = detectGitCommandsInShell("git branch --show-current");
+    expect(list).toHaveLength(1);
+    expect(list[0]!.group).toBe("read");
+
+    const create = detectGitCommandsInShell("git branch feat/new");
+    expect(create).toHaveLength(1);
+    expect(create[0]!.group).toBe("localBranch");
+    expect(create[0]!.targetBranch).toBe("feat/new");
+  });
+});
+
+describe("run_cmd unified git policy integration", () => {
+  let tempDir: string;
+  let auditEntries: AuditEntry[];
+  let approvals: GitApprovalQueue;
+
+  const limits: AppLimits = {
+    maxJsonBodyBytes: 2_097_152,
+    maxToolArgBytes: 262_144,
+    maxFileReadBytes: 1_048_576,
+    maxFileWriteBytes: 1_048_576,
+    maxCmdOutputBytes: 49_152,
+    maxLogTailBytes: 131_072,
+    maxAuditFileBytes: 10_485_760,
+    maxConcurrentCmdPerRepo: 2,
+    requestTimeoutMs: 30_000,
+    cmdTimeoutMs: 10_000,
+    eventRetentionDays: 14,
+    eventMaxItemsPerRepo: 1_000,
+    eventInitialPageSize: 200,
+    eventTotalByteBudgetMb: 50,
+    eventMaxOutputChars: 16_384,
+    eventMaxDiffChars: 32_768,
+    statefulSessionIdleMinutes: 30,
+  };
+
+  function createHarness(policy: GitPolicyConfig) {
+    auditEntries = [];
+    approvals = new GitApprovalQueue();
+    let runCmdHandler: ((args: Record<string, unknown>) => Promise<ToolResult>) | null = null;
+
+    const registerTool = ((name: string, _meta: unknown, handler: unknown) => {
+      if (name === "run_cmd") {
+        runCmdHandler = handler as (args: Record<string, unknown>) => Promise<ToolResult>;
+      }
+      return {};
+    }) as unknown as ToolRegistrar;
+
+    const ctx: RepoContext = {
+      repoId: "test-repo",
+      repoName: "Test Repo",
+      root: tempDir,
+      profile: "power",
+      readOnly: false,
+      allowWrite: true,
+      allowShell: true,
+    };
+
+    const fakeAudit = {
+      append: async (entry: AuditEntry) => {
+        auditEntries.push(entry);
+      },
+    } as unknown as AuditLog;
+
+    const exec: ToolExecContext = {
+      requestId: "req-test-1",
+      audit: fakeAudit,
+      gitPolicy: policy,
+      gitApprovals: approvals,
+    };
+
+    registerCmdTools(registerTool, ctx, limits, exec);
+    if (!runCmdHandler) throw new Error("run_cmd not registered");
+    return {
+      runCmd: runCmdHandler as (args: Record<string, unknown>) => Promise<ToolResult>,
+      approvals,
+      getAuditEntries: () => auditEntries,
+    };
+  }
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "gmcp-cmd-git-policy-"));
+  });
+
+  afterEach(() => {
+    try {
+      rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // ignore transient Windows handle cleanup
+    }
+  });
+
+  async function waitForPending(queue: GitApprovalQueue, repoId: string, timeoutMs = 2000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const list = queue.listPending(repoId);
+      if (list.length > 0) return list;
+      await Bun.sleep(15);
+    }
+    return queue.listPending(repoId);
+  }
+
+  test("enforce + deny blocks git push --force with clear policy rule error", async () => {
+    const { runCmd, getAuditEntries } = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      forcePush: "deny",
+      runCmdGitPolicyMode: "enforce",
+    });
+
+    const res = await runCmd({ command: "git push --force origin feat/x" });
+    expect(res.isError).toBe(true);
+    const body = JSON.parse((res.content[0] as { text: string }).text) as {
+      ok: boolean;
+      policyBlocked: boolean;
+      rule: string;
+      error: string;
+    };
+    expect(body.ok).toBe(false);
+    expect(body.policyBlocked).toBe(true);
+    expect(body.rule).toBe("forcePush");
+    expect(body.error).toContain("policy.forcePush");
+    expect(getAuditEntries().some((e) => e.tool === "run_cmd" && e.ok === false)).toBe(true);
+  });
+
+  test("enforce + deny blocks git branch -D main with policy.protectedDeleteBranch", async () => {
+    const { runCmd } = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      protectedDeleteBranch: "deny",
+      runCmdGitPolicyMode: "enforce",
+    });
+
+    const res = await runCmd({ command: "git branch -D main" });
+    expect(res.isError).toBe(true);
+    const body = JSON.parse((res.content[0] as { text: string }).text) as {
+      policyBlocked: boolean;
+      rule: string;
+      error: string;
+    };
+    expect(body.policyBlocked).toBe(true);
+    expect(body.rule).toBe("protectedDeleteBranch");
+    expect(body.error).toContain("policy.protectedDeleteBranch");
+  });
+
+  test("enforce + ask routes through GitApprovalQueue and supports approve + reject", async () => {
+    // Rejection case
+    const hReject = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      forcePush: "ask",
+      runCmdGitPolicyMode: "enforce",
+    });
+    const pendingReject = hReject.runCmd({ command: "git push --force origin feat/x" });
+    const pendingList1 = await waitForPending(hReject.approvals, "test-repo");
+    expect(pendingList1).toHaveLength(1);
+    expect(pendingList1[0]!.group).toBe("push");
+    hReject.approvals.reject(pendingList1[0]!.id);
+    const rejectRes = await pendingReject;
+    expect(rejectRes.isError).toBe(true);
+    const rejectBody = JSON.parse((rejectRes.content[0] as { text: string }).text) as {
+      approvalStatus: string;
+    };
+    expect(rejectBody.approvalStatus).toBe("rejected");
+
+    // Approval case (runs git push -f in non-git tempDir after human approval)
+    const hApprove = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      forcePush: "ask",
+      runCmdGitPolicyMode: "enforce",
+    });
+    const pendingApprove = hApprove.runCmd({ command: "git push -f" });
+    const pendingList2 = await waitForPending(hApprove.approvals, "test-repo");
+    expect(pendingList2).toHaveLength(1);
+    await hApprove.approvals.approve(pendingList2[0]!.id);
+    const approveRes = await pendingApprove;
+    const approveBody = JSON.parse((approveRes.content[0] as { text: string }).text) as {
+      status: string;
+    };
+    // Command actually ran (even though tempDir is not a git repo, status is "exited")
+    expect(approveBody.status).toBe("exited");
+    expect(
+      hApprove.getAuditEntries().some((e) => e.event === "git_policy_risky_action" && e.tool === "run_cmd"),
+    ).toBe(true);
+  });
+
+  test("enforce + allow permits forcePush and logs git_policy_risky_action audit entry", async () => {
+    const { runCmd, getAuditEntries } = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      forcePush: "allow",
+      runCmdGitPolicyMode: "enforce",
+    });
+
+    const res = await runCmd({ command: "git push --force" });
+    const body = JSON.parse((res.content[0] as { text: string }).text) as { status: string };
+    expect(body.status).toBe("exited");
+    expect(
+      getAuditEntries().some((e) => e.event === "git_policy_risky_action" && e.tool === "run_cmd"),
+    ).toBe(true);
+  });
+
+  test("log-only mode allows execution and writes git_policy_warning audit entry", async () => {
+    const { runCmd, getAuditEntries } = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      forcePush: "deny",
+      runCmdGitPolicyMode: "log-only",
+    });
+
+    const res = await runCmd({ command: "git push --force" });
+    const body = JSON.parse((res.content[0] as { text: string }).text) as { status: string };
+    expect(body.status).toBe("exited");
+    expect(
+      getAuditEntries().some((e) => e.event === "git_policy_warning" && e.tool === "run_cmd"),
+    ).toBe(true);
+  });
+
+  test("off mode skips git policy evaluation and warning logs", async () => {
+    const { runCmd, getAuditEntries } = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      forcePush: "deny",
+      runCmdGitPolicyMode: "off",
+    });
+
+    const res = await runCmd({ command: "git push --force" });
+    const body = JSON.parse((res.content[0] as { text: string }).text) as { status: string };
+    expect(body.status).toBe("exited");
+    expect(getAuditEntries().some((e) => e.event === "git_policy_warning")).toBe(false);
+    expect(getAuditEntries().some((e) => e.event === "git_policy_risky_action")).toBe(false);
+  });
+
+  test('quoted non-git echo "git push --force" runs cleanly under enforce + deny', async () => {
+    const { runCmd } = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      forcePush: "deny",
+      runCmdGitPolicyMode: "enforce",
+    });
+
+    const res = await runCmd({ command: 'echo "git push --force"' });
+    expect(res.isError).toBeUndefined();
+    const body = JSON.parse((res.content[0] as { text: string }).text) as {
+      ok: boolean;
+      stdout: string;
+    };
+    expect(body.ok).toBe(true);
+    expect(body.stdout).toContain("git push --force");
+  });
+});

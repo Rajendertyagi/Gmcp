@@ -16,6 +16,7 @@ export interface GitPolicyEvalInput {
 
 export interface GitPolicyEvalResult {
   decision: GitPolicyDecision;
+  rule: string;
   reason: string;
   isProtectedBranch: boolean;
 }
@@ -37,12 +38,15 @@ export function mergeGitPolicy(
     remoteSync: repoOverride.remoteSync ?? base.remoteSync,
     push: repoOverride.push ?? base.push,
     mergeAndDelete: repoOverride.mergeAndDelete ?? base.mergeAndDelete,
+    forcePush: repoOverride.forcePush ?? base.forcePush,
     protectedBranches: repoOverride.protectedBranches
       ? [...repoOverride.protectedBranches]
       : base.protectedBranches,
     protectedCommit: repoOverride.protectedCommit ?? base.protectedCommit,
     protectedPush: repoOverride.protectedPush ?? base.protectedPush,
     protectedMergeAndDelete: repoOverride.protectedMergeAndDelete ?? base.protectedMergeAndDelete,
+    protectedDeleteBranch: repoOverride.protectedDeleteBranch ?? base.protectedDeleteBranch,
+    runCmdGitPolicyMode: repoOverride.runCmdGitPolicyMode ?? base.runCmdGitPolicyMode,
     approvalTimeoutSec: repoOverride.approvalTimeoutSec ?? base.approvalTimeoutSec,
   };
 }
@@ -76,17 +80,21 @@ export function evaluateGitPolicy(input: GitPolicyEvalInput): GitPolicyEvalResul
   const protectedMatch = isProtectedBranch(targetBranch, policy.protectedBranches);
 
   if (isForcePush) {
+    const decision = policy.forcePush;
     return {
-      decision: "deny",
-      reason: "Force push is permanently disabled for agents.",
+      decision,
+      rule: "forcePush",
+      reason: `Force push is set to "${decision}" (policy.forcePush).`,
       isProtectedBranch: protectedMatch,
     };
   }
 
   if (isDeleteBranch && protectedMatch) {
+    const decision = policy.protectedDeleteBranch;
     return {
-      decision: "deny",
-      reason: `Deleting protected branch "${targetBranch}" is disabled for agents.`,
+      decision,
+      rule: "protectedDeleteBranch",
+      reason: `Deleting protected branch "${targetBranch}" is set to "${decision}" (policy.protectedDeleteBranch).`,
       isProtectedBranch: true,
     };
   }
@@ -94,18 +102,24 @@ export function evaluateGitPolicy(input: GitPolicyEvalInput): GitPolicyEvalResul
   if (group === "read") {
     return {
       decision: policy.read,
-      reason: policy.read === "allow" ? "Git read operations are allowed." : "Git read operations are disabled by policy.",
+      rule: "read",
+      reason:
+        policy.read === "allow"
+          ? "Git read operations are allowed (policy.read)."
+          : "Git read operations are disabled by policy (policy.read).",
       isProtectedBranch: protectedMatch,
     };
   }
 
   if (group === "commit") {
     const decision = protectedMatch ? policy.protectedCommit : policy.commit;
+    const rule = protectedMatch ? "protectedCommit" : "commit";
     return {
       decision,
+      rule,
       reason: protectedMatch
-        ? `Commit on protected branch "${targetBranch}" is set to "${decision}".`
-        : `Agent commit is set to "${decision}".`,
+        ? `Commit on protected branch "${targetBranch}" is set to "${decision}" (policy.protectedCommit).`
+        : `Agent commit is set to "${decision}" (policy.commit).`,
       isProtectedBranch: protectedMatch,
     };
   }
@@ -113,7 +127,8 @@ export function evaluateGitPolicy(input: GitPolicyEvalInput): GitPolicyEvalResul
   if (group === "localBranch") {
     return {
       decision: policy.localBranch,
-      reason: `Agent local branch/stash operations are set to "${policy.localBranch}".`,
+      rule: "localBranch",
+      reason: `Agent local branch/stash operations are set to "${policy.localBranch}" (policy.localBranch).`,
       isProtectedBranch: protectedMatch,
     };
   }
@@ -121,29 +136,34 @@ export function evaluateGitPolicy(input: GitPolicyEvalInput): GitPolicyEvalResul
   if (group === "remoteSync") {
     return {
       decision: policy.remoteSync,
-      reason: `Agent remote fetch/pull operations are set to "${policy.remoteSync}".`,
+      rule: "remoteSync",
+      reason: `Agent remote fetch/pull operations are set to "${policy.remoteSync}" (policy.remoteSync).`,
       isProtectedBranch: protectedMatch,
     };
   }
 
   if (group === "push") {
     const decision = protectedMatch ? policy.protectedPush : policy.push;
+    const rule = protectedMatch ? "protectedPush" : "push";
     return {
       decision,
+      rule,
       reason: protectedMatch
-        ? `Push to protected branch "${targetBranch}" is set to "${decision}".`
-        : `Agent push is set to "${decision}".`,
+        ? `Push to protected branch "${targetBranch}" is set to "${decision}" (policy.protectedPush).`
+        : `Agent push is set to "${decision}" (policy.push).`,
       isProtectedBranch: protectedMatch,
     };
   }
 
   // mergeAndDelete
   const decision = protectedMatch ? policy.protectedMergeAndDelete : policy.mergeAndDelete;
+  const rule = protectedMatch ? "protectedMergeAndDelete" : "mergeAndDelete";
   return {
     decision,
+    rule,
     reason: protectedMatch
-      ? `Merge/delete involving protected branch "${targetBranch}" is set to "${decision}".`
-      : `Agent merge/branch-delete is set to "${decision}".`,
+      ? `Merge/delete involving protected branch "${targetBranch}" is set to "${decision}" (policy.protectedMergeAndDelete).`
+      : `Agent merge/branch-delete is set to "${decision}" (policy.mergeAndDelete).`,
     isProtectedBranch: protectedMatch,
   };
 }

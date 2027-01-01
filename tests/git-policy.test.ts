@@ -1,29 +1,63 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_GIT_POLICY } from "../src/git/types.ts";
+import { DEFAULT_GIT_POLICY, gitPolicySchema } from "../src/git/types.ts";
 import { evaluateGitPolicy, isProtectedBranch, mergeGitPolicy } from "../src/git/policy.ts";
 
 describe("git policy", () => {
-  test("DEFAULT_GIT_POLICY preserves today's safe agent defaults", () => {
+  test("DEFAULT_GIT_POLICY preserves safe agent defaults including Batch 1 fields", () => {
     expect(DEFAULT_GIT_POLICY.read).toBe("allow");
     expect(DEFAULT_GIT_POLICY.commit).toBe("allow");
     expect(DEFAULT_GIT_POLICY.localBranch).toBe("deny");
     expect(DEFAULT_GIT_POLICY.remoteSync).toBe("deny");
     expect(DEFAULT_GIT_POLICY.push).toBe("deny");
     expect(DEFAULT_GIT_POLICY.mergeAndDelete).toBe("deny");
+    expect(DEFAULT_GIT_POLICY.forcePush).toBe("deny");
     expect(DEFAULT_GIT_POLICY.protectedBranches).toEqual(["main", "master"]);
     expect(DEFAULT_GIT_POLICY.protectedPush).toBe("deny");
+    expect(DEFAULT_GIT_POLICY.protectedDeleteBranch).toBe("deny");
+    expect(DEFAULT_GIT_POLICY.runCmdGitPolicyMode).toBe("enforce");
+  });
+
+  test("backward compatibility: legacy config.json gitPolicy missing new fields parses with exact defaults", () => {
+    const legacyGitPolicy = {
+      read: "allow",
+      commit: "allow",
+      localBranch: "ask",
+      remoteSync: "deny",
+      push: "ask",
+      mergeAndDelete: "deny",
+      protectedBranches: ["main", "master"],
+      protectedCommit: "allow",
+      protectedPush: "deny",
+      protectedMergeAndDelete: "deny",
+      approvalTimeoutSec: 90,
+    };
+    const parsed = gitPolicySchema.parse(legacyGitPolicy);
+    expect(parsed.forcePush).toBe("deny");
+    expect(parsed.protectedDeleteBranch).toBe("deny");
+    expect(parsed.runCmdGitPolicyMode).toBe("enforce");
+    expect(parsed.approvalTimeoutSec).toBe(90);
+    expect(parsed.push).toBe("ask");
   });
 
   test("mergeGitPolicy combines global defaults with per-repo overrides without mutation", () => {
-    const globalPolicy = mergeGitPolicy({ ...DEFAULT_GIT_POLICY, push: "ask" });
+    const globalPolicy = mergeGitPolicy({ ...DEFAULT_GIT_POLICY, push: "ask", forcePush: "deny" });
     const effective = mergeGitPolicy(globalPolicy, {
       localBranch: "allow",
+      forcePush: "ask",
+      protectedDeleteBranch: "ask",
+      runCmdGitPolicyMode: "log-only",
       protectedBranches: ["main", "release/*"],
     });
     expect(effective.push).toBe("ask");
     expect(effective.localBranch).toBe("allow");
+    expect(effective.forcePush).toBe("ask");
+    expect(effective.protectedDeleteBranch).toBe("ask");
+    expect(effective.runCmdGitPolicyMode).toBe("log-only");
     expect(effective.protectedBranches).toEqual(["main", "release/*"]);
     expect(globalPolicy.localBranch).toBe("deny");
+    expect(globalPolicy.forcePush).toBe("deny");
+    expect(globalPolicy.protectedDeleteBranch).toBe("deny");
+    expect(globalPolicy.runCmdGitPolicyMode).toBe("enforce");
     expect(globalPolicy.protectedBranches).toEqual(["main", "master"]);
   });
 
@@ -37,7 +71,38 @@ describe("git policy", () => {
     expect(isProtectedBranch(null, patterns)).toBe(false);
   });
 
-  test("evaluateGitPolicy permanently denies force push and deleting protected branches", () => {
+  test("evaluateGitPolicy respects configurable forcePush and protectedDeleteBranch decisions", () => {
+    for (const decision of ["allow", "ask", "deny"] as const) {
+      const policy = mergeGitPolicy({
+        ...DEFAULT_GIT_POLICY,
+        forcePush: decision,
+        protectedDeleteBranch: decision,
+      });
+
+      const forceRes = evaluateGitPolicy({
+        policy,
+        group: "push",
+        targetBranch: "feat/test",
+        isForcePush: true,
+      });
+      expect(forceRes.decision).toBe(decision);
+      expect(forceRes.rule).toBe("forcePush");
+      expect(forceRes.reason).toContain("policy.forcePush");
+
+      const delProtected = evaluateGitPolicy({
+        policy,
+        group: "mergeAndDelete",
+        targetBranch: "main",
+        isDeleteBranch: true,
+      });
+      expect(delProtected.decision).toBe(decision);
+      expect(delProtected.rule).toBe("protectedDeleteBranch");
+      expect(delProtected.isProtectedBranch).toBe(true);
+      expect(delProtected.reason).toContain("policy.protectedDeleteBranch");
+    }
+  });
+
+  test("evaluateGitPolicy defaults deny force push and deleting protected branches even if push/merge are allowed", () => {
     const permissive = mergeGitPolicy({
       ...DEFAULT_GIT_POLICY,
       push: "allow",
