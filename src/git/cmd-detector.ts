@@ -8,8 +8,16 @@ export interface DetectedGitCommand {
   isForcePush: boolean;
   isDeleteBranch: boolean;
   mayAffectProtectedBranch?: boolean;
+  remoteName?: string;
   targetBranch?: string;
   cwdOverride?: string;
+}
+
+export interface ParsedPushRefspec {
+  isForcePush: boolean;
+  isDeleteBranch: boolean;
+  isWildcard: boolean;
+  targetBranch?: string;
 }
 
 export interface UninspectableShellCommand {
@@ -283,8 +291,115 @@ function splitShellIntoSegments(input: string): string[][] {
   return segments;
 }
 
-const ENV_VALUE_FLAGS = new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]);
+const ENV_VALUE_FLAGS = new Set(["-u", "--unset", "-C", "--chdir"]);
 const EXEC_VALUE_FLAGS = new Set(["-a"]);
+
+/**
+ * Detect `env -S <string>` / `env --split-string=<string>` invocations (even after leading
+ * transparent wrappers or env assignments) and expand the split-string payload into segments
+ * so nested shells or git commands inside `-S` can never be skipped.
+ */
+function extractEnvSplitString(
+  tokens: readonly string[],
+): { segments: string[][] } | { uninspectableReason: string } | null {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx]!;
+    if (tok === "&" || tok === "." || isEnvAssignment(tok)) {
+      idx++;
+      continue;
+    }
+    const bin = normalizeBinaryName(tok);
+    if (!WRAPPER_BINARIES.has(bin)) return null;
+    idx++;
+    if (bin === "env") {
+      while (idx < tokens.length) {
+        const arg = tokens[idx]!;
+        if (arg === "--") {
+          idx++;
+          break;
+        }
+        if (arg === "-S" || arg === "--split-string") {
+          const payload = tokens[idx + 1];
+          if (!payload || !payload.trim()) {
+            return {
+              uninspectableReason:
+                "env -S/--split-string invocation is missing a readable payload and cannot be safely verified under runCmdGitPolicyMode=enforce.",
+            };
+          }
+          const rest = tokens.slice(idx + 2);
+          const innerSegments = splitShellIntoSegments(payload);
+          if (innerSegments.length === 0) {
+            return {
+              uninspectableReason:
+                "env -S/--split-string payload could not be parsed and cannot be safely verified under runCmdGitPolicyMode=enforce.",
+            };
+          }
+          const last = innerSegments[innerSegments.length - 1]!;
+          if (rest.length > 0) {
+            innerSegments[innerSegments.length - 1] = [...last, ...rest];
+          }
+          return { segments: innerSegments };
+        }
+        if (arg.startsWith("--split-string=") || (arg.startsWith("-S") && arg.length > 2)) {
+          const payload = arg.startsWith("--split-string=")
+            ? arg.slice("--split-string=".length)
+            : arg.slice(2);
+          if (!payload.trim()) {
+            return {
+              uninspectableReason:
+                "env -S/--split-string invocation has an empty payload and cannot be safely verified under runCmdGitPolicyMode=enforce.",
+            };
+          }
+          const rest = tokens.slice(idx + 1);
+          const innerSegments = splitShellIntoSegments(payload);
+          if (innerSegments.length === 0) {
+            return {
+              uninspectableReason:
+                "env -S/--split-string payload could not be parsed and cannot be safely verified under runCmdGitPolicyMode=enforce.",
+            };
+          }
+          const last = innerSegments[innerSegments.length - 1]!;
+          if (rest.length > 0) {
+            innerSegments[innerSegments.length - 1] = [...last, ...rest];
+          }
+          return { segments: innerSegments };
+        }
+        if (isEnvAssignment(arg)) {
+          idx++;
+          continue;
+        }
+        if (ENV_VALUE_FLAGS.has(arg)) {
+          idx += 2;
+          continue;
+        }
+        if (arg.startsWith("-") && arg.length > 1) {
+          idx++;
+          continue;
+        }
+        break;
+      }
+    } else if (bin === "command" || bin === "exec" || bin === "time") {
+      while (idx < tokens.length) {
+        const arg = tokens[idx]!;
+        if (arg === "--") {
+          idx++;
+          break;
+        }
+        if (bin === "exec" && EXEC_VALUE_FLAGS.has(arg)) {
+          idx += 2;
+          continue;
+        }
+        if (arg.startsWith("-") && arg.length > 1) {
+          idx++;
+          continue;
+        }
+        break;
+      }
+    }
+  }
+  return null;
+}
 
 /**
  * Strip leading PowerShell call operator `&`, `.`, env assignments, and transparent wrappers
@@ -377,24 +492,41 @@ function hasShortFlag(token: string, flagChar: string): boolean {
   return token.slice(1).includes(flagChar);
 }
 
-function extractRefspecTargetBranch(refspec: string): string | undefined {
+export function parsePushRefspec(refspec: string): ParsedPushRefspec {
   const cleaned = refspec.trim();
-  if (!cleaned) return undefined;
+  if (!cleaned) {
+    return { isForcePush: false, isDeleteBranch: false, isWildcard: false };
+  }
+  const isForcePush = cleaned.startsWith("+");
+  const isDeleteBranch = cleaned.startsWith(":") && cleaned.length > 1;
+  const isWildcard = cleaned.includes("*");
   const colonIdx = cleaned.indexOf(":");
   const dest = colonIdx >= 0 ? cleaned.slice(colonIdx + 1) : cleaned;
   const stripped = dest.replace(/^\+/, "").trim();
-  return stripped || undefined;
+  return {
+    isForcePush,
+    isDeleteBranch,
+    isWildcard,
+    ...(stripped ? { targetBranch: stripped } : {}),
+  };
+}
+
+function isTruthyGitBool(val: string): boolean {
+  const v = val.trim().toLowerCase();
+  return v === "true" || v === "yes" || v === "on" || v === "1" || v === "";
 }
 
 function analyzePush(
   subArgs: string[],
   raw: string,
   cwdOverride?: string,
+  configOverrides: Array<{ key: string; value: string }> = [],
 ): DetectedGitCommand[] {
   let isForcePush = false;
   let isDeleteBranch = false;
   let isBulkPush = false;
   let hasExplicitRepo = false;
+  let explicitRemoteName: string | undefined;
   const positionals: string[] = [];
   let afterDoubleDash = false;
 
@@ -405,8 +537,12 @@ function analyzePush(
       continue;
     }
     if (!afterDoubleDash && tok.startsWith("-")) {
-      if (tok === "--repo" || tok.startsWith("--repo=")) {
+      if (tok === "--repo") {
         hasExplicitRepo = true;
+        explicitRemoteName = subArgs[i + 1];
+      } else if (tok.startsWith("--repo=")) {
+        hasExplicitRepo = true;
+        explicitRemoteName = tok.slice("--repo=".length) || undefined;
       }
       if (tok === "--all" || tok === "--branches") {
         isBulkPush = true;
@@ -440,9 +576,36 @@ function analyzePush(
     positionals.push(tok);
   }
 
+  const remoteName = hasExplicitRepo ? explicitRemoteName : positionals[0];
   // Positionals: [remote, ...refspecs], unless --repo was explicitly provided
-  const refspecs = hasExplicitRepo ? positionals : positionals.slice(1);
-  if (refspecs.length === 0) {
+  const explicitRefspecs = hasExplicitRepo ? positionals : positionals.slice(1);
+  const effectiveRefspecs = [...explicitRefspecs];
+
+  // Honor inline `git -c ... push` config overrides
+  if (explicitRefspecs.length === 0 && configOverrides.length > 0) {
+    for (const cfg of configOverrides) {
+      const key = cfg.key.toLowerCase();
+      if (key === "push.default" && cfg.value.trim().toLowerCase() === "matching") {
+        isBulkPush = true;
+      }
+      const remoteMatch = /^remote\.([^.]+)\.(mirror|push)$/i.exec(cfg.key);
+      if (remoteMatch) {
+        const cfgRemote = remoteMatch[1]!;
+        const prop = remoteMatch[2]!.toLowerCase();
+        if (!remoteName || cfgRemote === remoteName) {
+          if (prop === "mirror" && isTruthyGitBool(cfg.value)) {
+            isBulkPush = true;
+            isForcePush = true;
+            isDeleteBranch = true;
+          } else if (prop === "push" && cfg.value.trim()) {
+            effectiveRefspecs.push(cfg.value.trim());
+          }
+        }
+      }
+    }
+  }
+
+  if (effectiveRefspecs.length === 0) {
     return [
       {
         subcommand: "push",
@@ -452,15 +615,17 @@ function analyzePush(
         isForcePush,
         isDeleteBranch,
         ...(isBulkPush ? { mayAffectProtectedBranch: true } : {}),
+        ...(remoteName ? { remoteName } : {}),
         ...(cwdOverride ? { cwdOverride } : {}),
       },
     ];
   }
 
-  return refspecs.map((refspec) => {
-    const refIsForce = isForcePush || refspec.startsWith("+");
-    const refIsDelete = isDeleteBranch || (refspec.startsWith(":") && refspec.length > 1);
-    const targetBranch = extractRefspecTargetBranch(refspec);
+  return effectiveRefspecs.map((refspec) => {
+    const parsed = parsePushRefspec(refspec);
+    const refIsForce = isForcePush || parsed.isForcePush;
+    const refIsDelete = isDeleteBranch || parsed.isDeleteBranch;
+    const mayAffectProtected = isBulkPush || parsed.isWildcard;
     return {
       subcommand: "push",
       group: "push",
@@ -468,8 +633,9 @@ function analyzePush(
       raw,
       isForcePush: refIsForce,
       isDeleteBranch: refIsDelete,
-      ...(isBulkPush ? { mayAffectProtectedBranch: true } : {}),
-      ...(targetBranch ? { targetBranch } : {}),
+      ...(mayAffectProtected ? { mayAffectProtectedBranch: true } : {}),
+      ...(remoteName ? { remoteName } : {}),
+      ...(parsed.targetBranch && !parsed.isWildcard ? { targetBranch: parsed.targetBranch } : {}),
       ...(cwdOverride ? { cwdOverride } : {}),
     };
   });
@@ -570,7 +736,18 @@ function classifyGitSegment(tokens: string[]): DetectedGitCommand[] {
   // Parse git global flags before subcommand
   let i = 1;
   let cwdOverride: string | undefined;
+  const configOverrides: Array<{ key: string; value: string }> = [];
   let subcommand: string | null = null;
+
+  const recordConfigPair = (pair: string | undefined) => {
+    if (!pair) return;
+    const eqIdx = pair.indexOf("=");
+    if (eqIdx >= 0) {
+      configOverrides.push({ key: pair.slice(0, eqIdx).trim(), value: pair.slice(eqIdx + 1) });
+    } else {
+      configOverrides.push({ key: pair.trim(), value: "true" });
+    }
+  };
 
   while (i < gitTokens.length) {
     const tok = gitTokens[i]!;
@@ -593,7 +770,13 @@ function classifyGitSegment(tokens: string[]): DetectedGitCommand[] {
       i++;
       continue;
     }
+    if (tok === "-c") {
+      recordConfigPair(gitTokens[i + 1]);
+      i += 2;
+      continue;
+    }
     if (tok.startsWith("-c") && tok.length > 2) {
+      recordConfigPair(tok.slice(2));
       i++;
       continue;
     }
@@ -623,7 +806,7 @@ function classifyGitSegment(tokens: string[]): DetectedGitCommand[] {
   const subArgs = gitTokens.slice(i);
 
   if (subcommand === "push") {
-    return analyzePush(subArgs, raw, cwdOverride);
+    return analyzePush(subArgs, raw, cwdOverride, configOverrides);
   }
 
   if (subcommand === "branch") {
@@ -843,6 +1026,25 @@ export function inspectGitCommandsInShell(
   const uninspectable: UninspectableShellCommand[] = [];
   for (let idx = 0; idx < queue.length; idx++) {
     const { segment, depth } = queue[idx]!;
+    const envSplit = extractEnvSplitString(segment);
+    if (envSplit !== null) {
+      if ("uninspectableReason" in envSplit) {
+        uninspectable.push({
+          raw: segment.join(" "),
+          reason: envSplit.uninspectableReason,
+        });
+      } else if (depth < MAX_SHELL_UNWRAP_DEPTH) {
+        for (const innerSeg of envSplit.segments) {
+          queue.push({ segment: innerSeg, depth: depth + 1 });
+        }
+      } else {
+        uninspectable.push({
+          raw: segment.join(" "),
+          reason: `Nested env -S invocation exceeded maximum inspection depth (${MAX_SHELL_UNWRAP_DEPTH}) and cannot be safely verified under runCmdGitPolicyMode=enforce.`,
+        });
+      }
+      continue;
+    }
     const wrapped = extractWrappedShellCommand(segment);
     if (wrapped !== null) {
       if (depth < MAX_SHELL_UNWRAP_DEPTH) {

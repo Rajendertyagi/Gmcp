@@ -173,6 +173,65 @@ describe("detectGitCommandsInShell", () => {
     expect(inspection.uninspectable.length).toBeGreaterThan(0);
     expect(inspection.uninspectable[0]!.reason).toContain("maximum inspection depth");
   });
+
+  test("models wildcard refspecs and inline -c push configs as protected-branch-affecting", () => {
+    const wild = detectGitCommandsInShell("git push origin 'refs/heads/*:refs/heads/*'");
+    expect(wild).toHaveLength(1);
+    expect(wild[0]!.mayAffectProtectedBranch).toBe(true);
+    expect(wild[0]!.isForcePush).toBe(false);
+
+    const wildForce = detectGitCommandsInShell("git push origin '+refs/heads/*:refs/heads/*'");
+    expect(wildForce).toHaveLength(1);
+    expect(wildForce[0]!.mayAffectProtectedBranch).toBe(true);
+    expect(wildForce[0]!.isForcePush).toBe(true);
+
+    const wildDel = detectGitCommandsInShell("git push origin ':refs/heads/*'");
+    expect(wildDel).toHaveLength(1);
+    expect(wildDel[0]!.mayAffectProtectedBranch).toBe(true);
+    expect(wildDel[0]!.isDeleteBranch).toBe(true);
+
+    const matchingCfg = detectGitCommandsInShell("git -c push.default=matching push");
+    expect(matchingCfg).toHaveLength(1);
+    expect(matchingCfg[0]!.mayAffectProtectedBranch).toBe(true);
+
+    const mirrorCfg = detectGitCommandsInShell("git -c remote.origin.mirror=true push");
+    expect(mirrorCfg).toHaveLength(1);
+    expect(mirrorCfg[0]!.mayAffectProtectedBranch).toBe(true);
+    expect(mirrorCfg[0]!.isForcePush).toBe(true);
+    expect(mirrorCfg[0]!.isDeleteBranch).toBe(true);
+
+    const pushRefCfg = detectGitCommandsInShell("git -c remote.origin.push=+HEAD:main push");
+    expect(pushRefCfg).toHaveLength(1);
+    expect(pushRefCfg[0]!.isForcePush).toBe(true);
+    expect(pushRefCfg[0]!.targetBranch).toBe("main");
+  });
+
+  test("unwraps env -S / --split-string payloads and fails closed on empty or excessive depth", () => {
+    const envS = detectGitCommandsInShell(`env -S 'bash -c "git push --force origin feat/x"'`);
+    expect(envS).toHaveLength(1);
+    expect(envS[0]!.isForcePush).toBe(true);
+    expect(envS[0]!.targetBranch).toBe("feat/x");
+
+    const envSplitEq = detectGitCommandsInShell(`env --split-string='git branch -D main'`);
+    expect(envSplitEq).toHaveLength(1);
+    expect(envSplitEq[0]!.isDeleteBranch).toBe(true);
+    expect(envSplitEq[0]!.targetBranch).toBe("main");
+
+    const envSTrailing = detectGitCommandsInShell(`env -S 'bash -c' 'git push --force origin feat/y'`);
+    expect(envSTrailing).toHaveLength(1);
+    expect(envSTrailing[0]!.isForcePush).toBe(true);
+    expect(envSTrailing[0]!.targetBranch).toBe("feat/y");
+
+    const envSEmpty = inspectGitCommandsInShell(`env -S ""`);
+    expect(envSEmpty.uninspectable.length).toBeGreaterThan(0);
+
+    const envSDeep = inspectGitCommandsInShell([
+      "env",
+      "-S",
+      `env -S "env -S 'env -S \\"git push --force\\"'"`,
+    ]);
+    expect(envSDeep.uninspectable.length).toBeGreaterThan(0);
+  });
 });
 
 describe("run_cmd unified git policy integration", () => {
@@ -200,7 +259,10 @@ describe("run_cmd unified git policy integration", () => {
     statefulSessionIdleMinutes: 30,
   };
 
-  function createHarness(policy: GitPolicyConfig) {
+  function createHarness(
+    policy: GitPolicyConfig,
+    opts?: { getGitPolicy?: (queue: GitApprovalQueue) => Promise<GitPolicyConfig> | GitPolicyConfig },
+  ) {
     auditEntries = [];
     approvals = new GitApprovalQueue();
     let runCmdHandler: ((args: Record<string, unknown>) => Promise<ToolResult>) | null = null;
@@ -232,6 +294,9 @@ describe("run_cmd unified git policy integration", () => {
       requestId: "req-test-1",
       audit: fakeAudit,
       gitPolicy: policy,
+      ...(opts?.getGitPolicy
+        ? { getGitPolicy: () => opts.getGitPolicy!(approvals) }
+        : {}),
       gitApprovals: approvals,
     };
 
@@ -483,5 +548,96 @@ describe("run_cmd unified git policy integration", () => {
     };
     expect(deepBody.policyBlocked).toBe(true);
     expect(deepBody.uninspectable).toBe(true);
+  });
+
+  test("enforce inspects repo git config (push.default=matching, remote.mirror, remote.push) on bare git push", async () => {
+    // Initialize a real git repo checked out on an unprotected branch feat/x
+    const git = (args: string[]) => {
+      const r = Bun.spawnSync(["git", ...args], { cwd: tempDir, stdout: "pipe", stderr: "pipe" });
+      expect(r.exitCode).toBe(0);
+    };
+    git(["init", "-b", "feat/x"]);
+    git(["config", "user.email", "test@example.com"]);
+    git(["config", "user.name", "Test"]);
+
+    // 1. push.default=matching -> protectedPush
+    git(["config", "push.default", "matching"]);
+    const hMatching = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      push: "allow",
+      protectedPush: "deny",
+      runCmdGitPolicyMode: "enforce",
+    });
+    const resMatching = await hMatching.runCmd({ command: "git push" });
+    expect(resMatching.isError).toBe(true);
+    expect(JSON.parse((resMatching.content[0] as { text: string }).text).rule).toBe("protectedPush");
+    git(["config", "--unset", "push.default"]);
+
+    // 2. remote.origin.mirror=true -> forcePush + protectedDeleteBranch + protectedPush
+    git(["config", "remote.origin.mirror", "true"]);
+    const hMirror = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      push: "allow",
+      protectedPush: "allow",
+      forcePush: "deny",
+      runCmdGitPolicyMode: "enforce",
+    });
+    const resMirror = await hMirror.runCmd({ command: "git push" });
+    expect(resMirror.isError).toBe(true);
+    expect(JSON.parse((resMirror.content[0] as { text: string }).text).rule).toBe("forcePush");
+    git(["config", "--unset", "remote.origin.mirror"]);
+
+    // 3. remote.origin.push=HEAD:refs/heads/main -> protectedPush
+    git(["config", "remote.origin.push", "HEAD:refs/heads/main"]);
+    const resPushCfg = await hMatching.runCmd({ command: "git push" });
+    expect(resPushCfg.isError).toBe(true);
+    expect(JSON.parse((resPushCfg.content[0] as { text: string }).text).rule).toBe("protectedPush");
+  });
+
+  test("enforce blocks env -S wrapped git commands and empty env -S fails closed", async () => {
+    const h = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      push: "allow",
+      forcePush: "deny",
+      runCmdGitPolicyMode: "enforce",
+    });
+
+    const resEnvS = await h.runCmd({ command: `env -S 'bash -c "git push --force origin feat/x"'` });
+    expect(resEnvS.isError).toBe(true);
+    expect(JSON.parse((resEnvS.content[0] as { text: string }).text).rule).toBe("forcePush");
+
+    const resEmpty = await h.runCmd({ command: `env -S ""` });
+    expect(resEmpty.isError).toBe(true);
+    const emptyBody = JSON.parse((resEmpty.content[0] as { text: string }).text) as {
+      policyBlocked: boolean;
+      uninspectable: boolean;
+    };
+    expect(emptyBody.policyBlocked).toBe(true);
+    expect(emptyBody.uninspectable).toBe(true);
+  });
+
+  test("policy invalidation during async policy lookup prevents stale approval from being queued", async () => {
+    const policy: GitPolicyConfig = {
+      ...DEFAULT_GIT_POLICY,
+      push: "ask",
+      runCmdGitPolicyMode: "enforce",
+    };
+    const { runCmd, approvals: queue } = createHarness(policy, {
+      getGitPolicy: async (q) => {
+        // Simulate an admin policy update invalidating pending approvals before requestApproval() runs
+        q.invalidatePending("Admin updated policy", "test-repo");
+        return policy;
+      },
+    });
+
+    const res = await runCmd({ command: "git push origin feat/x" });
+    expect(res.isError).toBe(true);
+    const body = JSON.parse((res.content[0] as { text: string }).text) as {
+      approvalStatus: string;
+      error: string;
+    };
+    expect(body.approvalStatus).toBe("rejected");
+    expect(body.error).toContain("policy changed");
+    expect(queue.listPending("test-repo")).toHaveLength(0);
   });
 });

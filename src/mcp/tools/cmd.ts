@@ -7,8 +7,12 @@ import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import { checkBlockedCommand } from "../../security/command-guard.ts";
 import { redactString } from "../../security/redact.ts";
 import { resolveGitBin } from "../../ops/binaries.ts";
-import { inspectGitCommandsInShell, type DetectedGitCommand } from "../../git/cmd-detector.ts";
-import { evaluateGitPolicy, type GitPolicyEvalResult } from "../../git/policy.ts";
+import {
+  inspectGitCommandsInShell,
+  parsePushRefspec,
+  type DetectedGitCommand,
+} from "../../git/cmd-detector.ts";
+import { evaluateGitPolicy, isProtectedBranch, type GitPolicyEvalResult } from "../../git/policy.ts";
 import type { ToolExecContext } from "./index.ts";
 import { asErrorMessage, auditTool, textResult, type ToolResult } from "./shared.ts";
 import {
@@ -54,6 +58,66 @@ async function resolveCurrentGitBranch(cwdAbs: string): Promise<string | null> {
     return branch && branch !== "HEAD" ? branch : null;
   } catch {
     return null;
+  }
+}
+
+interface RepoPushConfigSummary {
+  pushDefaultMatching: boolean;
+  mirrorRemotes: Set<string>;
+  pushRefspecsByRemote: Map<string, string[]>;
+}
+
+async function readGitPushConfig(cwdAbs: string): Promise<RepoPushConfigSummary> {
+  const empty: RepoPushConfigSummary = {
+    pushDefaultMatching: false,
+    mirrorRemotes: new Set(),
+    pushRefspecsByRemote: new Map(),
+  };
+  const gitBin = resolveGitBin();
+  if (!gitBin) return empty;
+  try {
+    const proc = Bun.spawn(
+      [gitBin, "config", "--get-regexp", "^(push\\.default|remote\\.[^.]+\\.(mirror|push))$"],
+      {
+        cwd: cwdAbs,
+        stdout: "pipe",
+        stderr: "ignore",
+        stdin: "ignore",
+        windowsHide: true,
+      },
+    );
+    const out = await new Response(proc.stdout).text();
+    const exit = await proc.exited.catch(() => -1);
+    if (exit !== 0 || !out.trim()) return empty;
+    for (const line of out.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const spaceIdx = trimmed.indexOf(" ");
+      const key = (spaceIdx >= 0 ? trimmed.slice(0, spaceIdx) : trimmed).trim();
+      const val = (spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1) : "").trim();
+      const keyLower = key.toLowerCase();
+      if (keyLower === "push.default" && val.toLowerCase() === "matching") {
+        empty.pushDefaultMatching = true;
+        continue;
+      }
+      const m = /^remote\.([^.]+)\.(mirror|push)$/i.exec(key);
+      if (!m) continue;
+      const remote = m[1]!;
+      const prop = m[2]!.toLowerCase();
+      if (prop === "mirror") {
+        const v = val.toLowerCase();
+        if (v === "true" || v === "yes" || v === "on" || v === "1") {
+          empty.mirrorRemotes.add(remote);
+        }
+      } else if (prop === "push" && val) {
+        const existing = empty.pushRefspecsByRemote.get(remote) ?? [];
+        existing.push(val);
+        empty.pushRefspecsByRemote.set(remote, existing);
+      }
+    }
+    return empty;
+  } catch {
+    return empty;
   }
 }
 
@@ -292,6 +356,7 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
         }
       };
 
+      const policyRevision = exec.gitApprovals?.getPolicyRevision(ctx.repoId);
       const activePolicy = exec.getGitPolicy ? await exec.getGitPolicy() : exec.gitPolicy;
       if (activePolicy && activePolicy.runCmdGitPolicyMode !== "off") {
         const { commands: detectedGit, uninspectable } = inspectGitCommandsInShell(cmd ?? command!);
@@ -351,6 +416,13 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
             }
             return branchCache.get(dir) ?? null;
           };
+          const pushConfigCache = new Map<string, RepoPushConfigSummary>();
+          const getPushConfigForDir = async (dir: string): Promise<RepoPushConfigSummary> => {
+            if (!pushConfigCache.has(dir)) {
+              pushConfigCache.set(dir, await readGitPushConfig(dir));
+            }
+            return pushConfigCache.get(dir)!;
+          };
 
           const evaluated: Array<{
             cmd: DetectedGitCommand;
@@ -360,19 +432,64 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
 
           for (const det of detectedGit) {
             let targetBranch: string | null = det.targetBranch ?? null;
-            if (!targetBranch && !det.mayAffectProtectedBranch && (det.group === "commit" || det.group === "push" || det.group === "mergeAndDelete")) {
-              const effectiveDir = det.cwdOverride ? resolvePath(cwdAbs, det.cwdOverride) : cwdAbs;
+            let isForcePush = det.isForcePush;
+            let isDeleteBranch = det.isDeleteBranch;
+            let mayAffectProtectedBranch = Boolean(det.mayAffectProtectedBranch);
+            const effectiveDir = det.cwdOverride ? resolvePath(cwdAbs, det.cwdOverride) : cwdAbs;
+
+            // For bare `git push` with no explicit refspec, inspect repo git config for
+            // `push.default=matching`, `remote.<name>.mirror`, and `remote.<name>.push` refspecs.
+            if (det.subcommand === "push" && !targetBranch) {
+              const pushCfg = await getPushConfigForDir(effectiveDir);
+              if (pushCfg.pushDefaultMatching) {
+                mayAffectProtectedBranch = true;
+              }
+              const matchingMirror = det.remoteName
+                ? pushCfg.mirrorRemotes.has(det.remoteName)
+                : pushCfg.mirrorRemotes.size > 0;
+              if (matchingMirror) {
+                mayAffectProtectedBranch = true;
+                isForcePush = true;
+                isDeleteBranch = true;
+              }
+              const configuredRefspecs = det.remoteName
+                ? (pushCfg.pushRefspecsByRemote.get(det.remoteName) ?? [])
+                : [...pushCfg.pushRefspecsByRemote.values()].flat();
+              for (const rawRefspec of configuredRefspecs) {
+                const parsed = parsePushRefspec(rawRefspec);
+                if (parsed.isForcePush) isForcePush = true;
+                if (parsed.isDeleteBranch) isDeleteBranch = true;
+                if (
+                  parsed.isWildcard ||
+                  isProtectedBranch(parsed.targetBranch, activePolicy.protectedBranches)
+                ) {
+                  mayAffectProtectedBranch = true;
+                }
+              }
+            }
+
+            if (
+              !targetBranch &&
+              !mayAffectProtectedBranch &&
+              (det.group === "commit" || det.group === "push" || det.group === "mergeAndDelete")
+            ) {
               targetBranch = await getBranchForDir(effectiveDir);
             }
+            const effectiveCmd: DetectedGitCommand = {
+              ...det,
+              isForcePush,
+              isDeleteBranch,
+              ...(mayAffectProtectedBranch ? { mayAffectProtectedBranch: true } : {}),
+            };
             const evalRes = evaluateGitPolicy({
               policy: activePolicy,
               group: det.group,
               targetBranch,
-              isForcePush: det.isForcePush,
-              isDeleteBranch: det.isDeleteBranch,
-              ...(det.mayAffectProtectedBranch ? { mayAffectProtectedBranch: true } : {}),
+              isForcePush,
+              isDeleteBranch,
+              ...(mayAffectProtectedBranch ? { mayAffectProtectedBranch: true } : {}),
             });
-            evaluated.push({ cmd: det, targetBranch, eval: evalRes });
+            evaluated.push({ cmd: effectiveCmd, targetBranch, eval: evalRes });
           }
 
           const denied = evaluated.find((item) => item.eval.decision === "deny");
@@ -490,6 +607,7 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
                 })),
               },
               timeoutSec: activePolicy.approvalTimeoutSec,
+              ...(policyRevision !== undefined ? { expectedPolicyRevision: policyRevision } : {}),
               execute: async () => {
                 const res = await executeShellCommand();
                 return {

@@ -562,6 +562,7 @@ export function registerGitWriteTools(registerTool: ToolRegistrar, ctx: RepoCont
           };
         };
 
+        const policyRevision = exec.gitApprovals?.getPolicyRevision(ctx.repoId);
         const activePolicy = exec.getGitPolicy ? await exec.getGitPolicy() : exec.gitPolicy;
         if (activePolicy) {
           const branchRes = await runGit(ctx.root, ["rev-parse", "--abbrev-ref", "HEAD"], 4096, 4_000);
@@ -596,6 +597,7 @@ export function registerGitWriteTools(registerTool: ToolRegistrar, ctx: RepoCont
               ...(currentBranch && currentBranch !== "HEAD" ? { targetBranch: currentBranch } : {}),
               details: { paths: safePaths, message: msgTrim },
               timeoutSec: activePolicy.approvalTimeoutSec,
+              ...(policyRevision !== undefined ? { expectedPolicyRevision: policyRevision } : {}),
               execute: async () => {
                 const res = await executeCommit();
                 if (!res.ok) {

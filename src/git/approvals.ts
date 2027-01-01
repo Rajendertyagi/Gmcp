@@ -24,6 +24,7 @@ export interface RequestApprovalInput<T = unknown> {
   targetBranch?: string;
   details?: Record<string, unknown>;
   timeoutSec: number;
+  expectedPolicyRevision?: string;
   execute: () => Promise<{ summary: string; data: T }>;
 }
 
@@ -36,9 +37,15 @@ export class GitApprovalQueue {
   private readonly history: GitApprovalRecord[] = [];
   private readonly listeners = new Set<(pending: GitApprovalRecord[]) => void>();
   private readonly maxPending: number;
+  private globalPolicyRevision = 0;
+  private readonly repoPolicyRevisions = new Map<string, number>();
 
   constructor(maxPending = MAX_PENDING) {
     this.maxPending = Math.max(1, maxPending);
+  }
+
+  getPolicyRevision(repoId: string): string {
+    return `${this.globalPolicyRevision}:${this.repoPolicyRevisions.get(repoId) ?? 0}`;
   }
 
   onChange(listener: (pending: GitApprovalRecord[]) => void): () => void {
@@ -107,6 +114,22 @@ export class GitApprovalQueue {
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + timeoutMs).toISOString(),
     };
+
+    if (
+      input.expectedPolicyRevision !== undefined &&
+      input.expectedPolicyRevision !== this.getPolicyRevision(input.repoId)
+    ) {
+      record.status = "rejected";
+      record.resolvedAt = new Date(now).toISOString();
+      record.error = "Git policy changed before approval could be queued; request cancelled.";
+      this.pushHistory({ ...record });
+      return Promise.resolve({
+        approved: false,
+        status: "rejected",
+        record: { ...record },
+        error: record.error,
+      });
+    }
 
     if (this.pending.size >= this.maxPending) {
       record.status = "rejected";
@@ -230,6 +253,11 @@ export class GitApprovalQueue {
   }
 
   invalidatePending(reason: string, repoId?: string): number {
+    if (repoId) {
+      this.repoPolicyRevisions.set(repoId, (this.repoPolicyRevisions.get(repoId) ?? 0) + 1);
+    } else {
+      this.globalPolicyRevision++;
+    }
     let count = 0;
     for (const [id, entry] of this.pending.entries()) {
       if (repoId && entry.record.repoId !== repoId) continue;

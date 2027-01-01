@@ -223,4 +223,72 @@ describe("GitApprovalQueue", () => {
 
     queue.dispose();
   });
+
+  test("expectedPolicyRevision rejects stale approval creation after invalidatePending", async () => {
+    const queue = new GitApprovalQueue();
+    let executed = false;
+
+    const revBeforeRepoChange = queue.getPolicyRevision("repo-a");
+    const revRepoB = queue.getPolicyRevision("repo-b");
+
+    // Repo-a policy changes while an async caller is preparing to enqueue an approval
+    queue.invalidatePending("Repo A policy updated", "repo-a");
+
+    const staleRepoA = await queue.requestApproval({
+      repoId: "repo-a",
+      repoName: "Repo A",
+      operation: "git_push",
+      group: "push",
+      summary: "Stale push A",
+      timeoutSec: 30,
+      expectedPolicyRevision: revBeforeRepoChange,
+      execute: async () => {
+        executed = true;
+        return { summary: "should not run", data: {} };
+      },
+    });
+    expect(staleRepoA.approved).toBe(false);
+    expect(staleRepoA.status).toBe("rejected");
+    expect(staleRepoA.error).toContain("policy changed");
+    expect(executed).toBe(false);
+    expect(queue.listPending("repo-a")).toHaveLength(0);
+
+    // Unrelated repo-b revision is still valid after repo-a invalidation
+    const validRepoB = queue.requestApproval({
+      repoId: "repo-b",
+      repoName: "Repo B",
+      operation: "git_push",
+      group: "push",
+      summary: "Valid push B",
+      timeoutSec: 30,
+      expectedPolicyRevision: revRepoB,
+      execute: async () => ({ summary: "ok", data: {} }),
+    });
+    expect(queue.listPending("repo-b")).toHaveLength(1);
+
+    // Global policy invalidation bumps revision for all repos
+    const revAfterRepoAChange = queue.getPolicyRevision("repo-a");
+    queue.invalidatePending("Global policy updated");
+    await validRepoB;
+
+    const staleGlobal = await queue.requestApproval({
+      repoId: "repo-a",
+      repoName: "Repo A",
+      operation: "git_commit",
+      group: "commit",
+      summary: "Stale commit after global change",
+      timeoutSec: 30,
+      expectedPolicyRevision: revAfterRepoAChange,
+      execute: async () => {
+        executed = true;
+        return { summary: "should not run", data: {} };
+      },
+    });
+    expect(staleGlobal.approved).toBe(false);
+    expect(staleGlobal.status).toBe("rejected");
+    expect(executed).toBe(false);
+    expect(queue.listPending()).toHaveLength(0);
+
+    queue.dispose();
+  });
 });
