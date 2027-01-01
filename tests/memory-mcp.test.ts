@@ -14,6 +14,7 @@ import { DEFAULT_BOOTSTRAP_CONFIG, saveBootstrapConfig } from "../src/store/boot
 import { acquireDataDirLock, GmcpDatabase, type DataDirLock } from "../src/store/database.ts";
 import { GmcpRuntime } from "../src/store/runtime.ts";
 import { parseMemoryDateInput } from "../src/mcp/tools/memory.ts";
+import { serializeWithinUtf8Budget } from "../src/mcp/tools/memory/format.ts";
 import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
 const tempDirs: string[] = [];
@@ -600,6 +601,7 @@ describe("M3: Native AI Memory MCP Tools", () => {
     const fakeKey = "sk-proj-TestSecretValue9876543210abcdef";
     const fakeTitle = "SecretTitleMarker_NoLog";
     const fakeQuery = "UniqueQueryText_NoLog";
+    const unvalidatedId = "unvalidated-id-leak-marker-999";
 
     const rejected = await mcpCall(fx.base, "/mcp/repo-a", "memory_remember", {
       layer: "semantic",
@@ -614,17 +616,38 @@ describe("M3: Native AI Memory MCP Tools", () => {
     const searchCall = await mcpCall(fx.base, "/mcp/repo-a", "memory_search", { query: fakeQuery });
     expect(searchCall.isError).toBe(false);
 
+    // Arbitrary unvalidated IDs must never appear in error messages, audit log, or event bus
+    const badInspect = await mcpCall(fx.base, "/mcp/repo-a", "memory_inspect", { id: unvalidatedId });
+    expect(badInspect.isError).toBe(true);
+    expect(badInspect.text).toContain("MEMORY_NOT_FOUND");
+    expect(badInspect.text).not.toContain(unvalidatedId);
+
+    const badUpdate = await mcpCall(fx.base, "/mcp/repo-a", "memory_update", {
+      id: unvalidatedId,
+      title: "Updated",
+    });
+    expect(badUpdate.isError).toBe(true);
+    expect(badUpdate.text).toContain("MEMORY_NOT_FOUND");
+    expect(badUpdate.text).not.toContain(unvalidatedId);
+
+    const badForget = await mcpCall(fx.base, "/mcp/repo-a", "memory_forget", { id: unvalidatedId });
+    expect(badForget.isError).toBe(true);
+    expect(badForget.text).toContain("MEMORY_NOT_FOUND");
+    expect(badForget.text).not.toContain(unvalidatedId);
+
     await fx.runtime.stores.audit.flush();
     const auditDump = await fx.runtime.stores.audit.tail(65_536);
     expect(auditDump).not.toContain(fakeKey);
     expect(auditDump).not.toContain(fakeTitle);
     expect(auditDump).not.toContain(fakeQuery);
+    expect(auditDump).not.toContain(unvalidatedId);
 
     const toolEvents = fx.runtime.stores.events.getGlobalRecentTools(50);
     const eventsDump = JSON.stringify(toolEvents);
     expect(eventsDump).not.toContain(fakeKey);
     expect(eventsDump).not.toContain(fakeTitle);
     expect(eventsDump).not.toContain(fakeQuery);
+    expect(eventsDump).not.toContain(unvalidatedId);
   });
 
   test("8. MCP discovery (/mcp, /mcp/ro, /mcp/:repoId, /mcp/:repoId/ro), exact annotations, and WebUI Memory group", async () => {
@@ -855,6 +878,32 @@ describe("M3: Native AI Memory MCP Tools", () => {
     expect(packed.truncated).toBe(true);
     expect(packed.charCount).toBeLessThanOrEqual(600);
     expect(packed.byteCount).toBeLessThanOrEqual(MEMORY_MAX_CONTEXT_BYTES);
+
+    // Final serialized memory_context payload must enforce requested maxChars alongside UTF-8 byte cap
+    const tightContext = await mcpCall(fx.base, "/mcp/repo-a", "memory_context", {
+      query: "Chain Entry",
+      maxChars: 500,
+    });
+    expect(tightContext.isError).toBe(false);
+    const tightPayload = tightContext.contentBlocks[0]!.text!;
+    expect(tightPayload.length).toBeLessThanOrEqual(500);
+    expect(Buffer.byteLength(tightPayload, "utf8")).toBeLessThanOrEqual(MEMORY_MAX_CONTEXT_BYTES);
+    expect(tightContext.parsed?.truncated).toBe(true);
+
+    // Direct serializer check: maxChars trims items even when well under maxBytes
+    const boundedByChars = serializeWithinUtf8Budget({
+      items: [
+        { id: "a", text: "x".repeat(40) },
+        { id: "b", text: "y".repeat(40) },
+        { id: "c", text: "z".repeat(40) },
+      ],
+      maxBytes: MEMORY_MAX_CONTEXT_BYTES,
+      maxChars: 120,
+      buildEnvelope: (items, truncated) => ({ ok: true, count: items.length, truncated, items }),
+    });
+    expect(boundedByChars.payload.length).toBeLessThanOrEqual(120);
+    expect(boundedByChars.truncated).toBe(true);
+    expect(boundedByChars.count).toBeLessThan(3);
   });
 
   test("10. G9 benchmark on 10,000-entry multi-repo corpus: indexed query plan and warm recall/context/write latencies", async () => {

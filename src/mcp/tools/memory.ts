@@ -93,15 +93,18 @@ export function registerMemoryReadTools(
         validateMemoryAccess(exec, ctx, "memory_context");
         const store = getLiveMemoryStore(exec);
         const target = resolveScopeTarget(ctx);
+        const effectiveMaxChars =
+          maxChars ?? exec.getMemoryPolicy?.().defaultMaxChars ?? DEFAULT_MEMORY_POLICY.defaultMaxChars;
         const pack = store.context(target, {
           ...(query !== undefined ? { query } : {}),
           includeGlobal,
-          ...(maxChars !== undefined ? { maxChars } : {}),
+          maxChars: effectiveMaxChars,
           limit,
         });
         const { payload, count } = serializeWithinUtf8Budget({
           items: pack.items,
           initialTruncated: pack.truncated,
+          maxChars: effectiveMaxChars,
           buildEnvelope: (items, truncated) => ({
             ok: true,
             repoId: ctx.repoId,
@@ -199,7 +202,7 @@ export function registerMemoryReadTools(
     },
     async ({ id, includeHistory, historyLimit, includeGlobal }) => {
       const started = Date.now();
-      const summary = `memory_inspect (id=${id.slice(0, 36)}, history=${includeHistory})`;
+      const summary = `memory_inspect (history=${includeHistory})`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "memory_inspect", summary });
       try {
         validateMemoryAccess(exec, ctx, "memory_inspect");
@@ -216,7 +219,7 @@ export function registerMemoryReadTools(
           res.history,
           res.historyTruncated,
         );
-        await auditTool(exec, ctx, "memory_inspect", started, true, summary);
+        await auditTool(exec, ctx, "memory_inspect", started, true, `${summary} id=${res.entry.id}`);
         return textResult(payload);
       } catch (err) {
         const msg = formatMemoryError(err);
@@ -318,7 +321,7 @@ export function registerMemoryWriteTools(
     },
     async ({ id, layer, kind, title, content, tags, entity, sourceRef, confidence, importance, eventAt, expiresAt }) => {
       const started = Date.now();
-      const summary = `memory_update (id=${id.slice(0, 36)})`;
+      const summary = "memory_update";
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "memory_update", summary });
       try {
         validateMemoryAccess(exec, ctx, "memory_update");
@@ -353,7 +356,7 @@ export function registerMemoryWriteTools(
           "memory_update",
           started,
           true,
-          `${summary} newId=${res.entry.id} unchanged=${res.unchanged}`,
+          `${summary} id=${res.entry.id} unchanged=${res.unchanged}`,
         );
         return textResult(
           JSON.stringify({
@@ -389,7 +392,7 @@ export function registerMemoryWriteTools(
     },
     async ({ id }) => {
       const started = Date.now();
-      const summary = `memory_forget (id=${id.slice(0, 36)})`;
+      const summary = "memory_forget";
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "memory_forget", summary });
       try {
         validateMemoryAccess(exec, ctx, "memory_forget");
@@ -404,7 +407,7 @@ export function registerMemoryWriteTools(
           "memory_forget",
           started,
           true,
-          `${summary} alreadyForgotten=${res.alreadyForgotten}`,
+          `${summary} id=${res.entry.id} alreadyForgotten=${res.alreadyForgotten}`,
         );
         return textResult(
           JSON.stringify({

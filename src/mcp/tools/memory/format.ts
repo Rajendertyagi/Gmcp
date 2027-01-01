@@ -20,38 +20,55 @@ export function sliceWithoutSplitSurrogate(text: string, maxCodeUnits: number): 
 }
 
 /**
- * Single O(N) UTF-8 budget serializer shared by memory_context, memory_search, and memory_inspect.
- * Serializes each list item once and accumulates UTF-8 bytes against the remaining envelope budget
- * so the final JSON payload is guaranteed <= maxBytes.
+ * Single O(N) UTF-8 byte (and optional character) budget serializer shared by
+ * memory_context, memory_search, and memory_inspect.
+ * Serializes each list item once and accumulates UTF-8 bytes (and UTF-16 code units
+ * when maxChars is set) against the remaining envelope budget so the final JSON
+ * payload is guaranteed <= maxBytes and (when specified) <= maxChars.
  */
 export function serializeWithinUtf8Budget<T>(options: {
   items: readonly T[];
   initialTruncated?: boolean;
   maxBytes?: number;
+  maxChars?: number;
   buildEnvelope: (included: T[], truncated: boolean) => Record<string, unknown>;
 }): { payload: string; count: number; truncated: boolean } {
   const maxBytes = options.maxBytes ?? MEMORY_MAX_CONTEXT_BYTES;
-  // Reserve worst-case envelope overhead (truncated: true + max digits for count)
-  const emptyWorstCase = JSON.stringify(options.buildEnvelope([], true));
-  const countSlackBytes = Math.max(2, String(options.items.length).length);
-  const baseBytes = Buffer.byteLength(emptyWorstCase, "utf8") + countSlackBytes;
+  const maxChars = options.maxChars;
+  // Reserve worst-case envelope overhead (`truncated: false` is 5 chars vs `true` 4 chars + max digits for count)
+  const emptyWorstCase = JSON.stringify(options.buildEnvelope([], false));
+  const countSlack = Math.max(2, String(options.items.length).length);
+  const baseBytes = Buffer.byteLength(emptyWorstCase, "utf8") + countSlack;
+  const baseChars = emptyWorstCase.length + countSlack;
 
   const included: T[] = [];
   let usedBytes = baseBytes;
+  let usedChars = baseChars;
   let truncated = options.initialTruncated ?? false;
 
   for (const item of options.items) {
-    const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8") + (included.length > 0 ? 1 : 0);
-    if (usedBytes + itemBytes > maxBytes) {
+    const itemJson = JSON.stringify(item);
+    const sep = included.length > 0 ? 1 : 0;
+    const itemBytes = Buffer.byteLength(itemJson, "utf8") + sep;
+    const itemChars = itemJson.length + sep;
+    if (
+      usedBytes + itemBytes > maxBytes ||
+      (maxChars !== undefined && usedChars + itemChars > maxChars)
+    ) {
       truncated = true;
       break;
     }
     included.push(item);
     usedBytes += itemBytes;
+    usedChars += itemChars;
   }
 
+  const exceedsBudget = (text: string): boolean =>
+    Buffer.byteLength(text, "utf8") > maxBytes ||
+    (maxChars !== undefined && text.length > maxChars);
+
   let payload = JSON.stringify(options.buildEnvelope(included, truncated));
-  while (included.length > 0 && Buffer.byteLength(payload, "utf8") > maxBytes) {
+  while (included.length > 0 && exceedsBudget(payload)) {
     included.pop();
     truncated = true;
     payload = JSON.stringify(options.buildEnvelope(included, truncated));

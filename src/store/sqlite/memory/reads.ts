@@ -63,13 +63,13 @@ export function inspectMemory(
     }
   }
   if (!found) {
-    throw new MemoryError("MEMORY_NOT_FOUND", `Memory "${id}" not found.`);
+    throw new MemoryError("MEMORY_NOT_FOUND", "Memory entry not found.");
   }
 
   const allowInactive = Boolean(options?.includeHistory || options?.includeInactive);
   const isExpired = found.expires_ms !== null && found.expires_ms <= ts;
   if (!allowInactive && (found.status !== "active" || isExpired)) {
-    throw new MemoryError("MEMORY_NOT_FOUND", `Memory "${id}" not found.`);
+    throw new MemoryError("MEMORY_NOT_FOUND", "Memory entry not found.");
   }
 
   const history: MemoryRecord[] = [];

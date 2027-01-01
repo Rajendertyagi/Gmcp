@@ -264,7 +264,7 @@ export async function updateMemory(
         )
         .get(target.scopeKey, expectedCurrentId);
       if (!currentRow) {
-        throw new MemoryError("MEMORY_NOT_FOUND", `Memory "${expectedCurrentId}" not found in scope.`);
+        throw new MemoryError("MEMORY_NOT_FOUND", "Memory entry not found in scope.");
       }
       if (currentRow.status !== "active") {
         throw new MemoryError(
@@ -438,7 +438,7 @@ export async function forgetMemory(
         )
         .get(target.scopeKey, expectedCurrentId);
       if (!row) {
-        throw new MemoryError("MEMORY_NOT_FOUND", `Memory "${expectedCurrentId}" not found in scope.`);
+        throw new MemoryError("MEMORY_NOT_FOUND", "Memory entry not found in scope.");
       }
       if (row.status === "forgotten") {
         return { entry: rowToRecord(row), alreadyForgotten: true };
@@ -446,7 +446,7 @@ export async function forgetMemory(
       if (row.status === "superseded") {
         throw new MemoryError(
           "MEMORY_CONFLICT",
-          `Memory "${expectedCurrentId}" is already superseded; forget the current active version instead.`,
+          `Memory "${row.id}" is already superseded; forget the current active version instead.`,
         );
       }
 
@@ -456,7 +456,7 @@ export async function forgetMemory(
         )
         .get(ts, target.scopeKey, expectedCurrentId);
       if (!updated) {
-        throw new MemoryError("MEMORY_NOT_FOUND", `Memory "${expectedCurrentId}" not found in scope.`);
+        throw new MemoryError("MEMORY_NOT_FOUND", "Memory entry not found in scope.");
       }
       return { entry: rowToRecord(updated), alreadyForgotten: false };
     }),
