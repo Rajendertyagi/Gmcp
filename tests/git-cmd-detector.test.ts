@@ -6,6 +6,7 @@ import { detectGitCommandsInShell, inspectGitCommandsInShell } from "../src/git/
 import { GitApprovalQueue } from "../src/git/approvals.ts";
 import { DEFAULT_GIT_POLICY, type GitPolicyConfig } from "../src/git/types.ts";
 import { registerCmdTools } from "../src/mcp/tools/cmd.ts";
+import { registerGitWriteTools } from "../src/mcp/tools/git.ts";
 import { registerProcManageTools } from "../src/mcp/tools/proc.ts";
 import type { ToolExecContext, ToolRegistrar } from "../src/mcp/tools/index.ts";
 import type { ToolResult } from "../src/mcp/tools/shared.ts";
@@ -929,6 +930,118 @@ describe("run_cmd unified git policy integration", () => {
       expect(JSON.parse((restartRes.content[0] as { text: string }).text).rule).toBe("forcePush");
     } finally {
       await procManage({ action: "stop", processId: procId });
+      localApprovals.dispose();
+    }
+  });
+
+  test("detects branch switches and enforces post-switch protectedPush/protectedCommit in chained run_cmd", async () => {
+    const swMain = detectGitCommandsInShell("git switch main");
+    expect(swMain).toHaveLength(1);
+    expect(swMain[0]!.switchesBranch).toBe(true);
+    expect(swMain[0]!.targetBranch).toBe("main");
+
+    const coCreate = detectGitCommandsInShell("git checkout -B main");
+    expect(coCreate).toHaveLength(1);
+    expect(coCreate[0]!.switchesBranch).toBe(true);
+    expect(coCreate[0]!.targetBranch).toBe("main");
+
+    const swPrev = detectGitCommandsInShell("git switch -");
+    expect(swPrev).toHaveLength(1);
+    expect(swPrev[0]!.switchesBranch).toBe(true);
+    expect(swPrev[0]!.targetBranch).toBeUndefined();
+
+    const fileCo = detectGitCommandsInShell("git checkout -- README.md");
+    expect(fileCo).toHaveLength(1);
+    expect(fileCo[0]!.switchesBranch).toBeUndefined();
+
+    const git = (args: string[]) => {
+      const r = Bun.spawnSync(["git", ...args], { cwd: tempDir, stdout: "pipe", stderr: "pipe" });
+      expect(r.exitCode).toBe(0);
+    };
+    git(["init", "-b", "feat/x"]);
+
+    const hPush = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      localBranch: "allow",
+      push: "allow",
+      protectedPush: "deny",
+      runCmdGitPolicyMode: "enforce",
+    });
+
+    const resSwitchPush = await hPush.runCmd({ command: "git switch main && git push origin" });
+    expect(resSwitchPush.isError).toBe(true);
+    expect(JSON.parse((resSwitchPush.content[0] as { text: string }).text).rule).toBe("protectedPush");
+
+    const resCheckoutPush = await hPush.runCmd({ command: "git checkout main && git push" });
+    expect(resCheckoutPush.isError).toBe(true);
+    expect(JSON.parse((resCheckoutPush.content[0] as { text: string }).text).rule).toBe("protectedPush");
+
+    const resSwitchPrevPush = await hPush.runCmd({ command: "git switch - && git push origin" });
+    expect(resSwitchPrevPush.isError).toBe(true);
+    expect(JSON.parse((resSwitchPrevPush.content[0] as { text: string }).text).rule).toBe("protectedPush");
+
+    const hCommit = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      localBranch: "allow",
+      commit: "allow",
+      protectedCommit: "deny",
+      runCmdGitPolicyMode: "enforce",
+    });
+
+    const resCreateCommit = await hCommit.runCmd({ command: 'git checkout -B main && git commit -m "wip"' });
+    expect(resCreateCommit.isError).toBe(true);
+    expect(JSON.parse((resCreateCommit.content[0] as { text: string }).text).rule).toBe("protectedCommit");
+  });
+
+  test("git_commit enforces protectedCommit on an unborn protected branch", async () => {
+    const git = (args: string[]) => {
+      const r = Bun.spawnSync(["git", ...args], { cwd: tempDir, stdout: "pipe", stderr: "pipe" });
+      expect(r.exitCode).toBe(0);
+    };
+    git(["init", "-b", "main"]);
+    await Bun.write(join(tempDir, "README.md"), "# Unborn repo\n");
+
+    let gitCommitHandler: ((args: Record<string, unknown>) => Promise<ToolResult>) | null = null;
+    const registerTool = ((name: string, _meta: unknown, handler: unknown) => {
+      if (name === "git_commit") {
+        gitCommitHandler = handler as (args: Record<string, unknown>) => Promise<ToolResult>;
+      }
+      return {};
+    }) as unknown as ToolRegistrar;
+    const ctx: RepoContext = {
+      repoId: "test-repo",
+      repoName: "Test Repo",
+      root: tempDir,
+      profile: "power",
+      readOnly: false,
+      allowWrite: true,
+      allowShell: true,
+    };
+    const localApprovals = new GitApprovalQueue();
+    const exec: ToolExecContext = {
+      requestId: "req-unborn-commit-1",
+      gitPolicy: {
+        ...DEFAULT_GIT_POLICY,
+        commit: "allow",
+        protectedCommit: "deny",
+      },
+      gitApprovals: localApprovals,
+    };
+    registerGitWriteTools(registerTool, ctx, limits, exec);
+    if (!gitCommitHandler) throw new Error("git_commit not registered");
+    const gitCommit = gitCommitHandler as (args: Record<string, unknown>) => Promise<ToolResult>;
+
+    try {
+      const res = await gitCommit({ paths: ["README.md"], message: "Initial commit" });
+      expect(res.isError).toBe(true);
+      const body = JSON.parse((res.content[0] as { text: string }).text) as {
+        policyBlocked: boolean;
+        error: string;
+      };
+      expect(body.policyBlocked).toBe(true);
+      expect(body.error).toContain("main");
+      expect(body.error.toLowerCase()).toContain("protected");
+    } finally {
       localApprovals.dispose();
     }
   });

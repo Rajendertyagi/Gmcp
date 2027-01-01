@@ -193,6 +193,10 @@ export async function enforceShellGitPolicy(
     targetBranch: string | null;
     eval: GitPolicyEvalResult;
   }> = [];
+  // Track in-chain branch switches (e.g. `git switch main && git push`) per effective directory
+  // so subsequent branch-dependent commands evaluate against the post-switch branch.
+  const simulatedBranchByDir = new Map<string, string>();
+  const unknownBranchSwitchDirs = new Set<string>();
 
   for (const det of detectedGit) {
     let targetBranch: string | null = det.targetBranch ?? null;
@@ -238,7 +242,13 @@ export async function enforceShellGitPolicy(
       !mayAffectProtectedBranch &&
       (det.group === "commit" || det.group === "push" || det.group === "mergeAndDelete")
     ) {
-      targetBranch = await getBranchForDir(effectiveDir);
+      if (unknownBranchSwitchDirs.has(effectiveDir)) {
+        mayAffectProtectedBranch = true;
+      } else if (simulatedBranchByDir.has(effectiveDir)) {
+        targetBranch = simulatedBranchByDir.get(effectiveDir)!;
+      } else {
+        targetBranch = await getBranchForDir(effectiveDir);
+      }
     }
     const effectiveCmd: DetectedGitCommand = {
       ...det,
@@ -255,6 +265,16 @@ export async function enforceShellGitPolicy(
       ...(mayAffectProtectedBranch ? { mayAffectProtectedBranch: true } : {}),
     });
     evaluated.push({ cmd: effectiveCmd, targetBranch, eval: evalRes });
+
+    if (det.switchesBranch) {
+      if (det.targetBranch) {
+        unknownBranchSwitchDirs.delete(effectiveDir);
+        simulatedBranchByDir.set(effectiveDir, det.targetBranch);
+      } else {
+        simulatedBranchByDir.delete(effectiveDir);
+        unknownBranchSwitchDirs.add(effectiveDir);
+      }
+    }
   }
 
   const denied = evaluated.find((item) => item.eval.decision === "deny");

@@ -565,7 +565,7 @@ export function registerGitWriteTools(registerTool: ToolRegistrar, ctx: RepoCont
         const policyRevision = exec.gitApprovals?.getPolicyRevision(ctx.repoId);
         const activePolicy = exec.getGitPolicy ? await exec.getGitPolicy() : exec.gitPolicy;
         if (activePolicy) {
-          const branchRes = await runGit(ctx.root, ["rev-parse", "--abbrev-ref", "HEAD"], 4096, 4_000);
+          const branchRes = await runGit(ctx.root, ["symbolic-ref", "--short", "HEAD"], 4096, 4_000);
           const currentBranch = branchRes.ok ? branchRes.stdout.trim() : null;
           const check = evaluateGitPolicy({
             policy: activePolicy,
@@ -599,7 +599,7 @@ export function registerGitWriteTools(registerTool: ToolRegistrar, ctx: RepoCont
               timeoutSec: activePolicy.approvalTimeoutSec,
               ...(policyRevision !== undefined ? { expectedPolicyRevision: policyRevision } : {}),
               execute: async () => {
-                const branchNowRes = await runGit(ctx.root, ["rev-parse", "--abbrev-ref", "HEAD"], 4096, 4_000);
+                const branchNowRes = await runGit(ctx.root, ["symbolic-ref", "--short", "HEAD"], 4096, 4_000);
                 const branchNow = branchNowRes.ok ? branchNowRes.stdout.trim() : null;
                 if (branchNow !== currentBranch) {
                   throw new Error(

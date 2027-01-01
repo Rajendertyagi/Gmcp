@@ -8,6 +8,8 @@ export interface DetectedGitCommand {
   isForcePush: boolean;
   isDeleteBranch: boolean;
   mayAffectProtectedBranch?: boolean;
+  /** True when the command switches HEAD to another branch (e.g. git switch / checkout / symbolic-ref HEAD) */
+  switchesBranch?: boolean;
   remoteName?: string;
   targetBranch?: string;
   cwdOverride?: string;
@@ -762,6 +764,97 @@ function analyzeBranch(
   ];
 }
 
+const GIT_SWITCH_OTHER_VALUE_FLAGS = new Set(["--conflict", "--pathspec-from-file"]);
+
+function analyzeBranchSwitch(
+  subcommand: "switch" | "checkout",
+  subArgs: string[],
+  raw: string,
+  cwdOverride?: string,
+): DetectedGitCommand[] {
+  let createdBranch: string | undefined;
+  let isDetach = false;
+  let sawDoubleDash = false;
+  let sawPrevBranchDash = false;
+  const positionalsBeforeDoubleDash: string[] = [];
+
+  for (let i = 0; i < subArgs.length; i++) {
+    const tok = subArgs[i]!;
+    if (tok === "--") {
+      sawDoubleDash = true;
+      break;
+    }
+    if (tok === "-") {
+      sawPrevBranchDash = true;
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      if (tok === "-d" || tok === "--detach") {
+        isDetach = true;
+        continue;
+      }
+      if (subcommand === "switch") {
+        if (tok === "-c" || tok === "-C" || tok === "--create" || tok === "--force-create" || tok === "--orphan") {
+          createdBranch = subArgs[i + 1];
+          i++;
+          continue;
+        }
+        if (tok.startsWith("--create=") || tok.startsWith("--force-create=") || tok.startsWith("--orphan=")) {
+          createdBranch = tok.slice(tok.indexOf("=") + 1) || undefined;
+          continue;
+        }
+        if ((tok.startsWith("-c") || tok.startsWith("-C")) && tok.length > 2) {
+          createdBranch = tok.slice(2);
+          continue;
+        }
+      } else {
+        if (tok === "-b" || tok === "-B" || tok === "--orphan") {
+          createdBranch = subArgs[i + 1];
+          i++;
+          continue;
+        }
+        if (tok.startsWith("--orphan=")) {
+          createdBranch = tok.slice("--orphan=".length) || undefined;
+          continue;
+        }
+        if ((tok.startsWith("-b") || tok.startsWith("-B")) && tok.length > 2) {
+          createdBranch = tok.slice(2);
+          continue;
+        }
+      }
+      if (GIT_SWITCH_OTHER_VALUE_FLAGS.has(tok)) {
+        i++;
+      }
+      continue;
+    }
+    positionalsBeforeDoubleDash.push(tok);
+  }
+
+  // `git checkout -- <path>` or `git checkout <tree-ish> -- <path>` restores files without switching HEAD.
+  const isFileCheckoutOnly = subcommand === "checkout" && sawDoubleDash && !createdBranch;
+  const switchesBranch =
+    !isFileCheckoutOnly &&
+    (Boolean(createdBranch) || sawPrevBranchDash || isDetach || positionalsBeforeDoubleDash.length > 0);
+
+  const rawTarget = createdBranch ?? (sawPrevBranchDash || isDetach ? undefined : positionalsBeforeDoubleDash[0]);
+  const isSymbolicOrRelative =
+    !rawTarget || rawTarget === "-" || rawTarget.startsWith("@") || rawTarget.toUpperCase() === "HEAD";
+
+  return [
+    {
+      subcommand,
+      group: "localBranch",
+      args: [subcommand, ...subArgs],
+      raw,
+      isForcePush: false,
+      isDeleteBranch: false,
+      ...(switchesBranch ? { switchesBranch: true } : {}),
+      ...(switchesBranch && !isSymbolicOrRelative && rawTarget ? { targetBranch: rawTarget } : {}),
+      ...(cwdOverride ? { cwdOverride } : {}),
+    },
+  ];
+}
+
 function classifyGitSegment(tokens: string[]): DetectedGitCommand[] {
   const gitTokens = stripLeadingWrappers(tokens);
   if (gitTokens.length === 0) return [];
@@ -846,6 +939,10 @@ function classifyGitSegment(tokens: string[]): DetectedGitCommand[] {
 
   if (subcommand === "branch") {
     return analyzeBranch(subArgs, raw, cwdOverride);
+  }
+
+  if (subcommand === "switch" || subcommand === "checkout") {
+    return analyzeBranchSwitch(subcommand, subArgs, raw, cwdOverride);
   }
 
   if (subcommand === "merge" || subcommand === "rebase") {
