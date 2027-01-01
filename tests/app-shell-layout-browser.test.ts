@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { findDebugBrowserBinary } from "../src/util/cdp-client.ts";
@@ -8,6 +8,7 @@ import { findDebugBrowserBinary } from "../src/util/cdp-client.ts";
 const DIST_HTML_PATH = path.resolve(import.meta.dir, "..", "web", "dist", "index.html");
 const BROWSER_BIN = findDebugBrowserBinary("chrome");
 const HAS_BROWSER = Boolean(BROWSER_BIN);
+const G5_CAPTURE_DIR = process.env.GMCP_CAPTURE_G5_DIR ? path.resolve(process.env.GMCP_CAPTURE_G5_DIR) : null;
 
 const LONG_REPO_ID = "enterprise-monorepo-long-repo-id";
 const LONG_REPO_NAME =
@@ -22,16 +23,16 @@ const VIEWPORTS = [
   { name: "narrow-1024x600", width: 1024, height: 600 },
 ] as const;
 
-const ROUTES: ReadonlyArray<{ path: string; variant: "fluid" | "form" | "full" }> = [
-  { path: "/admin", variant: "fluid" },
-  { path: "/admin/repos", variant: "fluid" },
-  { path: `/admin/repos/${encodeURIComponent(LONG_REPO_ID)}`, variant: "full" },
-  { path: "/admin/tools", variant: "fluid" },
-  { path: "/admin/activity", variant: "fluid" },
-  { path: "/admin/tunnel", variant: "form" },
-  { path: "/admin/auth", variant: "fluid" },
-  { path: "/admin/theme", variant: "fluid" },
-  { path: "/admin/settings", variant: "form" },
+const ROUTES: ReadonlyArray<{ slug: string; path: string; variant: "fluid" | "form" | "full" }> = [
+  { slug: "overview", path: "/admin", variant: "fluid" },
+  { slug: "repos", path: "/admin/repos", variant: "fluid" },
+  { slug: "workspace", path: `/admin/repos/${encodeURIComponent(LONG_REPO_ID)}`, variant: "full" },
+  { slug: "tools", path: "/admin/tools", variant: "fluid" },
+  { slug: "activity", path: "/admin/activity", variant: "fluid" },
+  { slug: "tunnel", path: "/admin/tunnel", variant: "form" },
+  { slug: "clients-auth", path: "/admin/auth", variant: "fluid" },
+  { slug: "theme", path: "/admin/theme", variant: "fluid" },
+  { slug: "settings", path: "/admin/settings", variant: "form" },
 ];
 
 const WORKSPACE_TABS = ["File", "Tools", "Active", "Outputs", "Diffs", "Goals", "Preview", "Memory"] as const;
@@ -62,6 +63,7 @@ class ShellCdpBrowser {
         "--disable-extensions",
         "--disable-background-networking",
         "--disable-sync",
+        ...(process.env.GMCP_CHROME_NO_SANDBOX === "1" ? ["--no-sandbox", "--disable-gpu"] : []),
         "--window-size=1440,900",
         "about:blank",
       ],
@@ -269,6 +271,14 @@ class ShellCdpBrowser {
 
   async moveMouse(x: number, y: number): Promise<void> {
     await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: Math.round(x), y: Math.round(y) }, this.sessionId);
+  }
+
+  async captureScreenshot(filePath: string): Promise<void> {
+    const res = await this.send("Page.captureScreenshot", { format: "png", fromSurface: true }, this.sessionId);
+    const data = typeof res.data === "string" ? res.data : "";
+    if (!data) throw new Error(`Empty screenshot data for ${filePath}`);
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, Buffer.from(data, "base64"));
   }
 
   async close(): Promise<void> {
@@ -967,6 +977,10 @@ describeBrowser("AppShell Layout & Overflow Regressions (Headless CDP)", () => {
         expect(browser.consoleErrors, `${vp.name} ${route.path}: consoleErrors`).toEqual([]);
         assertShellMetrics(metrics, `${vp.name} ${route.path}`, route.variant, "expanded");
 
+        if (G5_CAPTURE_DIR) {
+          await browser.captureScreenshot(path.join(G5_CAPTURE_DIR, `${vp.name}__${route.slug}.png`));
+        }
+
         if (route.path === "/admin/settings") {
           expect(metrics.settingsRowCols.length, `${vp.name} /admin/settings: expected SettingsRow elements`).toBeGreaterThan(0);
           const expectedCols = metrics.pageWidth >= 896 ? 2 : 1;
@@ -1024,26 +1038,33 @@ describeBrowser("AppShell Layout & Overflow Regressions (Headless CDP)", () => {
     const reloadedMetrics = await measureLayout(browser);
     assertShellMetrics(reloadedMetrics, "reloaded /admin/settings [collapsed]", "form", "collapsed");
 
-    // Verify every collapsed nav link has exact aria-label and active link has aria-current="page"
+    // Verify every collapsed nav link (8 main + 13 workspace shortcuts) has exact aria-label and active link has aria-current="page"
     const navMeta = await browser.evalJson<{
       count: number;
+      workspaceCount: number;
       missingAriaLabel: number;
       activeCurrentLabels: string[];
       labels: string[];
+      workspaceLabels: string[];
     }>(`
       const links = Array.from(document.querySelectorAll("aside nav a"));
+      const workspaceLinks = links.filter((a) => (a.getAttribute("href") || "").startsWith("/admin/repos/"));
       return {
         count: links.length,
+        workspaceCount: workspaceLinks.length,
         missingAriaLabel: links.filter((a) => !a.getAttribute("aria-label")).length,
         activeCurrentLabels: links.filter((a) => a.getAttribute("aria-current") === "page").map((a) => a.getAttribute("aria-label") || ""),
         labels: links.map((a) => a.getAttribute("aria-label") || ""),
+        workspaceLabels: workspaceLinks.map((a) => a.getAttribute("aria-label") || ""),
       };
     `);
-    expect(navMeta.count).toBeGreaterThanOrEqual(8);
+    expect(navMeta.workspaceCount).toBe(13);
+    expect(navMeta.count).toBe(21);
     expect(navMeta.missingAriaLabel).toBe(0);
     expect(navMeta.activeCurrentLabels).toEqual(["Settings"]);
+    expect(navMeta.workspaceLabels).toContain(LONG_REPO_NAME);
 
-    // Hover a collapsed nav link -> opens Radix tooltip -> Escape dismisses it
+    // Hover a collapsed main nav link -> opens Radix tooltip -> Escape dismisses it
     const firstLinkRect = await browser.evalJson<{ x: number; y: number; label: string }>(`
       const a = document.querySelector("aside nav a");
       const r = a.getBoundingClientRect();
@@ -1063,25 +1084,52 @@ describeBrowser("AppShell Layout & Overflow Regressions (Headless CDP)", () => {
     await browser.dispatchKey("Escape", "Escape", 27);
     await browser.waitFor(`!document.querySelector("[role='tooltip']")`, 3_000, "Escape dismisses hover tooltip");
 
+    // Hover a collapsed workspace shortcut -> opens Radix tooltip with repo name -> Escape dismisses it
+    const workspaceLinkRect = await browser.evalJson<{ x: number; y: number; label: string }>(`
+      const a = document.querySelector("aside nav a[href^='/admin/repos/']");
+      a.scrollIntoView({ block: "center" });
+      const r = a.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, label: a.getAttribute("aria-label") || "" };
+    `);
+    await browser.moveMouse(workspaceLinkRect.x, workspaceLinkRect.y);
+    await browser.waitFor(
+      `Boolean(document.querySelector("[role='tooltip']"))`,
+      3_000,
+      "hover Radix tooltip on collapsed workspace shortcut",
+    );
+    const wsTooltipText = await browser.evalJson<string>(
+      `return (document.querySelector("[role='tooltip']")?.textContent || "").trim();`,
+    );
+    expect(wsTooltipText).toContain(workspaceLinkRect.label);
+
+    if (G5_CAPTURE_DIR) {
+      await browser.captureScreenshot(path.join(G5_CAPTURE_DIR, "laptop-1280x720__collapsed-workspace-tooltip.png"));
+    }
+
+    await browser.dispatchKey("Escape", "Escape", 27);
+    await browser.waitFor(`!document.querySelector("[role='tooltip']")`, 3_000, "Escape dismisses workspace hover tooltip");
+
     // Move mouse away before testing keyboard Tab + focus tooltip
     await browser.moveMouse(600, 400);
     await Bun.sleep(100);
 
-    // Keyboard Tab reaches every collapsed nav link and keyboard focus opens tooltip
+    // Keyboard Tab reaches every collapsed nav link (main + workspace) and keyboard focus opens tooltip
     await browser.evalJson(`document.body.focus();`);
     const focusedNavLabels = new Set<string>();
     let sawFocusTooltip = false;
-    for (let step = 0; step < navMeta.count + 12; step++) {
+    let sawWorkspaceFocusTooltip = false;
+    for (let step = 0; step < navMeta.count + 16; step++) {
       await browser.dispatchKey("Tab", "Tab", 9);
       await Bun.sleep(30);
-      const activeInfo = await browser.evalJson<{ inAsideNav: boolean; label: string }>(`
+      const activeInfo = await browser.evalJson<{ inAsideNav: boolean; isWorkspace: boolean; label: string }>(`
         const el = document.activeElement;
         const inAsideNav = Boolean(el && el.matches("aside nav a"));
-        return { inAsideNav, label: inAsideNav ? (el.getAttribute("aria-label") || "") : "" };
+        const isWorkspace = Boolean(inAsideNav && (el.getAttribute("href") || "").startsWith("/admin/repos/"));
+        return { inAsideNav, isWorkspace, label: inAsideNav ? (el.getAttribute("aria-label") || "") : "" };
       `);
       if (activeInfo.inAsideNav && activeInfo.label) {
         focusedNavLabels.add(activeInfo.label);
-        if (!sawFocusTooltip) {
+        if (!sawFocusTooltip || (activeInfo.isWorkspace && !sawWorkspaceFocusTooltip)) {
           await browser.waitFor(
             `Boolean(document.querySelector("[role='tooltip']"))`,
             3_000,
@@ -1093,13 +1141,32 @@ describeBrowser("AppShell Layout & Overflow Regressions (Headless CDP)", () => {
           expect(focusTip).toContain(activeInfo.label);
           await browser.dispatchKey("Escape", "Escape", 27);
           await browser.waitFor(`!document.querySelector("[role='tooltip']")`, 3_000, "Escape dismisses focus tooltip");
-          sawFocusTooltip = true;
+          if (activeInfo.isWorkspace) sawWorkspaceFocusTooltip = true;
+          else sawFocusTooltip = true;
         }
       }
       if (focusedNavLabels.size === navMeta.count) break;
     }
     expect(focusedNavLabels.size, `Keyboard Tab reached ${focusedNavLabels.size}/${navMeta.count} collapsed nav links`).toBe(navMeta.count);
     expect(sawFocusTooltip).toBe(true);
+    expect(sawWorkspaceFocusTooltip).toBe(true);
+
+    // Clicking a collapsed workspace shortcut navigates directly and marks it aria-current="page"
+    await browser.evalJson(`document.querySelector("aside nav a[href^='/admin/repos/']")?.click();`);
+    await browser.waitFor(
+      `window.location.pathname.startsWith("/admin/repos/") && Boolean(document.querySelector("aside nav a[href^='/admin/repos/'][aria-current='page']"))`,
+      6_000,
+      "collapsed workspace shortcut navigation",
+    );
+    const activeWorkspaceLabel = await browser.evalJson<string>(
+      `return document.querySelector("aside nav a[href^='/admin/repos/'][aria-current='page']")?.getAttribute("aria-label") || "";`,
+    );
+    expect(activeWorkspaceLabel).toBe(LONG_REPO_NAME);
+
+    // Return to /admin/settings for the 4-viewport collapsed/expanded sweep
+    await browser.navigate(`${baseUrl}/admin/settings`);
+    await browser.waitFor(`Boolean(document.querySelector("aside button[title='Expand sidebar']"))`, 6_000, "settings shell after workspace check");
+    await Bun.sleep(150);
 
     // Verify collapsed + expanded invariants across all 4 viewports
     for (const vp of VIEWPORTS) {

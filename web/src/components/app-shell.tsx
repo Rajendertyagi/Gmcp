@@ -184,36 +184,69 @@ export function AppShell({
             return <div key={item.href}>{linkEl}</div>;
           })}
 
-          {!collapsed && enabledRepos.length > 0 ? (
-            <div className="pt-4">
-              <div className="px-2.5 pb-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                Workspaces
-              </div>
+          {enabledRepos.length > 0 ? (
+            <div className={cn(collapsed ? "mt-2 border-t border-border/60 pt-2" : "pt-4")}>
+              {!collapsed ? (
+                <div className="px-2.5 pb-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  Workspaces
+                </div>
+              ) : null}
               <div className="space-y-0.5">
                 {enabledRepos.map((r) => {
                   const href = `/admin/repos/${encodeURIComponent(r.id)}`;
                   const active = location === href;
-                  return (
+                  const initial = (r.name.trim().match(/[A-Za-z0-9]/)?.[0] ?? r.id.trim()[0] ?? "R").toUpperCase();
+                  const statusDotClass = !r.available
+                    ? "bg-destructive"
+                    : r.pausedWrites
+                      ? "bg-warning"
+                      : "bg-success";
+                  const repoLink = (
                     <Link
-                      key={r.id}
                       href={href}
                       aria-current={active ? "page" : undefined}
+                      aria-label={collapsed ? r.name : undefined}
                       className={cn(
                         "flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm transition-colors",
                         active
                           ? "bg-accent text-foreground font-medium"
                           : "text-muted-foreground hover:bg-accent/70 hover:text-foreground",
+                        collapsed && "justify-center px-0 py-1.5",
                       )}
                     >
-                      <span
-                        className={cn(
-                          "h-1.5 w-1.5 rounded-full shrink-0",
-                          !r.available ? "bg-destructive" : r.pausedWrites ? "bg-warning" : "bg-success",
-                        )}
-                      />
-                      <span className="truncate">{r.name}</span>
+                      {collapsed ? (
+                        <span
+                          className={cn(
+                            "relative flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-xs font-semibold uppercase",
+                            active ? "bg-primary/15 text-primary" : "bg-muted/70 text-foreground",
+                          )}
+                        >
+                          {initial}
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              "absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-2 ring-sidebar",
+                              statusDotClass,
+                            )}
+                          />
+                        </span>
+                      ) : (
+                        <>
+                          <span className={cn("h-1.5 w-1.5 rounded-full shrink-0", statusDotClass)} />
+                          <span className="truncate">{r.name}</span>
+                        </>
+                      )}
                     </Link>
                   );
+                  if (collapsed) {
+                    return (
+                      <Tooltip key={r.id}>
+                        <TooltipTrigger asChild>{repoLink}</TooltipTrigger>
+                        <TooltipContent side="right">{r.name}</TooltipContent>
+                      </Tooltip>
+                    );
+                  }
+                  return <div key={r.id}>{repoLink}</div>;
                 })}
               </div>
             </div>
