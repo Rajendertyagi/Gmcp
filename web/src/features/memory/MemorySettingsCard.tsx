@@ -15,6 +15,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { ConfirmDialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
@@ -64,6 +65,13 @@ export function MemorySettingsCard({
 
   const [purgeBusy, setPurgeBusy] = useState<"forgotten_expired" | "reset_scope" | null>(null);
   const [resetConfirmText, setResetConfirmText] = useState("");
+  const [pendingPurge, setPendingPurge] = useState<{
+    scopeKey: string;
+    scope: MemoryScope;
+    label: string;
+    mode: "forgotten_expired" | "reset_scope";
+    expectedGeneration?: string;
+  } | null>(null);
   const statsAcRef = useRef<AbortController | null>(null);
   const scopeSeqRef = useRef(0);
 
@@ -72,6 +80,12 @@ export function MemorySettingsCard({
       statsAcRef.current?.abort();
     };
   }, []);
+
+  // Clear any pending cleanup confirmation whenever the selected scope or its generation changes
+  useEffect(() => {
+    setResetConfirmText("");
+    setPendingPurge(null);
+  }, [targetScopeKey, statsGeneration]);
 
   useEffect(() => {
     const m = state?.config.memory;
@@ -84,10 +98,11 @@ export function MemorySettingsCard({
     setDefaultMaxChars(String(m.defaultMaxChars));
   }, [state?.config.memory]);
 
-  const resolveScope = useCallback(
-    (key: string): MemoryScope => (key === "global" ? { kind: "global" } : { kind: "repo", repoId: key }),
-    [],
-  );
+  const resolveScope = useCallback((key: string): MemoryScope => {
+    if (key === "global") return { kind: "global" };
+    const repoId = key.startsWith("repo:") ? key.slice("repo:".length) : key;
+    return { kind: "repo", repoId };
+  }, []);
 
   const loadStats = useCallback(
     async (scopeKey = targetScopeKey) => {
@@ -169,37 +184,52 @@ export function MemorySettingsCard({
     }
   };
 
-  const runPurge = async (mode: "forgotten_expired" | "reset_scope") => {
-    const scopeKey = targetScopeKey;
+  const scopeOptions = [
+    { value: "global", label: "Shared memory (global)" },
+    ...(state?.repos ?? []).map((r) => ({ value: `repo:${r.id}`, label: `Repo: ${r.name} (${r.id})` })),
+  ];
+
+  const selectedScopeLabel =
+    scopeOptions.find((o) => o.value === targetScopeKey)?.label ??
+    (targetScopeKey === "global" ? "Shared memory (global)" : targetScopeKey);
+  const selectedScope = resolveScope(targetScopeKey);
+  const repoGenerationReady = selectedScope.kind === "global" || Boolean(statsGeneration);
+
+  const requestPurgeConfirmation = (mode: "forgotten_expired" | "reset_scope") => {
+    if (selectedScope.kind === "repo" && !statsGeneration) {
+      toast.error("Click Check usage first so the repository memory generation is verified before cleanup.");
+      return;
+    }
+    setPendingPurge({
+      scopeKey: targetScopeKey,
+      scope: selectedScope,
+      label: selectedScopeLabel,
+      mode,
+      ...(selectedScope.kind === "repo" && statsGeneration ? { expectedGeneration: statsGeneration } : {}),
+    });
+  };
+
+  const runPurge = async (target: NonNullable<typeof pendingPurge>) => {
     const seq = scopeSeqRef.current;
-    setPurgeBusy(mode);
+    setPurgeBusy(target.mode);
     try {
-      const scope = resolveScope(scopeKey);
-      let expectedGeneration = scope.kind === "repo" ? statsGeneration : undefined;
-      if (scope.kind === "repo" && !expectedGeneration) {
-        const fresh = await fetchMemoryStats(scope);
-        expectedGeneration = fresh.memoryGeneration;
-        if (scopeSeqRef.current === seq) {
-          setStats(fresh.stats);
-          setStatsGeneration(fresh.memoryGeneration);
-        }
-      }
-      const res = await purgeMemoryScope(scope, {
-        mode,
+      const res = await purgeMemoryScope(target.scope, {
+        mode: target.mode,
         confirm: "PURGE_MEMORY",
-        ...(expectedGeneration ? { expectedGeneration } : {}),
+        ...(target.expectedGeneration ? { expectedGeneration: target.expectedGeneration } : {}),
       });
       if (scopeSeqRef.current === seq && res.memoryGeneration) {
         setStatsGeneration(res.memoryGeneration);
       }
-      if (mode === "reset_scope") setResetConfirmText("");
+      setResetConfirmText("");
+      setPendingPurge(null);
       toast.success(
-        mode === "reset_scope"
+        target.mode === "reset_scope"
           ? `Cleared ${res.deletedCount} memory version${res.deletedCount === 1 ? "" : "s"} permanently`
           : `Removed ${res.deletedCount} expired/forgotten version${res.deletedCount === 1 ? "" : "s"}`,
       );
       if (scopeSeqRef.current === seq) {
-        await loadStats(scopeKey);
+        await loadStats(target.scopeKey);
       }
     } catch (err) {
       toast.error(formatMemoryApiError(err, "Memory cleanup failed."));
@@ -208,12 +238,7 @@ export function MemorySettingsCard({
     }
   };
 
-  const scopeOptions = [
-    { value: "global", label: "Shared memory (global)" },
-    ...(state?.repos ?? []).map((r) => ({ value: r.id, label: `Repo: ${r.name} (${r.id})` })),
-  ];
-
-  const resetReady = resetConfirmText.trim() === "PURGE_MEMORY";
+  const resetReady = resetConfirmText.trim() === "PURGE_MEMORY" && repoGenerationReady;
 
   return (
     <Card>
@@ -429,8 +454,8 @@ export function MemorySettingsCard({
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={purgeBusy !== null}
-                onClick={() => void runPurge("forgotten_expired")}
+                disabled={purgeBusy !== null || !repoGenerationReady}
+                onClick={() => requestPurgeConfirmation("forgotten_expired")}
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 {purgeBusy === "forgotten_expired" ? "Cleaning up..." : "Remove forgotten & expired"}
@@ -444,9 +469,7 @@ export function MemorySettingsCard({
               </summary>
               <p className="text-muted-foreground pt-1.5">
                 Permanently wipes all active and historical memories in{" "}
-                <strong className="text-foreground">
-                  {targetScopeKey === "global" ? "Shared memory" : targetScopeKey}
-                </strong>{" "}
+                <strong className="text-foreground">{selectedScopeLabel}</strong>{" "}
                 and rotates the scope generation. Type <code>PURGE_MEMORY</code> to enable.
               </p>
               <Input
@@ -462,7 +485,7 @@ export function MemorySettingsCard({
                 variant="destructive"
                 size="sm"
                 disabled={!resetReady || purgeBusy !== null}
-                onClick={() => void runPurge("reset_scope")}
+                onClick={() => requestPurgeConfirmation("reset_scope")}
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 {purgeBusy === "reset_scope" ? "Clearing..." : "Clear memory permanently"}
@@ -471,6 +494,27 @@ export function MemorySettingsCard({
           </div>
         </div>
       </CardContent>
+      <ConfirmDialog
+        open={pendingPurge !== null}
+        title={
+          pendingPurge?.mode === "reset_scope"
+            ? `Clear all memory in ${pendingPurge.label}?`
+            : `Remove forgotten & expired memory in ${pendingPurge?.label ?? "this scope"}?`
+        }
+        description={
+          pendingPurge?.mode === "reset_scope"
+            ? `This permanently deletes every active and historical memory in ${pendingPurge.label} and rotates its generation.`
+            : `This permanently deletes forgotten and expired memory versions in ${pendingPurge?.label ?? "this scope"} while keeping active memories intact.`
+        }
+        confirmLabel={pendingPurge?.mode === "reset_scope" ? "Clear permanently" : "Remove versions"}
+        destructive
+        onClose={() => setPendingPurge(null)}
+        onConfirm={() => {
+          const target = pendingPurge;
+          if (!target) return;
+          return runPurge(target);
+        }}
+      />
     </Card>
   );
 }

@@ -1,4 +1,8 @@
-import { toCompactSearchHit } from "../mcp/tools/memory/format.ts";
+import {
+  formatMemoryContextPayload,
+  MEMORY_CONTEXT_DEFAULT_LIMIT,
+  toCompactSearchHit,
+} from "../mcp/tools/memory/format.ts";
 import {
   DEFAULT_MEMORY_POLICY,
   MemoryError,
@@ -124,13 +128,30 @@ export function createAdminMemoryRoutes(ctx: AdminV2Context): RouteMap {
       if (q.view === "context") {
         const effectiveMaxChars =
           q.maxChars ?? ctx.deps.config.memory?.defaultMaxChars ?? DEFAULT_MEMORY_POLICY.defaultMaxChars;
+        const allowGlobal = Boolean(ctx.deps.config.memory?.allowSharedGlobal);
         const pack = store.context(target, {
           ...(q.query !== undefined ? { query: q.query } : {}),
-          includeGlobal: repoId !== null ? q.includeGlobal : false,
+          includeGlobal: repoId !== null && allowGlobal ? q.includeGlobal : false,
           maxChars: effectiveMaxChars,
-          limit: q.limit ?? 8,
+          limit: q.limit ?? MEMORY_CONTEXT_DEFAULT_LIMIT,
         });
-        return json({ ...scopeMeta, ...pack });
+        const formatted = formatMemoryContextPayload({
+          repoId,
+          scopeKey: pack.scopeKey,
+          includeGlobal: pack.includeGlobal,
+          items: pack.items,
+          initialTruncated: pack.truncated,
+          maxChars: effectiveMaxChars,
+        });
+        return json({
+          ...scopeMeta,
+          includeGlobal: pack.includeGlobal,
+          items: formatted.items,
+          truncated: formatted.truncated,
+          charCount: formatted.charCount,
+          byteCount: formatted.byteCount,
+          mcpPayload: formatted.payload,
+        });
       }
       if (q.view === "search") {
         const hits = store.search(target, {
@@ -150,7 +171,7 @@ export function createAdminMemoryRoutes(ctx: AdminV2Context): RouteMap {
           view: "search",
           count: compactHits.length,
           hits: compactHits,
-          ...(q.includeStats ? { stats: store.getStats(target) } : {}),
+          ...(q.includeStats ? { stats: store.getStats(target), policy: ctx.deps.config.memory } : {}),
         });
       }
 
@@ -174,7 +195,7 @@ export function createAdminMemoryRoutes(ctx: AdminV2Context): RouteMap {
         limit,
         offset: q.offset,
         hasMore: q.offset + res.items.length < res.total,
-        ...(q.includeStats ? { stats: store.getStats(target) } : {}),
+        ...(q.includeStats ? { stats: store.getStats(target), policy: ctx.deps.config.memory } : {}),
       });
     } catch (err) {
       return mapMemoryHttpError(err);

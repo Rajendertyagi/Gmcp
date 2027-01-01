@@ -1,8 +1,17 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "wouter";
 import { Plus, FolderOpen, ArrowRight, Plug, Trash2, Pencil, FlaskConical } from "lucide-react";
 import { toast } from "sonner";
-import { api, type AdminState, type GlobalToolsResponse, type RepoRuntime, type RepoToolSummary } from "@/lib/api";
+import {
+  api,
+  fetchMemoryStats,
+  isAbortError,
+  type AdminState,
+  type GlobalToolsResponse,
+  type MemoryStats,
+  type RepoRuntime,
+  type RepoToolSummary,
+} from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
@@ -27,11 +36,15 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
   const [pickerOpen, setPickerOpen] = useState(false);
   const [connectRepo, setConnectRepo] = useState<RepoRuntime | null>(null);
   const [removeTarget, setRemoveTarget] = useState<RepoRuntime | null>(null);
+  const [removeMemoryStats, setRemoveMemoryStats] = useState<MemoryStats | null>(null);
+  const [removeMemoryLoading, setRemoveMemoryLoading] = useState(false);
+  const removeStatsAcRef = useRef<AbortController | null>(null);
   const [editing, setEditing] = useState(false);
 
   const [id, setId] = useState("");
   const [name, setName] = useState("");
   const [repoPath, setRepoPath] = useState("");
+  const [originalRepoPath, setOriginalRepoPath] = useState("");
   const [preset, setPreset] = useState<Preset>("readwrite");
   const [enabled, setEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -65,11 +78,36 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
       .catch(() => {});
   }, [state]);
 
+  useEffect(() => {
+    removeStatsAcRef.current?.abort();
+    if (!removeTarget) {
+      setRemoveMemoryStats(null);
+      setRemoveMemoryLoading(false);
+      return;
+    }
+    const ac = new AbortController();
+    removeStatsAcRef.current = ac;
+    setRemoveMemoryStats(null);
+    setRemoveMemoryLoading(true);
+    void fetchMemoryStats({ kind: "repo", repoId: removeTarget.id }, ac.signal)
+      .then((res) => {
+        if (!ac.signal.aborted) setRemoveMemoryStats(res.stats);
+      })
+      .catch((err) => {
+        if (!ac.signal.aborted && !isAbortError(err)) setRemoveMemoryStats(null);
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setRemoveMemoryLoading(false);
+      });
+    return () => ac.abort();
+  }, [removeTarget]);
+
   const openAdd = () => {
     setEditing(false);
     setId("");
     setName("");
     setRepoPath("");
+    setOriginalRepoPath("");
     setPreset("readwrite");
     setEnabled(true);
     setFormOpen(true);
@@ -80,6 +118,7 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
     setId(r.id);
     setName(r.name);
     setRepoPath(r.path);
+    setOriginalRepoPath(r.path);
     setPreset(r.allowShell ? "full" : r.allowWrite ? "readwrite" : "readonly");
     setEnabled(r.enabled);
     setFormOpen(true);
@@ -285,6 +324,17 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
                 Browse
               </Button>
             </div>
+            {editing ? (
+              <p
+                className={
+                  repoPath.trim() !== originalRepoPath.trim()
+                    ? "rounded-md border border-warning/60 bg-warning/10 px-2.5 py-1.5 text-xs text-warning"
+                    : "text-xs text-muted-foreground"
+                }
+              >
+                Repointing a repository to a different folder requires clearing its scoped AI memory first in Settings → AI Memory (or adding the new folder as a separate repository).
+              </p>
+            ) : null}
           </div>
 
           <div className="grid grid-cols-2 gap-3">
@@ -337,7 +387,13 @@ export function ReposPage({ state, onRefresh }: { state: AdminState | null; onRe
       <ConfirmDialog
         open={!!removeTarget}
         title={`Remove "${removeTarget?.name}"?`}
-        description="This removes the repository from GMcp and revokes its bound MCP tokens. Your files on disk are never touched."
+        description={
+          removeMemoryLoading
+            ? "Checking scoped AI memory count... Removing this repository permanently deletes all of its scoped AI memory and revokes its bound MCP tokens. Your files on disk are never touched."
+            : removeMemoryStats
+              ? `This permanently deletes ${removeMemoryStats.activeCount.toLocaleString()} active memor${removeMemoryStats.activeCount === 1 ? "y" : "ies"} (${removeMemoryStats.totalVersions.toLocaleString()} total version${removeMemoryStats.totalVersions === 1 ? "" : "s"}) stored for this repository and revokes its bound MCP tokens. Your files on disk are never touched.`
+              : "This removes the repository from GMcp, permanently deletes all of its scoped AI memory, and revokes its bound MCP tokens. Your files on disk are never touched."
+        }
         confirmLabel="Remove"
         destructive
         onClose={() => setRemoveTarget(null)}

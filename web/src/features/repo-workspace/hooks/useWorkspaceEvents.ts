@@ -134,15 +134,27 @@ export function useWorkspaceEvents({
     onMutatingToolRefresh();
   });
 
+  const onDebouncedMemorySignal = useEffectEvent((token: RepoGenerationToken) => {
+    if (!guardRef.current.isGenerationCurrent(token)) return;
+    onMemorySignal();
+  });
+
   const onSseStatus = useEffectEvent((isConnected: boolean, token: RepoGenerationToken) => {
     if (!guardRef.current.isGenerationCurrent(token)) return;
     setConnected(isConnected);
   });
 
   const onSseEvent = useEffectEvent(
-    (evt: LiveRepoEvent, token: RepoGenerationToken, scheduleRefresh: () => void) => {
+    (
+      evt: LiveRepoEvent,
+      token: RepoGenerationToken,
+      scheduleRefresh: () => void,
+      scheduleMemoryRefresh: () => void,
+      isReconnectSnapshot: () => boolean,
+    ) => {
       if (!guardRef.current.isGenerationCurrent(token)) return;
       if (evt.type === "snapshot") {
+        const reconnected = isReconnectSnapshot();
         guardRef.current.invalidateChannel("page:tool");
         guardRef.current.invalidateChannel("page:output");
         guardRef.current.invalidateChannel("page:diff");
@@ -158,6 +170,9 @@ export function useWorkspaceEvents({
           setEventsHasMore(evt.meta.hasMore);
         }
         onPanelSignal(evt.panel ?? null, { fromLiveEvent: false });
+        if (reconnected) {
+          scheduleMemoryRefresh();
+        }
       } else if (evt.type === "active") {
         setActive(evt.active);
       } else if (evt.type === "tool") {
@@ -181,7 +196,7 @@ export function useWorkspaceEvents({
       } else if (evt.type === "steer") {
         onSteerSignal();
       } else if (evt.type === "memory") {
-        onMemorySignal();
+        scheduleMemoryRefresh();
       } else if (evt.type === "panel") {
         onPanelSignal(evt.panel, { fromLiveEvent: true });
       }
@@ -191,6 +206,13 @@ export function useWorkspaceEvents({
   useEffect(() => {
     const token = guardRef.current.currentGenerationToken();
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let memoryRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let hasSeenSnapshot = false;
+    const isReconnectSnapshot = () => {
+      const wasSeen = hasSeenSnapshot;
+      hasSeenSnapshot = true;
+      return wasSeen;
+    };
     const scheduleRefresh = () => {
       if (!guardRef.current.isGenerationCurrent(token)) return;
       if (refreshTimer) clearTimeout(refreshTimer);
@@ -199,15 +221,24 @@ export function useWorkspaceEvents({
         onDebouncedRefresh(token);
       }, 350);
     };
+    const scheduleMemoryRefresh = () => {
+      if (!guardRef.current.isGenerationCurrent(token)) return;
+      if (memoryRefreshTimer) clearTimeout(memoryRefreshTimer);
+      memoryRefreshTimer = setTimeout(() => {
+        memoryRefreshTimer = null;
+        onDebouncedMemorySignal(token);
+      }, 350);
+    };
 
     const unsub = subscribeRepoEvents(
       repoId,
-      (evt) => onSseEvent(evt, token, scheduleRefresh),
+      (evt) => onSseEvent(evt, token, scheduleRefresh, scheduleMemoryRefresh, isReconnectSnapshot),
       (isConnected) => onSseStatus(isConnected, token),
     );
 
     return () => {
       if (refreshTimer) clearTimeout(refreshTimer);
+      if (memoryRefreshTimer) clearTimeout(memoryRefreshTimer);
       unsub();
     };
   }, [repoId]);

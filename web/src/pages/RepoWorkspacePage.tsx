@@ -374,7 +374,7 @@ export function RepoWorkspacePage({
             ) : null}
 
             {tab === "memory" ? (
-              <WorkspaceMemory memory={memory} configPolicy={state?.config.memory} />
+              <WorkspaceMemory key={repoId} memory={memory} configPolicy={state?.config.memory} />
             ) : null}
           </div>
         </Panel>

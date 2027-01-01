@@ -57,8 +57,17 @@ export function MemoryContextPreview({
 
   const formattedPayload = useMemo(() => {
     if (!contextPack) return "";
+    if (contextPack.mcpPayload) {
+      try {
+        return JSON.stringify(JSON.parse(contextPack.mcpPayload), null, 2);
+      } catch {
+        return contextPack.mcpPayload;
+      }
+    }
     return JSON.stringify(
       {
+        ok: true,
+        repoId: contextPack.repoId,
         scopeKey: contextPack.scopeKey,
         includeGlobal: contextPack.includeGlobal,
         truncated: contextPack.truncated,
@@ -131,7 +140,7 @@ export function MemoryContextPreview({
               <input
                 id="memory-context-max-chars"
                 type="range"
-                min={1000}
+                min={500}
                 max={16000}
                 step={500}
                 value={maxChars}

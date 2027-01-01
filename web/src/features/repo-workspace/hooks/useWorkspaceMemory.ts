@@ -128,6 +128,7 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
   const contextAcRef = useRef<AbortController | null>(null);
   const statsAcRef = useRef<AbortController | null>(null);
 
+  const [stateRepoId, setStateRepoId] = useState(repoId);
   const [filters, setFilters] = useState<MemoryFiltersState>(DEFAULT_MEMORY_FILTERS);
   const [rows, setRows] = useState<MemoryListRow[]>([]);
   const [total, setTotal] = useState(0);
@@ -159,16 +160,20 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
   filtersRef.current = filters;
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
+  const [creating, setCreatingState] = useState(false);
   const detailRef = useRef(detail);
   detailRef.current = detail;
   const editingRef = useRef(editing);
   editingRef.current = editing;
+  const creatingRef = useRef(creating);
+  creatingRef.current = creating;
   const staleBannerRef = useRef(staleBanner);
   staleBannerRef.current = staleBanner;
   const isTabActiveRef = useRef(isTabActive);
   isTabActiveRef.current = isTabActive;
   const generationRef = useRef(memoryGeneration);
   generationRef.current = memoryGeneration;
+  const draftGenerationRef = useRef<string | null>(null);
   const rowsLengthRef = useRef(0);
   rowsLengthRef.current = rows.length;
 
@@ -189,6 +194,13 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
     const guard = guardRef.current;
     guard.activateRepo(repoId);
     abortAll();
+    setStateRepoId(repoId);
+    filtersRef.current = DEFAULT_MEMORY_FILTERS;
+    selectedIdRef.current = null;
+    detailRef.current = null;
+    generationRef.current = null;
+    staleBannerRef.current = null;
+    rowsLengthRef.current = 0;
     setFilters(DEFAULT_MEMORY_FILTERS);
     setRows([]);
     setTotal(0);
@@ -206,6 +218,10 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
     setDetailLoading(false);
     setDetailError(null);
     setEditingState(false);
+    setCreatingState(false);
+    editingRef.current = false;
+    creatingRef.current = false;
+    draftGenerationRef.current = null;
     setMutating(false);
     setStaleBanner(null);
     setContextPack(null);
@@ -223,7 +239,7 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
   }, []);
 
   const applyBackgroundGeneration = useCallback((nextGen?: string) => {
-    if (!nextGen || editingRef.current) return;
+    if (!nextGen || editingRef.current || creatingRef.current) return;
     generationRef.current = nextGen;
     setMemoryGeneration(nextGen);
   }, []);
@@ -247,8 +263,9 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
   }, [repoId, scope, applyBackgroundGeneration]);
 
 
-  // Fetch active count once on repo mount/switch for the tab badge
+  // Fetch active count once on repo mount/switch when the Memory tab is inactive (active tab gets stats via loadList)
   useEffect(() => {
+    if (isTabActiveRef.current) return;
     void refreshStats();
   }, [refreshStats]);
 
@@ -291,6 +308,7 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
           setHasMore(false);
           applyBackgroundGeneration(res.memoryGeneration);
           if (res.stats) setStats(res.stats);
+          if (res.policy) setPolicy(res.policy);
           setHasLoadedOnce(true);
         } else {
           const offset = append ? rowsLengthRef.current : 0;
@@ -316,6 +334,7 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
           setHasMore(res.hasMore);
           applyBackgroundGeneration(res.memoryGeneration);
           if (res.stats) setStats(res.stats);
+          if (res.policy) setPolicy(res.policy);
           setHasLoadedOnce(true);
         }
       } catch (err) {
@@ -373,22 +392,54 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
       const wasEditing = editingRef.current;
       editingRef.current = next;
       setEditingState(next);
-      if (wasEditing && !next && !opts?.skipRefresh) {
-        void refreshStats();
-        if (staleBannerRef.current === "sse" && selectedIdRef.current) {
-          setStaleBanner(null);
-          void inspectItem(selectedIdRef.current);
+      if (next) {
+        creatingRef.current = false;
+        setCreatingState(false);
+        draftGenerationRef.current = generationRef.current;
+        guardRef.current.advanceFileSelection();
+      } else if (wasEditing) {
+        draftGenerationRef.current = null;
+        if (!opts?.skipRefresh) {
+          guardRef.current.advanceFileSelection();
+          void refreshStats();
+          if (staleBannerRef.current === "sse" && selectedIdRef.current) {
+            setStaleBanner(null);
+            void inspectItem(selectedIdRef.current);
+          }
         }
       }
     },
     [refreshStats, inspectItem],
   );
 
+  const setCreating = useCallback(
+    (next: boolean, opts?: { skipRefresh?: boolean }) => {
+      const wasCreating = creatingRef.current;
+      creatingRef.current = next;
+      setCreatingState(next);
+      if (next) {
+        editingRef.current = false;
+        setEditingState(false);
+        draftGenerationRef.current = generationRef.current;
+        guardRef.current.advanceFileSelection();
+      } else if (wasCreating) {
+        draftGenerationRef.current = null;
+        if (!opts?.skipRefresh) {
+          guardRef.current.advanceFileSelection();
+          void refreshStats();
+        }
+      }
+    },
+    [refreshStats],
+  );
+
   const selectItem = useCallback(
     (id: string | null) => {
+      guardRef.current.advanceFileSelection();
       setSelectedId(id);
       setStaleBanner(null);
-      setEditing(false, { skipRefresh: Boolean(id) });
+      setEditing(false, { skipRefresh: true });
+      setCreating(false, { skipRefresh: true });
       if (!id) {
         detailAcRef.current?.abort();
         guardRef.current.invalidateChannel("memory:detail");
@@ -403,18 +454,20 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
       }
       void inspectItem(id);
     },
-    [inspectItem, setEditing],
+    [inspectItem, setEditing, setCreating],
   );
 
   const reloadSelected = useCallback(async () => {
+    guardRef.current.advanceFileSelection();
     setStaleBanner(null);
     setEditing(false, { skipRefresh: true });
+    setCreating(false, { skipRefresh: true });
     await loadList();
     const id = selectedIdRef.current;
     if (id) {
       await inspectItem(id);
     }
-  }, [inspectItem, loadList, setEditing]);
+  }, [inspectItem, loadList, setEditing, setCreating]);
 
   const clearContext = useCallback(() => {
     contextAcRef.current?.abort();
@@ -450,134 +503,165 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
     [repoId, scope, applyBackgroundGeneration],
   );
 
-  const ensureGeneration = useCallback(async (): Promise<string | undefined> => {
-    if (generationRef.current) return generationRef.current;
-    const res = await fetchMemoryStats(scope);
-    if (res.memoryGeneration) {
-      setCapturedGeneration(res.memoryGeneration);
-      return res.memoryGeneration;
-    }
-    return undefined;
-  }, [scope, setCapturedGeneration]);
-
   const createEntry = useCallback(
-    async (payload: Omit<MemoryCreatePayload, "expectedGeneration">): Promise<string | null> => {
+    async (
+      payload: Omit<MemoryCreatePayload, "expectedGeneration">,
+      capturedGeneration?: string | null,
+    ): Promise<string | null> => {
       if (!guardRef.current.canStartRequest(repoId)) return null;
-      const gen = guardRef.current.currentGenerationToken();
+      const expectedGeneration = capturedGeneration ?? draftGenerationRef.current ?? generationRef.current;
+      if (!expectedGeneration) {
+        toast.error("Repository memory state is still loading. Reload and try again.");
+        return null;
+      }
+      const mutToken = guardRef.current.beginChannel("memory:mutation", repoId);
+      const selToken = guardRef.current.currentFileSelectionToken();
       setMutating(true);
       try {
-        const expectedGeneration = await ensureGeneration();
-        if (!guardRef.current.isGenerationCurrent(gen)) return null;
         const res = await createMemoryEntry(scope, {
           ...payload,
-          ...(expectedGeneration ? { expectedGeneration } : {}),
+          expectedGeneration,
         });
-        if (!guardRef.current.isGenerationCurrent(gen)) return null;
-        if (res.memoryGeneration) setCapturedGeneration(res.memoryGeneration);
+        if (!guardRef.current.isGenerationCurrent(mutToken)) return null;
         clearContext();
         toast.success(res.deduplicated ? "Already saved (matching memory exists)" : "Saved for future chats");
-        setSelectedId(res.entry.id);
-        setEditing(false, { skipRefresh: true });
-        setStaleBanner(null);
-        await Promise.all([loadList(), inspectItem(res.entry.id), refreshStats()]);
-        return res.entry.id;
+        const stillOnDraft = guardRef.current.isChannelCurrent(mutToken) && guardRef.current.isFileSelectionCurrent(selToken);
+        if (stillOnDraft) {
+          if (res.memoryGeneration) setCapturedGeneration(res.memoryGeneration);
+          setCreating(false, { skipRefresh: true });
+          setEditing(false, { skipRefresh: true });
+          setStaleBanner(null);
+          setSelectedId(res.entry.id);
+          await Promise.all([loadList(), inspectItem(res.entry.id)]);
+          return res.entry.id;
+        }
+        await loadList();
+        return null;
       } catch (err) {
-        if (!guardRef.current.isGenerationCurrent(gen)) return null;
-        if (isMemoryScopeRebindError(err)) {
+        if (!guardRef.current.isGenerationCurrent(mutToken)) return null;
+        if (guardRef.current.isFileSelectionCurrent(selToken) && isMemoryScopeRebindError(err)) {
           setStaleBanner("rebind");
         }
         toast.error(formatMemoryApiError(err, "Failed to save memory."));
         return null;
       } finally {
-        if (guardRef.current.isGenerationCurrent(gen)) {
+        if (guardRef.current.isChannelCurrent(mutToken)) {
           setMutating(false);
         }
       }
     },
-    [repoId, scope, ensureGeneration, setCapturedGeneration, clearContext, loadList, inspectItem, refreshStats, setEditing],
+    [repoId, scope, setCapturedGeneration, clearContext, loadList, inspectItem, setEditing, setCreating],
   );
 
   const updateEntry = useCallback(
-    async (id: string, payload: Omit<MemoryUpdatePayload, "expectedGeneration">): Promise<boolean> => {
+    async (
+      id: string,
+      payload: Omit<MemoryUpdatePayload, "expectedGeneration">,
+      capturedGeneration?: string | null,
+    ): Promise<boolean> => {
       if (!guardRef.current.canStartRequest(repoId)) return false;
-      const gen = guardRef.current.currentGenerationToken();
+      const expectedGeneration = capturedGeneration ?? draftGenerationRef.current ?? generationRef.current;
+      if (!expectedGeneration) {
+        toast.error("Repository memory state is still loading. Reload and try again.");
+        return false;
+      }
+      const mutToken = guardRef.current.beginChannel("memory:mutation", repoId);
+      const selToken = guardRef.current.currentFileSelectionToken();
       setMutating(true);
       try {
-        const expectedGeneration = await ensureGeneration();
-        if (!guardRef.current.isGenerationCurrent(gen)) return false;
         const res = await updateMemoryEntry(scope, id, {
           ...payload,
-          ...(expectedGeneration ? { expectedGeneration } : {}),
+          expectedGeneration,
         });
-        if (!guardRef.current.isGenerationCurrent(gen)) return false;
-        if (res.memoryGeneration) setCapturedGeneration(res.memoryGeneration);
+        if (!guardRef.current.isGenerationCurrent(mutToken)) return false;
         clearContext();
-        setEditing(false, { skipRefresh: true });
-        setStaleBanner(null);
-        setSelectedId(res.entry.id);
         toast.success(res.unchanged ? "No changes to save" : "Memory updated");
-        await Promise.all([loadList(), inspectItem(res.entry.id), refreshStats()]);
-        return true;
+        const stillOnDraft = guardRef.current.isChannelCurrent(mutToken) && guardRef.current.isFileSelectionCurrent(selToken);
+        if (stillOnDraft) {
+          if (res.memoryGeneration) setCapturedGeneration(res.memoryGeneration);
+          setEditing(false, { skipRefresh: true });
+          setStaleBanner(null);
+          setSelectedId(res.entry.id);
+          await Promise.all([loadList(), inspectItem(res.entry.id)]);
+          return true;
+        }
+        await loadList();
+        return false;
       } catch (err) {
-        if (!guardRef.current.isGenerationCurrent(gen)) return false;
-        if (isMemoryConflictError(err)) {
-          setStaleBanner("conflict");
-        } else if (isMemoryScopeRebindError(err)) {
-          setStaleBanner("rebind");
+        if (!guardRef.current.isGenerationCurrent(mutToken)) return false;
+        if (guardRef.current.isFileSelectionCurrent(selToken)) {
+          if (isMemoryConflictError(err)) {
+            setStaleBanner("conflict");
+          } else if (isMemoryScopeRebindError(err)) {
+            setStaleBanner("rebind");
+          }
         }
         toast.error(formatMemoryApiError(err, "Failed to update memory."));
         return false;
       } finally {
-        if (guardRef.current.isGenerationCurrent(gen)) {
+        if (guardRef.current.isChannelCurrent(mutToken)) {
           setMutating(false);
         }
       }
     },
-    [repoId, scope, ensureGeneration, setCapturedGeneration, clearContext, loadList, inspectItem, refreshStats, setEditing],
+    [repoId, scope, setCapturedGeneration, clearContext, loadList, inspectItem, setEditing],
   );
 
   const forgetEntry = useCallback(
-    async (id: string): Promise<boolean> => {
+    async (id: string, capturedGeneration?: string | null): Promise<boolean> => {
       if (!guardRef.current.canStartRequest(repoId)) return false;
-      const gen = guardRef.current.currentGenerationToken();
+      const expectedGeneration = capturedGeneration ?? generationRef.current;
+      if (!expectedGeneration) {
+        toast.error("Repository memory state is still loading. Reload and try again.");
+        return false;
+      }
+      const mutToken = guardRef.current.beginChannel("memory:mutation", repoId);
+      const selToken = guardRef.current.currentFileSelectionToken();
       setMutating(true);
       try {
-        const expectedGeneration = await ensureGeneration();
-        if (!guardRef.current.isGenerationCurrent(gen)) return false;
         const res = await forgetMemoryEntry(scope, id, expectedGeneration);
-        if (!guardRef.current.isGenerationCurrent(gen)) return false;
-        if (res.memoryGeneration) setCapturedGeneration(res.memoryGeneration);
+        if (!guardRef.current.isGenerationCurrent(mutToken)) return false;
         clearContext();
-        setEditing(false, { skipRefresh: true });
-        setStaleBanner(null);
         toast.success(res.alreadyForgotten ? "Already forgotten" : "Memory forgotten");
-        await Promise.all([loadList(), inspectItem(res.entry.id), refreshStats()]);
-        return true;
+        const stillOnTarget = guardRef.current.isChannelCurrent(mutToken) && guardRef.current.isFileSelectionCurrent(selToken);
+        if (stillOnTarget) {
+          if (res.memoryGeneration) setCapturedGeneration(res.memoryGeneration);
+          setEditing(false, { skipRefresh: true });
+          setStaleBanner(null);
+          await Promise.all([loadList(), inspectItem(res.entry.id)]);
+          return true;
+        }
+        await loadList();
+        return false;
       } catch (err) {
-        if (!guardRef.current.isGenerationCurrent(gen)) return false;
-        if (isMemoryConflictError(err)) {
-          setStaleBanner("conflict");
-        } else if (isMemoryScopeRebindError(err)) {
-          setStaleBanner("rebind");
+        if (!guardRef.current.isGenerationCurrent(mutToken)) return false;
+        if (guardRef.current.isFileSelectionCurrent(selToken)) {
+          if (isMemoryConflictError(err)) {
+            setStaleBanner("conflict");
+          } else if (isMemoryScopeRebindError(err)) {
+            setStaleBanner("rebind");
+          }
         }
         toast.error(formatMemoryApiError(err, "Failed to forget memory."));
         return false;
       } finally {
-        if (guardRef.current.isGenerationCurrent(gen)) {
+        if (guardRef.current.isChannelCurrent(mutToken)) {
           setMutating(false);
         }
       }
     },
-    [repoId, scope, ensureGeneration, setCapturedGeneration, clearContext, loadList, inspectItem, refreshStats, setEditing],
+    [repoId, scope, setCapturedGeneration, clearContext, loadList, inspectItem, setEditing],
   );
 
   const handleMemorySignal = useCallback(() => {
     if (!guardRef.current.isActiveRepo(repoId)) return;
     clearContext();
-    void refreshStats();
-    if (!isTabActiveRef.current) return;
+    if (!isTabActiveRef.current) {
+      void refreshStats();
+      return;
+    }
     void loadList();
-    if (editingRef.current) {
+    if (editingRef.current || creatingRef.current) {
       // Active-draft protection: keep typed draft intact, surface reload banner
       setStaleBanner("sse");
       return;
@@ -608,34 +692,38 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
     return count;
   }, [filters]);
 
+  const isCurrentRepoState = stateRepoId === repoId;
+
   return {
-    filters,
+    filters: isCurrentRepoState ? filters : DEFAULT_MEMORY_FILTERS,
     updateFilters,
     clearFilters,
-    activeFilterCount,
-    rows,
-    total,
-    hasMore,
-    isSearchMode,
-    listLoading,
-    loadingMore,
-    listError,
-    hasLoadedOnce,
-    memoryGeneration,
-    stats,
-    policy,
-    selectedId,
-    detail,
-    detailLoading,
-    detailError,
-    editing,
+    activeFilterCount: isCurrentRepoState ? activeFilterCount : 0,
+    rows: isCurrentRepoState ? rows : [],
+    total: isCurrentRepoState ? total : 0,
+    hasMore: isCurrentRepoState ? hasMore : false,
+    isSearchMode: isCurrentRepoState ? isSearchMode : false,
+    listLoading: isCurrentRepoState ? listLoading : false,
+    loadingMore: isCurrentRepoState ? loadingMore : false,
+    listError: isCurrentRepoState ? listError : null,
+    hasLoadedOnce: isCurrentRepoState ? hasLoadedOnce : false,
+    memoryGeneration: isCurrentRepoState ? memoryGeneration : null,
+    stats: isCurrentRepoState ? stats : null,
+    policy: isCurrentRepoState ? policy : null,
+    selectedId: isCurrentRepoState ? selectedId : null,
+    detail: isCurrentRepoState ? detail : null,
+    detailLoading: isCurrentRepoState ? detailLoading : false,
+    detailError: isCurrentRepoState ? detailError : null,
+    editing: isCurrentRepoState ? editing : false,
     setEditing,
-    mutating,
-    staleBanner,
+    creating: isCurrentRepoState ? creating : false,
+    setCreating,
+    mutating: isCurrentRepoState ? mutating : false,
+    staleBanner: isCurrentRepoState ? staleBanner : null,
     dismissStaleBanner: () => setStaleBanner(null),
-    contextPack,
-    contextLoading,
-    contextError,
+    contextPack: isCurrentRepoState ? contextPack : null,
+    contextLoading: isCurrentRepoState ? contextLoading : false,
+    contextError: isCurrentRepoState ? contextError : null,
     loadList,
     loadMore: () => loadList({ append: true }),
     selectItem,

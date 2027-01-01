@@ -79,6 +79,11 @@ export function GlobalMemoryDialog({ open, onClose }: GlobalMemoryDialogProps) {
   rowsLengthRef.current = rows.length;
   const filtersRef = useRef(filters);
   filtersRef.current = filters;
+  const openRef = useRef(open);
+  openRef.current = open;
+  const mutatingRef = useRef(mutating);
+  mutatingRef.current = mutating;
+  const selectionTokenRef = useRef(0);
 
   const loadList = useCallback(async (append = false) => {
     const f = filtersRef.current;
@@ -227,6 +232,8 @@ export function GlobalMemoryDialog({ open, onClose }: GlobalMemoryDialogProps) {
   }, [open, createMode.active, selectedId, rows, listLoading, inspectItem]);
 
   const handleSelect = (id: string) => {
+    if (mutatingRef.current) return;
+    selectionTokenRef.current += 1;
     setCreateMode({ active: false, initialKind: "note" });
     setEditing(false);
     setStaleBanner(null);
@@ -239,12 +246,20 @@ export function GlobalMemoryDialog({ open, onClose }: GlobalMemoryDialogProps) {
   };
 
   const handleCreate = async (payload: Omit<MemoryCreatePayload, "expectedGeneration">): Promise<string | null> => {
+    if (mutatingRef.current) return null;
+    const token = selectionTokenRef.current;
     setMutating(true);
     try {
       const res = await createMemoryEntry(GLOBAL_SCOPE, payload);
       toast.success(res.deduplicated ? "Already saved in Shared memory" : "Saved to Shared memory");
-      setSelectedId(res.entry.id);
-      await Promise.all([loadList(false), inspectItem(res.entry.id)]);
+      if (!openRef.current) return res.entry.id;
+      const isCurrent = selectionTokenRef.current === token;
+      if (isCurrent) {
+        setSelectedId(res.entry.id);
+        await Promise.all([loadList(false), inspectItem(res.entry.id)]);
+      } else {
+        await loadList(false);
+      }
       return res.entry.id;
     } catch (err) {
       toast.error(formatMemoryApiError(err, "Failed to save shared memory."));
@@ -258,17 +273,27 @@ export function GlobalMemoryDialog({ open, onClose }: GlobalMemoryDialogProps) {
     id: string,
     payload: Omit<MemoryUpdatePayload, "expectedGeneration">,
   ): Promise<boolean> => {
+    if (mutatingRef.current) return false;
+    const token = selectionTokenRef.current;
     setMutating(true);
     try {
       const res = await updateMemoryEntry(GLOBAL_SCOPE, id, payload);
-      setEditing(false);
-      setStaleBanner(null);
-      setSelectedId(res.entry.id);
       toast.success(res.unchanged ? "No changes to save" : "Shared memory updated");
-      await Promise.all([loadList(false), inspectItem(res.entry.id)]);
+      if (!openRef.current) return true;
+      const isCurrent = selectionTokenRef.current === token;
+      if (isCurrent) {
+        setEditing(false);
+        setStaleBanner(null);
+        setSelectedId(res.entry.id);
+        await Promise.all([loadList(false), inspectItem(res.entry.id)]);
+      } else {
+        await loadList(false);
+      }
       return true;
     } catch (err) {
-      if (isMemoryConflictError(err)) setStaleBanner("conflict");
+      if (openRef.current && selectionTokenRef.current === token && isMemoryConflictError(err)) {
+        setStaleBanner("conflict");
+      }
       toast.error(formatMemoryApiError(err, "Failed to update shared memory."));
       return false;
     } finally {
@@ -277,16 +302,26 @@ export function GlobalMemoryDialog({ open, onClose }: GlobalMemoryDialogProps) {
   };
 
   const handleForget = async (id: string): Promise<boolean> => {
+    if (mutatingRef.current) return false;
+    const token = selectionTokenRef.current;
     setMutating(true);
     try {
       const res = await forgetMemoryEntry(GLOBAL_SCOPE, id);
-      setEditing(false);
-      setStaleBanner(null);
       toast.success(res.alreadyForgotten ? "Already forgotten" : "Shared memory forgotten");
-      await Promise.all([loadList(false), inspectItem(res.entry.id)]);
+      if (!openRef.current) return true;
+      const isCurrent = selectionTokenRef.current === token;
+      if (isCurrent) {
+        setEditing(false);
+        setStaleBanner(null);
+        await Promise.all([loadList(false), inspectItem(res.entry.id)]);
+      } else {
+        await loadList(false);
+      }
       return true;
     } catch (err) {
-      if (isMemoryConflictError(err)) setStaleBanner("conflict");
+      if (openRef.current && selectionTokenRef.current === token && isMemoryConflictError(err)) {
+        setStaleBanner("conflict");
+      }
       toast.error(formatMemoryApiError(err, "Failed to forget shared memory."));
       return false;
     } finally {
@@ -319,7 +354,9 @@ export function GlobalMemoryDialog({ open, onClose }: GlobalMemoryDialogProps) {
             type="button"
             size="sm"
             className="h-7 text-xs"
+            disabled={mutating}
             onClick={() => {
+              selectionTokenRef.current += 1;
               setEditing(false);
               setCreateMode({ active: true, initialKind: "note" });
             }}
@@ -339,6 +376,7 @@ export function GlobalMemoryDialog({ open, onClose }: GlobalMemoryDialogProps) {
                 isSearchMode={isSearchMode}
                 loading={listLoading}
                 loadingMore={loadingMore}
+                disabled={mutating}
                 error={listError}
                 selectedId={createMode.active ? null : selectedId}
                 filters={filters}
@@ -351,7 +389,10 @@ export function GlobalMemoryDialog({ open, onClose }: GlobalMemoryDialogProps) {
                 onSelect={handleSelect}
                 onLoadMore={() => void loadList(true)}
                 onRetry={() => void loadList(false)}
-                onStartCreate={() => setCreateMode({ active: true, initialKind: "note" })}
+                onStartCreate={() => {
+                  selectionTokenRef.current += 1;
+                  setCreateMode({ active: true, initialKind: "note" });
+                }}
               />
             </Panel>
             <Separator className="w-[1px] bg-border hover:bg-primary/60 transition-colors cursor-col-resize" />

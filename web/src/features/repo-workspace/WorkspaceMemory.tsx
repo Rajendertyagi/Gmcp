@@ -38,6 +38,19 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
   const effectivePolicy = memory.policy ?? configPolicy;
   const mcpMemoryDisabled = effectivePolicy ? !effectivePolicy.enabled : false;
 
+  // Invalidate context preview whenever effective memory policy changes
+  const policyKey = effectivePolicy
+    ? `${effectivePolicy.enabled}:${effectivePolicy.allowSharedGlobal}:${effectivePolicy.defaultMaxChars}`
+    : "";
+  const prevPolicyKeyRef = useRef(policyKey);
+  const { clearContext } = memory;
+  useEffect(() => {
+    if (prevPolicyKeyRef.current !== policyKey) {
+      prevPolicyKeyRef.current = policyKey;
+      clearContext();
+    }
+  }, [policyKey, clearContext]);
+
   // Container-width responsive split (>= 760px container width, NOT window.innerWidth)
   useEffect(() => {
     const el = rootRef.current;
@@ -85,6 +98,7 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
 
   const handleSelectRow = useCallback(
     (id: string) => {
+      if (memory.mutating) return;
       lastClickedRowIdRef.current = id;
       setCreateMode({ active: false, initialKind: "note" });
       setShowContextPreview(false);
@@ -94,16 +108,25 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
   );
 
   const handleBackToList = useCallback(() => {
+    if (memory.mutating) return;
     const prevId = lastClickedRowIdRef.current ?? memory.selectedId;
     setCreateMode({ active: false, initialKind: "note" });
+    memory.setCreating(false);
     memory.selectItem(null);
     restoreFocusToRow(prevId);
   }, [memory, restoreFocusToRow]);
 
+  const handleCancelCreate = useCallback(() => {
+    if (memory.mutating) return;
+    setCreateMode({ active: false, initialKind: "note" });
+    memory.setCreating(false);
+  }, [memory]);
+
   const startCreate = useCallback(
     (kind: MemoryKind) => {
+      if (memory.mutating) return;
       setShowContextPreview(false);
-      memory.setEditing(false);
+      memory.setCreating(true);
       setCreateMode({ active: true, initialKind: kind });
     },
     [memory],
@@ -133,7 +156,7 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
           setFiltersOpen(false);
           return;
         }
-        if (!isTwoPane && (memory.selectedId || createMode.active) && !memory.editing) {
+        if (!isTwoPane && (memory.selectedId || createMode.active) && !memory.editing && !memory.mutating) {
           e.preventDefault();
           handleBackToList();
         }
@@ -141,7 +164,7 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [filtersOpen, isTwoPane, memory.selectedId, memory.editing, createMode.active, showContextPreview, handleBackToList]);
+  }, [filtersOpen, isTwoPane, memory.selectedId, memory.editing, memory.mutating, createMode.active, showContextPreview, handleBackToList]);
 
   const showingSinglePaneDetail = !isTwoPane && (Boolean(memory.selectedId) || createMode.active);
 
@@ -166,6 +189,7 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
             size="sm"
             variant={showContextPreview ? "secondary" : "outline"}
             className="h-7 text-xs"
+            disabled={memory.mutating}
             onClick={() => setShowContextPreview((v) => !v)}
           >
             <Eye className="h-3.5 w-3.5" />
@@ -177,6 +201,7 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
               type="button"
               size="sm"
               className="h-7 text-xs rounded-r-none pr-2"
+              disabled={memory.mutating}
               onClick={() => startCreate("note")}
             >
               <Plus className="h-3.5 w-3.5" />
@@ -189,15 +214,16 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
                   size="sm"
                   className="h-7 px-1.5 rounded-l-none border-l border-primary-foreground/20"
                   aria-label="More save memory options"
+                  disabled={memory.mutating}
                 >
                   <ChevronDown className="h-3.5 w-3.5" />
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                <DropdownMenuItem onSelect={() => startCreate("note")}>
+                <DropdownMenuItem disabled={memory.mutating} onSelect={() => startCreate("note")}>
                   Save memory note
                 </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => startCreate("handoff")}>
+                <DropdownMenuItem disabled={memory.mutating} onSelect={() => startCreate("handoff")}>
                   Save session handoff
                 </DropdownMenuItem>
               </DropdownMenuContent>
@@ -247,6 +273,7 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
                 searchInputRef={searchInputRef}
                 onToggleFilters={() => setFiltersOpen((v) => !v)}
                 onUpdateFilters={memory.updateFilters}
+                disabled={memory.mutating}
                 onClearFilters={memory.clearFilters}
                 onSelect={handleSelectRow}
                 onLoadMore={() => void memory.loadMore()}
@@ -258,6 +285,7 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
             <Panel defaultSize="58%" minSize="38%" className="flex flex-col min-h-0 bg-card">
               <MemoryDetailPane
                 scopeLabel="This repository only"
+                memoryGeneration={memory.memoryGeneration}
                 createMode={createMode}
                 detail={memory.detail}
                 loading={memory.detailLoading}
@@ -267,7 +295,7 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
                 staleBanner={memory.staleBanner}
                 showBackButton={false}
                 onBack={handleBackToList}
-                onCancelCreate={() => setCreateMode({ active: false, initialKind: "note" })}
+                onCancelCreate={handleCancelCreate}
                 onCreate={memory.createEntry}
                 onStartEdit={() => memory.setEditing(true)}
                 onCancelEdit={() => memory.setEditing(false)}
@@ -281,6 +309,7 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
         ) : showingSinglePaneDetail ? (
           <MemoryDetailPane
             scopeLabel="This repository only"
+            memoryGeneration={memory.memoryGeneration}
             createMode={createMode}
             detail={memory.detail}
             loading={memory.detailLoading}
@@ -313,6 +342,7 @@ export function WorkspaceMemory({ memory, configPolicy }: WorkspaceMemoryProps) 
             activeFilterCount={memory.activeFilterCount}
             filtersOpen={filtersOpen}
             searchInputRef={searchInputRef}
+            disabled={memory.mutating}
             onToggleFilters={() => setFiltersOpen((v) => !v)}
             onUpdateFilters={memory.updateFilters}
             onClearFilters={memory.clearFilters}

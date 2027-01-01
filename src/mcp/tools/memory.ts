@@ -4,6 +4,7 @@ import type { MemoryScopeTarget, SqliteMemoryStore } from "../../store/sqlite/me
 import { redactString } from "../../security/redact.ts";
 import { getToolPermissionDenial, type ToolExecContext, type ToolRegistrar } from "./index.ts";
 import {
+  formatMemoryContextPayload,
   serializeBoundedInspectResponse,
   serializeWithinUtf8Budget,
   toCompactSearchHit,
@@ -101,21 +102,16 @@ export function registerMemoryReadTools(
           maxChars: effectiveMaxChars,
           limit,
         });
-        const { payload, count } = serializeWithinUtf8Budget({
+        const formatted = formatMemoryContextPayload({
+          repoId: ctx.repoId,
+          scopeKey: pack.scopeKey,
+          includeGlobal: pack.includeGlobal,
           items: pack.items,
           initialTruncated: pack.truncated,
           maxChars: effectiveMaxChars,
-          buildEnvelope: (items, truncated) => ({
-            ok: true,
-            repoId: ctx.repoId,
-            scopeKey: pack.scopeKey,
-            includeGlobal: pack.includeGlobal,
-            truncated,
-            items,
-          }),
         });
-        await auditTool(exec, ctx, "memory_context", started, true, `${summary} items=${count}`);
-        return textResult(payload);
+        await auditTool(exec, ctx, "memory_context", started, true, `${summary} items=${formatted.items.length}`);
+        return textResult(formatted.payload);
       } catch (err) {
         const msg = formatMemoryError(err);
         await auditTool(exec, ctx, "memory_context", started, false, summary, msg);

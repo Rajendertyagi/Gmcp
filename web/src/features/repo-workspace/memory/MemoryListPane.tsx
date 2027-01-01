@@ -64,6 +64,7 @@ export interface MemoryListPaneProps {
   activeFilterCount: number;
   filtersOpen: boolean;
   searchInputRef: RefObject<HTMLInputElement | null>;
+  disabled?: boolean;
   onToggleFilters: () => void;
   onUpdateFilters: (patch: Partial<MemoryFiltersState>) => void;
   onClearFilters: () => void;
@@ -86,6 +87,7 @@ export function MemoryListPane({
   activeFilterCount,
   filtersOpen,
   searchInputRef,
+  disabled = false,
   onToggleFilters,
   onUpdateFilters,
   onClearFilters,
@@ -277,7 +279,7 @@ export function MemoryListPane({
                 Reset search &amp; filters
               </Button>
             ) : (
-              <Button type="button" size="sm" onClick={onStartCreate}>
+              <Button type="button" size="sm" disabled={disabled} onClick={onStartCreate}>
                 + Save memory
               </Button>
             )}
@@ -301,9 +303,10 @@ export function MemoryListPane({
                     type="button"
                     data-memory-id={row.id}
                     aria-current={selected ? "true" : undefined}
+                    disabled={disabled}
                     onClick={() => onSelect(row.id)}
                     className={cn(
-                      "w-full text-left rounded-lg border px-2.5 py-2 transition-colors cursor-pointer space-y-1",
+                      "w-full text-left rounded-lg border px-2.5 py-2 transition-colors cursor-pointer space-y-1 disabled:opacity-60 disabled:cursor-not-allowed",
                       "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                       selected
                         ? "border-primary/60 bg-primary/10 text-foreground"

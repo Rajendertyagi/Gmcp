@@ -1,8 +1,12 @@
 import {
   MEMORY_MAX_CONTEXT_BYTES,
+  type MemoryContextItem,
   type MemoryRecord,
   type MemorySearchHit,
 } from "../../../store/memory.ts";
+
+export const MEMORY_CONTEXT_DEFAULT_LIMIT = 16;
+export const MEMORY_CONTEXT_MAX_LIMIT = 24;
 
 export function buildCompactExcerpt(content: string, maxChars = 280): string {
   const collapsed = content.replace(/\s+/g, " ").trim();
@@ -32,7 +36,7 @@ export function serializeWithinUtf8Budget<T>(options: {
   maxBytes?: number;
   maxChars?: number;
   buildEnvelope: (included: T[], truncated: boolean) => Record<string, unknown>;
-}): { payload: string; count: number; truncated: boolean } {
+}): { payload: string; included: T[]; count: number; truncated: boolean } {
   const maxBytes = options.maxBytes ?? MEMORY_MAX_CONTEXT_BYTES;
   const maxChars = options.maxChars;
   // Reserve worst-case envelope overhead (`truncated: false` is 5 chars vs `true` 4 chars + max digits for count)
@@ -74,7 +78,50 @@ export function serializeWithinUtf8Budget<T>(options: {
     payload = JSON.stringify(options.buildEnvelope(included, truncated));
   }
 
-  return { payload, count: included.length, truncated };
+  return { payload, included, count: included.length, truncated };
+}
+
+/**
+ * Shared MCP memory_context formatter used by both the MCP tool and the admin
+ * WebUI context preview endpoint so limits, UTF-8 byte cap, and maxChars output
+ * bounds stay identical.
+ */
+export function formatMemoryContextPayload(options: {
+  repoId: string | null;
+  scopeKey: string;
+  includeGlobal: boolean;
+  items: readonly MemoryContextItem[];
+  initialTruncated: boolean;
+  maxChars?: number;
+  maxBytes?: number;
+}): {
+  payload: string;
+  items: MemoryContextItem[];
+  truncated: boolean;
+  charCount: number;
+  byteCount: number;
+} {
+  const { payload, included, truncated } = serializeWithinUtf8Budget({
+    items: options.items,
+    initialTruncated: options.initialTruncated,
+    ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+    ...(options.maxChars !== undefined ? { maxChars: options.maxChars } : {}),
+    buildEnvelope: (items, isTruncated) => ({
+      ok: true,
+      repoId: options.repoId,
+      scopeKey: options.scopeKey,
+      includeGlobal: options.includeGlobal,
+      truncated: isTruncated,
+      items,
+    }),
+  });
+  return {
+    payload,
+    items: included,
+    truncated,
+    charCount: payload.length,
+    byteCount: Buffer.byteLength(payload, "utf8"),
+  };
 }
 
 export function serializeBoundedInspectResponse(

@@ -55,6 +55,7 @@ const TEXTAREA_CLS =
 
 export interface MemoryDetailPaneProps {
   scopeLabel: string;
+  memoryGeneration?: string | null;
   createMode: { active: boolean; initialKind: MemoryKind };
   detail: MemoryInspectResponse | null;
   loading: boolean;
@@ -65,20 +66,25 @@ export interface MemoryDetailPaneProps {
   showBackButton: boolean;
   onBack: () => void;
   onCancelCreate: () => void;
-  onCreate: (payload: Omit<MemoryCreatePayload, "expectedGeneration">) => Promise<string | null>;
+  onCreate: (
+    payload: Omit<MemoryCreatePayload, "expectedGeneration">,
+    capturedGeneration?: string | null,
+  ) => Promise<string | null>;
   onStartEdit: () => void;
   onCancelEdit: () => void;
   onSaveEdit: (
     id: string,
     payload: Omit<MemoryUpdatePayload, "expectedGeneration">,
+    capturedGeneration?: string | null,
   ) => Promise<boolean>;
-  onForget: (id: string) => Promise<boolean>;
+  onForget: (id: string, capturedGeneration?: string | null) => Promise<boolean>;
   onReload: () => Promise<void>;
   onDismissStaleBanner: () => void;
 }
 
 export function MemoryDetailPane({
   scopeLabel,
+  memoryGeneration,
   createMode,
   detail,
   loading,
@@ -98,7 +104,11 @@ export function MemoryDetailPane({
   onDismissStaleBanner,
 }: MemoryDetailPaneProps) {
   const [copied, setCopied] = useState(false);
-  const [forgetConfirmOpen, setForgetConfirmOpen] = useState(false);
+  const [forgetTarget, setForgetTarget] = useState<{
+    id: string;
+    title: string;
+    generation: string | null;
+  } | null>(null);
   const [previewVersionId, setPreviewVersionId] = useState<string | null>(null);
   const [versionsOpen, setVersionsOpen] = useState(false);
 
@@ -110,16 +120,21 @@ export function MemoryDetailPane({
   const [tagsText, setTagsText] = useState("");
   const [entity, setEntity] = useState("");
   const [sourceRef, setSourceRef] = useState("");
+  const draftGenerationRef = useRef<string | null>(null);
+  const latestGenerationRef = useRef<string | null>(memoryGeneration ?? null);
+  latestGenerationRef.current = memoryGeneration ?? null;
 
-  // Reset version preview when inspected entry changes
+  // Reset version preview and pending forget confirmation when inspected entry or generation changes
   useEffect(() => {
     setPreviewVersionId(null);
     setVersionsOpen(false);
-  }, [detail?.entry.id]);
+    setForgetTarget(null);
+  }, [detail?.entry.id, memoryGeneration]);
 
-  // Initialize create form when entering create mode
+  // Initialize create form when entering create mode and bind draft to current generation
   useEffect(() => {
     if (!createMode.active) return;
+    draftGenerationRef.current = latestGenerationRef.current;
     const initialKind = createMode.initialKind;
     setKind(initialKind);
     setLayer(initialKind === "handoff" ? "episodic" : "semantic");
@@ -130,15 +145,17 @@ export function MemoryDetailPane({
     setSourceRef("");
   }, [createMode.active, createMode.initialKind]);
 
-  // Hydrate edit form only when entering edit mode (never overwrite an active draft on background detail updates)
+  // Hydrate edit form only when entering edit mode and bind draft to the generation captured at edit start
   const hydratedEditRef = useRef(false);
   useEffect(() => {
     if (!editing) {
       hydratedEditRef.current = false;
+      if (!createMode.active) draftGenerationRef.current = null;
       return;
     }
     if (hydratedEditRef.current || !detail) return;
     hydratedEditRef.current = true;
+    draftGenerationRef.current = detail.memoryGeneration ?? latestGenerationRef.current;
     const e = detail.entry;
     setLayer(e.layer);
     setKind(e.kind);
@@ -147,7 +164,7 @@ export function MemoryDetailPane({
     setTagsText(e.tags.join(", "));
     setEntity(e.entity ?? "");
     setSourceRef(e.sourceRef ?? "");
-  }, [editing, detail]);
+  }, [editing, detail, createMode.active]);
 
   const handleKindChange = (nextKind: MemoryKind) => {
     setKind(nextKind);
@@ -184,15 +201,18 @@ export function MemoryDetailPane({
       return;
     }
     const tags = parseTagsCsv(tagsText);
-    const id = await onCreate({
-      layer: kind === "handoff" ? "episodic" : layer,
-      kind,
-      title: cleanTitle,
-      content: cleanContent,
-      ...(tags.length > 0 ? { tags } : {}),
-      ...(entity.trim() ? { entity: entity.trim() } : {}),
-      ...(sourceRef.trim() ? { sourceRef: sourceRef.trim() } : {}),
-    });
+    const id = await onCreate(
+      {
+        layer: kind === "handoff" ? "episodic" : layer,
+        kind,
+        title: cleanTitle,
+        content: cleanContent,
+        ...(tags.length > 0 ? { tags } : {}),
+        ...(entity.trim() ? { entity: entity.trim() } : {}),
+        ...(sourceRef.trim() ? { sourceRef: sourceRef.trim() } : {}),
+      },
+      draftGenerationRef.current,
+    );
     if (id) {
       onCancelCreate();
     }
@@ -208,15 +228,19 @@ export function MemoryDetailPane({
       return;
     }
     const tags = parseTagsCsv(tagsText);
-    await onSaveEdit(detail.entry.id, {
-      layer: kind === "handoff" ? "episodic" : layer,
-      kind,
-      title: cleanTitle,
-      content: cleanContent,
-      tags,
-      entity: entity.trim() ? entity.trim() : null,
-      sourceRef: sourceRef.trim() ? sourceRef.trim() : null,
-    });
+    await onSaveEdit(
+      detail.entry.id,
+      {
+        layer: kind === "handoff" ? "episodic" : layer,
+        kind,
+        title: cleanTitle,
+        content: cleanContent,
+        tags,
+        entity: entity.trim() ? entity.trim() : null,
+        sourceRef: sourceRef.trim() ? sourceRef.trim() : null,
+      },
+      draftGenerationRef.current,
+    );
   };
 
   if (createMode.active) {
@@ -225,7 +249,7 @@ export function MemoryDetailPane({
         <div className="flex items-center justify-between gap-2 pb-3 border-b border-border">
           <div className="flex items-center gap-2 min-w-0">
             {showBackButton ? (
-              <Button type="button" variant="ghost" size="sm" onClick={onCancelCreate} className="h-7 px-2">
+              <Button type="button" variant="ghost" size="sm" onClick={onCancelCreate} disabled={mutating} className="h-7 px-2">
                 <ArrowLeft className="h-3.5 w-3.5" /> Back
               </Button>
             ) : null}
@@ -401,21 +425,31 @@ export function MemoryDetailPane({
     );
   }
 
-  // Build ordered version chain: current entry is newest, followed by history predecessors
+  // Build ordered version chain: selected entry first, followed by history predecessors
   const versions: MemoryRecord[] = [detail.entry, ...detail.history];
   const totalVersions = versions.length;
   const previewIndex = previewVersionId ? versions.findIndex((v) => v.id === previewVersionId) : -1;
   const isPreviewingOlder = previewIndex > 0;
   const displayedRecord = isPreviewingOlder ? versions[previewIndex]! : detail.entry;
-  const formatVersionLabel = (idx: number, includeInUse = false) => {
+  const isEntryExpired =
+    detail.entry.status === "active" && detail.entry.expiresMs !== null && detail.entry.expiresMs <= Date.now();
+  const isEntryActive = detail.entry.status === "active" && !isEntryExpired;
+  const entryStatusLabel = isEntryExpired ? "expired" : detail.entry.status;
+  const formatVersionLabel = (idx: number, includeStatus = false) => {
     if (detail.historyTruncated) {
-      if (idx === 0) return includeInUse ? "Latest version, now in use" : "Latest version";
+      if (idx === 0) {
+        if (!includeStatus) return isEntryActive ? "Latest version" : "Selected version";
+        return isEntryActive ? "Latest version, now in use" : `Selected version (${entryStatusLabel})`;
+      }
       return `${idx} ${idx === 1 ? "revision" : "revisions"} ago`;
     }
     const versionNumber = totalVersions - idx;
-    return idx === 0 && includeInUse
-      ? `Version ${versionNumber}, now in use`
-      : `Version ${versionNumber}`;
+    if (idx === 0 && includeStatus) {
+      return isEntryActive
+        ? `Version ${versionNumber}, now in use`
+        : `Version ${versionNumber} (${entryStatusLabel})`;
+    }
+    return `Version ${versionNumber}`;
   };
 
   return (
@@ -431,7 +465,14 @@ export function MemoryDetailPane({
             </span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={() => void onReload()}>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 text-xs"
+              disabled={mutating}
+              onClick={() => void onReload()}
+            >
               <RefreshCw className="h-3 w-3" /> Reload
             </Button>
             <Button
@@ -439,6 +480,7 @@ export function MemoryDetailPane({
               size="icon"
               variant="ghost"
               className="h-7 w-7 text-muted-foreground"
+              disabled={mutating}
               onClick={onDismissStaleBanner}
               aria-label="Dismiss notice"
             >
@@ -458,9 +500,10 @@ export function MemoryDetailPane({
             size="sm"
             variant="outline"
             className="h-7 text-xs"
+            disabled={mutating}
             onClick={() => setPreviewVersionId(null)}
           >
-            Back to current
+            {isEntryActive ? "Back to current" : "Back to selected version"}
           </Button>
         </div>
       ) : null}
@@ -468,7 +511,7 @@ export function MemoryDetailPane({
       <div className="flex items-start justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
           {showBackButton ? (
-            <Button type="button" variant="ghost" size="sm" onClick={onBack} className="h-7 px-2 -ml-1">
+            <Button type="button" variant="ghost" size="sm" onClick={onBack} disabled={mutating} className="h-7 px-2 -ml-1">
               <ArrowLeft className="h-3.5 w-3.5" /> Back
             </Button>
           ) : null}
@@ -512,7 +555,13 @@ export function MemoryDetailPane({
                   variant="ghost"
                   size="sm"
                   className="h-7 px-2 text-xs text-destructive hover:text-destructive"
-                  onClick={() => setForgetConfirmOpen(true)}
+                  onClick={() =>
+                    setForgetTarget({
+                      id: detail.entry.id,
+                      title: detail.entry.title,
+                      generation: detail.memoryGeneration ?? latestGenerationRef.current,
+                    })
+                  }
                   disabled={mutating}
                 >
                   <Trash2 className="h-3.5 w-3.5" /> Forget
@@ -690,14 +739,15 @@ export function MemoryDetailPane({
             </summary>
             <div className="mt-2.5 space-y-1.5">
               {versions.map((v, idx) => {
-                const isCurrent = idx === 0;
-                const isViewing = isCurrent ? !isPreviewingOlder : previewVersionId === v.id;
+                const isHead = idx === 0;
+                const isViewing = isHead ? !isPreviewingOlder : previewVersionId === v.id;
                 return (
                   <button
                     key={v.id}
                     type="button"
+                    disabled={mutating}
                     onClick={() => {
-                      if (isCurrent) {
+                      if (isHead) {
                         setPreviewVersionId(null);
                       } else {
                         setPreviewVersionId(v.id);
@@ -705,7 +755,7 @@ export function MemoryDetailPane({
                       }
                     }}
                     className={cn(
-                      "w-full text-left rounded-md border px-2.5 py-1.5 transition-colors cursor-pointer flex items-center justify-between gap-2",
+                      "w-full text-left rounded-md border px-2.5 py-1.5 transition-colors cursor-pointer flex items-center justify-between gap-2 disabled:opacity-60 disabled:cursor-not-allowed",
                       isViewing
                         ? "border-primary/60 bg-primary/10 text-foreground"
                         : "border-transparent hover:border-border hover:bg-secondary/40 text-muted-foreground",
@@ -719,10 +769,16 @@ export function MemoryDetailPane({
                         {v.title} · {formatFullDate(v.updatedMs)}
                       </div>
                     </div>
-                    {isCurrent ? (
-                      <Badge variant="success" className="text-xs shrink-0">
-                        current
-                      </Badge>
+                    {isHead ? (
+                      isEntryActive ? (
+                        <Badge variant="success" className="text-xs shrink-0">
+                          current
+                        </Badge>
+                      ) : (
+                        <Badge variant="outline" className="text-xs shrink-0">
+                          {entryStatusLabel}
+                        </Badge>
+                      )
                     ) : null}
                   </button>
                 );
@@ -733,13 +789,17 @@ export function MemoryDetailPane({
       )}
 
       <ConfirmDialog
-        open={forgetConfirmOpen}
-        title="Forget this memory?"
+        open={forgetTarget !== null}
+        title={forgetTarget ? `Forget "${forgetTarget.title}"?` : "Forget this memory?"}
         description="Agents will stop recalling this memory in future chats. You can still inspect forgotten memories using the Status filter."
         confirmLabel="Forget"
         destructive
-        onConfirm={() => onForget(detail.entry.id).then(() => undefined)}
-        onClose={() => setForgetConfirmOpen(false)}
+        onConfirm={() => {
+          const target = forgetTarget;
+          if (!target) return;
+          return onForget(target.id, target.generation).then(() => undefined);
+        }}
+        onClose={() => setForgetTarget(null)}
       />
     </div>
   );

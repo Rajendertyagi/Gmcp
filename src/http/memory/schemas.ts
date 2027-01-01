@@ -1,5 +1,8 @@
 import { z } from "zod";
-import { buildCompactExcerpt } from "../../mcp/tools/memory/format.ts";
+import {
+  buildCompactExcerpt,
+  MEMORY_CONTEXT_MAX_LIMIT,
+} from "../../mcp/tools/memory/format.ts";
 import { parseMemoryDateInput } from "../../mcp/tools/memory/schemas.ts";
 import {
   HANDOFF_LAYER_ERROR,
@@ -196,7 +199,7 @@ export function parseAdminMemoryQuery(url: URL): ParsedAdminMemoryQuery {
     throw new MemoryError("MEMORY_VALIDATION", "'from' cannot be later than 'to'.");
   }
 
-  const maxLimit = view === "search" ? 20 : 25;
+  const maxLimit = view === "search" ? 20 : view === "context" ? MEMORY_CONTEXT_MAX_LIMIT : 25;
   const limit = parseIntParam(sp.get("limit"), "limit", 1, maxLimit);
   const offset = parseIntParam(sp.get("offset"), "offset", 0, 1_000_000) ?? 0;
   const maxChars = parseIntParam(sp.get("maxChars"), "maxChars", 500, MEMORY_MAX_CONTEXT_CHARS);

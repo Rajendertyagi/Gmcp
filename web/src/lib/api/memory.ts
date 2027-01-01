@@ -121,6 +121,7 @@ export interface MemoryListResponse extends MemoryScopeMeta {
   offset: number;
   hasMore: boolean;
   stats?: MemoryStats;
+  policy?: MemoryPolicyConfig;
 }
 
 export interface MemorySearchResponse extends MemoryScopeMeta {
@@ -128,6 +129,7 @@ export interface MemorySearchResponse extends MemoryScopeMeta {
   count: number;
   hits: MemorySearchHit[];
   stats?: MemoryStats;
+  policy?: MemoryPolicyConfig;
 }
 
 export interface MemoryInspectResponse extends MemoryScopeMeta {
@@ -142,6 +144,7 @@ export interface MemoryContextResponse extends MemoryScopeMeta {
   truncated: boolean;
   charCount: number;
   byteCount: number;
+  mcpPayload?: string;
 }
 
 export interface MemoryStatsResponse extends MemoryScopeMeta {

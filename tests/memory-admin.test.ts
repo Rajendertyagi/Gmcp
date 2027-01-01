@@ -787,4 +787,144 @@ describe("M4: Admin Memory HTTP API, Settings Merge, SSE Invalidation & Route Ga
     expect(globalExpiredList.body.total).toBe(1);
     expect((globalExpiredList.body.items as Array<{ id: string }>)[0]?.id).toBe(globalExpired.entry.id);
   });
+
+  test("8. M4+M5 audit regression: ?view=context matches MCP memory_context formatter, default/max limits (16/24), allowSharedGlobal, and UTF-8/maxChars bounds", async () => {
+    const fx = await startFixture();
+
+    const list0 = await apiJson(fx, "/api/admin/repos/repo-a/memory");
+    expect(list0.status).toBe(200);
+    const gen = list0.body.memoryGeneration as string;
+
+    // Seed 21 repo memories across procedural, episodic handoffs, and semantic layers + 1 global memory
+    for (let i = 1; i <= 5; i++) {
+      const created = await apiJson(fx, "/api/admin/repos/repo-a/memory", {
+        method: "POST",
+        body: {
+          layer: "procedural",
+          kind: "note",
+          title: `Procedural Rule ${String(i).padStart(2, "0")}`,
+          content: `Structured procedural rule number ${i} for context parity verification.`,
+          expectedGeneration: gen,
+        },
+      });
+      expect(created.status).toBe(201);
+    }
+    for (let i = 1; i <= 4; i++) {
+      const created = await apiJson(fx, "/api/admin/repos/repo-a/memory", {
+        method: "POST",
+        body: {
+          layer: "episodic",
+          kind: "handoff",
+          title: `Handoff Note ${String(i).padStart(2, "0")}`,
+          content: `Structured episodic handoff number ${i} for context parity verification.`,
+          expectedGeneration: gen,
+        },
+      });
+      expect(created.status).toBe(201);
+    }
+    for (let i = 1; i <= 12; i++) {
+      const created = await apiJson(fx, "/api/admin/repos/repo-a/memory", {
+        method: "POST",
+        body: {
+          layer: "semantic",
+          kind: "note",
+          title: `Context Parity Entry ${String(i).padStart(2, "0")}`,
+          content: `Structured repo fact number ${i} for context parity verification.`,
+          expectedGeneration: gen,
+        },
+      });
+      expect(created.status).toBe(201);
+    }
+
+    const globalCreated = await apiJson(fx, "/api/admin/memory", {
+      method: "POST",
+      body: {
+        layer: "procedural",
+        title: "Shared Global Convention",
+        content: "Global shared convention visible only when allowSharedGlobal is enabled.",
+      },
+    });
+    expect(globalCreated.status).toBe(201);
+
+    const issuedToken = await fx.runtime.stores.tokens.issueToken({
+      clientId: "manual-api-token",
+      repoId: "repo-a",
+      readOnly: false,
+      resource: null,
+      scope: "mcp",
+      accessTtlMs: 60_000,
+      refreshTtlMs: 60_000,
+    });
+
+    // 1. Default limit is 16 and admin mcpPayload matches MCP memory_context byte-for-byte
+    const adminDefault = await apiJson(fx, "/api/admin/repos/repo-a/memory?view=context&maxChars=8000");
+    expect(adminDefault.status).toBe(200);
+    expect((adminDefault.body.items as unknown[]).length).toBe(16);
+    expect(adminDefault.body.includeGlobal).toBe(false);
+    expect(typeof adminDefault.body.mcpPayload).toBe("string");
+
+    const mcpDefault = await mcpCall(fx, "/mcp/repo-a", issuedToken.accessToken, "memory_context", {
+      maxChars: 8000,
+    });
+    expect(mcpDefault.status).toBe(200);
+    expect(mcpDefault.isError).toBe(false);
+    expect(adminDefault.body.mcpPayload).toBe(mcpDefault.text);
+
+    // 2. Limit up to 24 is accepted and matches MCP memory_context; >24 is rejected with 400
+    const adminMax = await apiJson(fx, "/api/admin/repos/repo-a/memory?view=context&limit=24&maxChars=16000");
+    expect(adminMax.status).toBe(200);
+    expect((adminMax.body.items as unknown[]).length).toBeGreaterThan(16);
+    expect((adminMax.body.items as unknown[]).length).toBeLessThanOrEqual(24);
+    const mcpMax = await mcpCall(fx, "/mcp/repo-a", issuedToken.accessToken, "memory_context", {
+      limit: 24,
+      maxChars: 16000,
+    });
+    expect(mcpMax.status).toBe(200);
+    expect(mcpMax.isError).toBe(false);
+    expect(adminMax.body.mcpPayload).toBe(mcpMax.text);
+
+    const adminOverMax = await apiJson(fx, "/api/admin/repos/repo-a/memory?view=context&limit=25");
+    expect(adminOverMax.status).toBe(400);
+
+    // 3. allowSharedGlobal=false forces includeGlobal=false even if includeGlobal=true is requested
+    const adminBlockedGlobal = await apiJson(
+      fx,
+      "/api/admin/repos/repo-a/memory?view=context&query=Convention&includeGlobal=true&maxChars=8000",
+    );
+    expect(adminBlockedGlobal.status).toBe(200);
+    expect(adminBlockedGlobal.body.includeGlobal).toBe(false);
+    expect(String(adminBlockedGlobal.body.mcpPayload)).not.toContain("Shared Global Convention");
+
+    // 4. Enabling allowSharedGlobal allows includeGlobal=true and keeps exact MCP parity
+    fx.runtime.config.memory.allowSharedGlobal = true;
+    const adminWithGlobal = await apiJson(
+      fx,
+      "/api/admin/repos/repo-a/memory?view=context&query=Convention&includeGlobal=true&maxChars=8000",
+    );
+    expect(adminWithGlobal.status).toBe(200);
+    expect(adminWithGlobal.body.includeGlobal).toBe(true);
+    expect(String(adminWithGlobal.body.mcpPayload)).toContain("Shared Global Convention");
+
+    const mcpWithGlobal = await mcpCall(fx, "/mcp/repo-a", issuedToken.accessToken, "memory_context", {
+      query: "Convention",
+      includeGlobal: true,
+      maxChars: 8000,
+    });
+    expect(mcpWithGlobal.status).toBe(200);
+    expect(mcpWithGlobal.isError).toBe(false);
+    expect(adminWithGlobal.body.mcpPayload).toBe(mcpWithGlobal.text);
+
+    // 5. Tight maxChars bound truncates identically and enforces byteCount <= 32 KiB
+    const adminTight = await apiJson(fx, "/api/admin/repos/repo-a/memory?view=context&maxChars=500");
+    expect(adminTight.status).toBe(200);
+    expect(adminTight.body.truncated).toBe(true);
+    expect(adminTight.body.byteCount as number).toBeLessThanOrEqual(32 * 1024);
+
+    const mcpTight = await mcpCall(fx, "/mcp/repo-a", issuedToken.accessToken, "memory_context", {
+      maxChars: 500,
+    });
+    expect(mcpTight.status).toBe(200);
+    expect(mcpTight.isError).toBe(false);
+    expect(adminTight.body.mcpPayload).toBe(mcpTight.text);
+  });
 });
