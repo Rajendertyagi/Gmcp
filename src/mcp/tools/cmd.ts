@@ -77,7 +77,7 @@ async function readGitPushConfig(cwdAbs: string): Promise<RepoPushConfigSummary>
   if (!gitBin) return empty;
   try {
     const proc = Bun.spawn(
-      [gitBin, "config", "--get-regexp", "^(push\\.default|remote\\.[^.]+\\.(mirror|push))$"],
+      [gitBin, "config", "--get-regexp", "^(push\\.default|remote\\..+\\.(mirror|push))$"],
       {
         cwd: cwdAbs,
         stdout: "pipe",
@@ -100,7 +100,7 @@ async function readGitPushConfig(cwdAbs: string): Promise<RepoPushConfigSummary>
         empty.pushDefaultMatching = true;
         continue;
       }
-      const m = /^remote\.([^.]+)\.(mirror|push)$/i.exec(key);
+      const m = /^remote\.(.+)\.(mirror|push)$/i.exec(key);
       if (!m) continue;
       const remote = m[1]!;
       const prop = m[2]!.toLowerCase();

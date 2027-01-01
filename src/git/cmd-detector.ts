@@ -292,12 +292,67 @@ function splitShellIntoSegments(input: string): string[][] {
 }
 
 const ENV_VALUE_FLAGS = new Set(["-u", "--unset", "-C", "--chdir"]);
+const ENV_SHORT_VALUE_FLAGS = new Set(["u", "C"]);
 const EXEC_VALUE_FLAGS = new Set(["-a"]);
 
+function expandEnvSplitPayload(
+  payload: string | undefined,
+  rest: string[],
+): { segments: string[][] } | { uninspectableReason: string } {
+  if (!payload || !payload.trim()) {
+    return {
+      uninspectableReason:
+        "env -S/--split-string invocation is missing a readable payload and cannot be safely verified under runCmdGitPolicyMode=enforce.",
+    };
+  }
+  const innerSegments = splitShellIntoSegments(payload);
+  if (innerSegments.length === 0) {
+    return {
+      uninspectableReason:
+        "env -S/--split-string payload could not be parsed and cannot be safely verified under runCmdGitPolicyMode=enforce.",
+    };
+  }
+  const last = innerSegments[innerSegments.length - 1]!;
+  if (rest.length > 0) {
+    innerSegments[innerSegments.length - 1] = [...last, ...rest];
+  }
+  // Re-prefix "env" onto the first expanded segment so leading env flags/assignments
+  // inside the -S payload (e.g. `env -S "-i bash -c ..."`) continue through wrapper
+  // stripping and shell unwrapping cleanly.
+  innerSegments[0] = ["env", ...innerSegments[0]!];
+  return { segments: innerSegments };
+}
+
 /**
- * Detect `env -S <string>` / `env --split-string=<string>` invocations (even after leading
- * transparent wrappers or env assignments) and expand the split-string payload into segments
- * so nested shells or git commands inside `-S` can never be skipped.
+ * Inspect a short-flag cluster for `env` (e.g. `-iS`, `-vS`, `-iu`, `-uHOME`).
+ * Returns either an extracted `-S` split-string payload, or the number of tokens
+ * consumed by the flag cluster (1, or 2 if a trailing value-taking short option
+ * like `u`/`C` consumes the next token).
+ */
+function parseEnvShortFlagCluster(
+  arg: string,
+  nextToken: string | undefined,
+): { splitPayload: string | undefined; consumedTokens: number } | { consumedTokens: number } {
+  for (let j = 1; j < arg.length; j++) {
+    const ch = arg[j]!;
+    if (ch === "S") {
+      if (j + 1 < arg.length) {
+        return { splitPayload: arg.slice(j + 1), consumedTokens: 1 };
+      }
+      return { splitPayload: nextToken, consumedTokens: 2 };
+    }
+    if (ENV_SHORT_VALUE_FLAGS.has(ch)) {
+      // Remaining chars in the cluster are the option value; otherwise it consumes nextToken.
+      return { consumedTokens: j + 1 < arg.length ? 1 : 2 };
+    }
+  }
+  return { consumedTokens: 1 };
+}
+
+/**
+ * Detect `env -S <string>` / `env --split-string=<string>` (including bundled short flags
+ * like `-iS` or `-vS`) and expand the split-string payload into segments so nested shells
+ * or git commands inside `-S` can never be skipped.
  */
 function extractEnvSplitString(
   tokens: readonly string[],
@@ -319,51 +374,19 @@ function extractEnvSplitString(
           idx++;
           break;
         }
-        if (arg === "-S" || arg === "--split-string") {
-          const payload = tokens[idx + 1];
-          if (!payload || !payload.trim()) {
-            return {
-              uninspectableReason:
-                "env -S/--split-string invocation is missing a readable payload and cannot be safely verified under runCmdGitPolicyMode=enforce.",
-            };
-          }
-          const rest = tokens.slice(idx + 2);
-          const innerSegments = splitShellIntoSegments(payload);
-          if (innerSegments.length === 0) {
-            return {
-              uninspectableReason:
-                "env -S/--split-string payload could not be parsed and cannot be safely verified under runCmdGitPolicyMode=enforce.",
-            };
-          }
-          const last = innerSegments[innerSegments.length - 1]!;
-          if (rest.length > 0) {
-            innerSegments[innerSegments.length - 1] = [...last, ...rest];
-          }
-          return { segments: innerSegments };
+        if (arg === "--split-string") {
+          return expandEnvSplitPayload(tokens[idx + 1], tokens.slice(idx + 2));
         }
-        if (arg.startsWith("--split-string=") || (arg.startsWith("-S") && arg.length > 2)) {
-          const payload = arg.startsWith("--split-string=")
-            ? arg.slice("--split-string=".length)
-            : arg.slice(2);
-          if (!payload.trim()) {
-            return {
-              uninspectableReason:
-                "env -S/--split-string invocation has an empty payload and cannot be safely verified under runCmdGitPolicyMode=enforce.",
-            };
+        if (arg.startsWith("--split-string=")) {
+          return expandEnvSplitPayload(arg.slice("--split-string=".length), tokens.slice(idx + 1));
+        }
+        if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
+          const parsed = parseEnvShortFlagCluster(arg, tokens[idx + 1]);
+          if ("splitPayload" in parsed) {
+            return expandEnvSplitPayload(parsed.splitPayload, tokens.slice(idx + parsed.consumedTokens));
           }
-          const rest = tokens.slice(idx + 1);
-          const innerSegments = splitShellIntoSegments(payload);
-          if (innerSegments.length === 0) {
-            return {
-              uninspectableReason:
-                "env -S/--split-string payload could not be parsed and cannot be safely verified under runCmdGitPolicyMode=enforce.",
-            };
-          }
-          const last = innerSegments[innerSegments.length - 1]!;
-          if (rest.length > 0) {
-            innerSegments[innerSegments.length - 1] = [...last, ...rest];
-          }
-          return { segments: innerSegments };
+          idx += parsed.consumedTokens;
+          continue;
         }
         if (isEnvAssignment(arg)) {
           idx++;
@@ -432,6 +455,11 @@ function stripLeadingWrappers(tokens: readonly string[]): string[] {
           idx += 2;
           continue;
         }
+        if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
+          const parsed = parseEnvShortFlagCluster(arg, tokens[idx + 1]);
+          idx += parsed.consumedTokens;
+          continue;
+        }
         if (arg.startsWith("-") && arg.length > 1) {
           idx++;
           continue;
@@ -498,10 +526,11 @@ export function parsePushRefspec(refspec: string): ParsedPushRefspec {
     return { isForcePush: false, isDeleteBranch: false, isWildcard: false };
   }
   const isForcePush = cleaned.startsWith("+");
-  const isDeleteBranch = cleaned.startsWith(":") && cleaned.length > 1;
-  const isWildcard = cleaned.includes("*");
-  const colonIdx = cleaned.indexOf(":");
-  const dest = colonIdx >= 0 ? cleaned.slice(colonIdx + 1) : cleaned;
+  const withoutPlus = isForcePush ? cleaned.slice(1) : cleaned;
+  const isDeleteBranch = withoutPlus.startsWith(":") && withoutPlus.length > 1;
+  const isWildcard = withoutPlus.includes("*");
+  const colonIdx = withoutPlus.indexOf(":");
+  const dest = colonIdx >= 0 ? withoutPlus.slice(colonIdx + 1) : withoutPlus;
   const stripped = dest.replace(/^\+/, "").trim();
   return {
     isForcePush,
@@ -588,7 +617,7 @@ function analyzePush(
       if (key === "push.default" && cfg.value.trim().toLowerCase() === "matching") {
         isBulkPush = true;
       }
-      const remoteMatch = /^remote\.([^.]+)\.(mirror|push)$/i.exec(cfg.key);
+      const remoteMatch = /^remote\.(.+)\.(mirror|push)$/i.exec(cfg.key);
       if (remoteMatch) {
         const cfgRemote = remoteMatch[1]!;
         const prop = remoteMatch[2]!.toLowerCase();

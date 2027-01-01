@@ -204,13 +204,39 @@ describe("detectGitCommandsInShell", () => {
     expect(pushRefCfg).toHaveLength(1);
     expect(pushRefCfg[0]!.isForcePush).toBe(true);
     expect(pushRefCfg[0]!.targetBranch).toBe("main");
+
+    // Force-delete refspec +:main must set both isForcePush and isDeleteBranch
+    const forceDelete = detectGitCommandsInShell("git push origin +:main");
+    expect(forceDelete).toHaveLength(1);
+    expect(forceDelete[0]!.isForcePush).toBe(true);
+    expect(forceDelete[0]!.isDeleteBranch).toBe(true);
+    expect(forceDelete[0]!.targetBranch).toBe("main");
+
+    // Dotted remote names in inline -c push config
+    const dottedMirror = detectGitCommandsInShell("git -c remote.my.origin.mirror=true push my.origin");
+    expect(dottedMirror).toHaveLength(1);
+    expect(dottedMirror[0]!.mayAffectProtectedBranch).toBe(true);
+    expect(dottedMirror[0]!.isForcePush).toBe(true);
+    expect(dottedMirror[0]!.isDeleteBranch).toBe(true);
   });
 
-  test("unwraps env -S / --split-string payloads and fails closed on empty or excessive depth", () => {
+  test("unwraps env -S / --split-string payloads (including bundled flags and inner env options) and fails closed", () => {
     const envS = detectGitCommandsInShell(`env -S 'bash -c "git push --force origin feat/x"'`);
     expect(envS).toHaveLength(1);
     expect(envS[0]!.isForcePush).toBe(true);
     expect(envS[0]!.targetBranch).toBe("feat/x");
+
+    const envBundled = inspectGitCommandsInShell(["env", "-iS", "bash -c 'git push --force'"]);
+    expect(envBundled.commands).toHaveLength(1);
+    expect(envBundled.commands[0]!.isForcePush).toBe(true);
+
+    const envInnerFlags = inspectGitCommandsInShell(["env", "-S", "-i bash -c 'git push --force'"]);
+    expect(envInnerFlags.commands).toHaveLength(1);
+    expect(envInnerFlags.commands[0]!.isForcePush).toBe(true);
+
+    const envBundledUnset = inspectGitCommandsInShell(["env", "-iu", "HOME", "bash", "-c", "git push --force"]);
+    expect(envBundledUnset.commands).toHaveLength(1);
+    expect(envBundledUnset.commands[0]!.isForcePush).toBe(true);
 
     const envSplitEq = detectGitCommandsInShell(`env --split-string='git branch -D main'`);
     expect(envSplitEq).toHaveLength(1);
@@ -592,9 +618,15 @@ describe("run_cmd unified git policy integration", () => {
     const resPushCfg = await hMatching.runCmd({ command: "git push" });
     expect(resPushCfg.isError).toBe(true);
     expect(JSON.parse((resPushCfg.content[0] as { text: string }).text).rule).toBe("protectedPush");
+
+    // 4. Dotted remote name remote.github.com.push=HEAD:refs/heads/main -> protectedPush
+    git(["config", "remote.github.com.push", "HEAD:refs/heads/main"]);
+    const resDotted = await hMatching.runCmd({ command: "git push github.com" });
+    expect(resDotted.isError).toBe(true);
+    expect(JSON.parse((resDotted.content[0] as { text: string }).text).rule).toBe("protectedPush");
   });
 
-  test("enforce blocks env -S wrapped git commands and empty env -S fails closed", async () => {
+  test("enforce blocks env -S / -iS wrapped git commands, +:main force-delete, and empty env -S", async () => {
     const h = createHarness({
       ...DEFAULT_GIT_POLICY,
       push: "allow",
@@ -605,6 +637,26 @@ describe("run_cmd unified git policy integration", () => {
     const resEnvS = await h.runCmd({ command: `env -S 'bash -c "git push --force origin feat/x"'` });
     expect(resEnvS.isError).toBe(true);
     expect(JSON.parse((resEnvS.content[0] as { text: string }).text).rule).toBe("forcePush");
+
+    const resEnvBundled = await h.runCmd({ cmd: ["env", "-iS", "bash -c 'git push --force'"] });
+    expect(resEnvBundled.isError).toBe(true);
+    expect(JSON.parse((resEnvBundled.content[0] as { text: string }).text).rule).toBe("forcePush");
+
+    const resEnvInner = await h.runCmd({ cmd: ["env", "-S", "-i bash -c 'git push --force'"] });
+    expect(resEnvInner.isError).toBe(true);
+    expect(JSON.parse((resEnvInner.content[0] as { text: string }).text).rule).toBe("forcePush");
+
+    const hDel = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      push: "allow",
+      protectedPush: "allow",
+      forcePush: "allow",
+      protectedDeleteBranch: "deny",
+      runCmdGitPolicyMode: "enforce",
+    });
+    const resForceDel = await hDel.runCmd({ command: "git push origin +:main" });
+    expect(resForceDel.isError).toBe(true);
+    expect(JSON.parse((resForceDel.content[0] as { text: string }).text).rule).toBe("protectedDeleteBranch");
 
     const resEmpty = await h.runCmd({ command: `env -S ""` });
     expect(resEmpty.isError).toBe(true);
