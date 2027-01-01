@@ -27,23 +27,23 @@ export function WorkspaceHeader({
   onOpenConnect,
 }: WorkspaceHeaderProps) {
   return (
-    <div className="flex items-center justify-between gap-3 border-b border-border bg-card/40 px-4 py-2.5 shrink-0 flex-wrap">
-      <div className="flex items-center gap-2.5 min-w-0">
-        <Link href="/admin/repos">
+    <div className="flex items-center justify-between gap-3 border-b border-border bg-card/40 px-4 py-2.5 shrink-0 min-w-0 flex-wrap">
+      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+        <Link href="/admin/repos" className="shrink-0">
           <Button variant="ghost" size="icon">
             <ArrowLeft className="h-4 w-4" />
           </Button>
         </Link>
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
-            <h1 className="text-sm font-semibold truncate">{repo.name}</h1>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            <h1 className="text-sm font-semibold truncate max-w-full min-w-0">{repo.name}</h1>
             <Badge variant={!repo.enabled ? "outline" : repo.available ? "success" : "destructive"}>
               {!repo.enabled ? "disabled" : repo.available ? "online" : "degraded"}
             </Badge>
             {gitBranch ? (
-              <Badge variant="outline" className="gap-1 font-mono">
-                <GitBranch className="h-3 w-3" />
-                {gitBranch}
+              <Badge variant="outline" className="gap-1 font-mono max-w-48 truncate">
+                <GitBranch className="h-3 w-3 shrink-0" />
+                <span className="truncate">{gitBranch}</span>
               </Badge>
             ) : null}
             {repo.pausedWrites ? <Badge variant="warning">Writes paused</Badge> : null}
@@ -69,7 +69,7 @@ export function WorkspaceHeader({
         </div>
       </div>
 
-      <div className="flex items-center gap-1.5">
+      <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
         <Button variant="outline" size="sm" onClick={onTogglePause}>
           {repo.pausedWrites ? <PlayCircle className="h-3.5 w-3.5" /> : <PauseCircle className="h-3.5 w-3.5" />}
           {repo.pausedWrites ? "Resume writes" : "Pause writes"}

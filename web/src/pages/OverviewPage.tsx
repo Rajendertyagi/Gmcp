@@ -345,7 +345,7 @@ export function OverviewPage({
 
       <div className="grid lg:grid-cols-5 gap-4">
         {/* 7-day trend */}
-        <Card className="lg:col-span-2">
+        <Card className="lg:col-span-2 min-w-0">
           <CardHeader>
             <CardTitle>7-day activity</CardTitle>
             <CardDescription>Tool calls (failed shown in red)</CardDescription>
@@ -356,13 +356,13 @@ export function OverviewPage({
         </Card>
 
         {/* Recent tool calls */}
-        <Card className="lg:col-span-3">
-          <CardHeader className="flex-row items-center justify-between">
-            <div>
+        <Card className="lg:col-span-3 min-w-0">
+          <CardHeader className="flex-row items-center justify-between gap-2">
+            <div className="min-w-0">
               <CardTitle>Recent tool calls</CardTitle>
               <CardDescription>Latest 8 calls across all repos</CardDescription>
             </div>
-            <Link href="/admin/activity">
+            <Link href="/admin/activity" className="shrink-0">
               <Button variant="ghost" size="sm">
                 Full activity <ArrowRight className="h-3.5 w-3.5" />
               </Button>
@@ -376,7 +376,7 @@ export function OverviewPage({
             ) : (
               <div className="divide-y divide-border/60">
                 {activity.slice(0, 8).map((item, i) => (
-                  <div key={`${item.requestId}-${i}`} className="flex items-center gap-3 py-2 text-xs">
+                  <div key={`${item.requestId}-${i}`} className="flex items-center gap-3 py-2 text-xs min-w-0">
                     {item.ok ? (
                       <CheckCircle2 className="h-3.5 w-3.5 text-success shrink-0" />
                     ) : (
@@ -389,7 +389,7 @@ export function OverviewPage({
                       <Badge variant="outline" className="shrink-0">-</Badge>
                     )}
                     <code className="font-mono font-medium shrink-0">{item.tool ?? item.event}</code>
-                    <span className="text-muted-foreground truncate flex-1">{item.summary || item.error || ""}</span>
+                    <span className="text-muted-foreground truncate flex-1 min-w-0">{item.summary || item.error || ""}</span>
                     <span className="font-mono text-muted-foreground shrink-0">{fmtDuration(item.durationMs)}</span>
                   </div>
                 ))}

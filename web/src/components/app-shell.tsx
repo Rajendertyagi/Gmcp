@@ -96,33 +96,33 @@ export function AppShell({
   const degradedCount = enabledRepos.filter((r) => !r.available).length;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
+    <div className="flex h-full w-full overflow-hidden bg-background text-foreground">
       {/* Sidebar */}
       <aside
         className={cn(
-          "flex flex-col bg-sidebar shadow-elev-sm transition-all motion-reduce:transition-none duration-150 shrink-0",
+          "flex flex-col h-full min-h-0 shrink-0 bg-sidebar shadow-elev-sm transition-all motion-reduce:transition-none duration-150",
           collapsed ? "w-14" : "w-60",
         )}
       >
-        <div className="flex h-14 items-center justify-between px-4">
+        <div className="flex h-14 shrink-0 items-center justify-between px-4">
           {!collapsed ? (
-            <div className="flex items-center gap-2 font-semibold text-sm tracking-tight">
-              <div className="flex h-6 w-6 items-center justify-center rounded-md bg-primary text-primary-foreground">
+            <div className="flex items-center gap-2 min-w-0 font-semibold text-sm tracking-tight">
+              <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
                 <Terminal className="h-3.5 w-3.5" />
               </div>
-              <span>GMcp</span>
+              <span className="truncate">GMcp</span>
               {state?.version ? (
-                <span className="text-xs font-mono text-muted-foreground">v{state.version}</span>
+                <span className="shrink-0 text-xs font-mono text-muted-foreground">v{state.version}</span>
               ) : null}
             </div>
           ) : (
-            <div className="mx-auto flex h-6 w-6 items-center justify-center rounded-md bg-primary text-primary-foreground">
+            <div className="mx-auto flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
               <Terminal className="h-3.5 w-3.5" />
             </div>
           )}
         </div>
 
-        <nav className="flex-1 overflow-y-auto p-2 space-y-0.5">
+        <nav className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain p-2 space-y-0.5">
           {NAV_ITEMS.map((item) => {
             const active = item.exact
               ? location === "/admin" || location === "/admin/" || location === "/"
@@ -181,7 +181,7 @@ export function AppShell({
           ) : null}
         </nav>
 
-        <div className="p-2">
+        <div className="shrink-0 p-2">
           <button
             onClick={() => setCollapsed((c) => !c)}
             className="flex w-full items-center justify-center gap-2 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
@@ -194,21 +194,21 @@ export function AppShell({
       </aside>
 
       {/* Main area */}
-      <div className="flex flex-1 flex-col min-w-0 overflow-hidden">
+      <div className="flex flex-1 flex-col min-w-0 min-h-0 h-full overflow-hidden">
         {/* Top bar */}
-        <header className="flex h-14 shrink-0 items-center justify-between gap-4 bg-background/85 px-6 backdrop-blur-md">
-          <div className="flex items-center gap-4 text-xs min-w-0 tabular-nums">
-            <div className="flex items-center gap-1.5">
-              <span className={cn("h-2 w-2 rounded-full", state ? "bg-success" : "bg-warning")} />
+        <header className="flex h-14 shrink-0 min-w-0 items-center justify-between gap-4 bg-background/85 px-6 backdrop-blur-md">
+          <div className="flex items-center gap-4 text-xs min-w-0 flex-1 overflow-hidden tabular-nums">
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className={cn("h-2 w-2 rounded-full shrink-0", state ? "bg-success" : "bg-warning")} />
               <span className="text-muted-foreground">Server</span>
               <span className="font-mono font-medium">
                 {state ? `${state.config.bindHost}:${state.config.port}` : "..."}
               </span>
             </div>
-            <div className="hidden sm:flex items-center gap-1.5">
+            <div className="hidden sm:flex items-center gap-1.5 shrink-0">
               <span
                 className={cn(
-                  "h-2 w-2 rounded-full",
+                  "h-2 w-2 rounded-full shrink-0",
                   !tunnel?.configured ? "bg-muted-foreground/50" : tunnel.ok ? "bg-success" : "bg-destructive",
                 )}
               />
@@ -217,8 +217,8 @@ export function AppShell({
                 {!tunnel?.configured ? "Local only" : tunnel.ok ? "Online" : "Offline"}
               </span>
             </div>
-            <div className="hidden md:flex items-center gap-1.5">
-              <span className={cn("h-2 w-2 rounded-full", degradedCount > 0 ? "bg-warning" : "bg-success")} />
+            <div className="hidden md:flex items-center gap-1.5 shrink-0">
+              <span className={cn("h-2 w-2 rounded-full shrink-0", degradedCount > 0 ? "bg-warning" : "bg-success")} />
               <span className="text-muted-foreground">Repos</span>
               <span className="font-medium">
                 {enabledRepos.length} active{degradedCount > 0 ? ` (${degradedCount} degraded)` : ""}
@@ -230,17 +230,17 @@ export function AppShell({
               return activeRepo ? (
                 <Link
                   href="/admin/tunnel"
-                  className="hidden lg:inline-flex items-center gap-1 rounded-full bg-muted/80 px-2.5 py-0.5 text-xs text-foreground hover:bg-muted"
-                  title="Active repo for universal /mcp endpoint"
+                  className="hidden lg:inline-flex items-center gap-1 min-w-0 max-w-60 rounded-full bg-muted/80 px-2.5 py-0.5 text-xs text-foreground hover:bg-muted"
+                  title={`Active repo for universal /mcp endpoint: ${activeRepo.name}`}
                 >
-                  <span className="text-muted-foreground">/mcp:</span>
-                  <span className="font-mono font-medium">{activeRepo.name}</span>
+                  <span className="shrink-0 text-muted-foreground">/mcp:</span>
+                  <span className="min-w-0 truncate font-mono font-medium">{activeRepo.name}</span>
                 </Link>
               ) : null;
             })()}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 shrink-0">
             <Button
               variant="ghost"
               size="sm"
@@ -286,14 +286,14 @@ export function AppShell({
         </header>
 
         {restartRequired ? (
-          <div className="flex items-center justify-between gap-3 border-b border-warning/30 bg-warning/10 px-4 py-1.5 text-xs text-warning">
-            <span>
+          <div className="flex shrink-0 min-w-0 flex-wrap items-center justify-between gap-3 border-b border-warning/30 bg-warning/10 px-4 py-1.5 text-xs text-warning">
+            <span className="min-w-0 break-words">
               Port or bind host changed in <code>data/config.json</code>. Restart <code>gmcp.exe</code> for the new listener address to take effect.
             </span>
             <Button
               variant="outline"
               size="sm"
-              className="h-6 gap-1 border-warning/40 px-2 text-xs text-warning hover:bg-warning/20"
+              className="h-6 shrink-0 gap-1 border-warning/40 px-2 text-xs text-warning hover:bg-warning/20"
               disabled={powerBusy !== null}
               onClick={() => void restartServer()}
             >
@@ -303,7 +303,7 @@ export function AppShell({
           </div>
         ) : null}
 
-        <main className="flex-1 overflow-auto min-h-0">{children}</main>
+        <main className="relative flex-1 min-h-0 min-w-0 overflow-y-auto overscroll-y-contain scrollbar-gutter-stable">{children}</main>
       </div>
 
       <ConfirmDialog

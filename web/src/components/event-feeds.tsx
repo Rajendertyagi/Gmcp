@@ -71,11 +71,11 @@ export function RepoBadgeLink({ repoId }: { repoId: string }) {
     <Link
       href={`/admin/repos/${encodeURIComponent(repoId)}`}
       onClick={(e) => e.stopPropagation()}
-      className="shrink-0"
+      className="shrink-0 max-w-40 min-w-0"
       title={`Open ${repoId} workspace`}
     >
-      <Badge variant="outline" className="hover:bg-accent transition-colors">
-        {repoId}
+      <Badge variant="outline" className="hover:bg-accent transition-colors max-w-full">
+        <span className="truncate">{repoId}</span>
       </Badge>
     </Link>
   );

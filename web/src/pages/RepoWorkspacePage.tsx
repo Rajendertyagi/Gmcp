@@ -205,7 +205,7 @@ export function RepoWorkspacePage({
   const totalDiffCount = diffsMode === "checkpoints" ? events.diffs.length : gitChanges.length || events.diffs.length;
 
   return (
-    <div className="flex h-full flex-col overflow-hidden">
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
       <WorkspaceHeader
         repo={repo}
         gitBranch={gitBranch}
@@ -220,8 +220,8 @@ export function RepoWorkspacePage({
         onOpenConnect={() => setConnectOpen(true)}
       />
 
-      <Group orientation="horizontal" className="flex-1 min-h-0">
-        <Panel defaultSize="32%" minSize="18%" className="flex flex-col min-h-0 bg-background">
+      <Group orientation="horizontal" className="flex-1 min-h-0 min-w-0">
+        <Panel defaultSize="32%" minSize="18%" className="flex flex-col min-h-0 min-w-0 bg-background">
           <WorkspaceFileTreePane
             repoId={repoId}
             repo={repo}
@@ -236,7 +236,7 @@ export function RepoWorkspacePage({
 
         <Separator className="w-[1px] bg-border hover:bg-primary/60 transition-colors cursor-col-resize" />
 
-        <Panel defaultSize="68%" minSize="30%" className="flex flex-col min-h-0 bg-card/20">
+        <Panel defaultSize="68%" minSize="30%" className="flex flex-col min-h-0 min-w-0 bg-card/20">
           <UnderlineTabBar
             className="px-2 shrink-0"
             activeTab={tab}
@@ -257,7 +257,7 @@ export function RepoWorkspacePage({
             ]}
           />
 
-          <div className="flex-1 overflow-y-auto p-4">
+          <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overscroll-y-contain p-4">
             {tab === "file" ? (
               <WorkspaceFiles
                 repo={repo}

@@ -44,13 +44,15 @@ export function Switch({
     </SwitchPrimitive.Root>
   );
 
-  if (!label) return control;
+  if (!label) {
+    return <span className="relative inline-flex shrink-0">{control}</span>;
+  }
 
   return (
     <label
       htmlFor={id}
       className={cn(
-        "inline-flex items-center gap-2 text-xs font-medium text-foreground select-none cursor-pointer",
+        "relative inline-flex items-center gap-2 text-xs font-medium text-foreground select-none cursor-pointer",
         disabled && "cursor-not-allowed opacity-50",
       )}
     >

@@ -239,7 +239,7 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
             const isLocked = tool.name === "list_repos";
             const isBusy = (toggling[tool.name] ?? 0) > 0;
             return (
-              <Card key={tool.name} className={`p-4 space-y-2.5 ${!isEnabled ? "opacity-65" : ""}`}>
+              <Card key={tool.name} className={`min-w-0 p-4 space-y-2.5 ${!isEnabled ? "opacity-65" : ""}`}>
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <div className="flex h-7 w-7 items-center justify-center rounded-md border border-border bg-secondary shrink-0">
@@ -309,15 +309,15 @@ export function ToolsPage({ state }: { state: AdminState | null }) {
                   {tool.description || "No description provided."}
                 </p>
 
-                <div className="flex items-center gap-1.5 flex-wrap text-xs">
-                  <span className="text-muted-foreground">Enabled on:</span>
+                <div className="flex items-center gap-1.5 flex-wrap min-w-0 text-xs">
+                  <span className="text-muted-foreground shrink-0">Enabled on:</span>
                   {tool.enabledRepos.length === 0 ? (
                     <span className="text-muted-foreground italic">no repos</span>
                   ) : (
                     tool.enabledRepos.map((r) => (
-                      <Link key={r.id} href={`/admin/repos/${encodeURIComponent(r.id)}`}>
-                        <Badge variant="secondary" className="hover:bg-accent cursor-pointer text-xs">
-                          {r.name}
+                      <Link key={r.id} href={`/admin/repos/${encodeURIComponent(r.id)}`} className="max-w-full min-w-0">
+                        <Badge variant="secondary" className="hover:bg-accent cursor-pointer text-xs max-w-full">
+                          <span className="truncate">{r.name}</span>
                         </Badge>
                       </Link>
                     ))

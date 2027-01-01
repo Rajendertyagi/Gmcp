@@ -497,7 +497,7 @@ export function TunnelPage({
               ts.errorCode !== "https_certs_disabled" &&
               ts.errorCode !== "port_in_use" &&
               ts.errorCode !== "operator_required" ? (
-                <pre className="rounded-md border border-destructive/30 bg-destructive/10 p-2 text-destructive whitespace-pre-wrap">
+                <pre className="rounded-md border border-destructive/30 bg-destructive/10 p-2 text-destructive whitespace-pre-wrap break-words overflow-x-auto">
                   {ts.error}
                 </pre>
               ) : null}
