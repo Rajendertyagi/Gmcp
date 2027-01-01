@@ -12,6 +12,7 @@ export interface GitPolicyEvalInput {
   targetBranch?: string | null;
   isForcePush?: boolean;
   isDeleteBranch?: boolean;
+  mayAffectProtectedBranch?: boolean;
 }
 
 export interface GitPolicyEvalResult {
@@ -92,8 +93,10 @@ function pickStrictestDecision(results: GitPolicyEvalResult[]): GitPolicyEvalRes
 }
 
 export function evaluateGitPolicy(input: GitPolicyEvalInput): GitPolicyEvalResult {
-  const { policy, group, targetBranch, isForcePush, isDeleteBranch } = input;
-  const protectedMatch = isProtectedBranch(targetBranch, policy.protectedBranches);
+  const { policy, group, targetBranch, isForcePush, isDeleteBranch, mayAffectProtectedBranch } = input;
+  const protectedMatch =
+    Boolean(mayAffectProtectedBranch) || isProtectedBranch(targetBranch, policy.protectedBranches);
+  const protectedLabel = targetBranch ? `"${targetBranch}"` : "protected branches (bulk push)";
 
   if (isForcePush || (isDeleteBranch && protectedMatch)) {
     const applicable: GitPolicyEvalResult[] = [];
@@ -111,17 +114,31 @@ export function evaluateGitPolicy(input: GitPolicyEvalInput): GitPolicyEvalResul
       applicable.push({
         decision,
         rule: "protectedDeleteBranch",
-        reason: `Deleting protected branch "${targetBranch}" is set to "${decision}" (policy.protectedDeleteBranch).`,
+        reason: `Deleting protected branch ${protectedLabel} is set to "${decision}" (policy.protectedDeleteBranch).`,
         isProtectedBranch: true,
       });
     }
-    if (group === "push" && protectedMatch) {
-      const decision = policy.protectedPush;
+    if (group === "push") {
+      const decision = protectedMatch ? policy.protectedPush : policy.push;
+      const rule = protectedMatch ? "protectedPush" : "push";
       applicable.push({
         decision,
-        rule: "protectedPush",
-        reason: `Push to protected branch "${targetBranch}" is set to "${decision}" (policy.protectedPush).`,
-        isProtectedBranch: true,
+        rule,
+        reason: protectedMatch
+          ? `Push to protected branch ${protectedLabel} is set to "${decision}" (policy.protectedPush).`
+          : `Agent push is set to "${decision}" (policy.push).`,
+        isProtectedBranch: protectedMatch,
+      });
+    } else if (group === "mergeAndDelete") {
+      const decision = protectedMatch ? policy.protectedMergeAndDelete : policy.mergeAndDelete;
+      const rule = protectedMatch ? "protectedMergeAndDelete" : "mergeAndDelete";
+      applicable.push({
+        decision,
+        rule,
+        reason: protectedMatch
+          ? `Merge/delete involving protected branch ${protectedLabel} is set to "${decision}" (policy.protectedMergeAndDelete).`
+          : `Agent merge/branch-delete is set to "${decision}" (policy.mergeAndDelete).`,
+        isProtectedBranch: protectedMatch,
       });
     }
     return pickStrictestDecision(applicable);

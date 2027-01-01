@@ -171,4 +171,56 @@ describe("GitApprovalQueue", () => {
     queue.dispose();
     await p2;
   });
+
+  test("invalidatePending cancels matching pending approvals without executing them", async () => {
+    const queue = new GitApprovalQueue();
+    let executedA = false;
+    let executedB = false;
+
+    const pA = queue.requestApproval({
+      repoId: "repo-a",
+      repoName: "Repo A",
+      operation: "git_push",
+      group: "push",
+      summary: "Push A",
+      timeoutSec: 30,
+      execute: async () => {
+        executedA = true;
+        return { summary: "Pushed A", data: {} };
+      },
+    });
+    const pB = queue.requestApproval({
+      repoId: "repo-b",
+      repoName: "Repo B",
+      operation: "git_push",
+      group: "push",
+      summary: "Push B",
+      timeoutSec: 30,
+      execute: async () => {
+        executedB = true;
+        return { summary: "Pushed B", data: {} };
+      },
+    });
+
+    // Scoped invalidation cancels only repo-a
+    const cancelledA = queue.invalidatePending("Repo A policy changed", "repo-a");
+    expect(cancelledA).toBe(1);
+    const resA = await pA;
+    expect(resA.approved).toBe(false);
+    expect(resA.status).toBe("rejected");
+    expect(resA.error).toContain("Repo A policy changed");
+    expect(executedA).toBe(false);
+    expect(queue.listPending("repo-b")).toHaveLength(1);
+
+    // Global invalidation cancels remaining pending approvals
+    const cancelledAll = queue.invalidatePending("Global policy changed");
+    expect(cancelledAll).toBe(1);
+    const resB = await pB;
+    expect(resB.approved).toBe(false);
+    expect(resB.status).toBe("rejected");
+    expect(executedB).toBe(false);
+    expect(queue.listPending()).toHaveLength(0);
+
+    queue.dispose();
+  });
 });

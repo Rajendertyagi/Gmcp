@@ -19,6 +19,9 @@ export type GitOperationGroup =
 
 export const DEFAULT_PROTECTED_BRANCHES = ["main", "master"] as const;
 
+const protectedBranchesField = z.array(z.string().trim().min(1).max(120)).max(50);
+const approvalTimeoutSecField = z.number().int().min(15).max(600);
+
 export const gitPolicySchema = z.object({
   read: gitReadDecisionSchema.default("allow"),
   commit: gitPolicyDecisionSchema.default("allow"),
@@ -27,21 +30,33 @@ export const gitPolicySchema = z.object({
   push: gitPolicyDecisionSchema.default("deny"),
   mergeAndDelete: gitPolicyDecisionSchema.default("deny"),
   forcePush: gitPolicyDecisionSchema.default("deny"),
-  protectedBranches: z
-    .array(z.string().trim().min(1).max(120))
-    .max(50)
-    .default([...DEFAULT_PROTECTED_BRANCHES]),
+  protectedBranches: protectedBranchesField.default([...DEFAULT_PROTECTED_BRANCHES]),
   protectedCommit: gitPolicyDecisionSchema.default("allow"),
   protectedPush: gitPolicyDecisionSchema.default("deny"),
   protectedMergeAndDelete: gitPolicyDecisionSchema.default("deny"),
   protectedDeleteBranch: gitPolicyDecisionSchema.default("deny"),
   runCmdGitPolicyMode: runCmdGitPolicyModeSchema.default("enforce"),
-  approvalTimeoutSec: z.number().int().min(15).max(600).default(120),
+  approvalTimeoutSec: approvalTimeoutSecField.default(120),
 });
 
 export type GitPolicyConfig = z.infer<typeof gitPolicySchema>;
 
-export const gitPolicyPatchSchema = gitPolicySchema.partial();
+export const gitPolicyPatchSchema = z.object({
+  read: gitReadDecisionSchema.optional(),
+  commit: gitPolicyDecisionSchema.optional(),
+  localBranch: gitPolicyDecisionSchema.optional(),
+  remoteSync: gitPolicyDecisionSchema.optional(),
+  push: gitPolicyDecisionSchema.optional(),
+  mergeAndDelete: gitPolicyDecisionSchema.optional(),
+  forcePush: gitPolicyDecisionSchema.optional(),
+  protectedBranches: protectedBranchesField.optional(),
+  protectedCommit: gitPolicyDecisionSchema.optional(),
+  protectedPush: gitPolicyDecisionSchema.optional(),
+  protectedMergeAndDelete: gitPolicyDecisionSchema.optional(),
+  protectedDeleteBranch: gitPolicyDecisionSchema.optional(),
+  runCmdGitPolicyMode: runCmdGitPolicyModeSchema.optional(),
+  approvalTimeoutSec: approvalTimeoutSecField.optional(),
+});
 export type GitPolicyOverride = z.infer<typeof gitPolicyPatchSchema>;
 
 export const DEFAULT_GIT_POLICY: GitPolicyConfig = gitPolicySchema.parse({});

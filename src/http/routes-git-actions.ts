@@ -580,6 +580,7 @@ export function createAdminGitActionRoutes(deps: AdminGitActionsDeps) {
     } else {
       deps.config.gitPolicy = nextPolicy;
     }
+    gitApprovals.invalidatePending("Git policy updated; pending approval cancelled.");
     await invalidateAllSessions();
     return json({ ok: true, policy: deps.config.gitPolicy });
   };
@@ -603,6 +604,10 @@ export function createAdminGitActionRoutes(deps: AdminGitActionsDeps) {
     if (!body.ok) return body.res;
     const updated = await deps.repos.setGitPolicyOverride(r.repo.id, body.data.override);
     if (!updated.found) return json({ ok: false, error: "Repo not found" }, 404);
+    gitApprovals.invalidatePending(
+      "Repository git policy updated; pending approval cancelled.",
+      r.repo.id,
+    );
     const refreshed = await deps.repos.getById(r.repo.id);
     return json({
       ok: true,

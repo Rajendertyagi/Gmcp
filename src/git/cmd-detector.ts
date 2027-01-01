@@ -7,8 +7,19 @@ export interface DetectedGitCommand {
   raw: string;
   isForcePush: boolean;
   isDeleteBranch: boolean;
+  mayAffectProtectedBranch?: boolean;
   targetBranch?: string;
   cwdOverride?: string;
+}
+
+export interface UninspectableShellCommand {
+  raw: string;
+  reason: string;
+}
+
+export interface ShellGitInspectionResult {
+  commands: DetectedGitCommand[];
+  uninspectable: UninspectableShellCommand[];
 }
 
 const SHELL_BINARIES = new Set(["sh", "bash", "zsh", "dash", "cmd", "pwsh", "powershell"]);
@@ -272,17 +283,81 @@ function splitShellIntoSegments(input: string): string[][] {
   return segments;
 }
 
+const ENV_VALUE_FLAGS = new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]);
+const EXEC_VALUE_FLAGS = new Set(["-a"]);
+
 /**
- * If an argv array invokes a shell wrapper (e.g. `pwsh -Command "..."` or `sh -c "..."`),
- * extract the inner shell command string so chained commands inside it are analyzed.
+ * Strip leading PowerShell call operator `&`, `.`, env assignments, and transparent wrappers
+ * (`env`, `command`, `exec`, `nohup`, `time`) including wrapper flags so both shell unwrapping
+ * and git classification see the real target binary.
+ */
+function stripLeadingWrappers(tokens: readonly string[]): string[] {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx]!;
+    if (tok === "&" || tok === "." || isEnvAssignment(tok)) {
+      idx++;
+      continue;
+    }
+    const bin = normalizeBinaryName(tok);
+    if (!WRAPPER_BINARIES.has(bin)) break;
+    idx++;
+    if (bin === "env") {
+      while (idx < tokens.length) {
+        const arg = tokens[idx]!;
+        if (arg === "--") {
+          idx++;
+          break;
+        }
+        if (isEnvAssignment(arg)) {
+          idx++;
+          continue;
+        }
+        if (ENV_VALUE_FLAGS.has(arg)) {
+          idx += 2;
+          continue;
+        }
+        if (arg.startsWith("-") && arg.length > 1) {
+          idx++;
+          continue;
+        }
+        break;
+      }
+    } else if (bin === "command" || bin === "exec" || bin === "time") {
+      while (idx < tokens.length) {
+        const arg = tokens[idx]!;
+        if (arg === "--") {
+          idx++;
+          break;
+        }
+        if (bin === "exec" && EXEC_VALUE_FLAGS.has(arg)) {
+          idx += 2;
+          continue;
+        }
+        if (arg.startsWith("-") && arg.length > 1) {
+          idx++;
+          continue;
+        }
+        break;
+      }
+    }
+  }
+  return tokens.slice(idx);
+}
+
+/**
+ * If an argv array invokes a shell wrapper (e.g. `pwsh -Command "..."`, `sh -c "..."`,
+ * or `env bash -c "..."`), extract the inner shell command string so chained commands inside
+ * it are analyzed.
  */
 function extractWrappedShellCommand(argv: readonly string[]): string | null {
-  if (argv.length < 2) return null;
-  const bin = normalizeBinaryName(argv[0]!);
+  const stripped = stripLeadingWrappers(argv);
+  if (stripped.length < 2) return null;
+  const bin = normalizeBinaryName(stripped[0]!);
   if (!SHELL_BINARIES.has(bin)) return null;
 
-  for (let i = 1; i < argv.length - 1; i++) {
-    const flag = argv[i]!.toLowerCase();
+  for (let i = 1; i < stripped.length - 1; i++) {
+    const flag = stripped[i]!.toLowerCase();
     if (
       flag === "-c" ||
       flag === "-lc" ||
@@ -291,7 +366,7 @@ function extractWrappedShellCommand(argv: readonly string[]): string | null {
       flag === "-command" ||
       flag === "-cmd"
     ) {
-      return argv.slice(i + 1).join(" ");
+      return stripped.slice(i + 1).join(" ");
     }
   }
   return null;
@@ -318,6 +393,7 @@ function analyzePush(
 ): DetectedGitCommand[] {
   let isForcePush = false;
   let isDeleteBranch = false;
+  let isBulkPush = false;
   let hasExplicitRepo = false;
   const positionals: string[] = [];
   let afterDoubleDash = false;
@@ -331,6 +407,18 @@ function analyzePush(
     if (!afterDoubleDash && tok.startsWith("-")) {
       if (tok === "--repo" || tok.startsWith("--repo=")) {
         hasExplicitRepo = true;
+      }
+      if (tok === "--all" || tok === "--branches") {
+        isBulkPush = true;
+      }
+      if (tok === "--mirror") {
+        isBulkPush = true;
+        isForcePush = true;
+        isDeleteBranch = true;
+      }
+      if (tok === "--prune") {
+        isBulkPush = true;
+        isDeleteBranch = true;
       }
       if (
         tok === "--force" ||
@@ -363,6 +451,7 @@ function analyzePush(
         raw,
         isForcePush,
         isDeleteBranch,
+        ...(isBulkPush ? { mayAffectProtectedBranch: true } : {}),
         ...(cwdOverride ? { cwdOverride } : {}),
       },
     ];
@@ -379,6 +468,7 @@ function analyzePush(
       raw,
       isForcePush: refIsForce,
       isDeleteBranch: refIsDelete,
+      ...(isBulkPush ? { mayAffectProtectedBranch: true } : {}),
       ...(targetBranch ? { targetBranch } : {}),
       ...(cwdOverride ? { cwdOverride } : {}),
     };
@@ -472,27 +562,9 @@ function analyzeBranch(
 }
 
 function classifyGitSegment(tokens: string[]): DetectedGitCommand[] {
-  let idx = 0;
-
-  // Skip leading PowerShell call operator `&`, env assignments, and simple wrappers (`env`, `command`, etc.)
-  while (idx < tokens.length) {
-    const tok = tokens[idx]!;
-    if (tok === "&" || tok === "." || isEnvAssignment(tok)) {
-      idx++;
-      continue;
-    }
-    const bin = normalizeBinaryName(tok);
-    if (WRAPPER_BINARIES.has(bin)) {
-      idx++;
-      continue;
-    }
-    break;
-  }
-
-  if (idx >= tokens.length) return [];
-  if (normalizeBinaryName(tokens[idx]!) !== "git") return [];
-
-  const gitTokens = tokens.slice(idx);
+  const gitTokens = stripLeadingWrappers(tokens);
+  if (gitTokens.length === 0) return [];
+  if (normalizeBinaryName(gitTokens[0]!) !== "git") return [];
   const raw = gitTokens.join(" ");
 
   // Parse git global flags before subcommand
@@ -750,7 +822,14 @@ function classifyGitSegment(tokens: string[]): DetectedGitCommand[] {
  */
 const MAX_SHELL_UNWRAP_DEPTH = 3;
 
-export function detectGitCommandsInShell(cmdTextOrArgv: string | readonly string[]): DetectedGitCommand[] {
+/**
+ * Inspect a shell command string or argv array, returning both detected Git commands
+ * and any nested shell wrappers that exceeded the maximum unwrap depth and therefore
+ * cannot be safely inspected.
+ */
+export function inspectGitCommandsInShell(
+  cmdTextOrArgv: string | readonly string[],
+): ShellGitInspectionResult {
   const queue: Array<{ segment: string[]; depth: number }> = [];
   if (typeof cmdTextOrArgv === "string") {
     for (const seg of splitShellIntoSegments(cmdTextOrArgv)) {
@@ -760,19 +839,29 @@ export function detectGitCommandsInShell(cmdTextOrArgv: string | readonly string
     queue.push({ segment: [...cmdTextOrArgv], depth: 0 });
   }
 
-  const detected: DetectedGitCommand[] = [];
+  const commands: DetectedGitCommand[] = [];
+  const uninspectable: UninspectableShellCommand[] = [];
   for (let idx = 0; idx < queue.length; idx++) {
     const { segment, depth } = queue[idx]!;
-    if (depth < MAX_SHELL_UNWRAP_DEPTH) {
-      const wrapped = extractWrappedShellCommand(segment);
-      if (wrapped !== null) {
+    const wrapped = extractWrappedShellCommand(segment);
+    if (wrapped !== null) {
+      if (depth < MAX_SHELL_UNWRAP_DEPTH) {
         for (const innerSeg of splitShellIntoSegments(wrapped)) {
           queue.push({ segment: innerSeg, depth: depth + 1 });
         }
-        continue;
+      } else {
+        uninspectable.push({
+          raw: segment.join(" "),
+          reason: `Nested shell invocation exceeded maximum inspection depth (${MAX_SHELL_UNWRAP_DEPTH}) and cannot be safely verified under runCmdGitPolicyMode=enforce.`,
+        });
       }
+      continue;
     }
-    detected.push(...classifyGitSegment(segment));
+    commands.push(...classifyGitSegment(segment));
   }
-  return detected;
+  return { commands, uninspectable };
+}
+
+export function detectGitCommandsInShell(cmdTextOrArgv: string | readonly string[]): DetectedGitCommand[] {
+  return inspectGitCommandsInShell(cmdTextOrArgv).commands;
 }

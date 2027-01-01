@@ -141,6 +141,65 @@ describe("Admin Git Actions HTTP Contract", () => {
     const rCleared = (await rReset.json()) as typeof rBody;
     expect(rCleared.override).toBeNull();
     expect(rCleared.effectivePolicy.commit).toBe("allow");
+
+    // Partial global POST preserves previously saved fields instead of resetting omitted keys to defaults
+    const gPartial = await routes["/api/admin/git/policy"].POST(
+      makeReq("/api/admin/git/policy", { method: "POST", body: { localBranch: "ask" } }),
+    );
+    expect(gPartial.status).toBe(200);
+    const gPartialBody = (await gPartial.json()) as { ok: boolean; policy: typeof DEFAULT_GIT_POLICY };
+    expect(gPartialBody.policy.localBranch).toBe("ask");
+    expect(gPartialBody.policy.push).toBe("ask");
+    expect(gPartialBody.policy.approvalTimeoutSec).toBe(90);
+
+    // Partial per-repo override stores ONLY the specified keys (no default-filled keys)
+    const rPartial = await routes["/api/admin/repos/:repoId/git/policy"].POST(
+      makeReq("/api/admin/repos/demo/git/policy", {
+        method: "POST",
+        params: { repoId: "demo" },
+        body: { override: { forcePush: "ask" } },
+      }),
+    );
+    expect(rPartial.status).toBe(200);
+    const rPartialBody = (await rPartial.json()) as typeof rBody;
+    expect(rPartialBody.override).toEqual({ forcePush: "ask" });
+    expect(rPartialBody.effectivePolicy.push).toBe("ask");
+    expect(rPartialBody.effectivePolicy.forcePush).toBe("ask");
+
+    // Pending approvals are invalidated when policy changes so stale requests cannot execute
+    let staleExecuted = false;
+    const stalePending = gitApprovals.requestApproval({
+      repoId: "demo",
+      repoName: "demo",
+      operation: "git_push",
+      group: "push",
+      summary: "Stale push approval",
+      timeoutSec: 30,
+      execute: async () => {
+        staleExecuted = true;
+        return { summary: "should never execute", data: {} };
+      },
+    });
+    const pendingId = gitApprovals.listPending("demo")[0]!.id;
+    const denyRes = await routes["/api/admin/git/policy"].POST(
+      makeReq("/api/admin/git/policy", { method: "POST", body: { push: "deny" } }),
+    );
+    expect(denyRes.status).toBe(200);
+    const staleOutcome = await stalePending;
+    expect(staleOutcome.approved).toBe(false);
+    expect(staleOutcome.status).toBe("rejected");
+    expect(staleExecuted).toBe(false);
+    const approveStale = await gitApprovals.approve(pendingId);
+    expect(approveStale.ok).toBe(false);
+
+    // Clear override for subsequent tests
+    await routes["/api/admin/repos/:repoId/git/policy"].POST(
+      makeReq("/api/admin/repos/demo/git/policy", {
+        method: "POST",
+        params: { repoId: "demo" },
+        body: { override: null },
+      }),
+    );
   });
 
   test("status, stage, commit, branches, stash, and approvals endpoints match contracts", async () => {

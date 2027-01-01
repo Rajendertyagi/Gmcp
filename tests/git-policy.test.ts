@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_GIT_POLICY, gitPolicySchema } from "../src/git/types.ts";
+import { DEFAULT_GIT_POLICY, gitPolicyPatchSchema, gitPolicySchema } from "../src/git/types.ts";
 import { evaluateGitPolicy, isProtectedBranch, mergeGitPolicy } from "../src/git/policy.ts";
 
 describe("git policy", () => {
@@ -71,10 +71,12 @@ describe("git policy", () => {
     expect(isProtectedBranch(null, patterns)).toBe(false);
   });
 
-  test("evaluateGitPolicy respects configurable forcePush and protectedDeleteBranch decisions", () => {
+  test("evaluateGitPolicy respects configurable forcePush and protectedDeleteBranch decisions when base group permits", () => {
     for (const decision of ["allow", "ask", "deny"] as const) {
       const policy = mergeGitPolicy({
         ...DEFAULT_GIT_POLICY,
+        push: "allow",
+        protectedMergeAndDelete: "allow",
         forcePush: decision,
         protectedDeleteBranch: decision,
       });
@@ -212,5 +214,62 @@ describe("git policy", () => {
     });
     expect(pushDeleteMain.decision).toBe("deny");
     expect(pushDeleteMain.rule).toBe("protectedPush");
+  });
+
+  test("cumulative precedence: forcePush: allow never bypasses push: deny or push: ask on unprotected branches", () => {
+    const denyPushAllowForce = mergeGitPolicy({
+      ...DEFAULT_GIT_POLICY,
+      push: "deny",
+      forcePush: "allow",
+    });
+    const resDeny = evaluateGitPolicy({
+      policy: denyPushAllowForce,
+      group: "push",
+      targetBranch: "feat/test",
+      isForcePush: true,
+    });
+    expect(resDeny.decision).toBe("deny");
+    expect(resDeny.rule).toBe("push");
+
+    const askPushAllowForce = mergeGitPolicy({
+      ...DEFAULT_GIT_POLICY,
+      push: "ask",
+      forcePush: "allow",
+    });
+    const resAsk = evaluateGitPolicy({
+      policy: askPushAllowForce,
+      group: "push",
+      targetBranch: "feat/test",
+      isForcePush: true,
+    });
+    expect(resAsk.decision).toBe("ask");
+    expect(resAsk.rule).toBe("push");
+  });
+
+  test("bulk push mayAffectProtectedBranch evaluates protectedPush even without explicit targetBranch", () => {
+    const policy = mergeGitPolicy({
+      ...DEFAULT_GIT_POLICY,
+      push: "allow",
+      protectedPush: "deny",
+    });
+    const res = evaluateGitPolicy({
+      policy,
+      group: "push",
+      targetBranch: null,
+      mayAffectProtectedBranch: true,
+    });
+    expect(res.decision).toBe("deny");
+    expect(res.rule).toBe("protectedPush");
+    expect(res.isProtectedBranch).toBe(true);
+  });
+
+  test("gitPolicyPatchSchema does not inject defaults for omitted fields under Zod 4", () => {
+    const oneField = gitPolicyPatchSchema.parse({ push: "ask" });
+    expect(oneField).toEqual({ push: "ask" });
+    expect(Object.keys(oneField)).toEqual(["push"]);
+
+    const emptyPatch = gitPolicyPatchSchema.parse({});
+    expect(emptyPatch).toEqual({});
+    expect(Object.keys(emptyPatch)).toEqual([]);
   });
 });

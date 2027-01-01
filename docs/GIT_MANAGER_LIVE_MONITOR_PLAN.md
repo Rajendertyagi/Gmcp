@@ -128,19 +128,21 @@ web/src/
 
 ## 5. Configurable Agent Git Policy & Approval Model
 
-No agent Git permission is hardcoded. Stored in GMcp's `JsonStore` config (`gitPolicy` globally + optional `repo.gitPolicyOverride` per repo):
+No agent Git permission is hardcoded. Stored in GMcp's SQLite-backed config (`gitPolicy` globally + optional `repo.gitPolicyOverride` per repo):
 
-| Git Operation Group | Default (Matches Today) | Configurable Values | Protected-Branch Rule (`main`, `master`, editable) |
+| Git Operation Group / Rule | Default (Matches Today) | Configurable Values | Protected-Branch & Enforcement Notes (`main`, `master`, editable) |
 | --- | --- | --- | --- |
 | Read (`status`, `diff`, `log`, `branches`, `compare`) | `allow` | `allow` / `deny` | Always `allow` if read enabled |
-| Commit (`git_commit`) | `allow` | `allow` / `ask` / `deny` | Configurable separately (`allow` / `ask` / `deny`) |
-| Local Branch (`create`, `switch`, `stash`) | `deny` | `allow` / `ask` / `deny` | Deleting protected branch blocked for agents |
+| Commit (`git_commit`) | `allow` | `allow` / `ask` / `deny` | Configurable separately (`protectedCommit`: `allow` / `ask` / `deny`) |
+| Local Branch (`create`, `switch`, `stash`) | `deny` | `allow` / `ask` / `deny` | Applies to local branch creation, checkout/switch, and stash |
 | Remote Sync (`fetch`, `pull`) | `deny` | `allow` / `ask` / `deny` | Pull stays `--ff-only` by default |
-| Push (`push`) | `deny` | `allow` / `ask` / `deny` | Separate protected-branch rule (default `deny`, switchable to `ask` or `allow`; force-push always blocked) |
-| Merge & Branch Delete (`merge`, `branch_delete`) | `deny` | `allow` / `ask` / `deny` | Separate protected-branch rule (default `deny`, switchable to `ask` or `allow`) |
+| Push (`push`) | `deny` | `allow` / `ask` / `deny` | Cumulative with `protectedPush` (default `deny`), `forcePush` (default `deny`), and `protectedDeleteBranch` (default `deny`); strictest applicable rule wins (`deny > ask > allow`). Bulk pushes (`--all`, `--mirror`, `--prune`) are evaluated as protected-branch-affecting. |
+| Force Push (`forcePush`) | `deny` | `allow` / `ask` / `deny` | Configurable (`allow` / `ask` / `deny`), evaluated cumulatively with `push` / `protectedPush` and always logged to the audit log when executed |
+| Merge & Branch Delete (`mergeAndDelete`) | `deny` | `allow` / `ask` / `deny` | Cumulative with `protectedMergeAndDelete` (default `deny`) and `protectedDeleteBranch` (default `deny`, always audit-logged when executed) |
+| Shell Command Git Policy (`runCmdGitPolicyMode`) | `enforce` | `off` / `log-only` / `enforce` | Evaluates git invocations inside `run_cmd` (including wrapped shells up to bounded depth; uninspectable nested shells fail closed in `enforce` mode) |
 
 - **Human Web UI (local loopback):** Always has full access to all Git operations with clean in-app `ConfirmDialog` prompts for destructive/high-impact actions (discarding file changes, deleting branches, merging into a protected branch, pushing to a protected branch).
-- **Approval Queue (`Ask` mode):** Completely dormant when no operation is set to `ask`. When an agent calls an `ask` operation, GMcp creates a pending approval record (with repo, operation, target branch, and summary), broadcasts an SSE event to the UI, and executes the exact operation only when you click **Approve** (or returns a clean rejection if you click **Reject** or it times out).
+- **Approval Queue (`Ask` mode):** Completely dormant when no operation is set to `ask`. When an agent calls an `ask` operation, GMcp creates a pending approval record (with repo, operation, target branch, and summary), broadcasts an SSE event to the UI, and executes the exact operation only when you click **Approve** (or returns a clean rejection if you click **Reject** or it times out). Updating global or per-repo Git policy immediately cancels any pending approvals affected by the change so stale requests cannot execute under superseded rules.
 
 ---
 

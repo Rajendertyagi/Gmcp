@@ -7,7 +7,7 @@ import { resolveRepoPath, toRepoRelative } from "../../security/paths.ts";
 import { checkBlockedCommand } from "../../security/command-guard.ts";
 import { redactString } from "../../security/redact.ts";
 import { resolveGitBin } from "../../ops/binaries.ts";
-import { detectGitCommandsInShell, type DetectedGitCommand } from "../../git/cmd-detector.ts";
+import { inspectGitCommandsInShell, type DetectedGitCommand } from "../../git/cmd-detector.ts";
 import { evaluateGitPolicy, type GitPolicyEvalResult } from "../../git/policy.ts";
 import type { ToolExecContext } from "./index.ts";
 import { asErrorMessage, auditTool, textResult, type ToolResult } from "./shared.ts";
@@ -294,16 +294,17 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
 
       const activePolicy = exec.getGitPolicy ? await exec.getGitPolicy() : exec.gitPolicy;
       if (activePolicy && activePolicy.runCmdGitPolicyMode !== "off") {
-        const detectedGit = detectGitCommandsInShell(cmd ?? command!);
-        if (detectedGit.length > 0) {
+        const { commands: detectedGit, uninspectable } = inspectGitCommandsInShell(cmd ?? command!);
+        if (detectedGit.length > 0 || uninspectable.length > 0) {
           if (activePolicy.runCmdGitPolicyMode === "log-only") {
             if (exec.audit) {
-              const ops = detectedGit
-                .map(
+              const ops = [
+                ...detectedGit.map(
                   (d) =>
-                    `${d.subcommand}(${d.group}${d.isForcePush ? ",force" : ""}${d.isDeleteBranch ? ",delete" : ""})`,
-                )
-                .join(", ");
+                    `${d.subcommand}(${d.group}${d.isForcePush ? ",force" : ""}${d.isDeleteBranch ? ",delete" : ""}${d.mayAffectProtectedBranch ? ",bulk" : ""})`,
+                ),
+                ...uninspectable.map(() => "uninspectable_shell(depth_exceeded)"),
+              ].join(", ");
               await exec.audit
                 .append({
                   ts: new Date().toISOString(),
@@ -319,6 +320,27 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
                 .catch(() => {});
             }
             return executeShellCommand();
+          }
+
+          // enforce mode: fail closed if nested shell exceeded inspection depth
+          if (uninspectable.length > 0) {
+            const firstUninspectable = uninspectable[0]!;
+            await auditTool(exec, ctx, "run_cmd", started, false, summary, firstUninspectable.reason);
+            return textResult(
+              JSON.stringify(
+                {
+                  ok: false,
+                  policyBlocked: true,
+                  rule: "runCmdGitPolicyMode",
+                  uninspectable: true,
+                  gitCommand: firstUninspectable.raw,
+                  error: firstUninspectable.reason,
+                },
+                null,
+                2,
+              ),
+              true,
+            );
           }
 
           // enforce mode
@@ -338,7 +360,7 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
 
           for (const det of detectedGit) {
             let targetBranch: string | null = det.targetBranch ?? null;
-            if (!targetBranch && (det.group === "commit" || det.group === "push" || det.group === "mergeAndDelete")) {
+            if (!targetBranch && !det.mayAffectProtectedBranch && (det.group === "commit" || det.group === "push" || det.group === "mergeAndDelete")) {
               const effectiveDir = det.cwdOverride ? resolvePath(cwdAbs, det.cwdOverride) : cwdAbs;
               targetBranch = await getBranchForDir(effectiveDir);
             }
@@ -348,6 +370,7 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
               targetBranch,
               isForcePush: det.isForcePush,
               isDeleteBranch: det.isDeleteBranch,
+              ...(det.mayAffectProtectedBranch ? { mayAffectProtectedBranch: true } : {}),
             });
             evaluated.push({ cmd: det, targetBranch, eval: evalRes });
           }

@@ -229,6 +229,31 @@ export class GitApprovalQueue {
     return { ok: true, record: finalRecord };
   }
 
+  invalidatePending(reason: string, repoId?: string): number {
+    let count = 0;
+    for (const [id, entry] of this.pending.entries()) {
+      if (repoId && entry.record.repoId !== repoId) continue;
+      clearTimeout(entry.timer);
+      this.pending.delete(id);
+      entry.record.status = "rejected";
+      entry.record.resolvedAt = new Date().toISOString();
+      entry.record.error = reason;
+      const finalRecord = { ...entry.record };
+      this.pushHistory(finalRecord);
+      entry.resolve({
+        approved: false,
+        status: "rejected",
+        record: finalRecord,
+        error: reason,
+      });
+      count++;
+    }
+    if (count > 0) {
+      this.emit();
+    }
+    return count;
+  }
+
   dispose(): void {
     for (const [id, entry] of this.pending.entries()) {
       clearTimeout(entry.timer);
