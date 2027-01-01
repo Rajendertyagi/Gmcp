@@ -193,9 +193,11 @@ export async function enforceShellGitPolicy(
     targetBranch: string | null;
     eval: GitPolicyEvalResult;
   }> = [];
-  // Track in-chain branch switches (e.g. `git switch main && git push`) per effective directory
-  // so subsequent branch-dependent commands evaluate against the post-switch branch.
-  const simulatedBranchByDir = new Map<string, string>();
+  // Track the set of possible checked-out branches per effective directory across chained commands.
+  // Retaining the initial checked-out branch ensures a failed switch (`git switch nonexistent; git push`)
+  // cannot mask a currently checked-out protected branch, while adding each switched target catches
+  // `git switch main && git push` and `git symbolic-ref HEAD refs/heads/main && git push`.
+  const possibleBranchesByDir = new Map<string, Set<string>>();
   const unknownBranchSwitchDirs = new Set<string>();
 
   for (const det of detectedGit) {
@@ -242,12 +244,26 @@ export async function enforceShellGitPolicy(
       !mayAffectProtectedBranch &&
       (det.group === "commit" || det.group === "push" || det.group === "mergeAndDelete")
     ) {
+      const actualBranch = await getBranchForDir(effectiveDir);
       if (unknownBranchSwitchDirs.has(effectiveDir)) {
         mayAffectProtectedBranch = true;
-      } else if (simulatedBranchByDir.has(effectiveDir)) {
-        targetBranch = simulatedBranchByDir.get(effectiveDir)!;
+        targetBranch = actualBranch;
       } else {
-        targetBranch = await getBranchForDir(effectiveDir);
+        const candidates = new Set<string>();
+        if (actualBranch) candidates.add(actualBranch);
+        const switched = possibleBranchesByDir.get(effectiveDir);
+        if (switched) {
+          for (const b of switched) candidates.add(b);
+        }
+        const protectedCandidate = [...candidates].find((b) =>
+          isProtectedBranch(b, activePolicy.protectedBranches),
+        );
+        if (protectedCandidate) {
+          targetBranch = protectedCandidate;
+        } else {
+          const switchedArr = switched ? [...switched] : [];
+          targetBranch = switchedArr.length > 0 ? switchedArr[switchedArr.length - 1]! : actualBranch;
+        }
       }
     }
     const effectiveCmd: DetectedGitCommand = {
@@ -268,10 +284,13 @@ export async function enforceShellGitPolicy(
 
     if (det.switchesBranch) {
       if (det.targetBranch) {
-        unknownBranchSwitchDirs.delete(effectiveDir);
-        simulatedBranchByDir.set(effectiveDir, det.targetBranch);
+        let set = possibleBranchesByDir.get(effectiveDir);
+        if (!set) {
+          set = new Set<string>();
+          possibleBranchesByDir.set(effectiveDir, set);
+        }
+        set.add(det.targetBranch);
       } else {
-        simulatedBranchByDir.delete(effectiveDir);
         unknownBranchSwitchDirs.add(effectiveDir);
       }
     }

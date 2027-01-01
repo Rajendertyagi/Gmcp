@@ -1045,4 +1045,73 @@ describe("run_cmd unified git policy integration", () => {
       localApprovals.dispose();
     }
   });
+
+  test("tracks symbolic-ref HEAD and branch -m switches in chained run_cmd", async () => {
+    const symRead = detectGitCommandsInShell("git symbolic-ref --short HEAD");
+    expect(symRead).toHaveLength(1);
+    expect(symRead[0]!.group).toBe("read");
+    expect(symRead[0]!.switchesBranch).toBeUndefined();
+
+    const symWrite = detectGitCommandsInShell("git symbolic-ref HEAD refs/heads/main");
+    expect(symWrite).toHaveLength(1);
+    expect(symWrite[0]!.group).toBe("localBranch");
+    expect(symWrite[0]!.switchesBranch).toBe(true);
+    expect(symWrite[0]!.targetBranch).toBe("main");
+
+    const symWithMsg = detectGitCommandsInShell('git symbolic-ref -m "repoint" HEAD refs/heads/main');
+    expect(symWithMsg).toHaveLength(1);
+    expect(symWithMsg[0]!.switchesBranch).toBe(true);
+    expect(symWithMsg[0]!.targetBranch).toBe("main");
+
+    const symDel = detectGitCommandsInShell("git symbolic-ref -d HEAD");
+    expect(symDel).toHaveLength(1);
+    expect(symDel[0]!.switchesBranch).toBe(true);
+    expect(symDel[0]!.targetBranch).toBeUndefined();
+
+    const git = (args: string[]) => {
+      const r = Bun.spawnSync(["git", ...args], { cwd: tempDir, stdout: "pipe", stderr: "pipe" });
+      expect(r.exitCode).toBe(0);
+    };
+    git(["init", "-b", "feat/x"]);
+
+    const h = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      localBranch: "allow",
+      push: "allow",
+      protectedPush: "deny",
+      runCmdGitPolicyMode: "enforce",
+    });
+
+    const resSym = await h.runCmd({ command: "git symbolic-ref HEAD refs/heads/main && git push origin" });
+    expect(resSym.isError).toBe(true);
+    expect(JSON.parse((resSym.content[0] as { text: string }).text).rule).toBe("protectedPush");
+
+    const resRename = await h.runCmd({ command: "git branch -m main && git push origin" });
+    expect(resRename.isError).toBe(true);
+    expect(JSON.parse((resRename.content[0] as { text: string }).text).rule).toBe("protectedPush");
+  });
+
+  test("retains currently checked-out protected branch when a chained switch to an unprotected branch may fail", async () => {
+    const git = (args: string[]) => {
+      const r = Bun.spawnSync(["git", ...args], { cwd: tempDir, stdout: "pipe", stderr: "pipe" });
+      expect(r.exitCode).toBe(0);
+    };
+    git(["init", "-b", "main"]);
+
+    const h = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      localBranch: "allow",
+      push: "allow",
+      protectedPush: "deny",
+      runCmdGitPolicyMode: "enforce",
+    });
+
+    const resSemi = await h.runCmd({ command: "git switch no-such-branch; git push origin" });
+    expect(resSemi.isError).toBe(true);
+    expect(JSON.parse((resSemi.content[0] as { text: string }).text).rule).toBe("protectedPush");
+
+    const resOr = await h.runCmd({ command: "git switch feat/x || git push origin" });
+    expect(resOr.isError).toBe(true);
+    expect(JSON.parse((resOr.content[0] as { text: string }).text).rule).toBe("protectedPush");
+  });
 });

@@ -684,6 +684,7 @@ function analyzeBranch(
   cwdOverride?: string,
 ): DetectedGitCommand[] {
   let isDelete = false;
+  let isMove = false;
   let isMutating = false;
   const positionals: string[] = [];
   let afterDoubleDash = false;
@@ -698,16 +699,17 @@ function analyzeBranch(
       if (tok === "--delete" || hasShortFlag(tok, "d") || hasShortFlag(tok, "D")) {
         isDelete = true;
       }
+      if (tok === "--move" || hasShortFlag(tok, "m") || hasShortFlag(tok, "M")) {
+        isMove = true;
+        isMutating = true;
+      }
       if (
-        tok === "--move" ||
         tok === "--copy" ||
         tok === "--force" ||
         tok === "--unset-upstream" ||
         tok === "--edit-description" ||
         tok === "--set-upstream-to" ||
         tok.startsWith("--set-upstream-to=") ||
-        hasShortFlag(tok, "m") ||
-        hasShortFlag(tok, "M") ||
         hasShortFlag(tok, "c") ||
         hasShortFlag(tok, "C") ||
         hasShortFlag(tok, "f") ||
@@ -750,6 +752,8 @@ function analyzeBranch(
   }
 
   const isReadOnlyListing = !isMutating && positionals.length === 0;
+  const moveTarget = isMove && positionals.length > 0 ? positionals[positionals.length - 1] : undefined;
+  const targetBranch = moveTarget ?? positionals[0];
   return [
     {
       subcommand: "branch",
@@ -758,7 +762,8 @@ function analyzeBranch(
       raw,
       isForcePush: false,
       isDeleteBranch: false,
-      ...(positionals[0] ? { targetBranch: positionals[0] } : {}),
+      ...(moveTarget ? { switchesBranch: true } : {}),
+      ...(targetBranch ? { targetBranch } : {}),
       ...(cwdOverride ? { cwdOverride } : {}),
     },
   ];
@@ -855,6 +860,89 @@ function analyzeBranchSwitch(
   ];
 }
 
+function analyzeSymbolicRef(
+  subArgs: string[],
+  raw: string,
+  cwdOverride?: string,
+): DetectedGitCommand[] {
+  let isDelete = false;
+  const positionals: string[] = [];
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < subArgs.length; i++) {
+    const tok = subArgs[i]!;
+    if (!afterDoubleDash && tok === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && tok.startsWith("-")) {
+      if (tok === "-d" || tok === "--delete") {
+        isDelete = true;
+        continue;
+      }
+      if (tok === "-m") {
+        i++;
+        continue;
+      }
+      continue;
+    }
+    positionals.push(tok);
+  }
+
+  const symName = positionals[0];
+  const isHeadTarget = symName?.toUpperCase() === "HEAD";
+
+  if (isDelete) {
+    return [
+      {
+        subcommand: "symbolic-ref",
+        group: "localBranch",
+        args: ["symbolic-ref", ...subArgs],
+        raw,
+        isForcePush: false,
+        isDeleteBranch: false,
+        ...(isHeadTarget || !symName ? { switchesBranch: true } : {}),
+        ...(cwdOverride ? { cwdOverride } : {}),
+      },
+    ];
+  }
+
+  if (positionals.length <= 1) {
+    return [
+      {
+        subcommand: "symbolic-ref",
+        group: "read",
+        args: ["symbolic-ref", ...subArgs],
+        raw,
+        isForcePush: false,
+        isDeleteBranch: false,
+        ...(cwdOverride ? { cwdOverride } : {}),
+      },
+    ];
+  }
+
+  const rawRef = positionals[1]!;
+  const normalizedTarget = rawRef.startsWith("refs/heads/")
+    ? rawRef.slice("refs/heads/".length)
+    : rawRef.startsWith("refs/")
+      ? undefined
+      : rawRef;
+
+  return [
+    {
+      subcommand: "symbolic-ref",
+      group: "localBranch",
+      args: ["symbolic-ref", ...subArgs],
+      raw,
+      isForcePush: false,
+      isDeleteBranch: false,
+      ...(isHeadTarget ? { switchesBranch: true } : {}),
+      ...(isHeadTarget && normalizedTarget ? { targetBranch: normalizedTarget } : {}),
+      ...(cwdOverride ? { cwdOverride } : {}),
+    },
+  ];
+}
+
 function classifyGitSegment(tokens: string[]): DetectedGitCommand[] {
   const gitTokens = stripLeadingWrappers(tokens);
   if (gitTokens.length === 0) return [];
@@ -943,6 +1031,26 @@ function classifyGitSegment(tokens: string[]): DetectedGitCommand[] {
 
   if (subcommand === "switch" || subcommand === "checkout") {
     return analyzeBranchSwitch(subcommand, subArgs, raw, cwdOverride);
+  }
+
+  if (subcommand === "symbolic-ref") {
+    return analyzeSymbolicRef(subArgs, raw, cwdOverride);
+  }
+
+  if (subcommand === "update-ref") {
+    const touchesHead = subArgs.some((a) => a === "--stdin" || a.toUpperCase() === "HEAD");
+    return [
+      {
+        subcommand,
+        group: "localBranch",
+        args: [subcommand, ...subArgs],
+        raw,
+        isForcePush: false,
+        isDeleteBranch: false,
+        ...(touchesHead ? { switchesBranch: true } : {}),
+        ...(cwdOverride ? { cwdOverride } : {}),
+      },
+    ];
   }
 
   if (subcommand === "merge" || subcommand === "rebase") {
