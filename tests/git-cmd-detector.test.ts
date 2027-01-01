@@ -100,6 +100,38 @@ describe("detectGitCommandsInShell", () => {
     expect(create[0]!.group).toBe("localBranch");
     expect(create[0]!.targetBranch).toBe("feat/new");
   });
+
+  test("handles git push --repo <remote> and --repo=<remote> without dropping first refspec", () => {
+    const splitForm = detectGitCommandsInShell("git push --repo origin +HEAD:main");
+    expect(splitForm).toHaveLength(1);
+    expect(splitForm[0]!.isForcePush).toBe(true);
+    expect(splitForm[0]!.isDeleteBranch).toBe(false);
+    expect(splitForm[0]!.targetBranch).toBe("main");
+
+    const equalsForm = detectGitCommandsInShell("git push --repo=origin :main");
+    expect(equalsForm).toHaveLength(1);
+    expect(equalsForm[0]!.isForcePush).toBe(false);
+    expect(equalsForm[0]!.isDeleteBranch).toBe(true);
+    expect(equalsForm[0]!.targetBranch).toBe("main");
+  });
+
+  test("unwraps wrapped shell invocations passed as command strings (bounded depth)", () => {
+    const pwshStr = detectGitCommandsInShell('pwsh -Command "git push --force"');
+    expect(pwshStr).toHaveLength(1);
+    expect(pwshStr[0]!.subcommand).toBe("push");
+    expect(pwshStr[0]!.isForcePush).toBe(true);
+
+    const shStr = detectGitCommandsInShell('sh -c "git branch -D main"');
+    expect(shStr).toHaveLength(1);
+    expect(shStr[0]!.subcommand).toBe("branch");
+    expect(shStr[0]!.isDeleteBranch).toBe(true);
+    expect(shStr[0]!.targetBranch).toBe("main");
+
+    const chained = detectGitCommandsInShell('echo ok && sh -c "git push --force origin feat/x"');
+    expect(chained).toHaveLength(1);
+    expect(chained[0]!.isForcePush).toBe(true);
+    expect(chained[0]!.targetBranch).toBe("feat/x");
+  });
 });
 
 describe("run_cmd unified git policy integration", () => {
@@ -274,7 +306,7 @@ describe("run_cmd unified git policy integration", () => {
     ).toBe(true);
   });
 
-  test("enforce + allow permits forcePush and logs git_policy_risky_action audit entry", async () => {
+  test("enforce + allow permits forcePush and logs git_policy_risky_action with actual execution ok status", async () => {
     const { runCmd, getAuditEntries } = createHarness({
       ...DEFAULT_GIT_POLICY,
       forcePush: "allow",
@@ -284,9 +316,12 @@ describe("run_cmd unified git policy integration", () => {
     const res = await runCmd({ command: "git push --force" });
     const body = JSON.parse((res.content[0] as { text: string }).text) as { status: string };
     expect(body.status).toBe("exited");
-    expect(
-      getAuditEntries().some((e) => e.event === "git_policy_risky_action" && e.tool === "run_cmd"),
-    ).toBe(true);
+    const riskyEntry = getAuditEntries().find(
+      (e) => e.event === "git_policy_risky_action" && e.tool === "run_cmd",
+    );
+    expect(riskyEntry).toBeDefined();
+    // tempDir is not a git repo, so command exits non-zero (res.isError === true) -> ok must be false
+    expect(riskyEntry!.ok).toBe(false);
   });
 
   test("log-only mode allows execution and writes git_policy_warning audit entry", async () => {
@@ -333,5 +368,27 @@ describe("run_cmd unified git policy integration", () => {
     };
     expect(body.ok).toBe(true);
     expect(body.stdout).toContain("git push --force");
+  });
+
+  test("multi-ask chained command surfaces highest-risk rule (forcePush over push) in approval summary", async () => {
+    const { runCmd, approvals } = createHarness({
+      ...DEFAULT_GIT_POLICY,
+      push: "ask",
+      forcePush: "ask",
+      runCmdGitPolicyMode: "enforce",
+    });
+
+    const pending = runCmd({ command: "git push origin feat/a && git push --force origin feat/b" });
+    const list = await waitForPending(approvals, "test-repo");
+    expect(list).toHaveLength(1);
+    expect(list[0]!.summary).toContain("forcePush");
+    expect(list[0]!.summary).toContain("push");
+    expect((list[0]!.details as { rule: string }).rule).toBe("forcePush");
+    expect((list[0]!.details as { rules: string[] }).rules).toEqual(["forcePush", "push"]);
+    approvals.reject(list[0]!.id);
+    const res = await pending;
+    expect(res.isError).toBe(true);
+    const body = JSON.parse((res.content[0] as { text: string }).text) as { rule: string };
+    expect(body.rule).toBe("forcePush");
   });
 });

@@ -318,6 +318,7 @@ function analyzePush(
 ): DetectedGitCommand[] {
   let isForcePush = false;
   let isDeleteBranch = false;
+  let hasExplicitRepo = false;
   const positionals: string[] = [];
   let afterDoubleDash = false;
 
@@ -328,6 +329,9 @@ function analyzePush(
       continue;
     }
     if (!afterDoubleDash && tok.startsWith("-")) {
+      if (tok === "--repo" || tok.startsWith("--repo=")) {
+        hasExplicitRepo = true;
+      }
       if (
         tok === "--force" ||
         tok === "--force-with-lease" ||
@@ -348,8 +352,8 @@ function analyzePush(
     positionals.push(tok);
   }
 
-  // Positionals: [remote, ...refspecs]
-  const refspecs = positionals.slice(1);
+  // Positionals: [remote, ...refspecs], unless --repo was explicitly provided
+  const refspecs = hasExplicitRepo ? positionals : positionals.slice(1);
   if (refspecs.length === 0) {
     return [
       {
@@ -744,21 +748,30 @@ function classifyGitSegment(tokens: string[]): DetectedGitCommand[] {
  * Parses chained commands (`&&`, `||`, `;`, `|`, newlines), quoted arguments, and global git flags,
  * mapping each detected git subcommand to the same `GitOperationGroup` and flags used by `evaluateGitPolicy()`.
  */
+const MAX_SHELL_UNWRAP_DEPTH = 3;
+
 export function detectGitCommandsInShell(cmdTextOrArgv: string | readonly string[]): DetectedGitCommand[] {
-  let segments: string[][];
+  const queue: Array<{ segment: string[]; depth: number }> = [];
   if (typeof cmdTextOrArgv === "string") {
-    segments = splitShellIntoSegments(cmdTextOrArgv);
-  } else {
-    const wrapped = extractWrappedShellCommand(cmdTextOrArgv);
-    if (wrapped !== null) {
-      segments = splitShellIntoSegments(wrapped);
-    } else {
-      segments = cmdTextOrArgv.length > 0 ? [[...cmdTextOrArgv]] : [];
+    for (const seg of splitShellIntoSegments(cmdTextOrArgv)) {
+      queue.push({ segment: seg, depth: 0 });
     }
+  } else if (cmdTextOrArgv.length > 0) {
+    queue.push({ segment: [...cmdTextOrArgv], depth: 0 });
   }
 
   const detected: DetectedGitCommand[] = [];
-  for (const segment of segments) {
+  for (let idx = 0; idx < queue.length; idx++) {
+    const { segment, depth } = queue[idx]!;
+    if (depth < MAX_SHELL_UNWRAP_DEPTH) {
+      const wrapped = extractWrappedShellCommand(segment);
+      if (wrapped !== null) {
+        for (const innerSeg of splitShellIntoSegments(wrapped)) {
+          queue.push({ segment: innerSeg, depth: depth + 1 });
+        }
+        continue;
+      }
+    }
     detected.push(...classifyGitSegment(segment));
   }
   return detected;

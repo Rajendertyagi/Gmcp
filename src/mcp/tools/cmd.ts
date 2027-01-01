@@ -304,7 +304,7 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
                     `${d.subcommand}(${d.group}${d.isForcePush ? ",force" : ""}${d.isDeleteBranch ? ",delete" : ""})`,
                 )
                 .join(", ");
-              void exec.audit
+              await exec.audit
                 .append({
                   ts: new Date().toISOString(),
                   requestId: exec.requestId,
@@ -375,7 +375,11 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
           const riskyItems = evaluated.filter(
             (item) => item.cmd.isForcePush || (item.cmd.isDeleteBranch && item.eval.isProtectedBranch),
           );
-          const logRiskyExecution = async (viaApproval: boolean, approvalId?: string): Promise<void> => {
+          const logRiskyExecution = async (
+            ok: boolean,
+            viaApproval: boolean,
+            approvalId?: string,
+          ): Promise<void> => {
             if (riskyItems.length === 0 || !exec.audit) return;
             const rules = [...new Set(riskyItems.map((r) => r.eval.rule))].join(", ");
             await exec.audit
@@ -386,15 +390,43 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
                 repoId: ctx.repoId,
                 tool: "run_cmd",
                 summary: `Risky git action executed (${rules}${viaApproval ? ", approved" : ""}): ${summary}`,
-                ok: true,
+                ok,
                 durationMs: Date.now() - started,
                 ...(approvalId ? { approvalId } : {}),
               })
               .catch(() => {});
           };
 
-          const askItem = evaluated.find((item) => item.eval.decision === "ask");
+          const getAskPriority = (item: { cmd: DetectedGitCommand; eval: GitPolicyEvalResult }): number => {
+            if (item.eval.rule === "forcePush" || item.cmd.isForcePush) return 5;
+            if (
+              item.eval.rule === "protectedDeleteBranch" ||
+              (item.cmd.isDeleteBranch && item.eval.isProtectedBranch)
+            ) {
+              return 4;
+            }
+            if (item.eval.isProtectedBranch || item.eval.rule.startsWith("protected")) return 3;
+            if (item.cmd.group === "mergeAndDelete") return 2;
+            if (item.cmd.group === "push") return 1;
+            return 0;
+          };
+
+          const askItems = evaluated.filter((item) => item.eval.decision === "ask");
+          const askItem =
+            askItems.length > 0
+              ? askItems.reduce((highest, current) =>
+                  getAskPriority(current) > getAskPriority(highest) ? current : highest,
+                )
+              : undefined;
           if (askItem) {
+            const orderedAskRules = [
+              askItem.eval.rule,
+              ...[...new Set(askItems.map((item) => item.eval.rule))].filter(
+                (rule) => rule !== askItem.eval.rule,
+              ),
+            ];
+            const rulesSummary = orderedAskRules.join(", ");
+
             if (!exec.gitApprovals) {
               const reason = `${askItem.eval.reason} Approval queue is unavailable.`;
               await auditTool(exec, ctx, "run_cmd", started, false, summary, reason);
@@ -418,11 +450,12 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
               repoName: ctx.repoName ?? ctx.repoId,
               operation: `run_cmd:git_${askItem.cmd.subcommand}`,
               group: askItem.cmd.group,
-              summary: `Shell Git command (${askItem.eval.rule}): ${label.slice(0, 120)}`,
+              summary: `Shell Git command (${rulesSummary}): ${label.slice(0, 120)}`,
               ...(askItem.targetBranch ? { targetBranch: askItem.targetBranch } : {}),
               details: {
                 command: label,
                 rule: askItem.eval.rule,
+                rules: orderedAskRules,
                 detectedGit: evaluated.map((item) => ({
                   subcommand: item.cmd.subcommand,
                   group: item.cmd.group,
@@ -462,12 +495,13 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
               );
             }
 
-            await logRiskyExecution(true, approval.record.id);
+            await logRiskyExecution(!approval.data.isError, true, approval.record.id);
             return approval.data;
           }
 
-          await logRiskyExecution(false);
-          return executeShellCommand();
+          const res = await executeShellCommand();
+          await logRiskyExecution(!res.isError, false);
+          return res;
         }
       }
 

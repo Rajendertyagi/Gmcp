@@ -75,28 +75,56 @@ export function isProtectedBranch(
   return protectedBranches.some((pattern) => matchBranchPattern(branch, pattern));
 }
 
+const DECISION_SEVERITY: Record<GitPolicyDecision, number> = {
+  allow: 0,
+  ask: 1,
+  deny: 2,
+};
+
+function pickStrictestDecision(results: GitPolicyEvalResult[]): GitPolicyEvalResult {
+  let strictest = results[0]!;
+  for (let i = 1; i < results.length; i++) {
+    if (DECISION_SEVERITY[results[i]!.decision] > DECISION_SEVERITY[strictest.decision]) {
+      strictest = results[i]!;
+    }
+  }
+  return strictest;
+}
+
 export function evaluateGitPolicy(input: GitPolicyEvalInput): GitPolicyEvalResult {
   const { policy, group, targetBranch, isForcePush, isDeleteBranch } = input;
   const protectedMatch = isProtectedBranch(targetBranch, policy.protectedBranches);
 
-  if (isForcePush) {
-    const decision = policy.forcePush;
-    return {
-      decision,
-      rule: "forcePush",
-      reason: `Force push is set to "${decision}" (policy.forcePush).`,
-      isProtectedBranch: protectedMatch,
-    };
-  }
-
-  if (isDeleteBranch && protectedMatch) {
-    const decision = policy.protectedDeleteBranch;
-    return {
-      decision,
-      rule: "protectedDeleteBranch",
-      reason: `Deleting protected branch "${targetBranch}" is set to "${decision}" (policy.protectedDeleteBranch).`,
-      isProtectedBranch: true,
-    };
+  if (isForcePush || (isDeleteBranch && protectedMatch)) {
+    const applicable: GitPolicyEvalResult[] = [];
+    if (isForcePush) {
+      const decision = policy.forcePush;
+      applicable.push({
+        decision,
+        rule: "forcePush",
+        reason: `Force push is set to "${decision}" (policy.forcePush).`,
+        isProtectedBranch: protectedMatch,
+      });
+    }
+    if (isDeleteBranch && protectedMatch) {
+      const decision = policy.protectedDeleteBranch;
+      applicable.push({
+        decision,
+        rule: "protectedDeleteBranch",
+        reason: `Deleting protected branch "${targetBranch}" is set to "${decision}" (policy.protectedDeleteBranch).`,
+        isProtectedBranch: true,
+      });
+    }
+    if (group === "push" && protectedMatch) {
+      const decision = policy.protectedPush;
+      applicable.push({
+        decision,
+        rule: "protectedPush",
+        reason: `Push to protected branch "${targetBranch}" is set to "${decision}" (policy.protectedPush).`,
+        isProtectedBranch: true,
+      });
+    }
+    return pickStrictestDecision(applicable);
   }
 
   if (group === "read") {

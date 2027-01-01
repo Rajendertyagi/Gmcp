@@ -151,4 +151,66 @@ describe("git policy", () => {
       evaluateGitPolicy({ policy, group: "push", targetBranch: "master" }).decision,
     ).toBe("deny");
   });
+
+  test("permissive forcePush never bypasses stricter protectedPush or protectedDeleteBranch", () => {
+    const denyProtectedPush = mergeGitPolicy({
+      ...DEFAULT_GIT_POLICY,
+      forcePush: "allow",
+      protectedPush: "deny",
+    });
+    const forceToMain = evaluateGitPolicy({
+      policy: denyProtectedPush,
+      group: "push",
+      targetBranch: "main",
+      isForcePush: true,
+    });
+    expect(forceToMain.decision).toBe("deny");
+    expect(forceToMain.rule).toBe("protectedPush");
+    expect(forceToMain.isProtectedBranch).toBe(true);
+
+    const askForceDenyProtectedPush = mergeGitPolicy({
+      ...DEFAULT_GIT_POLICY,
+      forcePush: "ask",
+      protectedPush: "deny",
+    });
+    const askForceToMain = evaluateGitPolicy({
+      policy: askForceDenyProtectedPush,
+      group: "push",
+      targetBranch: "main",
+      isForcePush: true,
+    });
+    expect(askForceToMain.decision).toBe("deny");
+    expect(askForceToMain.rule).toBe("protectedPush");
+
+    const allowForceDenyProtectedDelete = mergeGitPolicy({
+      ...DEFAULT_GIT_POLICY,
+      forcePush: "allow",
+      protectedPush: "allow",
+      protectedDeleteBranch: "deny",
+    });
+    const forceDeleteMain = evaluateGitPolicy({
+      policy: allowForceDenyProtectedDelete,
+      group: "push",
+      targetBranch: "main",
+      isForcePush: true,
+      isDeleteBranch: true,
+    });
+    expect(forceDeleteMain.decision).toBe("deny");
+    expect(forceDeleteMain.rule).toBe("protectedDeleteBranch");
+    expect(forceDeleteMain.isProtectedBranch).toBe(true);
+
+    const allowDeleteDenyProtectedPush = mergeGitPolicy({
+      ...DEFAULT_GIT_POLICY,
+      protectedDeleteBranch: "allow",
+      protectedPush: "deny",
+    });
+    const pushDeleteMain = evaluateGitPolicy({
+      policy: allowDeleteDenyProtectedPush,
+      group: "push",
+      targetBranch: "main",
+      isDeleteBranch: true,
+    });
+    expect(pushDeleteMain.decision).toBe("deny");
+    expect(pushDeleteMain.rule).toBe("protectedPush");
+  });
 });
