@@ -1,138 +1,26 @@
-import { z } from "zod";
 import type { RepoContext } from "../../types.ts";
-import {
-  DEFAULT_MEMORY_POLICY,
-  MEMORY_KINDS,
-  MEMORY_LAYERS,
-  MEMORY_MAX_CONTENT_BYTES,
-  MEMORY_MAX_CONTEXT_BYTES,
-  MEMORY_MAX_CONTEXT_CHARS,
-  MEMORY_MAX_ENTITY_CHARS,
-  MEMORY_MAX_TAGS,
-  MEMORY_MAX_TAG_CHARS,
-  MEMORY_MAX_TITLE_CHARS,
-  MemoryError,
-  memoryRememberFieldsSchema,
-  memoryUpdateFieldsSchema,
-  repoScopeKey,
-  type MemoryRecord,
-  type MemorySearchHit,
-} from "../../store/memory.ts";
-import { MAX_QUERY_CHARS } from "../../store/memory-ranking.ts";
+import { DEFAULT_MEMORY_POLICY, MemoryError, repoScopeKey } from "../../store/memory.ts";
 import type { MemoryScopeTarget, SqliteMemoryStore } from "../../store/sqlite/memory.ts";
 import { redactString } from "../../security/redact.ts";
 import { getToolPermissionDenial, type ToolExecContext, type ToolRegistrar } from "./index.ts";
+import {
+  serializeBoundedInspectResponse,
+  serializeWithinUtf8Budget,
+  toCompactSearchHit,
+  toMemoryWriteReceipt,
+} from "./memory/format.ts";
+import {
+  memoryContextSchema,
+  memoryForgetSchema,
+  memoryInspectSchema,
+  memoryRememberSchema,
+  memorySearchSchema,
+  memoryUpdateSchema,
+  parseMemoryDateInput,
+} from "./memory/schemas.ts";
 import { asErrorMessage, auditTool, textResult } from "./shared.ts";
 
-const MAX_EPOCH_MS = 8_640_000_000_000_000;
-const isoDateOrDateTimeSchema = z.union([z.iso.datetime({ offset: true }), z.iso.date()]);
-const epochMsSchema = z.number().int().min(0).max(MAX_EPOCH_MS);
-
-const dateInputSchema = z.union([z.string(), z.number()]);
-const nullableDateInputSchema = z.union([z.string(), z.number(), z.null()]);
-
-const memoryContextSchema = z.object({
-  query: z.string().max(MAX_QUERY_CHARS).optional().describe("Optional focus query to prioritize relevant memories"),
-  includeGlobal: z.boolean().default(false).describe("Include admin-managed shared global memories when server policy allows"),
-  maxChars: z.number().int().min(500).max(MEMORY_MAX_CONTEXT_CHARS).optional().describe("Maximum serialized character budget (500..16000)"),
-  limit: z.number().int().min(1).max(24).default(16).describe("Maximum items in the returned context pack (1..24)"),
-});
-
-const memorySearchSchema = z.object({
-  query: z.string().max(MAX_QUERY_CHARS).optional().describe("Optional lexical search query"),
-  layer: z.enum(MEMORY_LAYERS).optional().describe("Filter by memory layer"),
-  kind: z.enum(MEMORY_KINDS).optional().describe("Filter by memory kind (note or handoff)"),
-  entity: z.string().max(MEMORY_MAX_ENTITY_CHARS).optional().describe("Filter by exact entity name (case-insensitive)"),
-  tags: z.array(z.string().max(MEMORY_MAX_TAG_CHARS)).max(MEMORY_MAX_TAGS).optional().describe("Filter by required tags (all must match)"),
-  from: dateInputSchema.optional().describe("Lower time bound (ISO-8601 date/datetime or epoch ms)"),
-  to: dateInputSchema.optional().describe("Upper time bound (ISO-8601 date/datetime or epoch ms)"),
-  includeGlobal: z.boolean().default(false).describe("Include admin-managed shared global memories when server policy allows"),
-  limit: z.number().int().min(1).max(20).default(8).describe("Maximum search hits to return (1..20)"),
-});
-
-const memoryInspectSchema = z.object({
-  id: z.string().trim().min(1).max(64).describe("Memory entry ID"),
-  includeHistory: z.boolean().default(false).describe("Include bounded superseded version history (also allows inspecting inactive records)"),
-  historyLimit: z.number().int().min(1).max(20).default(10).describe("Maximum historical versions to include when includeHistory=true (1..20)"),
-  includeGlobal: z.boolean().default(false).describe("Allow inspecting a shared global memory ID when server policy allows"),
-});
-
-const memoryRememberSchema = memoryRememberFieldsSchema
-  .omit({ eventMs: true, expiresMs: true })
-  .extend({
-    title: z.string().min(1).max(MEMORY_MAX_TITLE_CHARS * 2).describe("Concise memory title (1..160 chars after trim)"),
-    content: z.string().min(1).max(MEMORY_MAX_CONTENT_BYTES).describe("Memory content (1..16384 UTF-8 bytes after trim; never store secrets)"),
-    tags: z.array(z.string().max(MEMORY_MAX_TAG_CHARS)).max(MEMORY_MAX_TAGS).optional().describe("Optional tags (up to 12)"),
-    eventAt: dateInputSchema.optional().describe("Optional event timestamp (ISO-8601 date/datetime or epoch ms)"),
-    expiresAt: dateInputSchema.optional().describe("Optional expiry timestamp (ISO-8601 date/datetime or epoch ms)"),
-  });
-
-const memoryUpdateSchema = memoryUpdateFieldsSchema
-  .omit({ eventMs: true, expiresMs: true })
-  .extend({
-    id: z.string().trim().min(1).max(64).describe("Expected current active memory ID (optimistic concurrency guard)"),
-    title: z.string().min(1).max(MEMORY_MAX_TITLE_CHARS * 2).optional().describe("Updated title"),
-    content: z.string().min(1).max(MEMORY_MAX_CONTENT_BYTES).optional().describe("Updated content (never store secrets)"),
-    tags: z.array(z.string().max(MEMORY_MAX_TAG_CHARS)).max(MEMORY_MAX_TAGS).optional().describe("Replacement tag list"),
-    eventAt: nullableDateInputSchema.optional().describe("Updated event timestamp (ISO-8601, epoch ms, or null to clear)"),
-    expiresAt: nullableDateInputSchema.optional().describe("Updated expiry timestamp (ISO-8601, epoch ms, or null to clear)"),
-  });
-
-const memoryForgetSchema = z.object({
-  id: z.string().trim().min(1).max(64).describe("Expected current active memory ID to soft-forget"),
-});
-
-/**
- * Strictly parses an ISO-8601 date/datetime string (using Zod v4's built-in ISO
- * validators, rejecting calendar rollovers like 2026-02-30) or finite non-negative epoch ms.
- */
-export function parseMemoryDateInput(
-  raw: string | number | null | undefined,
-  fieldName: string,
-  allowNull = false,
-): number | null | undefined {
-  if (raw === undefined) return undefined;
-  if (raw === null) {
-    if (allowNull) return null;
-    throw new MemoryError("MEMORY_VALIDATION", `${fieldName} cannot be null.`);
-  }
-  if (typeof raw === "number") {
-    if (!epochMsSchema.safeParse(raw).success) {
-      throw new MemoryError(
-        "MEMORY_VALIDATION",
-        `${fieldName} must be a valid non-negative integer epoch timestamp in milliseconds.`,
-      );
-    }
-    return raw;
-  }
-  const trimmed = raw.trim();
-  if (!isoDateOrDateTimeSchema.safeParse(trimmed).success) {
-    throw new MemoryError(
-      "MEMORY_VALIDATION",
-      `${fieldName} must be a valid ISO-8601 date/datetime (YYYY-MM-DD or YYYY-MM-DDTHH:mm:ssZ) or epoch ms.`,
-    );
-  }
-  const parsedMs = Date.parse(trimmed.includes("T") ? trimmed : `${trimmed}T00:00:00.000Z`);
-  if (!Number.isFinite(parsedMs) || parsedMs < 0) {
-    throw new MemoryError("MEMORY_VALIDATION", `${fieldName} could not be parsed as a valid timestamp.`);
-  }
-  return Math.trunc(parsedMs);
-}
-
-function buildCompactExcerpt(content: string, maxChars = 280): string {
-  const collapsed = content.replace(/\s+/g, " ").trim();
-  if (collapsed.length <= maxChars) return collapsed;
-  return `${collapsed.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
-}
-
-function sliceWithoutSplitSurrogate(text: string, maxCodeUnits: number): string {
-  if (maxCodeUnits <= 0) return "";
-  if (maxCodeUnits >= text.length) return text;
-  const code = text.charCodeAt(maxCodeUnits - 1);
-  // Avoid cutting between a UTF-16 high surrogate (0xD800..0xDBFF) and its low surrogate
-  const end = code >= 0xd800 && code <= 0xdbff ? maxCodeUnits - 1 : maxCodeUnits;
-  return text.slice(0, end);
-}
+export { parseMemoryDateInput } from "./memory/schemas.ts";
 
 function formatMemoryError(err: unknown): string {
   if (err instanceof MemoryError) {
@@ -177,155 +65,6 @@ function validateMemoryAccess(exec: ToolExecContext, ctx: RepoContext, toolName:
     throw new MemoryError("MEMORY_VALIDATION", denial);
   }
   resolveScopeTarget(ctx);
-}
-
-/**
- * Single O(N) UTF-8 budget serializer shared by memory_context, memory_search, and memory_inspect.
- * Serializes each list item once and accumulates UTF-8 bytes against the remaining envelope budget
- * so the final JSON payload is guaranteed <= maxBytes.
- */
-function serializeWithinUtf8Budget<T>(options: {
-  items: readonly T[];
-  initialTruncated?: boolean;
-  maxBytes?: number;
-  buildEnvelope: (included: T[], truncated: boolean) => Record<string, unknown>;
-}): { payload: string; count: number; truncated: boolean } {
-  const maxBytes = options.maxBytes ?? MEMORY_MAX_CONTEXT_BYTES;
-  // Reserve worst-case envelope overhead (truncated: true + max digits for count)
-  const emptyWorstCase = JSON.stringify(options.buildEnvelope([], true));
-  const countSlackBytes = Math.max(2, String(options.items.length).length);
-  const baseBytes = Buffer.byteLength(emptyWorstCase, "utf8") + countSlackBytes;
-
-  const included: T[] = [];
-  let usedBytes = baseBytes;
-  let truncated = options.initialTruncated ?? false;
-
-  for (const item of options.items) {
-    const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8") + (included.length > 0 ? 1 : 0);
-    if (usedBytes + itemBytes > maxBytes) {
-      truncated = true;
-      break;
-    }
-    included.push(item);
-    usedBytes += itemBytes;
-  }
-
-  let payload = JSON.stringify(options.buildEnvelope(included, truncated));
-  while (included.length > 0 && Buffer.byteLength(payload, "utf8") > maxBytes) {
-    included.pop();
-    truncated = true;
-    payload = JSON.stringify(options.buildEnvelope(included, truncated));
-  }
-
-  return { payload, count: included.length, truncated };
-}
-
-function serializeBoundedInspectResponse(
-  repoId: string,
-  entry: MemoryRecord,
-  rawHistory: readonly MemoryRecord[],
-  initialHistoryTruncated: boolean,
-): string {
-  let boundedEntry = entry;
-  let contentTruncated = false;
-
-  const buildInspectEnvelope = (
-    targetEntry: MemoryRecord,
-    clipped: boolean,
-    history: readonly Record<string, unknown>[],
-    historyTruncated: boolean,
-  ): Record<string, unknown> => ({
-    ok: true,
-    repoId,
-    entry: targetEntry,
-    ...(clipped ? { contentTruncated: true } : {}),
-    history,
-    historyTruncated,
-  });
-
-  // Ensure entry itself fits within MEMORY_MAX_CONTEXT_BYTES (handles 16 KiB raw content
-  // expanding to 32-98 KiB after JSON escaping of quotes or control characters).
-  const entryOnlyWorstCase = JSON.stringify(buildInspectEnvelope(boundedEntry, true, [], true));
-  if (Buffer.byteLength(entryOnlyWorstCase, "utf8") > MEMORY_MAX_CONTEXT_BYTES) {
-    let lo = 0;
-    let hi = entry.content.length;
-    let bestContent = "";
-    while (lo <= hi) {
-      const mid = (lo + hi) >>> 1;
-      const prefix = sliceWithoutSplitSurrogate(entry.content, mid);
-      const candidateContent = prefix.length < entry.content.length ? `${prefix}…` : prefix;
-      const candidateJson = JSON.stringify(
-        buildInspectEnvelope({ ...entry, content: candidateContent }, true, [], true),
-      );
-      if (Buffer.byteLength(candidateJson, "utf8") <= MEMORY_MAX_CONTEXT_BYTES) {
-        bestContent = candidateContent;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
-    boundedEntry = { ...entry, content: bestContent };
-    contentTruncated = true;
-  }
-
-  const historySummaries = contentTruncated
-    ? []
-    : rawHistory.map((item) => ({
-        id: item.id,
-        status: item.status,
-        layer: item.layer,
-        kind: item.kind,
-        title: item.title,
-        snippet: buildCompactExcerpt(item.content, 280),
-        createdMs: item.createdMs,
-        updatedMs: item.updatedMs,
-        supersedesId: item.supersedesId,
-        importance: item.importance,
-        confidence: item.confidence,
-      }));
-
-  const { payload } = serializeWithinUtf8Budget({
-    items: historySummaries,
-    initialTruncated: initialHistoryTruncated || (contentTruncated && rawHistory.length > 0),
-    buildEnvelope: (history, historyTruncated) =>
-      buildInspectEnvelope(boundedEntry, contentTruncated, history, historyTruncated),
-  });
-
-  return payload;
-}
-
-function toCompactSearchHit(hit: MemorySearchHit) {
-  return {
-    id: hit.entry.id,
-    scopeKey: hit.entry.scopeKey,
-    repoId: hit.entry.repoId,
-    layer: hit.entry.layer,
-    kind: hit.entry.kind,
-    title: hit.entry.title,
-    snippet: hit.snippet,
-    tags: hit.entry.tags,
-    entity: hit.entry.entity,
-    sourceRef: hit.entry.sourceRef,
-    importance: hit.entry.importance,
-    confidence: hit.entry.confidence,
-    createdMs: hit.entry.createdMs,
-    updatedMs: hit.entry.updatedMs,
-    eventMs: hit.entry.eventMs,
-    expiresMs: hit.entry.expiresMs,
-    score: hit.score,
-    stale: hit.stale,
-  };
-}
-
-function toMemoryWriteReceipt(entry: MemoryRecord) {
-  return {
-    id: entry.id,
-    scopeKey: entry.scopeKey,
-    status: entry.status,
-    updatedMs: entry.updatedMs,
-    byteSize: entry.byteSize,
-    contentHash: entry.contentHash,
-  };
 }
 
 export function registerMemoryReadTools(

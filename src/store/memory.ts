@@ -269,10 +269,16 @@ export const memoryRememberFieldsSchema = z.object({
   expiresMs: z.number().int().nonnegative().nullable().optional(),
 });
 
+export const HANDOFF_LAYER_ERROR = 'kind "handoff" requires layer "episodic".';
+
+export function isValidKindForLayer(v: { kind: MemoryKind; layer: MemoryLayer }): boolean {
+  return v.kind !== "handoff" || v.layer === "episodic";
+}
+
 export const memoryRememberInputSchema = memoryRememberFieldsSchema
   .strict()
-  .refine((v) => v.kind !== "handoff" || v.layer === "episodic", {
-    message: 'kind "handoff" requires layer "episodic".',
+  .refine(isValidKindForLayer, {
+    message: HANDOFF_LAYER_ERROR,
   });
 
 export type MemoryRememberInput = z.input<typeof memoryRememberInputSchema>;

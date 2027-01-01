@@ -919,6 +919,21 @@ describe("M3: Native AI Memory MCP Tools", () => {
       .all('"token_42"*');
     expect(plan.some((p) => p.detail.toLowerCase().includes("memory_fts"))).toBe(true);
 
+    // Verify procedural context query hits idx_memory_scope_layer_kind (not idx_memory_scope_status_updated)
+    const procPlan = db.raw
+      .query<{ detail: string }, [string, number]>(
+        `EXPLAIN QUERY PLAN
+         SELECT m.* FROM memory_entries m
+         WHERE m.scope_key = ? AND m.status = 'active' AND (m.expires_ms IS NULL OR m.expires_ms > ?)
+           AND m.layer = 'procedural' AND m.kind = 'note'
+         ORDER BY m.updated_ms DESC, m.id ASC
+         LIMIT 100`,
+      )
+      .all(repoScopeKey("bench-a"), Date.now());
+    const procPlanText = procPlan.map((p) => p.detail).join("\n");
+    expect(procPlanText).toContain("idx_memory_scope_layer_kind");
+    expect(procPlanText).not.toContain("idx_memory_scope_status_updated");
+
     // Warm up + measure 40 searches, 15 context packs, 15 writes
     memory.search(targetA, { query: "token_42 workflow_2", limit: 8 });
     memory.context(targetA, { query: "subsystem_12" });
