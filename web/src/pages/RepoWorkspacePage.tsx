@@ -18,6 +18,7 @@ import {
 } from "@/features/repo-workspace/types";
 import { useWorkspaceEvents } from "@/features/repo-workspace/hooks/useWorkspaceEvents";
 import { useWorkspaceFiles } from "@/features/repo-workspace/hooks/useWorkspaceFiles";
+import { useWorkspaceMemory } from "@/features/repo-workspace/hooks/useWorkspaceMemory";
 import { useWorkspaceMeta } from "@/features/repo-workspace/hooks/useWorkspaceMeta";
 import { useWorkspacePanel } from "@/features/repo-workspace/hooks/useWorkspacePanel";
 import { WorkspaceHeader } from "@/features/repo-workspace/WorkspaceHeader";
@@ -36,6 +37,7 @@ import {
 import { WorkspaceSteering } from "@/features/repo-workspace/WorkspaceSteering";
 import { WorkspaceGoals } from "@/features/repo-workspace/WorkspaceGoals";
 import { WorkspacePanel } from "@/features/repo-workspace/WorkspacePanel";
+import { WorkspaceMemory } from "@/features/repo-workspace/WorkspaceMemory";
 
 export function RepoWorkspacePage({
   repoId,
@@ -114,6 +116,7 @@ export function RepoWorkspacePage({
 
   const meta = useWorkspaceMeta({ repoId, repo });
   const panel = useWorkspacePanel({ repoId, onActivatePreviewTab: activatePreviewTab });
+  const memory = useWorkspaceMemory(repoId, tab === "memory");
   const files = useWorkspaceFiles({
     repoId,
     gitChanges,
@@ -125,6 +128,7 @@ export function RepoWorkspacePage({
     defaultMaxItemsPerRepo: state?.config.limits.eventMaxItemsPerRepo ?? 500,
     onGoalsSignal: () => void meta.loadGoals(),
     onSteerSignal: () => void meta.loadSteerNotes(),
+    onMemorySignal: memory.handleMemorySignal,
     onPanelSignal: panel.applyPanelFromSse,
     onMutatingToolRefresh: handleMutatingRefresh,
   });
@@ -249,6 +253,7 @@ export function RepoWorkspacePage({
                 count: meta.goals.filter((g) => g.status === "open").length + meta.steerSummary.unackedCount,
               },
               { id: "preview", label: "Preview", count: panel.panelState ? 1 : 0 },
+              { id: "memory", label: "Memory", count: memory.stats?.activeCount ?? 0 },
             ]}
           />
 
@@ -366,6 +371,10 @@ export function RepoWorkspacePage({
                   onDeleteGoal={(g) => void meta.deleteGoal(g)}
                 />
               </div>
+            ) : null}
+
+            {tab === "memory" ? (
+              <WorkspaceMemory memory={memory} configPolicy={state?.config.memory} />
             ) : null}
           </div>
         </Panel>

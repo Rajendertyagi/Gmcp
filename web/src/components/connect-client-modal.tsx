@@ -243,6 +243,44 @@ export function ConnectClientModal({
             </div>
           </div>
         )}
+
+        <details className="rounded-lg border border-border bg-secondary/20 px-3 py-2 text-xs">
+          <summary className="cursor-pointer font-medium text-foreground select-none">
+            Memory guidance (optional)
+          </summary>
+          <div className="mt-2 space-y-2">
+            <p className="text-muted-foreground">
+              Paste this short instruction into your AI client&apos;s system prompt or project rules if you want it to
+              consistently recall and save repository memory:
+            </p>
+            <div className="relative">
+              <pre className="whitespace-pre-wrap break-words rounded-md border border-border bg-background p-2.5 pr-20 text-xs font-mono leading-5 text-foreground">
+                At the start of work call memory_context for your explicit repo. Use memory_search when needed. Record
+                verified durable decisions and a concise episodic handoff at the end. Update outdated memories rather
+                than adding contradictory duplicates; never save passwords, tokens, unrelated chat or raw large files.
+                Verify recalled information against current repo.
+              </pre>
+              <Button
+                variant="outline"
+                size="sm"
+                className="absolute top-2 right-2"
+                onClick={() =>
+                  void copy(
+                    "At the start of work call memory_context for your explicit repo. Use memory_search when needed. Record verified durable decisions and a concise episodic handoff at the end. Update outdated memories rather than adding contradictory duplicates; never save passwords, tokens, unrelated chat or raw large files. Verify recalled information against current repo.",
+                    "memory-guidance",
+                  )
+                }
+              >
+                {copiedKey === "memory-guidance" ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                Copy
+              </Button>
+            </div>
+          </div>
+        </details>
       </div>
     </Dialog>
   );

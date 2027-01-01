@@ -18,6 +18,7 @@ export type LiveRepoEvent =
   | { type: "diff"; item: DiffEventSummary }
   | { type: "goals" }
   | { type: "steer" }
+  | { type: "memory" }
   | { type: "panel"; panel: PanelState | null };
 
 export type LiveGlobalEvent =

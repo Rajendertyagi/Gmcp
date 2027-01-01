@@ -61,6 +61,15 @@ export interface AuditCoverage {
   hasFullCoverage: boolean;
 }
 
+export interface MemoryPolicyConfig {
+  enabled: boolean;
+  allowSharedGlobal: boolean;
+  maxActivePerScope: number;
+  maxTotalVersions: number;
+  maxTotalBytes: number;
+  defaultMaxChars: number;
+}
+
 export interface AppConfig {
   schemaVersion: 1;
   port: number;
@@ -77,6 +86,7 @@ export interface AppConfig {
   allowedRedirectHosts: string[];
   allowedCorsOrigins: string[];
   limits: AppLimits;
+  memory?: MemoryPolicyConfig;
 }
 
 export interface RepoRuntime {

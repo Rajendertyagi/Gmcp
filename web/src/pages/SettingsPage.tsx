@@ -41,6 +41,8 @@ import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { ConfirmDialog } from "@/components/ui/dialog";
 import { GitPolicyEditor } from "@/components/git/GitPolicyEditor";
+import { MemorySettingsCard } from "@/features/memory/MemorySettingsCard";
+import { GlobalMemoryDialog } from "@/features/memory/GlobalMemoryDialog";
 
 interface AutostartStatus {
   supported: boolean;
@@ -117,6 +119,7 @@ export function SettingsPage({
   const [restoreConfirmText, setRestoreConfirmText] = useState("");
   const [configRestoreConfirmText, setConfigRestoreConfirmText] = useState("");
   const [factoryResetConfirmText, setFactoryResetConfirmText] = useState("");
+  const [sharedMemoryOpen, setSharedMemoryOpen] = useState(false);
 
   const limitSpecs = useMemo<LimitSpec[]>(() => state?.limitSpecs ?? [], [state?.limitSpecs]);
 
@@ -1008,6 +1011,13 @@ export function SettingsPage({
       </form>
 
       <GitPolicyEditor mode="global" />
+
+      <MemorySettingsCard
+        state={state}
+        onSaved={onSaved}
+        onOpenSharedMemory={() => setSharedMemoryOpen(true)}
+      />
+      <GlobalMemoryDialog open={sharedMemoryOpen} onClose={() => setSharedMemoryOpen(false)} />
 
       <Card>
         <CardHeader className="flex-row items-start justify-between gap-3 flex-wrap">

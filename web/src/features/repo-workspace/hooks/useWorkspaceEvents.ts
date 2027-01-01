@@ -24,6 +24,7 @@ export interface UseWorkspaceEventsOptions {
   defaultMaxItemsPerRepo: number;
   onGoalsSignal: () => void;
   onSteerSignal: () => void;
+  onMemorySignal: () => void;
   onPanelSignal: (panel: PanelState | null, opts: { fromLiveEvent: boolean }) => void;
   onMutatingToolRefresh: () => void;
 }
@@ -33,6 +34,7 @@ export function useWorkspaceEvents({
   defaultMaxItemsPerRepo,
   onGoalsSignal,
   onSteerSignal,
+  onMemorySignal,
   onPanelSignal,
   onMutatingToolRefresh,
 }: UseWorkspaceEventsOptions) {
@@ -178,6 +180,8 @@ export function useWorkspaceEvents({
         onGoalsSignal();
       } else if (evt.type === "steer") {
         onSteerSignal();
+      } else if (evt.type === "memory") {
+        onMemorySignal();
       } else if (evt.type === "panel") {
         onPanelSignal(evt.panel, { fromLiveEvent: true });
       }

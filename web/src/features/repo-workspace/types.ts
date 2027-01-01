@@ -2,7 +2,15 @@ import type { GitPanelTab } from "@/components/git/GitPanel";
 import type { DiffEventSummary } from "@/lib/api";
 import type { FileSelectionToken, RepoGenerationToken } from "@/lib/repo-request-guard";
 
-export type InspectorTab = "file" | "tools" | "active" | "outputs" | "diffs" | "goals" | "preview";
+export type InspectorTab =
+  | "file"
+  | "tools"
+  | "active"
+  | "outputs"
+  | "diffs"
+  | "goals"
+  | "preview"
+  | "memory";
 export type DiffsMode = "git" | "checkpoints";
 
 export const VALID_TABS = new Set<InspectorTab>([
@@ -13,6 +21,7 @@ export const VALID_TABS = new Set<InspectorTab>([
   "diffs",
   "goals",
   "preview",
+  "memory",
 ]);
 
 export function readInitialTab(): InspectorTab {
