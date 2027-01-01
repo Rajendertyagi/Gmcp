@@ -61,12 +61,18 @@ interface MemoryFtsRow extends MemoryEntryRow {
   bm25_rank: number;
 }
 
-export interface MemoryScopeTarget {
-  scopeKey: string;
-  repoId: string | null;
-  /** Optional captured repo incarnation generation; validated inside every scoped mutation/read. */
-  expectedGeneration?: string;
-}
+export type MemoryScopeTarget =
+  | {
+      scopeKey: "global";
+      repoId: null;
+      expectedGeneration?: undefined;
+    }
+  | {
+      scopeKey: `repo:${string}`;
+      repoId: string;
+      /** Required captured repo incarnation generation; validated inside every scoped mutation/read. */
+      expectedGeneration: string;
+    };
 
 export interface MemoryRememberResult {
   entry: MemoryRecord;
@@ -211,14 +217,15 @@ export class SqliteMemoryStore {
   }
 
   private assertScopeValidInTx(target: MemoryScopeTarget): void {
+    const rawScopeKey = String(target.scopeKey);
     if (target.repoId === null) {
-      if (target.scopeKey !== "global") {
-        throw new MemoryError("MEMORY_VALIDATION", `Invalid global scopeKey "${target.scopeKey}".`);
+      if (rawScopeKey !== "global") {
+        throw new MemoryError("MEMORY_VALIDATION", `Invalid global scopeKey "${rawScopeKey}".`);
       }
       return;
     }
     const expectedKey = repoScopeKey(target.repoId);
-    if (target.scopeKey !== expectedKey) {
+    if (rawScopeKey !== expectedKey) {
       throw new MemoryError("MEMORY_VALIDATION", `Scope mismatch for repo "${target.repoId}".`);
     }
     const row = this.db.raw
@@ -229,7 +236,13 @@ export class SqliteMemoryStore {
     if (!row) {
       throw new MemoryError("MEMORY_NOT_FOUND", `Repository scope "${target.repoId}" does not exist.`);
     }
-    if (target.expectedGeneration && row.generation !== target.expectedGeneration) {
+    if (!target.expectedGeneration || target.expectedGeneration.trim().length === 0) {
+      throw new MemoryError(
+        "MEMORY_VALIDATION",
+        `Repository "${target.repoId}" memory operation requires a captured expectedGeneration.`,
+      );
+    }
+    if (row.generation !== target.expectedGeneration) {
       throw new MemoryError(
         "MEMORY_SCOPE_REBIND",
         `Repository "${target.repoId}" memory scope generation changed; retry with fresh repo context.`,
@@ -951,7 +964,11 @@ export class SqliteMemoryStore {
     );
   }
 
-  getStats(scopeKey: string | null, nowMs = Date.now()): MemoryStats {
+  getStats(target: MemoryScopeTarget | null, nowMs = Date.now()): MemoryStats {
+    if (target !== null) {
+      this.assertScopeValidInTx(target);
+    }
+    const scopeKey = target ? target.scopeKey : null;
     const ts = Math.trunc(nowMs);
     const scopeWhere = scopeKey ? "WHERE scope_key = ?" : "";
     const scopeArgs = scopeKey ? [scopeKey] : [];

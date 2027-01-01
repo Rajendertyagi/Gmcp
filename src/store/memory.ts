@@ -83,15 +83,31 @@ export interface MemorySearchHit {
   stale: boolean;
 }
 
+export interface MemoryContextItem {
+  id: string;
+  scopeKey: string;
+  repoId: string | null;
+  layer: MemoryLayer;
+  kind: MemoryKind;
+  title: string;
+  snippet: string;
+  tags: string[];
+  entity: string | null;
+  sourceRef: string | null;
+  importance: number;
+  confidence: number;
+  createdMs: number;
+  updatedMs: number;
+  eventMs: number | null;
+  expiresMs: number | null;
+  section: "handoff" | "procedural" | "relevant" | "global";
+  stale: boolean;
+}
+
 export interface MemoryContextPack {
   scopeKey: string;
   includeGlobal: boolean;
-  items: Array<{
-    entry: MemoryRecord;
-    section: "handoff" | "procedural" | "relevant" | "global";
-    snippet: string;
-    stale: boolean;
-  }>;
+  items: MemoryContextItem[];
   truncated: boolean;
   charCount: number;
   byteCount: number;
@@ -109,7 +125,7 @@ export interface MemoryStats {
   systemTotalBytes: number;
 }
 
-export function repoScopeKey(repoId: string): string {
+export function repoScopeKey(repoId: string): `repo:${string}` {
   return `repo:${repoId}`;
 }
 
@@ -253,24 +269,27 @@ export const memoryRememberInputSchema = z
     eventMs: z.number().int().nonnegative().nullable().optional(),
     expiresMs: z.number().int().nonnegative().nullable().optional(),
   })
+  .strict()
   .refine((v) => v.kind !== "handoff" || v.layer === "episodic", {
     message: 'kind "handoff" requires layer "episodic".',
   });
 
 export type MemoryRememberInput = z.input<typeof memoryRememberInputSchema>;
 
-export const memoryUpdatePatchSchema = z.object({
-  layer: z.enum(MEMORY_LAYERS).optional(),
-  kind: z.enum(MEMORY_KINDS).optional(),
-  title: z.string().min(1).optional(),
-  content: z.string().min(1).optional(),
-  tags: z.array(z.string()).max(MEMORY_MAX_TAGS).optional(),
-  entity: z.string().max(MEMORY_MAX_ENTITY_CHARS).nullable().optional(),
-  sourceRef: z.string().max(MEMORY_MAX_SOURCE_REF_CHARS).nullable().optional(),
-  importance: z.number().int().min(0).max(100).optional(),
-  confidence: z.number().int().min(0).max(100).optional(),
-  eventMs: z.number().int().nonnegative().nullable().optional(),
-  expiresMs: z.number().int().nonnegative().nullable().optional(),
-});
+export const memoryUpdatePatchSchema = z
+  .object({
+    layer: z.enum(MEMORY_LAYERS).optional(),
+    kind: z.enum(MEMORY_KINDS).optional(),
+    title: z.string().min(1).optional(),
+    content: z.string().min(1).optional(),
+    tags: z.array(z.string()).max(MEMORY_MAX_TAGS).optional(),
+    entity: z.string().max(MEMORY_MAX_ENTITY_CHARS).nullable().optional(),
+    sourceRef: z.string().max(MEMORY_MAX_SOURCE_REF_CHARS).nullable().optional(),
+    importance: z.number().int().min(0).max(100).optional(),
+    confidence: z.number().int().min(0).max(100).optional(),
+    eventMs: z.number().int().nonnegative().nullable().optional(),
+    expiresMs: z.number().int().nonnegative().nullable().optional(),
+  })
+  .strict();
 
 export type MemoryUpdatePatch = z.input<typeof memoryUpdatePatchSchema>;

@@ -105,6 +105,33 @@ export const MEMORY_REQUIRED_TRIGGERS = [
   "memory_entries_au",
 ] as const;
 
+export type MemoryRequiredTriggerName = (typeof MEMORY_REQUIRED_TRIGGERS)[number];
+
+/**
+ * Canonical trigger DDL definitions (single source of truth shared by DDL creation
+ * and `validateMemorySchema` anti-tamper verification).
+ */
+export const MEMORY_TRIGGER_DEFINITIONS: Record<MemoryRequiredTriggerName, string> = {
+  memory_entries_ai: `CREATE TRIGGER memory_entries_ai AFTER INSERT ON memory_entries BEGIN
+  INSERT INTO memory_fts(rowid, title, content, entity, tags_text)
+  VALUES (new.row_id, new.title, new.content, coalesce(new.entity, ''), new.tags_text);
+END`,
+  memory_entries_ad: `CREATE TRIGGER memory_entries_ad AFTER DELETE ON memory_entries BEGIN
+  INSERT INTO memory_fts(memory_fts, rowid, title, content, entity, tags_text)
+  VALUES ('delete', old.row_id, old.title, old.content, coalesce(old.entity, ''), old.tags_text);
+END`,
+  memory_entries_au: `CREATE TRIGGER memory_entries_au AFTER UPDATE OF title, content, entity, tags_text ON memory_entries BEGIN
+  INSERT INTO memory_fts(memory_fts, rowid, title, content, entity, tags_text)
+  VALUES ('delete', old.row_id, old.title, old.content, coalesce(old.entity, ''), old.tags_text);
+  INSERT INTO memory_fts(rowid, title, content, entity, tags_text)
+  VALUES (new.row_id, new.title, new.content, coalesce(new.entity, ''), new.tags_text);
+END`,
+};
+
+function normalizeTriggerSql(sql: string): string {
+  return sql.replace(/\s+/g, " ").replace(/;\s*$/, "").trim().toLowerCase();
+}
+
 export const MEMORY_FTS_SHADOW_TABLES = [
   "memory_fts_data",
   "memory_fts_idx",
@@ -170,22 +197,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
   tokenize="unicode61 remove_diacritics 2 tokenchars '-_'"
 );
 
-CREATE TRIGGER IF NOT EXISTS memory_entries_ai AFTER INSERT ON memory_entries BEGIN
-  INSERT INTO memory_fts(rowid, title, content, entity, tags_text)
-  VALUES (new.row_id, new.title, new.content, coalesce(new.entity, ''), new.tags_text);
-END;
+${MEMORY_TRIGGER_DEFINITIONS.memory_entries_ai.replace(/^CREATE TRIGGER /, "CREATE TRIGGER IF NOT EXISTS ")};
 
-CREATE TRIGGER IF NOT EXISTS memory_entries_ad AFTER DELETE ON memory_entries BEGIN
-  INSERT INTO memory_fts(memory_fts, rowid, title, content, entity, tags_text)
-  VALUES ('delete', old.row_id, old.title, old.content, coalesce(old.entity, ''), old.tags_text);
-END;
+${MEMORY_TRIGGER_DEFINITIONS.memory_entries_ad.replace(/^CREATE TRIGGER /, "CREATE TRIGGER IF NOT EXISTS ")};
 
-CREATE TRIGGER IF NOT EXISTS memory_entries_au AFTER UPDATE OF title, content, entity, tags_text ON memory_entries BEGIN
-  INSERT INTO memory_fts(memory_fts, rowid, title, content, entity, tags_text)
-  VALUES ('delete', old.row_id, old.title, old.content, coalesce(old.entity, ''), old.tags_text);
-  INSERT INTO memory_fts(rowid, title, content, entity, tags_text)
-  VALUES (new.row_id, new.title, new.content, coalesce(new.entity, ''), new.tags_text);
-END;
+${MEMORY_TRIGGER_DEFINITIONS.memory_entries_au.replace(/^CREATE TRIGGER /, "CREATE TRIGGER IF NOT EXISTS ")};
 `;
 
 export interface Fts5CapabilityResult {
@@ -292,13 +308,20 @@ export function validateMemorySchema(db: Database): string[] {
     }
   }
 
-  using trigStmt = db.prepare<{ name: string }, []>(
-    "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'memory_entries'",
+  using trigStmt = db.prepare<{ name: string; sql: string | null }, []>(
+    "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'memory_entries'",
   );
-  const triggers = new Set(trigStmt.all().map((r) => r.name));
+  const triggerSqlByName = new Map(trigStmt.all().map((r) => [r.name, r.sql ?? ""]));
   for (const trig of MEMORY_REQUIRED_TRIGGERS) {
-    if (!triggers.has(trig)) {
+    const actualSql = triggerSqlByName.get(trig);
+    if (!actualSql) {
       errors.push(`Missing FTS5 sync trigger ${trig}.`);
+      continue;
+    }
+    const expectedNorm = normalizeTriggerSql(MEMORY_TRIGGER_DEFINITIONS[trig]);
+    const actualNorm = normalizeTriggerSql(actualSql);
+    if (actualNorm !== expectedNorm) {
+      errors.push(`FTS5 sync trigger ${trig} definition mismatch.`);
     }
   }
 
@@ -338,14 +361,14 @@ export function upgradeSchemaV1ToV2InTx(db: Database): { seededRepos: number } {
     }
     db.exec("PRAGMA user_version = 2;");
     validateMemoryFtsIntegrity(db);
+
+    using fkStmt = db.prepare<Record<string, unknown>, []>("PRAGMA foreign_key_check");
+    const fkViolations = fkStmt.all();
+    if (fkViolations.length > 0) {
+      throw new Error(`Post-upgrade PRAGMA foreign_key_check found ${fkViolations.length} violation(s).`);
+    }
   });
   tx.immediate();
-
-  using fkStmt = db.prepare<Record<string, unknown>, []>("PRAGMA foreign_key_check");
-  const fkViolations = fkStmt.all();
-  if (fkViolations.length > 0) {
-    throw new Error(`Post-upgrade PRAGMA foreign_key_check found ${fkViolations.length} violation(s).`);
-  }
 
   return { seededRepos };
 }

@@ -544,14 +544,27 @@ export function isSqliteReadonlyRecoveryError(err: unknown, dbPath?: string): bo
   return false;
 }
 
+const V1_REQUIRED_TABLES: readonly RequiredTableName[] = REQUIRED_TABLES.filter(
+  (t) => !(MEMORY_REQUIRED_TABLES as readonly string[]).includes(t),
+);
+const MEMORY_INDEX_NAME_SET = new Set(MEMORY_REQUIRED_INDEXES.map((i) => i.name));
+const V1_REQUIRED_INDEXES: readonly RequiredIndexSpec[] = REQUIRED_INDEXES.filter(
+  (idx) => !MEMORY_INDEX_NAME_SET.has(idx.name),
+);
+
 /**
- * Validates an open SQLite connection's integrity, version, required tables, app_meta,
- * and audit_meta singleton using non-cached prepared statements.
+ * Validates an open SQLite connection's integrity, version, required STRICT tables,
+ * columns, CHECK constraints, indexes, FTS5 schema (v2), app_meta, and audit_meta
+ * singleton using non-cached prepared statements.
  */
 export function validateDatabaseConnection(
   db: Database,
-  options?: { fullIntegrity?: boolean; dbPathForRecoveryCheck?: string },
+  options?: { fullIntegrity?: boolean; dbPathForRecoveryCheck?: string; expectedSchemaVersion?: 1 | 2 },
 ): DatabaseIdentity {
+  const expectedVersion = options?.expectedSchemaVersion ?? CURRENT_SCHEMA_VERSION;
+  const requiredTables = expectedVersion === 1 ? V1_REQUIRED_TABLES : REQUIRED_TABLES;
+  const requiredIndexes = expectedVersion === 1 ? V1_REQUIRED_INDEXES : REQUIRED_INDEXES;
+
   const sqliteVersion = assertSupportedSqliteVersion(db);
   const checkPragma = options?.fullIntegrity ? "PRAGMA integrity_check" : "PRAGMA quick_check";
   const checkCol = options?.fullIntegrity ? "integrity_check" : "quick_check";
@@ -604,10 +617,10 @@ export function validateDatabaseConnection(
       `Database user_version ${userVersion} is newer than supported schema v${CURRENT_SCHEMA_VERSION}.`,
     );
   }
-  if (userVersion !== CURRENT_SCHEMA_VERSION) {
+  if (userVersion !== expectedVersion) {
     throw new DatabaseValidationError(
       "IDENTITY_MISMATCH",
-      `Database user_version is ${userVersion} (expected ${CURRENT_SCHEMA_VERSION}); refusing to mutate uninitialized or foreign database.`,
+      `Database user_version is ${userVersion} (expected ${expectedVersion}); refusing to mutate uninitialized or foreign database.`,
     );
   }
 
@@ -619,7 +632,7 @@ export function validateDatabaseConnection(
     tableRows = tblStmt.all();
   }
   const tableSqlByName = new Map(tableRows.map((r) => [r.name, r.sql ?? ""]));
-  const missingTables = REQUIRED_TABLES.filter((t) => !tableSqlByName.has(t));
+  const missingTables = requiredTables.filter((t) => !tableSqlByName.has(t));
   if (missingTables.length > 0) {
     throw new DatabaseValidationError(
       "SCHEMA_INCOMPLETE",
@@ -634,7 +647,7 @@ export function validateDatabaseConnection(
     tableListRows = tlStmt.all();
   }
   const strictByTable = new Map(tableListRows.map((r) => [r.name, r.strict]));
-  for (const table of REQUIRED_TABLES) {
+  for (const table of requiredTables) {
     if (strictByTable.get(table) !== 1) {
       throw new DatabaseValidationError(
         "SCHEMA_INCOMPLETE",
@@ -692,13 +705,13 @@ export function validateDatabaseConnection(
 
   // Validate required indexes: table binding, non-partial status, exact key columns, and ASC/DESC direction
   const indexMetaByName = new Map<string, { table: RequiredTableName; partial: number }>();
-  for (const table of REQUIRED_TABLES) {
+  for (const table of requiredTables) {
     using idxListStmt = db.prepare<{ name: string; partial: number }, []>(`PRAGMA index_list("${table}")`);
     for (const row of idxListStmt.all()) {
       indexMetaByName.set(row.name, { table, partial: row.partial });
     }
   }
-  for (const reqIdx of REQUIRED_INDEXES) {
+  for (const reqIdx of requiredIndexes) {
     const meta = indexMetaByName.get(reqIdx.name);
     if (!meta || meta.table !== reqIdx.table) {
       throw new DatabaseValidationError(
@@ -735,12 +748,14 @@ export function validateDatabaseConnection(
     }
   }
 
-  const memorySchemaErrors = validateMemorySchema(db);
-  if (memorySchemaErrors.length > 0) {
-    throw new DatabaseValidationError(
-      "SCHEMA_INCOMPLETE",
-      `Memory FTS5 schema validation failed: ${memorySchemaErrors.join(" ")}`,
-    );
+  if (expectedVersion === CURRENT_SCHEMA_VERSION) {
+    const memorySchemaErrors = validateMemorySchema(db);
+    if (memorySchemaErrors.length > 0) {
+      throw new DatabaseValidationError(
+        "SCHEMA_INCOMPLETE",
+        `Memory FTS5 schema validation failed: ${memorySchemaErrors.join(" ")}`,
+      );
+    }
   }
 
   let metaRows: Array<{ key: string; value: string }>;
@@ -762,10 +777,10 @@ export function validateDatabaseConnection(
   }
   const schemaVersionTrimmed = typeof schemaVersionRaw === "string" ? schemaVersionRaw.trim() : "";
   const schemaVersion = schemaVersionTrimmed.length > 0 ? Number(schemaVersionTrimmed) : Number.NaN;
-  if (!Number.isInteger(schemaVersion) || schemaVersion !== CURRENT_SCHEMA_VERSION) {
+  if (!Number.isInteger(schemaVersion) || schemaVersion !== expectedVersion) {
     throw new DatabaseValidationError(
       "IDENTITY_MISMATCH",
-      `Database app_meta.schema_version mismatch: expected ${CURRENT_SCHEMA_VERSION}, got "${schemaVersionRaw ?? ""}".`,
+      `Database app_meta.schema_version mismatch: expected ${expectedVersion}, got "${schemaVersionRaw ?? ""}".`,
     );
   }
   const initializedMsTrimmed = typeof initializedMsRaw === "string" ? initializedMsRaw.trim() : "";
@@ -812,7 +827,7 @@ export function validateDatabaseConnection(
  * Checks the 100-byte SQLite header first and refuses to open SQLite readonly when an
  * uncheckpointed WAL lacks `-shm` (preventing SQLite from creating `-shm` in the live directory).
  */
-function openValidatedReadonlyConnection(
+export function openValidatedReadonlyConnection(
   dbPath: string,
   actionLabel: string,
   options?: { allowSchemaV1?: boolean },
@@ -852,115 +867,16 @@ export function validateExistingDatabaseReadonly(dbPath: string): DatabaseIdenti
   return validateDatabaseConnection(db, { fullIntegrity: false, dbPathForRecoveryCheck: dbPath });
 }
 
-const V1_REQUIRED_TABLES = REQUIRED_TABLES.filter(
-  (t) => !(MEMORY_REQUIRED_TABLES as readonly string[]).includes(t),
-);
-
 /**
- * Validates a Schema v1 database connection (quick_check, application_id, user_version=1,
- * required v1 tables, app_meta, and audit_meta singleton) before any in-place v1->v2 upgrade.
+ * Validates a Schema v1 database connection (quick/full integrity, application_id, user_version=1,
+ * full STRICT tables, columns, CHECK constraints, indexes, app_meta, and audit_meta singleton)
+ * before any in-place v1->v2 upgrade.
  */
 export function validateSchemaV1Connection(
   db: Database,
-  options?: { dbPathForRecoveryCheck?: string },
+  options?: { fullIntegrity?: boolean; dbPathForRecoveryCheck?: string },
 ): DatabaseIdentity {
-  const sqliteVersion = assertSupportedSqliteVersion(db);
-  let checkRows: Array<Record<string, unknown>>;
-  try {
-    using stmt = db.prepare<Record<string, unknown>, []>("PRAGMA quick_check");
-    checkRows = stmt.all();
-  } catch (err) {
-    if (isSqliteReadonlyRecoveryError(err, options?.dbPathForRecoveryCheck)) {
-      throw new DatabaseValidationError(
-        "READONLY_RECOVERY_REQUIRED",
-        `WAL/journal crash recovery is required before validating v1 database ${options?.dbPathForRecoveryCheck ?? ""}.`,
-      );
-    }
-    throw new DatabaseValidationError(
-      "CORRUPT",
-      `PRAGMA quick_check failed on v1 database: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  const checkValues = checkRows.map((row) => String(row["quick_check"] ?? "unknown"));
-  if (checkValues.length !== 1 || checkValues[0] !== "ok") {
-    throw new DatabaseValidationError(
-      "CORRUPT",
-      `Schema v1 database failed PRAGMA quick_check: ${checkValues.slice(0, 5).join("; ") || "unknown"}`,
-    );
-  }
-
-  let applicationId: number;
-  let userVersion: number;
-  {
-    using appStmt = db.prepare<{ application_id: number }, []>("PRAGMA application_id");
-    applicationId = appStmt.get()?.application_id ?? 0;
-    using uvStmt = db.prepare<{ user_version: number }, []>("PRAGMA user_version");
-    userVersion = uvStmt.get()?.user_version ?? 0;
-  }
-  if (applicationId !== GMCP_SQLITE_APPLICATION_ID || userVersion !== 1) {
-    throw new DatabaseValidationError(
-      "IDENTITY_MISMATCH",
-      `Expected GMcp Schema v1 database (application_id=0x${applicationId.toString(16)}, user_version=${userVersion}).`,
-    );
-  }
-
-  let tableNames: Set<string>;
-  {
-    using tblStmt = db.prepare<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'");
-    tableNames = new Set(tblStmt.all().map((r) => r.name));
-  }
-  const missingTables = V1_REQUIRED_TABLES.filter((t) => !tableNames.has(t));
-  if (missingTables.length > 0) {
-    throw new DatabaseValidationError(
-      "SCHEMA_INCOMPLETE",
-      `Schema v1 database is missing required tables: ${missingTables.join(", ")}`,
-    );
-  }
-
-  let metaRows: Array<{ key: string; value: string }>;
-  {
-    using metaStmt = db.prepare<{ key: string; value: string }, []>("SELECT key, value FROM app_meta");
-    metaRows = metaStmt.all();
-  }
-  const meta = new Map(metaRows.map((r) => [r.key, r.value]));
-  const appId = meta.get("app_id");
-  const schemaVersionRaw = meta.get("schema_version")?.trim() ?? "";
-  const initializedMsRaw = meta.get("initialized_ms")?.trim() ?? "";
-  const dbInstanceId = meta.get("db_instance_id")?.trim() ?? "";
-  const initializedMs = initializedMsRaw.length > 0 ? Number(initializedMsRaw) : Number.NaN;
-
-  if (
-    appId !== GMCP_APP_ID ||
-    schemaVersionRaw !== "1" ||
-    !Number.isInteger(initializedMs) ||
-    initializedMs < 0 ||
-    dbInstanceId.length === 0
-  ) {
-    throw new DatabaseValidationError(
-      "IDENTITY_MISMATCH",
-      `Schema v1 app_meta identity mismatch (app_id="${appId ?? ""}", schema_version="${schemaVersionRaw}").`,
-    );
-  }
-
-  let auditMetaRow: { current_generation: number } | null;
-  {
-    using auditStmt = db.prepare<{ current_generation: number }, []>(
-      "SELECT current_generation FROM audit_meta WHERE singleton = 1",
-    );
-    auditMetaRow = auditStmt.get();
-  }
-  if (!auditMetaRow || !Number.isInteger(auditMetaRow.current_generation) || auditMetaRow.current_generation < 0) {
-    throw new DatabaseValidationError("SCHEMA_INCOMPLETE", "Schema v1 audit_meta singleton row is missing or invalid.");
-  }
-
-  return {
-    appId,
-    schemaVersion: 1,
-    initializedMs,
-    dbInstanceId,
-    userVersion: 1,
-    sqliteVersion,
-  };
+  return validateDatabaseConnection(db, { ...options, expectedSchemaVersion: 1 });
 }
 
 /**

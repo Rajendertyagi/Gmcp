@@ -1,4 +1,3 @@
-import path from "node:path";
 import { gitPolicyPatchSchema, type GitPolicyOverride } from "../../git/types.ts";
 import { invalidateRepoSessions } from "../../mcp/transport.ts";
 import {
@@ -7,13 +6,12 @@ import {
   type RepoRuntimeEntry,
 } from "../../repos/registry.ts";
 import type { RepoEntry, RepoRegistry } from "../../types.ts";
-import type { GmcpDatabase } from "../database.ts";
+import { canonicalizePath, type GmcpDatabase } from "../database.ts";
 import { MemoryError } from "../memory.ts";
 import { revokeTokensByRepoInTx } from "./auth.ts";
 
 function normalizeRepoRootForCompare(rawPath: string): string {
-  const resolved = path.resolve(rawPath).replace(/[\\/]+$/, "");
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  return canonicalizePath(rawPath).replace(/[\\/]+$/, "");
 }
 
 export interface SqliteRepoRegistryOptions {

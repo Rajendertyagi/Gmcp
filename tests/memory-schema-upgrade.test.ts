@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -137,6 +137,170 @@ describe("M1: Schema v1 -> v2 live startup upgrade & durability", () => {
       }
       await Bun.write(path.join(tmp, "backups"), "not-a-directory");
       expect(() => upgradeLiveDatabaseV1ToV2IfNeeded(tmp, lock)).toThrow(/symlink or not a real directory/i);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects malformed v1 schema (missing index or non-STRICT table) without mutating live file bytes", async () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "gmcp-v1-malformed-"));
+    try {
+      const dbPath = path.join(tmp, GMCP_DB_FILENAME);
+      {
+        using raw = new Database(dbPath, { create: true, strict: true });
+        initializeSchemaV1(raw);
+        // Drop a required v1 index while keeping all v1 tables, app_meta, and user_version=1 intact
+        raw.exec("DROP INDEX goals_repo_status_seq;");
+      }
+
+      const beforeHash = new Bun.CryptoHasher("sha256").update(await Bun.file(dbPath).bytes()).digest("hex");
+      using lock = acquireDataDirLock(tmp);
+      expect(() => upgradeLiveDatabaseV1ToV2IfNeeded(tmp, lock)).toThrow(/missing required index/i);
+
+      const afterHash = new Bun.CryptoHasher("sha256").update(await Bun.file(dbPath).bytes()).digest("hex");
+      expect(afterHash).toBe(beforeHash);
+
+      // Also verify non-STRICT v1 table is rejected without mutating live file bytes
+      rmSync(dbPath, { force: true });
+      {
+        using raw = new Database(dbPath, { create: true, strict: true });
+        initializeSchemaV1(raw);
+        raw.exec("DROP TABLE theme; CREATE TABLE theme (singleton INTEGER PRIMARY KEY, record_json TEXT NOT NULL);");
+      }
+      const beforeHash2 = new Bun.CryptoHasher("sha256").update(await Bun.file(dbPath).bytes()).digest("hex");
+      expect(() => upgradeLiveDatabaseV1ToV2IfNeeded(tmp, lock)).toThrow(/missing STRICT/i);
+      const afterHash2 = new Bun.CryptoHasher("sha256").update(await Bun.file(dbPath).bytes()).digest("hex");
+      expect(afterHash2).toBe(beforeHash2);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("aborts upgrade before mutating live DB if independent verification of pre-upgrade safety backup fails", () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "gmcp-v1-bad-backup-"));
+    try {
+      const dbPath = path.join(tmp, GMCP_DB_FILENAME);
+      {
+        using raw = new Database(dbPath, { create: true, strict: true });
+        raw.exec("PRAGMA journal_mode = WAL;");
+        initializeSchemaV1(raw);
+        raw.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      }
+
+      using lock = acquireDataDirLock(tmp);
+      let capturedBackupPath = "";
+      expect(() =>
+        upgradeLiveDatabaseV1ToV2IfNeeded(tmp, lock, undefined, {
+          onAfterSafetyBackupCreated(safetyBackupPath) {
+            capturedBackupPath = safetyBackupPath;
+            // Corrupt the safety backup synchronously before independent verification runs
+            writeFileSync(safetyBackupPath, "corrupted-sqlite-bytes");
+          },
+        }),
+      ).toThrow(/not a valid SQLite 3 database|corrupt/i);
+
+      // Unverified/corrupt safety backup artifact must be cleaned up from data/backups
+      expect(capturedBackupPath.length).toBeGreaterThan(0);
+      expect(existsSync(capturedBackupPath)).toBe(false);
+
+      // Live DB must still be intact Schema v1 (never mutated to v2)
+      using checkDb = new Database(dbPath, { readonly: true, create: false, strict: true });
+      const uv = checkDb.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
+      expect(uv).toBe(1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("recovers cleanly when an interrupted migration leaves a v1 file header with committed v2 WAL data", () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "gmcp-v1-stale-wal-"));
+    try {
+      const dbPath = path.join(tmp, GMCP_DB_FILENAME);
+      let originalInstanceId = "";
+      {
+        using raw = new Database(dbPath, { create: true, strict: true });
+        raw.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+        originalInstanceId = initializeSchemaV1(raw).dbInstanceId;
+        raw.query("INSERT INTO repositories (id, sort_order, record_json) VALUES (?, ?, ?)").run(
+          "alpha",
+          0,
+          JSON.stringify({
+            id: "alpha",
+            name: "Alpha",
+            path: tmp,
+            enabled: true,
+            profile: "standard",
+            allowWrite: true,
+            allowShell: false,
+          }),
+        );
+        raw.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      }
+
+      // Simulate an interruption right after v1->v2 commit BEFORE wal_checkpoint(TRUNCATE):
+      // Hold a readonly reader so SQLite cannot auto-checkpoint page 1 back to gmcp.sqlite,
+      // throw inside onAfterUpgradeCommitBeforeCheckpoint, then snapshot the uncheckpointed
+      // main DB (user_version=1 in raw header) + WAL (committed v2 frames) without -shm.
+      const reader = new Database(dbPath, { readonly: true, create: false, strict: true });
+      reader.exec("BEGIN;");
+      reader.query("SELECT COUNT(*) FROM repositories").get();
+
+      const recoveredDir = mkdtempSync(path.join(os.tmpdir(), "gmcp-v1-stale-wal-rec-"));
+      try {
+        using lock = acquireDataDirLock(tmp);
+        expect(() =>
+          upgradeLiveDatabaseV1ToV2IfNeeded(tmp, lock, undefined, {
+            onAfterUpgradeCommitBeforeCheckpoint() {
+              // Copy raw gmcp.sqlite (header still v1) + gmcp.sqlite-wal (committed v2) while reader blocks checkpoint
+              const recDbPath = path.join(recoveredDir, GMCP_DB_FILENAME);
+              if (!existsSync(`${dbPath}-wal`)) {
+                throw new Error("Expected uncheckpointed WAL to exist before checkpoint");
+              }
+              copyFileSync(dbPath, recDbPath);
+              copyFileSync(`${dbPath}-wal`, `${recDbPath}-wal`);
+              throw new Error("SIMULATED_CRASH_BEFORE_CHECKPOINT");
+            },
+          }),
+        ).toThrow("SIMULATED_CRASH_BEFORE_CHECKPOINT");
+
+        reader.exec("ROLLBACK;");
+        reader.close(true);
+
+        // Verify the captured snapshot genuinely has user_version=1 in its raw 100-byte file header + WAL without -shm
+        const recDbPath = path.join(recoveredDir, GMCP_DB_FILENAME);
+        const rawHeader = new Uint8Array(100);
+        const fd = openSync(recDbPath, "r");
+        try {
+          readSync(fd, rawHeader, 0, 100, 0);
+        } finally {
+          closeSync(fd);
+        }
+        const rawUserVersion = new DataView(rawHeader.buffer).getUint32(60, false);
+        expect(rawUserVersion).toBe(1);
+        expect(existsSync(`${recDbPath}-wal`)).toBe(true);
+        expect(existsSync(`${recDbPath}-shm`)).toBe(false);
+
+        // Startup upgrade + normal open must recover cleanly without throwing IDENTITY_MISMATCH
+        using recLock = acquireDataDirLock(recoveredDir);
+        const res = upgradeLiveDatabaseV1ToV2IfNeeded(recoveredDir, recLock);
+        expect(res.upgraded).toBe(false);
+
+        using db = GmcpDatabase.open({ dataDir: recoveredDir, mode: "existing", lock: recLock });
+        expect(db.identity.userVersion).toBe(CURRENT_SCHEMA_VERSION);
+        expect(db.identity.dbInstanceId).toBe(originalInstanceId);
+        const scopeRow = db.raw
+          .query<{ generation: string }, [string]>("SELECT generation FROM memory_repo_scopes WHERE repo_id = ?")
+          .get("alpha");
+        expect(scopeRow?.generation).toMatch(/^[0-9a-f-]{36}$/);
+        expect(() => assertStoreRecordConsistency(db)).not.toThrow();
+      } finally {
+        try {
+          reader.close(true);
+        } catch {
+          // already closed
+        }
+        rmSync(recoveredDir, { recursive: true, force: true });
+      }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

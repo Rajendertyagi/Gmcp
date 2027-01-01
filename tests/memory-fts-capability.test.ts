@@ -57,4 +57,33 @@ describe("M0: SQLite FTS5 & Bun runtime capability", () => {
     expect(newHit).not.toBeNull();
     expect(() => validateMemoryFtsIntegrity(db)).not.toThrow();
   });
+
+  test("validateMemorySchema rejects tampered FTS5 trigger definitions even when trigger names match", () => {
+    using db = new Database(":memory:", { strict: true });
+    db.exec("PRAGMA foreign_keys = ON;");
+    db.exec("CREATE TABLE repositories (id TEXT PRIMARY KEY) STRICT;");
+    db.exec(SCHEMA_V2_MEMORY_DDL);
+    expect(validateMemorySchema(db)).toEqual([]);
+
+    // Tamper memory_entries_ai with a same-named no-op trigger
+    db.exec(`
+      DROP TRIGGER memory_entries_ai;
+      CREATE TRIGGER memory_entries_ai AFTER INSERT ON memory_entries BEGIN SELECT 1; END;
+    `);
+    const aiErrors = validateMemorySchema(db);
+    expect(aiErrors.some((e) => /memory_entries_ai.*definition mismatch/i.test(e))).toBe(true);
+
+    // Tamper memory_entries_au by dropping column scope (OF title, content, entity, tags_text)
+    db.exec(`
+      DROP TRIGGER memory_entries_au;
+      CREATE TRIGGER memory_entries_au AFTER UPDATE ON memory_entries BEGIN
+        INSERT INTO memory_fts(memory_fts, rowid, title, content, entity, tags_text)
+        VALUES ('delete', old.row_id, old.title, old.content, coalesce(old.entity, ''), old.tags_text);
+        INSERT INTO memory_fts(rowid, title, content, entity, tags_text)
+        VALUES (new.row_id, new.title, new.content, coalesce(new.entity, ''), new.tags_text);
+      END;
+    `);
+    const auErrors = validateMemorySchema(db);
+    expect(auErrors.some((e) => /memory_entries_au.*definition mismatch/i.test(e))).toBe(true);
+  });
 });

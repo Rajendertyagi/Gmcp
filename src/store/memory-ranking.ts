@@ -211,9 +211,45 @@ export function packMemoryContext(options: {
 
   const seenIds = new Set<string>();
   const items: MemoryContextPack["items"] = [];
-  let charCount = 0;
-  let byteCount = 0;
   let truncated = false;
+
+  // Compute exact worst-case envelope size (`truncated: false` is 5 chars vs `true` 4 chars)
+  const envelopeTemplate: MemoryContextPack = {
+    scopeKey: options.scopeKey,
+    includeGlobal: options.includeGlobal,
+    items: [],
+    truncated: false,
+    charCount: maxChars,
+    byteCount: MEMORY_MAX_CONTEXT_BYTES,
+  };
+  const baseJson = JSON.stringify(envelopeTemplate);
+  let usedChars = baseJson.length;
+  let usedBytes = Buffer.byteLength(baseJson, "utf8");
+
+  const makeItem = (
+    entry: MemoryRecord,
+    section: "handoff" | "procedural" | "relevant" | "global",
+    snippetMaxChars: number,
+  ): MemoryContextPack["items"][number] => ({
+    id: entry.id,
+    scopeKey: entry.scopeKey,
+    repoId: entry.repoId,
+    layer: entry.layer,
+    kind: entry.kind,
+    title: entry.title,
+    snippet: buildMemorySnippet(entry.content, options.tokens, snippetMaxChars),
+    tags: entry.tags,
+    entity: entry.entity,
+    sourceRef: entry.sourceRef,
+    importance: entry.importance,
+    confidence: entry.confidence,
+    createdMs: entry.createdMs,
+    updatedMs: entry.updatedMs,
+    eventMs: entry.eventMs,
+    expiresMs: entry.expiresMs,
+    section,
+    stale: isEntryStale(entry, options.nowMs),
+  });
 
   const tryAdd = (
     entry: MemoryRecord,
@@ -224,23 +260,39 @@ export function packMemoryContext(options: {
       truncated = true;
       return false;
     }
-    const snippet = buildMemorySnippet(entry.content, options.tokens, 600);
-    const estChars = entry.title.length + snippet.length + (entry.sourceRef?.length ?? 0) + 64;
-    const estBytes = Buffer.byteLength(entry.title, "utf8") + Buffer.byteLength(snippet, "utf8") + 128;
 
-    if (items.length > 0 && (charCount + estChars > maxChars || byteCount + estBytes > MEMORY_MAX_CONTEXT_BYTES)) {
+    const comma = items.length > 0 ? 1 : 0;
+    let item = makeItem(entry, section, 600);
+    let itemJson = JSON.stringify(item);
+    let itemChars = itemJson.length + comma;
+    let itemBytes = Buffer.byteLength(itemJson, "utf8") + comma;
+
+    // If the first item overflows with a 600-char snippet, shrink snippet to fit within remaining budget
+    if (
+      items.length === 0 &&
+      (usedChars + itemChars > maxChars || usedBytes + itemBytes > MEMORY_MAX_CONTEXT_BYTES)
+    ) {
+      const charOverage = usedChars + itemChars - maxChars;
+      const byteOverage = usedBytes + itemBytes - MEMORY_MAX_CONTEXT_BYTES;
+      const shrinkBy = Math.max(charOverage, byteOverage) + 16;
+      const nextSnippetMax = item.snippet.length - shrinkBy;
+      if (nextSnippetMax >= 32) {
+        item = makeItem(entry, section, nextSnippetMax);
+        itemJson = JSON.stringify(item);
+        itemChars = itemJson.length + comma;
+        itemBytes = Buffer.byteLength(itemJson, "utf8") + comma;
+      }
+    }
+
+    if (usedChars + itemChars > maxChars || usedBytes + itemBytes > MEMORY_MAX_CONTEXT_BYTES) {
       truncated = true;
       return false;
     }
+
     seenIds.add(entry.id);
-    items.push({
-      entry,
-      section,
-      snippet,
-      stale: isEntryStale(entry, options.nowMs),
-    });
-    charCount += estChars;
-    byteCount += estBytes;
+    items.push(item);
+    usedChars += itemChars;
+    usedBytes += itemBytes;
     return true;
   };
 
@@ -259,14 +311,24 @@ export function packMemoryContext(options: {
     }
   }
 
-  return {
+  // Finalize exact serialized charCount and byteCount (converges in <= 2 passes)
+  const pack: MemoryContextPack = {
     scopeKey: options.scopeKey,
     includeGlobal: options.includeGlobal,
     items,
     truncated,
-    charCount,
-    byteCount,
+    charCount: 0,
+    byteCount: 0,
   };
+  for (let i = 0; i < 3; i++) {
+    const serialized = JSON.stringify(pack);
+    const nextChars = serialized.length;
+    const nextBytes = Buffer.byteLength(serialized, "utf8");
+    if (nextChars === pack.charCount && nextBytes === pack.byteCount) break;
+    pack.charCount = nextChars;
+    pack.byteCount = nextBytes;
+  }
+  return pack;
 }
 
 function clamp01(n: number): number {

@@ -17,16 +17,18 @@ import os from "node:os";
 import path from "node:path";
 import {
   assertSupportedSqliteVersion,
+  CURRENT_SCHEMA_VERSION,
   type DatabaseIdentity,
   DatabaseValidationError,
   GMCP_DB_FILENAME,
   GMCP_SQLITE_APPLICATION_ID,
   initializeSchemaV2,
+  isSqliteReadonlyRecoveryError,
+  openValidatedReadonlyConnection,
   readSqliteHeaderInfo,
   validateDatabaseConnection,
   validateExistingDatabaseReadonly,
   validateSchemaV1Connection,
-  validateSchemaV1Readonly,
 } from "./schema.ts";
 import { probeFts5Capability, upgradeSchemaV1ToV2InTx } from "./memory-schema.ts";
 
@@ -872,7 +874,73 @@ export interface LiveUpgradeV1ToV2Result {
   safetyBackupPath: string | null;
 }
 
-function validateSchemaV1InScratchCopy(dbPath: string): DatabaseIdentity {
+export interface LiveUpgradeV1ToV2TestHooks {
+  onAfterSafetyBackupCreated?: (safetyBackupPath: string) => void;
+  onAfterUpgradeCommitBeforeCheckpoint?: () => void;
+}
+
+interface LiveUpgradeInspection {
+  needsUpgrade: boolean;
+  v1Identity: DatabaseIdentity | null;
+}
+
+function inspectUpgradeConnection(
+  db: Database,
+  dbPathForRecoveryCheck?: string,
+): LiveUpgradeInspection {
+  let applicationId: number;
+  let userVersion: number;
+  try {
+    using appStmt = db.prepare<{ application_id: number }, []>("PRAGMA application_id");
+    applicationId = appStmt.get()?.application_id ?? 0;
+    using uvStmt = db.prepare<{ user_version: number }, []>("PRAGMA user_version");
+    userVersion = uvStmt.get()?.user_version ?? 0;
+  } catch (err) {
+    if (isSqliteReadonlyRecoveryError(err, dbPathForRecoveryCheck)) {
+      throw new DatabaseValidationError(
+        "READONLY_RECOVERY_REQUIRED",
+        `WAL/journal crash recovery is required before inspecting ${dbPathForRecoveryCheck ?? "database"}.`,
+      );
+    }
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `Failed to read logical schema version: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (applicationId !== GMCP_SQLITE_APPLICATION_ID) {
+    throw new DatabaseValidationError(
+      "IDENTITY_MISMATCH",
+      `Database application_id is 0x${applicationId.toString(16)} (expected 0x${GMCP_SQLITE_APPLICATION_ID.toString(16)}).`,
+    );
+  }
+
+  // An interrupted migration can commit v2 into the WAL before checkpointing page 1,
+  // leaving user_version=1 in the raw 100-byte header while logical WAL state is v2.
+  if (userVersion === CURRENT_SCHEMA_VERSION) {
+    validateDatabaseConnection(db, {
+      fullIntegrity: false,
+      expectedSchemaVersion: CURRENT_SCHEMA_VERSION,
+      ...(dbPathForRecoveryCheck ? { dbPathForRecoveryCheck } : {}),
+    });
+    return { needsUpgrade: false, v1Identity: null };
+  }
+
+  if (userVersion === 1) {
+    const v1Identity = validateSchemaV1Connection(db, {
+      fullIntegrity: false,
+      ...(dbPathForRecoveryCheck ? { dbPathForRecoveryCheck } : {}),
+    });
+    return { needsUpgrade: true, v1Identity };
+  }
+
+  throw new DatabaseValidationError(
+    "IDENTITY_MISMATCH",
+    `Unexpected logical user_version ${userVersion} while inspecting v1->v2 upgrade state.`,
+  );
+}
+
+function inspectLiveUpgradeStateInScratchCopy(dbPath: string): LiveUpgradeInspection {
   const scratchDir = mkdtempSync(path.join(os.tmpdir(), "gmcp-v1-verify-"));
   const scratchDbPath = path.join(scratchDir, GMCP_DB_FILENAME);
   try {
@@ -884,14 +952,14 @@ function validateSchemaV1InScratchCopy(dbPath: string): DatabaseIdentity {
       }
     }
     using scratchDb = new Database(scratchDbPath, { create: false, strict: true });
-    return validateSchemaV1Connection(scratchDb);
+    return inspectUpgradeConnection(scratchDb);
   } catch (err) {
     if (err instanceof DatabaseValidationError) {
       throw err;
     }
     throw new DatabaseValidationError(
       "CORRUPT",
-      `Schema v1 scratch-copy validation failed for ${dbPath}: ${err instanceof Error ? err.message : String(err)}`,
+      `Schema v1/v2 scratch-copy validation failed for ${dbPath}: ${err instanceof Error ? err.message : String(err)}`,
     );
   } finally {
     try {
@@ -899,6 +967,71 @@ function validateSchemaV1InScratchCopy(dbPath: string): DatabaseIdentity {
     } catch {
       // best-effort scratch cleanup
     }
+  }
+}
+
+function inspectLiveUpgradeState(dbPath: string): LiveUpgradeInspection {
+  try {
+    using db = openValidatedReadonlyConnection(dbPath, "inspecting v1/v2 upgrade state", {
+      allowSchemaV1: true,
+    });
+    return inspectUpgradeConnection(db, dbPath);
+  } catch (err) {
+    if (err instanceof DatabaseValidationError && err.code === "READONLY_RECOVERY_REQUIRED") {
+      return inspectLiveUpgradeStateInScratchCopy(dbPath);
+    }
+    throw err;
+  }
+}
+
+/**
+ * Independently verifies the `VACUUM INTO` pre-upgrade safety copy on a fresh
+ * readonly connection (full PRAGMA integrity_check, strict v1 schema, foreign_key_check,
+ * matching dbInstanceId, and zero sidecars) BEFORE the live database is upgraded.
+ */
+function verifyPreUpgradeSafetyBackup(safetyBackupPath: string, expectedDbInstanceId: string): void {
+  if (!existsSync(safetyBackupPath)) {
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `Pre-upgrade safety backup was not created at ${safetyBackupPath}.`,
+    );
+  }
+  const st = lstatSync(safetyBackupPath);
+  if (st.isSymbolicLink() || !st.isFile() || st.size === 0) {
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `Pre-upgrade safety backup at ${safetyBackupPath} is not a non-empty regular file.`,
+    );
+  }
+  for (const suffix of ["-wal", "-shm", "-journal"] as const) {
+    if (existsSync(`${safetyBackupPath}${suffix}`)) {
+      throw new DatabaseValidationError(
+        "CORRUPT",
+        `Pre-upgrade safety backup has unexpected SQLite sidecar ${safetyBackupPath}${suffix}.`,
+      );
+    }
+  }
+
+  using backupDb = openValidatedReadonlyConnection(safetyBackupPath, "verifying pre-upgrade safety backup", {
+    allowSchemaV1: true,
+  });
+  const backupIdentity = validateSchemaV1Connection(backupDb, {
+    fullIntegrity: true,
+    dbPathForRecoveryCheck: safetyBackupPath,
+  });
+  if (backupIdentity.dbInstanceId !== expectedDbInstanceId) {
+    throw new DatabaseValidationError(
+      "IDENTITY_MISMATCH",
+      `Pre-upgrade safety backup db_instance_id mismatch (expected ${expectedDbInstanceId}, got ${backupIdentity.dbInstanceId}).`,
+    );
+  }
+  using fkStmt = backupDb.prepare<Record<string, unknown>, []>("PRAGMA foreign_key_check");
+  const fkViolations = fkStmt.all();
+  if (fkViolations.length > 0) {
+    throw new DatabaseValidationError(
+      "CORRUPT",
+      `Pre-upgrade safety backup failed PRAGMA foreign_key_check (${fkViolations.length} violation(s)).`,
+    );
   }
 }
 
@@ -927,13 +1060,15 @@ function assertSafeUpgradeBackupsDir(resolvedDataDir: string, canonicalDataDir: 
 /**
  * One-time atomic live database upgrade (`v1 -> v2`) run under the exclusive DataDirLock
  * before normal RuntimeStores open. Strictly preserves Section 5 zero-mutation precedence:
- * validates the v1 database readonly (or in an isolated scratch copy on crashed WAL) BEFORE
- * ever opening live `gmcp.sqlite` read-write or applying persistent PRAGMAs.
+ * validates the logical database state readonly (or in an isolated scratch copy on crashed WAL)
+ * BEFORE ever opening live `gmcp.sqlite` read-write or applying persistent PRAGMAs, and
+ * independently verifies the pre-upgrade safety copy before mutating the live DB.
  */
 export function upgradeLiveDatabaseV1ToV2IfNeeded(
   dataDir: string,
   lock: DataDirLock,
   busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS,
+  testHooks?: LiveUpgradeV1ToV2TestHooks,
 ): LiveUpgradeV1ToV2Result {
   if (!lock.held) {
     throw new DataDirLockError("LOCK_FAILED", lock.lockPath, "DataDirLock must be held for v1->v2 upgrade.");
@@ -954,15 +1089,11 @@ export function upgradeLiveDatabaseV1ToV2IfNeeded(
     return { upgraded: false, seededRepos: 0, safetyBackupPath: null };
   }
 
-  // Validate v1 integrity, app_meta, and required v1 tables WITHOUT mutating live files
-  try {
-    validateSchemaV1Readonly(dbPath);
-  } catch (err) {
-    if (err instanceof DatabaseValidationError && err.code === "READONLY_RECOVERY_REQUIRED") {
-      validateSchemaV1InScratchCopy(dbPath);
-    } else {
-      throw err;
-    }
+  // Inspect logical WAL-replayed state WITHOUT mutating live files:
+  // handles both genuine v1 DBs and interrupted v1->v2 migrations with committed v2 WAL.
+  const inspection = inspectLiveUpgradeState(dbPath);
+  if (!inspection.needsUpgrade || !inspection.v1Identity) {
+    return { upgraded: false, seededRepos: 0, safetyBackupPath: null };
   }
 
   // Probe FTS5 in ephemeral :memory: before touching live data/gmcp.sqlite
@@ -985,20 +1116,37 @@ export function upgradeLiveDatabaseV1ToV2IfNeeded(
   try {
     configureConnectionPragmas(raw, busyTimeoutMs);
 
-    // Write a timestamped, collision-free pre-upgrade safety copy via VACUUM INTO
-    {
-      using vacStmt = raw.prepare("VACUUM INTO ?");
-      vacStmt.run(safetyBackupPath);
-    }
-    const cfgPath = path.join(resolvedDataDir, "config.json");
-    if (existsSync(cfgPath)) {
-      const cfgStat = lstatSync(cfgPath);
-      if (!cfgStat.isSymbolicLink() && cfgStat.isFile()) {
-        copyFileSync(cfgPath, path.join(backupsDir, `pre-v2-upgrade-${uniqueTag}.config.json`));
+    // Write a timestamped, collision-free pre-upgrade safety copy via VACUUM INTO and verify it
+    const safetyConfigBackupPath = path.join(backupsDir, `pre-v2-upgrade-${uniqueTag}.config.json`);
+    try {
+      {
+        using vacStmt = raw.prepare("VACUUM INTO ?");
+        vacStmt.run(safetyBackupPath);
       }
+      const cfgPath = path.join(resolvedDataDir, "config.json");
+      if (existsSync(cfgPath)) {
+        const cfgStat = lstatSync(cfgPath);
+        if (!cfgStat.isSymbolicLink() && cfgStat.isFile()) {
+          copyFileSync(cfgPath, safetyConfigBackupPath);
+        }
+      }
+
+      testHooks?.onAfterSafetyBackupCreated?.(safetyBackupPath);
+      verifyPreUpgradeSafetyBackup(safetyBackupPath, inspection.v1Identity.dbInstanceId);
+    } catch (backupErr) {
+      // Remove unverified/partial safety backup artifacts so data/backups stays clean
+      for (const orphan of [safetyBackupPath, safetyConfigBackupPath]) {
+        try {
+          rmSync(orphan, { force: true });
+        } catch {
+          // best-effort cleanup
+        }
+      }
+      throw backupErr;
     }
 
     const { seededRepos } = upgradeSchemaV1ToV2InTx(raw);
+    testHooks?.onAfterUpgradeCommitBeforeCheckpoint?.();
     {
       using ckpt = raw.prepare("PRAGMA wal_checkpoint(TRUNCATE)");
       ckpt.get();
