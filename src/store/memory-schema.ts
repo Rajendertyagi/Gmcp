@@ -164,12 +164,14 @@ export function findUnexpectedMemorySchemaArtifacts(db: Database): string[] {
   );
   const found: string[] = [];
   for (const row of stmt.all()) {
+    const nameLower = row.name.toLowerCase();
+    const tblLower = (row.tbl_name ?? "").toLowerCase();
     const isMemoryObject =
-      MEMORY_SCHEMA_OBJECT_NAMES.has(row.name) ||
-      row.name.startsWith("memory_fts_") ||
-      row.tbl_name === "memory_entries" ||
-      row.tbl_name === "memory_repo_scopes" ||
-      row.tbl_name === "memory_fts";
+      MEMORY_SCHEMA_OBJECT_NAMES.has(nameLower) ||
+      nameLower.startsWith("memory_fts_") ||
+      tblLower === "memory_entries" ||
+      tblLower === "memory_repo_scopes" ||
+      tblLower === "memory_fts";
     if (isMemoryObject) {
       found.push(`${row.type}:${row.name}`);
     }
@@ -348,11 +350,7 @@ export function validateMemorySchema(db: Database): string[] {
     ) {
       errors.push("memory_fts external-content linkage mismatch.");
     }
-    if (
-      !/unicode61/i.test(ftsSql) ||
-      !/remove_diacritics\s+2/i.test(ftsSql) ||
-      !/tokenchars\s+'-_'/i.test(ftsSql)
-    ) {
+    if (!/tokenize\s*=\s*["']\s*unicode61\s+remove_diacritics\s+2\s+tokenchars\s+'-_'\s*["']/i.test(ftsSql)) {
       errors.push("memory_fts tokenizer definition mismatch.");
     }
   }

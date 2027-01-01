@@ -316,6 +316,10 @@ describe("M1: Schema v1 -> v2 live startup upgrade & durability", () => {
         tamperSql: "CREATE TABLE memory_entries (id TEXT PRIMARY KEY);",
       },
       {
+        label: "uppercase MEMORY_ENTRIES table",
+        tamperSql: "CREATE TABLE MEMORY_ENTRIES (id TEXT PRIMARY KEY);",
+      },
+      {
         label: "incorrect memory_fts virtual table",
         tamperSql: "CREATE VIRTUAL TABLE memory_fts USING fts5(title, content, tokenize='unicode61');",
       },
@@ -377,6 +381,20 @@ describe("M1: Schema v1 -> v2 live startup upgrade & durability", () => {
               title, content,
               content='memory_entries', content_rowid='row_id',
               tokenize="unicode61"
+            );
+          `);
+        },
+      },
+      {
+        label: "incorrect FTS5 tokenizer wrapper (porter unicode61)",
+        expectedErr: /memory_fts tokenizer definition mismatch/i,
+        tamperInTx(db) {
+          db.exec(`
+            DROP TABLE memory_fts;
+            CREATE VIRTUAL TABLE memory_fts USING fts5(
+              title, content, entity, tags_text,
+              content='memory_entries', content_rowid='row_id',
+              tokenize="porter unicode61 remove_diacritics 2 tokenchars '-_'"
             );
           `);
         },
