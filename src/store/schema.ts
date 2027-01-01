@@ -1,11 +1,13 @@
 import { Database } from "bun:sqlite";
 import { closeSync, existsSync, openSync, readSync } from "node:fs";
 import {
+  findUnexpectedMemorySchemaArtifacts,
   MEMORY_REQUIRED_COLUMNS,
   MEMORY_REQUIRED_CONSTRAINTS,
   MEMORY_REQUIRED_INDEXES,
   MEMORY_REQUIRED_TABLES,
   SCHEMA_V2_MEMORY_DDL,
+  validateMemoryFtsIntegrity,
   validateMemorySchema,
 } from "./memory-schema.ts";
 
@@ -748,7 +750,15 @@ export function validateDatabaseConnection(
     }
   }
 
-  if (expectedVersion === CURRENT_SCHEMA_VERSION) {
+  if (expectedVersion === 1) {
+    const unexpectedArtifacts = findUnexpectedMemorySchemaArtifacts(db);
+    if (unexpectedArtifacts.length > 0) {
+      throw new DatabaseValidationError(
+        "SCHEMA_INCOMPLETE",
+        `Schema v1 database contains unexpected memory-schema artifacts: ${unexpectedArtifacts.join(", ")}`,
+      );
+    }
+  } else if (expectedVersion === CURRENT_SCHEMA_VERSION) {
     const memorySchemaErrors = validateMemorySchema(db);
     if (memorySchemaErrors.length > 0) {
       throw new DatabaseValidationError(
@@ -948,6 +958,71 @@ export function initializeSchemaV2(db: Database, nowMs = Date.now()): DatabaseId
     userVersion: CURRENT_SCHEMA_VERSION,
     sqliteVersion,
   };
+}
+
+export interface UpgradeSchemaV1ToV2TestHooks {
+  /** Test-only hook invoked inside the upgrade transaction immediately before full v2 validation and COMMIT. */
+  onBeforeCommitValidate?: (db: Database) => void;
+}
+
+/**
+ * Upgrades an already-validated Schema v1 database to Schema v2 inside a single
+ * synchronous `BEGIN IMMEDIATE ... COMMIT` transaction.
+ *
+ * Rejects any unexpected pre-existing memory-schema artifacts in v1 before running DDL,
+ * and validates the complete v2 schema (tables, STRICT, columns, CHECK constraints,
+ * indexes, FTS5 definition + shadow tables + sync triggers, app_meta, user_version,
+ * FTS5 integrity-check, and foreign_key_check) BEFORE committing.
+ */
+export function upgradeSchemaV1ToV2InTx(
+  db: Database,
+  testHooks?: UpgradeSchemaV1ToV2TestHooks,
+): { seededRepos: number } {
+  let seededRepos = 0;
+  const tx = db.transaction(() => {
+    const unexpectedArtifacts = findUnexpectedMemorySchemaArtifacts(db);
+    if (unexpectedArtifacts.length > 0) {
+      throw new DatabaseValidationError(
+        "SCHEMA_INCOMPLETE",
+        `Refusing v1->v2 upgrade: unexpected memory-schema artifacts already exist in v1 database: ${unexpectedArtifacts.join(", ")}`,
+      );
+    }
+
+    db.exec(SCHEMA_V2_MEMORY_DDL);
+
+    using repoStmt = db.prepare<{ id: string }, []>("SELECT id FROM repositories");
+    using seedScope = db.prepare(
+      "INSERT OR IGNORE INTO memory_repo_scopes (repo_id, generation) VALUES (?, ?)",
+    );
+    for (const row of repoStmt.all()) {
+      const info = seedScope.run(row.id, Bun.randomUUIDv7());
+      if (info.changes > 0) seededRepos += 1;
+    }
+
+    using updateMeta = db.prepare("UPDATE app_meta SET value = ? WHERE key = 'schema_version'");
+    const updated = updateMeta.run(String(CURRENT_SCHEMA_VERSION));
+    if (updated.changes !== 1) {
+      throw new Error(`Failed to update app_meta.schema_version to ${CURRENT_SCHEMA_VERSION}.`);
+    }
+    db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
+
+    testHooks?.onBeforeCommitValidate?.(db);
+
+    validateDatabaseConnection(db, {
+      fullIntegrity: false,
+      expectedSchemaVersion: CURRENT_SCHEMA_VERSION,
+    });
+    validateMemoryFtsIntegrity(db);
+
+    using fkStmt = db.prepare<Record<string, unknown>, []>("PRAGMA foreign_key_check");
+    const fkViolations = fkStmt.all();
+    if (fkViolations.length > 0) {
+      throw new Error(`Post-upgrade PRAGMA foreign_key_check found ${fkViolations.length} violation(s).`);
+    }
+  });
+  tx.immediate();
+
+  return { seededRepos };
 }
 
 /**

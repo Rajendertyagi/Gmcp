@@ -139,6 +139,44 @@ export const MEMORY_FTS_SHADOW_TABLES = [
   "memory_fts_config",
 ] as const;
 
+export const MEMORY_FTS_REQUIRED_COLUMNS = [
+  "title",
+  "content",
+  "entity",
+  "tags_text",
+] as const;
+
+const MEMORY_SCHEMA_OBJECT_NAMES = new Set<string>([
+  ...MEMORY_REQUIRED_TABLES,
+  "memory_fts",
+  ...MEMORY_FTS_SHADOW_TABLES,
+  ...MEMORY_REQUIRED_INDEXES.map((idx) => idx.name),
+  ...MEMORY_REQUIRED_TRIGGERS,
+]);
+
+/**
+ * Detects unexpected v2 memory-schema objects (tables, FTS5 virtual/shadow tables,
+ * indexes, triggers, or colliding views) already present in a Schema v1 database.
+ */
+export function findUnexpectedMemorySchemaArtifacts(db: Database): string[] {
+  using stmt = db.prepare<{ type: string; name: string; tbl_name: string }, []>(
+    "SELECT type, name, tbl_name FROM sqlite_master WHERE name IS NOT NULL",
+  );
+  const found: string[] = [];
+  for (const row of stmt.all()) {
+    const isMemoryObject =
+      MEMORY_SCHEMA_OBJECT_NAMES.has(row.name) ||
+      row.name.startsWith("memory_fts_") ||
+      row.tbl_name === "memory_entries" ||
+      row.tbl_name === "memory_repo_scopes" ||
+      row.tbl_name === "memory_fts";
+    if (isMemoryObject) {
+      found.push(`${row.type}:${row.name}`);
+    }
+  }
+  return found.sort();
+}
+
 /**
  * Canonical Schema v2 memory extension DDL.
  *
@@ -148,12 +186,12 @@ export const MEMORY_FTS_SHADOW_TABLES = [
  * displaced rows and corrupts external-content FTS5).
  */
 export const SCHEMA_V2_MEMORY_DDL = `
-CREATE TABLE IF NOT EXISTS memory_repo_scopes (
+CREATE TABLE memory_repo_scopes (
   repo_id    TEXT PRIMARY KEY NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
   generation TEXT NOT NULL UNIQUE
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS memory_entries (
+CREATE TABLE memory_entries (
   row_id        INTEGER PRIMARY KEY NOT NULL,
   id            TEXT NOT NULL UNIQUE,
   scope_key     TEXT NOT NULL,
@@ -185,23 +223,23 @@ CREATE TABLE IF NOT EXISTS memory_entries (
     ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS idx_memory_scope_status_updated ON memory_entries(scope_key, status, updated_ms DESC, id);
-CREATE INDEX IF NOT EXISTS idx_memory_scope_layer_kind     ON memory_entries(scope_key, status, layer, kind, updated_ms DESC, id);
-CREATE INDEX IF NOT EXISTS idx_memory_scope_hash           ON memory_entries(scope_key, layer, kind, content_hash, status);
-CREATE INDEX IF NOT EXISTS idx_memory_scope_expiry         ON memory_entries(scope_key, status, expires_ms);
-CREATE INDEX IF NOT EXISTS idx_memory_repo                 ON memory_entries(repo_id);
+CREATE INDEX idx_memory_scope_status_updated ON memory_entries(scope_key, status, updated_ms DESC, id);
+CREATE INDEX idx_memory_scope_layer_kind     ON memory_entries(scope_key, status, layer, kind, updated_ms DESC, id);
+CREATE INDEX idx_memory_scope_hash           ON memory_entries(scope_key, layer, kind, content_hash, status);
+CREATE INDEX idx_memory_scope_expiry         ON memory_entries(scope_key, status, expires_ms);
+CREATE INDEX idx_memory_repo                 ON memory_entries(repo_id);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+CREATE VIRTUAL TABLE memory_fts USING fts5(
   title, content, entity, tags_text,
   content='memory_entries', content_rowid='row_id',
   tokenize="unicode61 remove_diacritics 2 tokenchars '-_'"
 );
 
-${MEMORY_TRIGGER_DEFINITIONS.memory_entries_ai.replace(/^CREATE TRIGGER /, "CREATE TRIGGER IF NOT EXISTS ")};
+${MEMORY_TRIGGER_DEFINITIONS.memory_entries_ai};
 
-${MEMORY_TRIGGER_DEFINITIONS.memory_entries_ad.replace(/^CREATE TRIGGER /, "CREATE TRIGGER IF NOT EXISTS ")};
+${MEMORY_TRIGGER_DEFINITIONS.memory_entries_ad};
 
-${MEMORY_TRIGGER_DEFINITIONS.memory_entries_au.replace(/^CREATE TRIGGER /, "CREATE TRIGGER IF NOT EXISTS ")};
+${MEMORY_TRIGGER_DEFINITIONS.memory_entries_au};
 `;
 
 export interface Fts5CapabilityResult {
@@ -294,10 +332,27 @@ export function validateMemorySchema(db: Database): string[] {
     if (!/using\s+fts5/i.test(ftsSql)) {
       errors.push("memory_fts is not an FTS5 virtual table.");
     }
-    if (!/content\s*=\s*'memory_entries'/i.test(ftsSql) || !/content_rowid\s*=\s*'row_id'/i.test(ftsSql)) {
+    using ftsColStmt = db.prepare<{ name: string }, []>('PRAGMA table_info("memory_fts")');
+    const ftsCols = ftsColStmt.all().map((c) => c.name);
+    const ftsColsMatch =
+      ftsCols.length === MEMORY_FTS_REQUIRED_COLUMNS.length &&
+      MEMORY_FTS_REQUIRED_COLUMNS.every((col, idx) => ftsCols[idx] === col);
+    if (!ftsColsMatch) {
+      errors.push(
+        `memory_fts columns mismatch (got [${ftsCols.join(", ")}], expected [${MEMORY_FTS_REQUIRED_COLUMNS.join(", ")}]).`,
+      );
+    }
+    if (
+      !/content\s*=\s*['"]memory_entries['"]/i.test(ftsSql) ||
+      !/content_rowid\s*=\s*['"]row_id['"]/i.test(ftsSql)
+    ) {
       errors.push("memory_fts external-content linkage mismatch.");
     }
-    if (!/unicode61/i.test(ftsSql)) {
+    if (
+      !/unicode61/i.test(ftsSql) ||
+      !/remove_diacritics\s+2/i.test(ftsSql) ||
+      !/tokenchars\s+'-_'/i.test(ftsSql)
+    ) {
       errors.push("memory_fts tokenizer definition mismatch.");
     }
   }
@@ -336,39 +391,4 @@ export function validateMemoryFtsIntegrity(db: Database): void {
   db.exec("INSERT INTO memory_fts(memory_fts, rank) VALUES('integrity-check', 1);");
 }
 
-/**
- * Upgrades an already-validated Schema v1 database to Schema v2 inside a single
- * synchronous `BEGIN IMMEDIATE ... COMMIT` transaction.
- */
-export function upgradeSchemaV1ToV2InTx(db: Database): { seededRepos: number } {
-  let seededRepos = 0;
-  const tx = db.transaction(() => {
-    db.exec(SCHEMA_V2_MEMORY_DDL);
 
-    using repoStmt = db.prepare<{ id: string }, []>("SELECT id FROM repositories");
-    using seedScope = db.prepare(
-      "INSERT OR IGNORE INTO memory_repo_scopes (repo_id, generation) VALUES (?, ?)",
-    );
-    for (const row of repoStmt.all()) {
-      const info = seedScope.run(row.id, Bun.randomUUIDv7());
-      if (info.changes > 0) seededRepos += 1;
-    }
-
-    using updateMeta = db.prepare("UPDATE app_meta SET value = ? WHERE key = 'schema_version'");
-    const updated = updateMeta.run("2");
-    if (updated.changes !== 1) {
-      throw new Error("Failed to update app_meta.schema_version to 2.");
-    }
-    db.exec("PRAGMA user_version = 2;");
-    validateMemoryFtsIntegrity(db);
-
-    using fkStmt = db.prepare<Record<string, unknown>, []>("PRAGMA foreign_key_check");
-    const fkViolations = fkStmt.all();
-    if (fkViolations.length > 0) {
-      throw new Error(`Post-upgrade PRAGMA foreign_key_check found ${fkViolations.length} violation(s).`);
-    }
-  });
-  tx.immediate();
-
-  return { seededRepos };
-}

@@ -26,11 +26,12 @@ import {
   isSqliteReadonlyRecoveryError,
   openValidatedReadonlyConnection,
   readSqliteHeaderInfo,
+  upgradeSchemaV1ToV2InTx,
   validateDatabaseConnection,
   validateExistingDatabaseReadonly,
   validateSchemaV1Connection,
 } from "./schema.ts";
-import { probeFts5Capability, upgradeSchemaV1ToV2InTx } from "./memory-schema.ts";
+import { probeFts5Capability } from "./memory-schema.ts";
 
 export const GMCP_LOCK_FILENAME = ".gmcp.lock";
 export const DEFAULT_BUSY_TIMEOUT_MS = 500;

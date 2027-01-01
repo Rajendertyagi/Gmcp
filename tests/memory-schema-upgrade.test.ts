@@ -8,10 +8,13 @@ import {
   GmcpDatabase,
   upgradeLiveDatabaseV1ToV2IfNeeded,
 } from "../src/store/database.ts";
+import { findUnexpectedMemorySchemaArtifacts } from "../src/store/memory-schema.ts";
 import {
   CURRENT_SCHEMA_VERSION,
   GMCP_DB_FILENAME,
   initializeSchemaV1,
+  upgradeSchemaV1ToV2InTx,
+  validateSchemaV1Connection,
   verifyDatabaseIntegrity,
 } from "../src/store/schema.ts";
 import { assertStoreRecordConsistency } from "../src/store/sqlite/consistency.ts";
@@ -303,6 +306,132 @@ describe("M1: Schema v1 -> v2 live startup upgrade & durability", () => {
       }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects unexpected memory-schema artifacts already present in v1 without mutating live file bytes", async () => {
+    const cases: Array<{ label: string; tamperSql: string }> = [
+      {
+        label: "malformed memory_entries table",
+        tamperSql: "CREATE TABLE memory_entries (id TEXT PRIMARY KEY);",
+      },
+      {
+        label: "incorrect memory_fts virtual table",
+        tamperSql: "CREATE VIRTUAL TABLE memory_fts USING fts5(title, content, tokenize='unicode61');",
+      },
+      {
+        label: "tampered memory trigger",
+        tamperSql: "CREATE TRIGGER memory_entries_ai AFTER INSERT ON repositories BEGIN SELECT 1; END;",
+      },
+    ];
+
+    for (const tc of cases) {
+      const tmp = mkdtempSync(path.join(os.tmpdir(), "gmcp-v1-unexpected-mem-"));
+      try {
+        const dbPath = path.join(tmp, GMCP_DB_FILENAME);
+        { 
+          using raw = new Database(dbPath, { create: true, strict: true });
+          raw.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+          initializeSchemaV1(raw);
+          raw.exec(tc.tamperSql);
+          raw.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+
+        const beforeHash = new Bun.CryptoHasher("sha256").update(await Bun.file(dbPath).bytes()).digest("hex");
+        using lock = acquireDataDirLock(tmp);
+        expect(() => upgradeLiveDatabaseV1ToV2IfNeeded(tmp, lock)).toThrow(/unexpected memory-schema artifacts/i);
+
+        // Zero live file mutation (Section 5 precedence)
+        const afterHash = new Bun.CryptoHasher("sha256").update(await Bun.file(dbPath).bytes()).digest("hex");
+        expect(afterHash).toBe(beforeHash);
+
+        // Direct in-tx upgrade call must also reject and preserve v1
+        using directDb = new Database(dbPath, { create: false, strict: true });
+        expect(() => upgradeSchemaV1ToV2InTx(directDb)).toThrow(/unexpected memory-schema artifacts/i);
+        expect(directDb.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(1);
+        expect(
+          directDb.query<{ value: string }, []>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value,
+        ).toBe("1");
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("validates complete v2 schema before commit and rolls back cleanly to valid v1 on malformed table, FTS, or trigger", () => {
+    const cases: Array<{ label: string; expectedErr: RegExp; tamperInTx: (db: Database) => void }> = [
+      {
+        label: "malformed memory_repo_scopes table (non-STRICT)",
+        expectedErr: /missing STRICT/i,
+        tamperInTx(db) {
+          db.exec("DROP TABLE memory_repo_scopes; CREATE TABLE memory_repo_scopes (repo_id TEXT PRIMARY KEY, generation TEXT NOT NULL);");
+        },
+      },
+      {
+        label: "incorrect FTS5 definition (missing tokenizer options & columns)",
+        expectedErr: /memory_fts (columns|tokenizer) definition mismatch|memory_fts columns mismatch/i,
+        tamperInTx(db) {
+          db.exec(`
+            DROP TABLE memory_fts;
+            CREATE VIRTUAL TABLE memory_fts USING fts5(
+              title, content,
+              content='memory_entries', content_rowid='row_id',
+              tokenize="unicode61"
+            );
+          `);
+        },
+      },
+      {
+        label: "tampered FTS5 sync trigger",
+        expectedErr: /trigger memory_entries_au definition mismatch/i,
+        tamperInTx(db) {
+          db.exec(`
+            DROP TRIGGER memory_entries_au;
+            CREATE TRIGGER memory_entries_au AFTER UPDATE ON memory_entries BEGIN
+              SELECT 1;
+            END;
+          `);
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const tmp = mkdtempSync(path.join(os.tmpdir(), "gmcp-v1-tx-rollback-"));
+      try {
+        const dbPath = path.join(tmp, GMCP_DB_FILENAME);
+        using raw = new Database(dbPath, { create: true, strict: true });
+        raw.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+        const id1 = initializeSchemaV1(raw);
+        raw.query("INSERT INTO repositories (id, sort_order, record_json) VALUES (?, ?, ?)").run(
+          "alpha",
+          0,
+          JSON.stringify({
+            id: "alpha",
+            name: "Alpha",
+            path: tmp,
+            enabled: true,
+            profile: "standard",
+            allowWrite: true,
+            allowShell: false,
+          }),
+        );
+
+        expect(() =>
+          upgradeSchemaV1ToV2InTx(raw, {
+            onBeforeCommitValidate: tc.tamperInTx,
+          }),
+        ).toThrow(tc.expectedErr);
+
+        // Transaction rollback must completely preserve Schema v1 with zero leftover memory artifacts
+        const restoredV1 = validateSchemaV1Connection(raw, { fullIntegrity: true });
+        expect(restoredV1.schemaVersion).toBe(1);
+        expect(restoredV1.userVersion).toBe(1);
+        expect(restoredV1.dbInstanceId).toBe(id1.dbInstanceId);
+        expect(findUnexpectedMemorySchemaArtifacts(raw)).toEqual([]);
+        expect(raw.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM repositories").get()?.c).toBe(1);
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
     }
   });
 });
