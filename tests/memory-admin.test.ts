@@ -2,7 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { mapMemoryHttpError } from "../src/http/memory/errors.ts";
 import { startGmcpServer, type GmcpServerHandle } from "../src/server.ts";
+import { memoryPolicyPatchSchema } from "../src/store/memory.ts";
 import { CURRENT_SCHEMA_VERSION } from "../src/store/schema.ts";
 
 const SCHEME = "http";
@@ -611,6 +613,68 @@ describe("M4: Admin Memory HTTP API, Settings Merge, SSE Invalidation & Route Ga
       expect(storageVacuumMaint.headers.get("retry-after")).toBe("5");
     } finally {
       fx.runtime.maintenance.runVacuum = origRunVacuum;
+    }
+  });
+
+  test("6. M4.1 audit regressions: 413 oversized body, 503 missing store, shared no-default memoryPolicyPatchSchema, metadata-only 500 logging", async () => {
+    const fx = await startFixture();
+
+    // 1. Oversized JSON body returns 413 BODY_TOO_LARGE (not 400)
+    const origMaxBody = fx.runtime.config.limits.maxJsonBodyBytes;
+    fx.runtime.config.limits.maxJsonBodyBytes = 128;
+    try {
+      const hugeBody = await apiJson(fx, "/api/admin/memory", {
+        method: "POST",
+        body: {
+          layer: "semantic",
+          title: "Oversized Payload",
+          content: "x".repeat(512),
+        },
+      });
+      expect(hugeBody.status).toBe(413);
+      expect(hugeBody.body.code).toBe("BODY_TOO_LARGE");
+    } finally {
+      fx.runtime.config.limits.maxJsonBodyBytes = origMaxBody;
+    }
+
+    // 2. Missing memory store handle returns 503 MEMORY_UNAVAILABLE + Retry-After: 5 (not 403)
+    const origMemoryStore = fx.runtime.stores.memory;
+    (fx.runtime.stores as unknown as { memory: unknown }).memory = undefined;
+    try {
+      const missingStore = await apiJson(fx, "/api/admin/memory");
+      expect(missingStore.status).toBe(503);
+      expect(missingStore.body.code).toBe("MEMORY_UNAVAILABLE");
+      expect(missingStore.headers.get("retry-after")).toBe("5");
+    } finally {
+      (fx.runtime.stores as unknown as { memory: unknown }).memory = origMemoryStore;
+    }
+
+    // 3. Shared memoryPolicyPatchSchema is no-default, strict, and enforces shared bounds
+    const partial = memoryPolicyPatchSchema.parse({ enabled: false });
+    expect(Object.keys(partial)).toEqual(["enabled"]);
+    expect(memoryPolicyPatchSchema.safeParse({ unknownField: 1 }).success).toBe(false);
+    expect(memoryPolicyPatchSchema.safeParse({ maxActivePerScope: 5 }).success).toBe(false);
+
+    // 4. Unexpected 500 logs only non-sensitive metadata (error class/code, never message/content)
+    const logged: string[] = [];
+    const origConsoleError = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    };
+    try {
+      const secretMarker = "SensitivePayloadShouldNeverBeLogged98765";
+      const unexpected = new TypeError(`Failed while handling ${secretMarker}`) as TypeError & { code?: string };
+      unexpected.code = "E_MEMORY_TEST";
+      const res = mapMemoryHttpError(unexpected);
+      expect(res.status).toBe(500);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body.code).toBe("INTERNAL_ERROR");
+      expect(logged.length).toBe(1);
+      expect(logged[0]).toContain("type=TypeError");
+      expect(logged[0]).toContain("code=E_MEMORY_TEST");
+      expect(logged[0]).not.toContain(secretMarker);
+    } finally {
+      console.error = origConsoleError;
     }
   });
 });

@@ -6,7 +6,12 @@ import {
 } from "../store/memory.ts";
 import type { MemoryScopeTarget, SqliteMemoryStore } from "../store/sqlite/memory.ts";
 import { json, param, type AdminV2Context, type RouteMap } from "./admin-v2-shared.ts";
-import { mapMemoryHttpError, methodNotAllowed, readMemoryJsonBody } from "./memory/errors.ts";
+import {
+  mapMemoryHttpError,
+  MemoryUnavailableError,
+  methodNotAllowed,
+  readMemoryJsonBody,
+} from "./memory/errors.ts";
 import {
   adminMemoryCreateSchema,
   adminMemoryForgetSchema,
@@ -22,7 +27,7 @@ const GLOBAL_TARGET: MemoryScopeTarget = { scopeKey: "global", repoId: null };
 function requireMemoryStore(ctx: AdminV2Context): SqliteMemoryStore {
   const store = ctx.deps.memory;
   if (!store) {
-    throw new MemoryError("MEMORY_DISABLED", "Memory store is not available.");
+    throw new MemoryUnavailableError();
   }
   return store;
 }

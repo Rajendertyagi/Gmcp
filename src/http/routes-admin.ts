@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import { BackupRestoreError, type MaintenanceController } from "../store/backup.ts";
-import { MEMORY_MAX_CONTEXT_CHARS, MemoryError } from "../store/memory.ts";
+import { MemoryError, memoryPolicyPatchSchema } from "../store/memory.ts";
 import type { AppConfig } from "../types.ts";
 import { appConfigSchema, clampLimitsPatch, LIMIT_SPECS, limitsPatchSchema, type AppConfigStore } from "../config.ts";
 import type { OAuthStore } from "../auth/oauth.ts";
@@ -136,18 +136,6 @@ function mcpUrls(publicBaseUrl: string, repoId: string): { mcpUrl: string | null
   };
 }
 
-// Explicit no-default patch schema so Zod v4 never injects defaults for omitted keys.
-const memoryPatchSchema = z
-  .object({
-    enabled: z.boolean().optional(),
-    allowSharedGlobal: z.boolean().optional(),
-    maxActivePerScope: z.number().int().min(10).max(50_000).optional(),
-    maxTotalVersions: z.number().int().min(50).max(200_000).optional(),
-    maxTotalBytes: z.number().int().min(1_048_576).max(536_870_912).optional(),
-    defaultMaxChars: z.number().int().min(1_000).max(MEMORY_MAX_CONTEXT_CHARS).optional(),
-  })
-  .strict();
-
 const configUpdateSchema = z.object({
   port: appConfigSchema.shape.port.unwrap().optional(),
   bindHost: appConfigSchema.shape.bindHost.unwrap().optional(),
@@ -162,7 +150,7 @@ const configUpdateSchema = z.object({
   allowedRedirectHosts: appConfigSchema.shape.allowedRedirectHosts.unwrap().optional(),
   allowedCorsOrigins: appConfigSchema.shape.allowedCorsOrigins.unwrap().optional(),
   limits: limitsPatchSchema.optional(),
-  memory: memoryPatchSchema.optional(),
+  memory: memoryPolicyPatchSchema.optional(),
 });
 
 const repoActionSchema = z.discriminatedUnion("action", [

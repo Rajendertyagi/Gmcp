@@ -19,13 +19,25 @@ export const MEMORY_DEFAULT_CONTEXT_CHARS = 8_000;
 export const MEMORY_MAX_CONTEXT_CHARS = 16_000;
 export const MEMORY_MAX_CONTEXT_BYTES = 32_768; // 32 KiB UTF-8
 
+export const memoryPolicyBaseSchema = z.object({
+  enabled: z.boolean(),
+  allowSharedGlobal: z.boolean(),
+  maxActivePerScope: z.number().int().min(10).max(50_000),
+  maxTotalVersions: z.number().int().min(50).max(200_000),
+  maxTotalBytes: z.number().int().min(1_048_576).max(536_870_912),
+  defaultMaxChars: z.number().int().min(1_000).max(MEMORY_MAX_CONTEXT_CHARS),
+});
+
+// Explicit no-default patch schema so Zod v4 never injects defaults for omitted keys.
+export const memoryPolicyPatchSchema = memoryPolicyBaseSchema.partial().strict();
+
 export const memoryPolicySchema = z.object({
-  enabled: z.boolean().default(true),
-  allowSharedGlobal: z.boolean().default(false),
-  maxActivePerScope: z.number().int().min(10).max(50_000).default(2_000),
-  maxTotalVersions: z.number().int().min(50).max(200_000).default(20_000),
-  maxTotalBytes: z.number().int().min(1_048_576).max(536_870_912).default(67_108_864), // 64 MiB
-  defaultMaxChars: z.number().int().min(1_000).max(MEMORY_MAX_CONTEXT_CHARS).default(MEMORY_DEFAULT_CONTEXT_CHARS),
+  enabled: memoryPolicyBaseSchema.shape.enabled.default(true),
+  allowSharedGlobal: memoryPolicyBaseSchema.shape.allowSharedGlobal.default(false),
+  maxActivePerScope: memoryPolicyBaseSchema.shape.maxActivePerScope.default(2_000),
+  maxTotalVersions: memoryPolicyBaseSchema.shape.maxTotalVersions.default(20_000),
+  maxTotalBytes: memoryPolicyBaseSchema.shape.maxTotalBytes.default(67_108_864), // 64 MiB
+  defaultMaxChars: memoryPolicyBaseSchema.shape.defaultMaxChars.default(MEMORY_DEFAULT_CONTEXT_CHARS),
 });
 
 export type MemoryPolicyConfig = z.infer<typeof memoryPolicySchema>;
