@@ -163,6 +163,8 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
   detailRef.current = detail;
   const editingRef = useRef(editing);
   editingRef.current = editing;
+  const staleBannerRef = useRef(staleBanner);
+  staleBannerRef.current = staleBanner;
   const isTabActiveRef = useRef(isTabActive);
   isTabActiveRef.current = isTabActive;
   const generationRef = useRef(memoryGeneration);
@@ -244,17 +246,6 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
     }
   }, [repoId, scope, applyBackgroundGeneration]);
 
-  const setEditing = useCallback(
-    (next: boolean, opts?: { skipRefresh?: boolean }) => {
-      const wasEditing = editingRef.current;
-      editingRef.current = next;
-      setEditingState(next);
-      if (wasEditing && !next && !opts?.skipRefresh) {
-        void refreshStats();
-      }
-    },
-    [refreshStats],
-  );
 
   // Fetch active count once on repo mount/switch for the tab badge
   useEffect(() => {
@@ -375,6 +366,22 @@ export function useWorkspaceMemory(repoId: string, isTabActive: boolean) {
       }
     },
     [repoId, scope, applyBackgroundGeneration],
+  );
+
+  const setEditing = useCallback(
+    (next: boolean, opts?: { skipRefresh?: boolean }) => {
+      const wasEditing = editingRef.current;
+      editingRef.current = next;
+      setEditingState(next);
+      if (wasEditing && !next && !opts?.skipRefresh) {
+        void refreshStats();
+        if (staleBannerRef.current === "sse" && selectedIdRef.current) {
+          setStaleBanner(null);
+          void inspectItem(selectedIdRef.current);
+        }
+      }
+    },
+    [refreshStats, inspectItem],
   );
 
   const selectItem = useCallback(

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, Eye, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
@@ -29,8 +29,15 @@ export function MemoryContextPreview({
 }: MemoryContextPreviewProps) {
   const [query, setQuery] = useState("");
   const [maxChars, setMaxChars] = useState(defaultMaxChars || 8_000);
+  const userAdjustedMaxCharsRef = useRef(false);
   const [includeGlobal, setIncludeGlobal] = useState(false);
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!userAdjustedMaxCharsRef.current && defaultMaxChars > 0) {
+      setMaxChars(defaultMaxChars);
+    }
+  }, [defaultMaxChars]);
 
   useEffect(() => {
     if (!allowSharedGlobal && includeGlobal) {
@@ -128,7 +135,10 @@ export function MemoryContextPreview({
                 max={16000}
                 step={500}
                 value={maxChars}
-                onChange={(e) => setMaxChars(Number(e.target.value))}
+                onChange={(e) => {
+                  userAdjustedMaxCharsRef.current = true;
+                  setMaxChars(Number(e.target.value));
+                }}
                 className="w-full accent-primary cursor-pointer"
               />
             </div>

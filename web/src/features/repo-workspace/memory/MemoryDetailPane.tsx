@@ -401,13 +401,22 @@ export function MemoryDetailPane({
     );
   }
 
-  // Build ordered version chain: current entry is highest version number, followed by history predecessors
+  // Build ordered version chain: current entry is newest, followed by history predecessors
   const versions: MemoryRecord[] = [detail.entry, ...detail.history];
   const totalVersions = versions.length;
   const previewIndex = previewVersionId ? versions.findIndex((v) => v.id === previewVersionId) : -1;
   const isPreviewingOlder = previewIndex > 0;
   const displayedRecord = isPreviewingOlder ? versions[previewIndex]! : detail.entry;
-  const displayedVersionNum = isPreviewingOlder ? totalVersions - previewIndex : totalVersions;
+  const formatVersionLabel = (idx: number, includeInUse = false) => {
+    if (detail.historyTruncated) {
+      if (idx === 0) return includeInUse ? "Latest version, now in use" : "Latest version";
+      return `${idx} ${idx === 1 ? "revision" : "revisions"} ago`;
+    }
+    const versionNumber = totalVersions - idx;
+    return idx === 0 && includeInUse
+      ? `Version ${versionNumber}, now in use`
+      : `Version ${versionNumber}`;
+  };
 
   return (
     <div className="flex h-full flex-col min-h-0 overflow-y-auto p-4 space-y-4">
@@ -442,7 +451,7 @@ export function MemoryDetailPane({
       {isPreviewingOlder ? (
         <div className="rounded-lg border border-border bg-secondary/50 px-3 py-2 flex items-center justify-between gap-2 text-xs">
           <span className="text-muted-foreground">
-            Viewing older version (<strong>Version {displayedVersionNum}</strong>)
+            Viewing older version (<strong>{formatVersionLabel(previewIndex)}</strong>)
           </span>
           <Button
             type="button"
@@ -681,7 +690,6 @@ export function MemoryDetailPane({
             </summary>
             <div className="mt-2.5 space-y-1.5">
               {versions.map((v, idx) => {
-                const versionNumber = totalVersions - idx;
                 const isCurrent = idx === 0;
                 const isViewing = isCurrent ? !isPreviewingOlder : previewVersionId === v.id;
                 return (
@@ -705,7 +713,7 @@ export function MemoryDetailPane({
                   >
                     <div className="min-w-0">
                       <div className="font-medium text-foreground truncate">
-                        {isCurrent ? `Version ${versionNumber}, now in use` : `Version ${versionNumber}`}
+                        {formatVersionLabel(idx, true)}
                       </div>
                       <div className="text-xs text-muted-foreground truncate">
                         {v.title} · {formatFullDate(v.updatedMs)}
