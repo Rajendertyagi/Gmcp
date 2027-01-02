@@ -594,6 +594,11 @@ export function registerGitWriteTools(registerTool: ToolRegistrar, ctx: RepoCont
         const activePolicy = exec.getGitPolicy ? await exec.getGitPolicy() : exec.gitPolicy;
         if (activePolicy) {
           const branchRes = await runGit(ctx.root, ["symbolic-ref", "--short", "HEAD"], 4096, 4_000, exec.signal);
+          if (branchRes.aborted || exec.signal?.aborted) {
+            const msg = "git commit aborted: MCP request timed out or disconnected";
+            await auditTool(exec, ctx, "git_commit", started, false, summary, msg);
+            return textResult(JSON.stringify({ ok: false, error: msg }, null, 2), true);
+          }
           const currentBranch = branchRes.ok ? branchRes.stdout.trim() : null;
           const check = evaluateGitPolicy({
             policy: activePolicy,
@@ -626,6 +631,7 @@ export function registerGitWriteTools(registerTool: ToolRegistrar, ctx: RepoCont
               details: { paths: safePaths, message: msgTrim },
               timeoutSec: activePolicy.approvalTimeoutSec,
               ...(policyRevision !== undefined ? { expectedPolicyRevision: policyRevision } : {}),
+              ...(exec.signal ? { signal: exec.signal } : {}),
               execute: async () => {
                 if (exec.signal?.aborted) {
                   throw new Error("git commit aborted");

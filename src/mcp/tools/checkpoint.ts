@@ -84,6 +84,7 @@ export function registerCheckpointTools(
             snapshots: exec.snapshots,
             maintenance: exec.maintenance,
             allowEditsWithoutBackup: exec.allowEditsWithoutBackup,
+            ...(exec.signal ? { signal: exec.signal } : {}),
           });
           await auditTool(exec, ctx, "checkpoint_undo", started, true, summary);
           return textResult(JSON.stringify(res, null, 2));

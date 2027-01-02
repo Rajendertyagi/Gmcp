@@ -159,6 +159,7 @@ export interface RevertSnapshotOptions {
   snapshots: SnapshotStore;
   maintenance?: MaintenanceController | undefined;
   allowEditsWithoutBackup?: boolean | undefined;
+  signal?: AbortSignal | undefined;
 }
 
 export interface RevertSnapshotResult {
@@ -938,6 +939,7 @@ export async function diffRepoSnapshot(opts: {
  */
 export async function revertRepoSnapshot(opts: RevertSnapshotOptions): Promise<RevertSnapshotResult> {
   return runUnderMaintenanceLease(opts.maintenance, async () => {
+    throwIfAborted(opts.signal);
     enforceWritePolicy(opts.policy);
     const record: SnapshotRecord | null = await opts.snapshots.get(opts.policy.repoId, opts.snapshotId);
     if (!record) {
@@ -947,7 +949,9 @@ export async function revertRepoSnapshot(opts: RevertSnapshotOptions): Promise<R
     const relClean = toRepoRelative(opts.policy.root, abs).replaceAll("\\", "/");
 
     return withFileLock(abs, async () => {
+      throwIfAborted(opts.signal);
       const state = await readRawFileState(abs);
+      throwIfAborted(opts.signal);
       validateConflictGuards(relClean, state, {
         expectedExists: opts.expectedCurrentExists,
         expectedSha256: opts.expectedCurrentSha256,
@@ -975,6 +979,7 @@ export async function revertRepoSnapshot(opts: RevertSnapshotOptions): Promise<R
       }
 
       try {
+        throwIfAborted(opts.signal);
         if (record.existed) {
           const restoreBytes = record.originalBytes ?? new Uint8Array(0);
           await atomicWriteFile(abs, restoreBytes);
@@ -1000,7 +1005,7 @@ export async function revertRepoSnapshot(opts: RevertSnapshotOptions): Promise<R
       } finally {
         await preRevertGuard.release?.();
       }
-    });
+    }, opts.signal);
   });
 }
 

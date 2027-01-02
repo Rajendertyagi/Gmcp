@@ -389,6 +389,15 @@ export async function enforceShellGitPolicy(
       );
     }
 
+    if (exec.signal?.aborted) {
+      const reason = "Shell Git command aborted: MCP request timed out or disconnected";
+      await auditTool(exec, ctx, toolName, started, false, summary, reason);
+      return textResult(
+        JSON.stringify({ ok: false, error: reason }, null, 2),
+        true,
+      );
+    }
+
     const approval = await exec.gitApprovals.requestApproval({
       repoId: ctx.repoId,
       repoName: ctx.repoName ?? ctx.repoId,
@@ -412,7 +421,11 @@ export async function enforceShellGitPolicy(
       },
       timeoutSec: activePolicy.approvalTimeoutSec,
       ...(policyRevision !== undefined ? { expectedPolicyRevision: policyRevision } : {}),
+      ...(exec.signal ? { signal: exec.signal } : {}),
       execute: async () => {
+        if (exec.signal?.aborted) {
+          throw new Error("Shell Git command aborted");
+        }
         // Re-verify HEAD branch for any directory whose current branch informed policy
         // evaluation so a branch switch while waiting for approval cannot retarget the action.
         for (const [dir, expectedBranch] of branchCache.entries()) {
@@ -422,6 +435,9 @@ export async function enforceShellGitPolicy(
               `Repository branch changed from "${expectedBranch ?? "(detached)"}" to "${branchNow ?? "(detached)"}" while waiting for approval — command aborted.`,
             );
           }
+        }
+        if (exec.signal?.aborted) {
+          throw new Error("Shell Git command aborted");
         }
         const res = await executeAction();
         return {

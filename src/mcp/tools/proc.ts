@@ -189,6 +189,7 @@ export interface OneShotOptions {
   maxStdoutBytes?: number;
   maxStderrBytes?: number;
   redact?: boolean;
+  signal?: AbortSignal;
   onSpawn?: (pid: number) => void;
   onExit?: (pid: number) => void;
 }
@@ -199,6 +200,7 @@ export interface OneShotResult {
   stderr: string;
   combined: string;
   timedOut: boolean;
+  aborted?: boolean;
   stdoutTruncated: boolean;
   stderrTruncated: boolean;
 }
@@ -210,8 +212,21 @@ function makeTailBufferForCap(maxBytes: number): TailBuffer {
   return new TailBuffer(headCap, tailCap);
 }
 
-/** Shared one-shot subprocess runner with Windows UTF-8, windowsHide, bounded TailBuffer, and timeout tree-kill. */
+/** Shared one-shot subprocess runner with Windows UTF-8, windowsHide, bounded TailBuffer, and timeout/abort tree-kill. */
 export async function runOneShotCommand(opts: OneShotOptions): Promise<OneShotResult> {
+  if (opts.signal?.aborted) {
+    return {
+      exitCode: -1,
+      stdout: "",
+      stderr: "Command aborted",
+      combined: "Command aborted",
+      timedOut: false,
+      aborted: true,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+    };
+  }
+
   let argv: string[];
   if (opts.cmd && opts.cmd.length > 0) {
     argv = opts.cmd;
@@ -238,9 +253,29 @@ export async function runOneShotCommand(opts: OneShotOptions): Promise<OneShotRe
   const errBuf = makeTailBufferForCap(opts.maxStderrBytes ?? DEFAULT_OUTPUT_BYTES);
 
   let timedOut = false;
+  let aborted = false;
+  const terminateChild = () => {
+    void killPidTreeSafe(proc.pid);
+    try {
+      proc.kill();
+    } catch {
+      // ignore if already exited
+    }
+  };
+  const onAbort = () => {
+    aborted = true;
+    terminateChild();
+  };
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      onAbort();
+    } else {
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
   const timer = setTimeout(() => {
     timedOut = true;
-    void killPidTreeSafe(proc.pid);
+    terminateChild();
   }, opts.timeoutMs);
 
   try {
@@ -260,11 +295,13 @@ export async function runOneShotCommand(opts: OneShotOptions): Promise<OneShotRe
       stderr,
       combined,
       timedOut,
+      ...(aborted ? { aborted: true } : {}),
       stdoutTruncated: outBuf.truncated,
       stderrTruncated: errBuf.truncated,
     };
   } finally {
     clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
     opts.onExit?.(proc.pid);
   }
 }

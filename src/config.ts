@@ -1136,9 +1136,15 @@ export class LimitValidationError extends Error {
   }
 }
 
+const PAIRED_LIMIT_BOUNDS: ReadonlyArray<readonly [keyof AppLimits, keyof AppLimits]> = [
+  ["approvalTimeoutMinSec", "approvalTimeoutMaxSec"],
+  ["runCmdWaitMs", "runCmdMaxWaitMs"],
+  ["searchDefaultMaxResults", "searchAbsoluteMaxResults"],
+];
+
 export function validateLimitsPatch(
   patch: Partial<Record<keyof AppLimits, number | undefined>>,
-  currentLimits?: Partial<Pick<AppLimits, "approvalTimeoutMinSec" | "approvalTimeoutMaxSec">>,
+  currentLimits?: Partial<AppLimits>,
 ): { limits: Partial<AppLimits>; warnings: LimitWarningInfo[] } {
   const limits: Partial<AppLimits> = {};
   const warnings: LimitWarningInfo[] = [];
@@ -1148,12 +1154,14 @@ export function validateLimitsPatch(
     const hardMin = spec.hardMin ?? 1;
     if (
       typeof raw !== "number" ||
-      !Number.isInteger(raw) ||
+      !Number.isSafeInteger(raw) ||
       raw < hardMin ||
       (spec.hardMax !== undefined && raw > spec.hardMax)
     ) {
       const boundDesc =
-        spec.hardMax !== undefined ? `an integer between ${hardMin} and ${spec.hardMax}` : `an integer >= ${hardMin}`;
+        spec.hardMax !== undefined
+          ? `a safe integer between ${hardMin} and ${spec.hardMax}`
+          : `a safe integer >= ${hardMin}`;
       throw new LimitValidationError(`Invalid limit "${spec.key}": expected ${boundDesc}, received ${String(raw)}`);
     }
     limits[spec.key] = raw;
@@ -1163,15 +1171,15 @@ export function validateLimitsPatch(
       warnings.push({ key: spec.key, value: raw, bound: "max", recommended: spec.max });
     }
   }
-  if (limits.approvalTimeoutMinSec !== undefined || limits.approvalTimeoutMaxSec !== undefined) {
-    const effectiveMin =
-      limits.approvalTimeoutMinSec ?? currentLimits?.approvalTimeoutMinSec ?? DEFAULT_LIMITS.approvalTimeoutMinSec;
-    const effectiveMax =
-      limits.approvalTimeoutMaxSec ?? currentLimits?.approvalTimeoutMaxSec ?? DEFAULT_LIMITS.approvalTimeoutMaxSec;
-    if (effectiveMin > effectiveMax) {
-      throw new LimitValidationError(
-        `Invalid limits: "approvalTimeoutMinSec" (${effectiveMin}) cannot exceed "approvalTimeoutMaxSec" (${effectiveMax})`,
-      );
+  for (const [lowerKey, upperKey] of PAIRED_LIMIT_BOUNDS) {
+    if (limits[lowerKey] !== undefined || limits[upperKey] !== undefined) {
+      const effectiveLower = limits[lowerKey] ?? currentLimits?.[lowerKey] ?? DEFAULT_LIMITS[lowerKey];
+      const effectiveUpper = limits[upperKey] ?? currentLimits?.[upperKey] ?? DEFAULT_LIMITS[upperKey];
+      if (effectiveLower > effectiveUpper) {
+        throw new LimitValidationError(
+          `Invalid limits: "${lowerKey}" (${effectiveLower}) cannot exceed "${upperKey}" (${effectiveUpper})`,
+        );
+      }
     }
   }
   return { limits, warnings };

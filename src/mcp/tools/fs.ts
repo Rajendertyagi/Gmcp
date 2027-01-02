@@ -1540,15 +1540,22 @@ export async function executeFsManage(
                 return textResult(msg, true);
               }
               try {
+                throwIfAborted(exec.signal);
                 await mkdir(path.dirname(outAbs), { recursive: true });
+                throwIfAborted(exec.signal);
                 const zRes = await runOneShotCommand({
                   cmd: [tarBin, "-a", "-cf", outAbs, "-C", path.resolve(ctx.root), ...safeInputs],
                   timeoutMs: limits.cmdTimeoutMs,
                   maxStdoutBytes: 16_384,
                   maxStderrBytes: 16_384,
+                  ...(exec.signal ? { signal: exec.signal } : {}),
                 });
-                if (zRes.timedOut || zRes.exitCode !== 0) {
-                  const msg = zRes.timedOut ? "tar timed out" : (zRes.stderr.trim() || `tar exited ${zRes.exitCode}`);
+                if (zRes.aborted || zRes.timedOut || zRes.exitCode !== 0) {
+                  const msg = zRes.aborted
+                    ? "tar aborted: MCP request timed out"
+                    : zRes.timedOut
+                      ? "tar timed out"
+                      : (zRes.stderr.trim() || `tar exited ${zRes.exitCode}`);
                   await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
                   return textResult(msg, true);
                 }
@@ -1597,6 +1604,7 @@ export async function executeFsManage(
                 { path: destAbs, mode: "subtree" },
               ],
               async () => {
+                throwIfAborted(exec.signal);
                 const zFileSt = await stat(abs);
                 const zipMaxListBytes = Math.max(1, limits.zipMaxListBytes ?? ZIP_MAX_LIST_BYTES);
                 const zipMaxEntries = Math.max(1, limits.zipMaxEntries ?? ZIP_MAX_ENTRIES);
@@ -1607,13 +1615,16 @@ export async function executeFsManage(
                   timeoutMs: limits.cmdTimeoutMs,
                   maxStdoutBytes: zipMaxListBytes,
                   maxStderrBytes: 16_384,
+                  ...(exec.signal ? { signal: exec.signal } : {}),
                 });
-                if (listRes.timedOut || listRes.stdoutTruncated || listRes.exitCode !== 0) {
-                  const msg = listRes.timedOut
-                    ? "tar -tvf timed out"
-                    : listRes.stdoutTruncated
-                      ? "Archive listing exceeded safety cap"
-                      : (listRes.stderr.trim() || `tar -tvf exited ${listRes.exitCode}`);
+                if (listRes.aborted || listRes.timedOut || listRes.stdoutTruncated || listRes.exitCode !== 0) {
+                  const msg = listRes.aborted
+                    ? "tar -tvf aborted: MCP request timed out"
+                    : listRes.timedOut
+                      ? "tar -tvf timed out"
+                      : listRes.stdoutTruncated
+                        ? "Archive listing exceeded safety cap"
+                        : (listRes.stderr.trim() || `tar -tvf exited ${listRes.exitCode}`);
                   await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
                   return textResult(msg, true);
                 }
@@ -1661,6 +1672,7 @@ export async function executeFsManage(
                   await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
                   return textResult(msg, true);
                 }
+                throwIfAborted(exec.signal);
                 await mkdir(destAbs, { recursive: true });
                 const resolvedTargets: Array<{ targetAbs: string; targetRel: string }> = [];
                 for (const entryName of entryNames) {
@@ -1672,6 +1684,7 @@ export async function executeFsManage(
                 const zipWarnings: string[] = [];
                 try {
                   for (const { targetAbs, targetRel } of resolvedTargets) {
+                    throwIfAborted(exec.signal);
                     const bk = await backupExistingFileRaw(targetAbs, targetRel);
                     if (!bk.ok) {
                       const msg = bk.error ?? `Backup snapshot required before extracting over ${targetRel}`;
@@ -1683,14 +1696,20 @@ export async function executeFsManage(
                       zipWarnings.push(bk.warning);
                     }
                   }
+                  throwIfAborted(exec.signal);
                   const exRes = await runOneShotCommand({
                     cmd: [tarBin, "-xf", abs, "-C", destAbs],
                     timeoutMs: limits.cmdTimeoutMs,
                     maxStdoutBytes: 16_384,
                     maxStderrBytes: 16_384,
+                    ...(exec.signal ? { signal: exec.signal } : {}),
                   });
-                  if (exRes.timedOut || exRes.exitCode !== 0) {
-                    const msg = exRes.timedOut ? "tar -xf timed out" : (exRes.stderr.trim() || `tar -xf exited ${exRes.exitCode}`);
+                  if (exRes.aborted || exRes.timedOut || exRes.exitCode !== 0) {
+                    const msg = exRes.aborted
+                      ? "tar -xf aborted: MCP request timed out"
+                      : exRes.timedOut
+                        ? "tar -xf timed out"
+                        : (exRes.stderr.trim() || `tar -xf exited ${exRes.exitCode}`);
                     await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
                     return textResult(msg, true);
                   }
@@ -1713,6 +1732,7 @@ export async function executeFsManage(
                   ),
                 );
               },
+              exec.signal,
             ),
           );
         }

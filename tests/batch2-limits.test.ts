@@ -20,10 +20,11 @@ import {
 import { withMcpDiagnostics } from "../src/http/routes-mcp.ts";
 import { registerGitWriteTools } from "../src/mcp/tools/git.ts";
 import type { ToolExecContext, ToolRegistrar } from "../src/mcp/tools/index.ts";
+import { runOneShotCommand } from "../src/mcp/tools/proc.ts";
 import { GmcpDatabase } from "../src/store/database.ts";
 import { GMCP_DB_FILENAME } from "../src/store/schema.ts";
 import { withFileLock } from "../src/store/file-lock.ts";
-import { writeRepoRawBytes, writeRepoTextFile } from "../src/store/file-ops.ts";
+import { revertRepoSnapshot, writeRepoRawBytes, writeRepoTextFile } from "../src/store/file-ops.ts";
 import type { SnapshotStore } from "../src/store/snapshots.ts";
 import { startGmcpServer, type GmcpServerHandle } from "../src/server.ts";
 import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
@@ -601,9 +602,9 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
           cmd: [
             process.execPath,
             "-e",
-            `setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(sentinelPath)}, 'LATE'), 450)`,
+            `setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(sentinelPath)}, 'LATE'), 1500)`,
           ],
-          waitMs: 2000,
+          waitMs: 3000,
           autoHandoff: false,
         },
       },
@@ -614,9 +615,9 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
       id?: number;
     };
     expect(timeoutJson.error?.message).toContain("timed out after 150ms");
-    expect(timeoutJson.error?.data).toEqual({ timedOut: true, cancelled: true, retrySafe: true });
+    expect(timeoutJson.error?.data).toEqual({ timedOut: true, cancelled: true, retrySafe: false });
     expect(timeoutJson.id).toBe(5);
-    await Bun.sleep(600);
+    await Bun.sleep(1650);
     expect(existsSync(sentinelPath)).toBe(false);
 
     // 4b. requestTimeoutMs: 504 cancels a queued fs_write_batch waiting on a file lock so it cannot write after timeout
@@ -786,7 +787,7 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
     );
     expect(textRes.status).toBe(504);
     const textBody = (await textRes.json()) as { error?: { data?: Record<string, unknown> } };
-    expect(textBody.error?.data).toEqual({ timedOut: true, cancelled: true, retrySafe: true });
+    expect(textBody.error?.data).toEqual({ timedOut: true, cancelled: true, retrySafe: false });
     expect(textSnaps.getReleaseCount()).toBe(1);
     expect(await readFile(textPath, "utf8")).toBe("ORIGINAL_TEXT");
 
@@ -809,7 +810,7 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
     );
     expect(binRes.status).toBe(504);
     const binBody = (await binRes.json()) as { error?: { data?: Record<string, unknown> } };
-    expect(binBody.error?.data).toEqual({ timedOut: true, cancelled: true, retrySafe: true });
+    expect(binBody.error?.data).toEqual({ timedOut: true, cancelled: true, retrySafe: false });
     expect(binSnaps.getReleaseCount()).toBe(1);
     expect(Array.from(await Bun.file(binPath).bytes())).toEqual([1, 2, 3]);
 
@@ -876,5 +877,159 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
       retrySafe: false,
     });
     finishUninterruptible();
+
+    // 5. Operation ignoring signal that completes with HTTP 200 inside cancelGraceMs reports completedAfterTimeout
+    const completedRes = await withMcpDiagnostics(
+      makeFakePostReq(),
+      { requestId: "req-completed-after-timeout", repoId: "r1", method: "tools/call", tool: "non_cancellable", requestTimeoutMs: 30, cancelGraceMs: 400, jsonRpcId: 14 },
+      async () => {
+        await Bun.sleep(80);
+        return Response.json({ jsonrpc: "2.0", id: 14, result: { content: [{ type: "text", text: "ok" }] } });
+      },
+    );
+    expect(completedRes.status).toBe(504);
+    const completedBody = (await completedRes.json()) as { error?: { message?: string; data?: Record<string, unknown> } };
+    expect(completedBody.error?.message).toContain("completed after timeout");
+    expect(completedBody.error?.data).toEqual({
+      timedOut: true,
+      cancelled: false,
+      completedAfterTimeout: true,
+      retrySafe: false,
+    });
+
+    // 6. In-flight revertRepoSnapshot aborts before disk commit and releases pre-revert pin
+    const revertPath = path.join(repoDir, "revert-target.txt");
+    await writeFile(revertPath, "CURRENT_STATE", "utf8");
+    const revertSnapsBase = makeSlowSnapshots(120);
+    const revertSnapsStub = {
+      ...revertSnapsBase.stub,
+      async get() {
+        return {
+          id: "snap-1",
+          repoId: "r1",
+          relPath: "revert-target.txt",
+          existed: true,
+          originalBytes: new TextEncoder().encode("OLD_STATE"),
+        };
+      },
+    } as unknown as SnapshotStore;
+    const revertRes = await withMcpDiagnostics(
+      makeFakePostReq(),
+      { requestId: "req-revert-cancel", repoId: "r1", method: "tools/call", tool: "checkpoint_undo", requestTimeoutMs: 40, cancelGraceMs: 500, jsonRpcId: 15 },
+      async (signal) => {
+        await revertRepoSnapshot({
+          policy: { repoId: "r1", root: repoDir, allowWrite: true, readOnly: false },
+          snapshotId: "snap-1",
+          force: true,
+          snapshots: revertSnapsStub,
+          signal,
+        });
+        return Response.json({ ok: true });
+      },
+    );
+    expect(revertRes.status).toBe(504);
+    expect(revertSnapsBase.getReleaseCount()).toBe(1);
+    expect(await readFile(revertPath, "utf8")).toBe("CURRENT_STATE");
+
+    // 7. In-flight runOneShotCommand kills spawned child process on abort
+    const oneShotSentinel = path.join(repoDir, "oneshot-after-abort.txt");
+    const oneShotAc = new AbortController();
+    const oneShotTimer = setTimeout(() => oneShotAc.abort(new Error("abort")), 120);
+    const oneShotRes = await runOneShotCommand({
+      cmd: [
+        process.execPath,
+        "-e",
+        `setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(oneShotSentinel)}, 'LATE'), 1500)`,
+      ],
+      timeoutMs: 5000,
+      signal: oneShotAc.signal,
+    });
+    clearTimeout(oneShotTimer);
+    expect(oneShotRes.aborted).toBe(true);
+    await Bun.sleep(1650);
+    expect(existsSync(oneShotSentinel)).toBe(false);
+
+    // 8. GitApprovalQueue abort cancels pending approval and cannot race once approve() takes ownership
+    const queue = new GitApprovalQueue();
+    const pendingAc = new AbortController();
+    const pendingApproval = queue.requestApproval({
+      repoId: "r1",
+      repoName: "Repo 1",
+      operation: "git_commit",
+      group: "commit",
+      summary: "Commit test",
+      timeoutSec: 60,
+      signal: pendingAc.signal,
+      execute: async () => ({ summary: "done", data: { ok: true } }),
+    });
+    expect(queue.listPending("r1").length).toBe(1);
+    pendingAc.abort(new Error("timed out"));
+    const abortedResolution = await pendingApproval;
+    expect(abortedResolution.approved).toBe(false);
+    expect(abortedResolution.status).toBe("expired");
+    expect(queue.listPending("r1").length).toBe(0);
+
+    // Race test: approve() moves entry to inFlight, then signal aborts while execute() is running
+    const raceAc = new AbortController();
+    let finishExec!: () => void;
+    const execBarrier = new Promise<void>((resolve) => {
+      finishExec = resolve;
+    });
+    const raceApproval = queue.requestApproval({
+      repoId: "r1",
+      repoName: "Repo 1",
+      operation: "git_commit",
+      group: "commit",
+      summary: "Race test",
+      timeoutSec: 60,
+      signal: raceAc.signal,
+      execute: async () => {
+        await execBarrier;
+        return { summary: "executed", data: { ran: true } };
+      },
+    });
+    const raceId = queue.listPending("r1")[0]!.id;
+    const approvePromise = queue.approve(raceId);
+    raceAc.abort(new Error("late abort after approve"));
+    finishExec();
+    const [approveOut, raceResolution] = await Promise.all([approvePromise, raceApproval]);
+    expect(approveOut.ok).toBe(true);
+    expect(raceResolution.approved).toBe(true);
+    expect(raceResolution.status).toBe("executed");
+
+    // 9. git_commit under ask policy does not queue a dangling approval when aborted
+    let askCommitHandler: ((args: { paths: string[]; message: string }) => Promise<unknown>) | undefined;
+    const askRegistrar = ((name: string, _meta: unknown, handler: unknown) => {
+      if (name === "git_commit") askCommitHandler = handler as typeof askCommitHandler;
+      return {};
+    }) as unknown as ToolRegistrar;
+    const askAc = new AbortController();
+    askAc.abort(new Error("already aborted"));
+    const askQueue = new GitApprovalQueue();
+    registerGitWriteTools(
+      askRegistrar,
+      { repoId: "g2", root: gitRepo, allowWrite: true, allowShell: false, readOnly: false, profile: "standard" },
+      DEFAULT_CONFIG.limits,
+      {
+        requestId: "req-git-ask-abort",
+        signal: askAc.signal,
+        gitApprovals: askQueue,
+        getGitPolicy: async () => ({
+          ...DEFAULT_CONFIG.gitPolicy,
+          commit: "ask" as const,
+        }),
+      },
+    );
+    const askOut = (await askCommitHandler!({ paths: ["f.txt"], message: "aborted ask" })) as { isError?: boolean };
+    expect(askOut.isError).toBe(true);
+    expect(askQueue.listPending("g2").length).toBe(0);
+
+    // 10. Narrowed paired-limit validation and Number.isSafeInteger enforcement
+    expect(() => validateLimitsPatch({ runCmdWaitMs: 30_000, runCmdMaxWaitMs: 5_000 })).toThrow(/runCmdWaitMs/);
+    expect(() => validateLimitsPatch({ searchDefaultMaxResults: 6_000, searchAbsoluteMaxResults: 500 })).toThrow(/searchDefaultMaxResults/);
+    expect(() => validateLimitsPatch({ maxFileReadBytes: 1e20 })).toThrow(/safe integer/);
+    // Layered caps remain allowed per product rules:
+    expect(validateLimitsPatch({ maxManagedProcsPerRepo: 16, maxManagedProcsTotal: 8 }).limits.maxManagedProcsPerRepo).toBe(16);
+    expect(validateLimitsPatch({ steerMaxQueuedPerRepo: 30, steerMaxNotesPerRepo: 10 }).limits.steerMaxQueuedPerRepo).toBe(30);
   });
 });

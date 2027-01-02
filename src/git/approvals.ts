@@ -5,6 +5,7 @@ interface PendingApprovalEntry<T = unknown> {
   execute: () => Promise<{ summary: string; data: T }>;
   resolve: (outcome: ApprovalResolution<T>) => void;
   timer: ReturnType<typeof setTimeout>;
+  cleanupAbort?: () => void;
 }
 
 export interface ApprovalResolution<T = unknown> {
@@ -25,6 +26,7 @@ export interface RequestApprovalInput<T = unknown> {
   details?: Record<string, unknown>;
   timeoutSec: number;
   expectedPolicyRevision?: string;
+  signal?: AbortSignal;
   execute: () => Promise<{ summary: string; data: T }>;
 }
 
@@ -160,6 +162,19 @@ export class GitApprovalQueue {
       expiresAt: new Date(now + timeoutMs).toISOString(),
     };
 
+    if (input.signal?.aborted) {
+      record.status = "expired";
+      record.resolvedAt = new Date(now).toISOString();
+      record.error = "Approval cancelled: request aborted before queuing.";
+      this.pushHistory({ ...record });
+      return Promise.resolve({
+        approved: false,
+        status: "expired",
+        record: { ...record },
+        error: record.error,
+      });
+    }
+
     if (
       input.expectedPolicyRevision !== undefined &&
       input.expectedPolicyRevision !== this.getPolicyRevision(input.repoId)
@@ -190,10 +205,35 @@ export class GitApprovalQueue {
     }
 
     return new Promise<ApprovalResolution<T>>((resolve) => {
+      const onAbort = () => {
+        // Guard on pending map membership so an abort cannot race with approve()/reject() already taking ownership.
+        const entry = this.pending.get(id);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        this.pending.delete(id);
+        entry.cleanupAbort?.();
+        entry.record.status = "expired";
+        entry.record.resolvedAt = new Date().toISOString();
+        entry.record.error = "Approval cancelled: MCP request timed out or disconnected";
+        this.pushHistory({ ...entry.record });
+        this.emit();
+        entry.resolve({
+          approved: false,
+          status: "expired",
+          record: { ...entry.record },
+          error: entry.record.error,
+        });
+      };
+
+      const cleanupAbort = input.signal
+        ? () => input.signal!.removeEventListener("abort", onAbort)
+        : undefined;
+
       const timer = setTimeout(() => {
         const entry = this.pending.get(id);
         if (!entry) return;
         this.pending.delete(id);
+        entry.cleanupAbort?.();
         entry.record.status = "expired";
         entry.record.resolvedAt = new Date().toISOString();
         entry.record.error = `Approval timed out after ${Math.round(timeoutMs / 1000)}s`;
@@ -212,7 +252,11 @@ export class GitApprovalQueue {
         execute: input.execute as () => Promise<{ summary: string; data: unknown }>,
         resolve: resolve as (outcome: ApprovalResolution<unknown>) => void,
         timer,
+        ...(cleanupAbort ? { cleanupAbort } : {}),
       });
+      if (input.signal) {
+        input.signal.addEventListener("abort", onAbort, { once: true });
+      }
       this.emit();
     });
   }
@@ -230,6 +274,7 @@ export class GitApprovalQueue {
 
     clearTimeout(entry.timer);
     this.pending.delete(id);
+    entry.cleanupAbort?.();
     entry.record.status = "approved";
     this.inFlight.set(id, { ...entry.record });
     this.emit();
@@ -282,6 +327,7 @@ export class GitApprovalQueue {
 
     clearTimeout(entry.timer);
     this.pending.delete(id);
+    entry.cleanupAbort?.();
     entry.record.status = "rejected";
     entry.record.resolvedAt = new Date().toISOString();
     entry.record.error = reason?.trim() || "Rejected by user in GMcp Web UI";
@@ -308,6 +354,7 @@ export class GitApprovalQueue {
       if (repoId && entry.record.repoId !== repoId) continue;
       clearTimeout(entry.timer);
       this.pending.delete(id);
+      entry.cleanupAbort?.();
       entry.record.status = "rejected";
       entry.record.resolvedAt = new Date().toISOString();
       entry.record.error = reason;
@@ -331,6 +378,7 @@ export class GitApprovalQueue {
     for (const [id, entry] of this.pending.entries()) {
       clearTimeout(entry.timer);
       this.pending.delete(id);
+      entry.cleanupAbort?.();
       entry.record.status = "expired";
       entry.record.resolvedAt = new Date().toISOString();
       entry.record.error = "Server shutting down";
