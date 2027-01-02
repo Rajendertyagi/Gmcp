@@ -1,4 +1,11 @@
-import { gitPolicyPatchSchema, type GitPolicyOverride } from "../../git/types.ts";
+import {
+  computeRepoGitPolicyRevision,
+  DEFAULT_CONFIG,
+  GitPolicyValidationError,
+  PolicyConflictError,
+} from "../../config.ts";
+import { mergeGitPolicy } from "../../git/policy.ts";
+import { gitPolicyPatchSchema, gitPolicySchema, type GitPolicyOverride } from "../../git/types.ts";
 import { invalidateRepoSessions } from "../../mcp/transport.ts";
 import {
   checkRepoAvailability,
@@ -270,7 +277,8 @@ export class SqliteRepoRegistryStore {
   async setGitPolicyOverride(
     id: string,
     override: GitPolicyOverride | null,
-  ): Promise<{ found: boolean; registry: RepoRegistry }> {
+    opts?: { expectedRevision?: string; validateBounds?: boolean },
+  ): Promise<{ found: boolean; registry: RepoRegistry; revision?: string }> {
     const parsedOverride = override ? gitPolicyPatchSchema.parse(override) : undefined;
     const result = await this.db.withBusyRetry(() =>
       this.db.immediate(() => {
@@ -281,7 +289,55 @@ export class SqliteRepoRegistryStore {
         if (!row) {
           return { found: false, registry: this.readAllSync() };
         }
+
+        // Read authoritative global limits & gitPolicy inside the SAME BEGIN IMMEDIATE transaction
+        // for ACID serializability with concurrent POST /api/admin/config updates.
+        using settingsStmt = this.db.raw.prepare<{ key: string; value_json: string }, []>(
+          "SELECT key, value_json FROM settings WHERE key IN ('limits', 'gitPolicy')",
+        );
+        let minSec = DEFAULT_CONFIG.limits.approvalTimeoutMinSec;
+        let maxSec = DEFAULT_CONFIG.limits.approvalTimeoutMaxSec;
+        let globalPolicy = DEFAULT_CONFIG.gitPolicy;
+        for (const sRow of settingsStmt.all()) {
+          try {
+            const val = JSON.parse(sRow.value_json) as Record<string, unknown>;
+            if (sRow.key === "limits" && val && typeof val === "object") {
+              if (typeof val.approvalTimeoutMinSec === "number" && Number.isFinite(val.approvalTimeoutMinSec)) {
+                minSec = Math.max(1, Math.floor(val.approvalTimeoutMinSec));
+              }
+              if (typeof val.approvalTimeoutMaxSec === "number" && Number.isFinite(val.approvalTimeoutMaxSec)) {
+                maxSec = Math.max(minSec, Math.floor(val.approvalTimeoutMaxSec));
+              }
+            } else if (sRow.key === "gitPolicy") {
+              const parsedGlobal = gitPolicySchema.safeParse(val);
+              if (parsedGlobal.success) globalPolicy = parsedGlobal.data;
+            }
+          } catch {
+            // fall back to defaults if malformed
+          }
+        }
+        const bounds = { minSec, maxSec };
+
+        if (
+          opts?.validateBounds !== false &&
+          parsedOverride?.approvalTimeoutSec !== undefined &&
+          (parsedOverride.approvalTimeoutSec < minSec || parsedOverride.approvalTimeoutSec > maxSec)
+        ) {
+          throw new GitPolicyValidationError(
+            `approvalTimeoutSec (${parsedOverride.approvalTimeoutSec}s) must be between ${minSec} and ${maxSec} seconds.`,
+          );
+        }
+
         const current = this.parseAndAssertRow(row);
+        const currentRevision = computeRepoGitPolicyRevision(
+          current.gitPolicyOverride ?? null,
+          mergeGitPolicy(globalPolicy, current.gitPolicyOverride),
+          bounds,
+        );
+        if (opts?.expectedRevision !== undefined && opts.expectedRevision !== currentRevision) {
+          throw new PolicyConflictError(currentRevision);
+        }
+
         const nextEntry: RepoEntry = { ...current };
         if (parsedOverride && Object.keys(parsedOverride).length > 0) {
           nextEntry.gitPolicyOverride = parsedOverride;
@@ -293,7 +349,12 @@ export class SqliteRepoRegistryStore {
           "UPDATE repositories SET record_json = ? WHERE id = ?",
         );
         updateStmt.run(JSON.stringify(updated), id);
-        return { found: true, registry: this.readAllSync() };
+        const nextRevision = computeRepoGitPolicyRevision(
+          updated.gitPolicyOverride ?? null,
+          mergeGitPolicy(globalPolicy, updated.gitPolicyOverride),
+          bounds,
+        );
+        return { found: true, registry: this.readAllSync(), revision: nextRevision };
       }),
     );
 

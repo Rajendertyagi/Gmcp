@@ -21,6 +21,23 @@ export interface AuditQueryFilter {
   limit?: number;
 }
 
+export interface AuditQueryDetailedOptions {
+  maxLimit?: number;
+  maxScannedRows?: number;
+}
+
+export interface AuditQueryResult {
+  items: AuditEntry[];
+  appliedLimit: number;
+  hasMore: boolean;
+  truncatedByBytes: boolean;
+  oversizedSkippedCount: number;
+  searchIncomplete: boolean;
+  scanTruncated: boolean;
+  byteBudget: number;
+  scannedBytes: number;
+}
+
 export interface DailyAuditCount {
   date: string;
   ok: number;

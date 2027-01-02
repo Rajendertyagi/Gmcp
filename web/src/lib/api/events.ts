@@ -27,7 +27,8 @@ export type LiveGlobalEvent =
   | { type: "tool"; item: ToolEvent }
   | { type: "output"; item: OutputEventSummary }
   | { type: "diff"; item: DiffEventSummary }
-  | { type: "approvals"; items: GitApprovalRecord[] };
+  | { type: "approvals"; items: GitApprovalRecord[] }
+  | { type: "config"; scope: "global" | "repo_git_policy"; configRevision: string; repoId?: string; updatedAt: string };
 
 let sseStallTimeoutMs = 45_000;
 
@@ -188,9 +189,79 @@ export function subscribeRepoEvents(
   );
 }
 
+interface GlobalListener {
+  onEvent: (evt: LiveGlobalEvent) => void;
+  onStatus?: (connected: boolean) => void;
+}
+
+const globalListeners = new Set<GlobalListener>();
+let stopGlobalStream: (() => void) | null = null;
+let globalConnected = false;
+let globalLastSnapshot: Extract<LiveGlobalEvent, { type: "snapshot" }> | null = null;
+
 export function subscribeGlobalEvents(
   onEvent: (evt: LiveGlobalEvent) => void,
   onStatus?: (connected: boolean) => void,
 ): () => void {
-  return subscribeSseStream<LiveGlobalEvent>("/api/admin/events", onEvent, onStatus);
+  const listener: GlobalListener = { onEvent, onStatus };
+  globalListeners.add(listener);
+
+  if (!stopGlobalStream) {
+    stopGlobalStream = subscribeSseStream<LiveGlobalEvent>(
+      "/api/admin/events",
+      (evt) => {
+        if (evt.type === "snapshot") {
+          globalLastSnapshot = evt;
+        }
+        for (const l of Array.from(globalListeners)) {
+          try {
+            l.onEvent(evt);
+          } catch {
+            // isolate individual subscriber errors
+          }
+        }
+      },
+      (connected) => {
+        globalConnected = connected;
+        for (const l of Array.from(globalListeners)) {
+          try {
+            l.onStatus?.(connected);
+          } catch {
+            // isolate individual subscriber errors
+          }
+        }
+      },
+    );
+  } else {
+    if (onStatus) {
+      try {
+        onStatus(globalConnected);
+      } catch {
+        // ignore
+      }
+    }
+    if (globalLastSnapshot) {
+      const snapshot = globalLastSnapshot;
+      queueMicrotask(() => {
+        if (globalListeners.has(listener)) {
+          try {
+            listener.onEvent(snapshot);
+          } catch {
+            // ignore
+          }
+        }
+      });
+    }
+  }
+
+  return () => {
+    globalListeners.delete(listener);
+    if (globalListeners.size === 0 && stopGlobalStream) {
+      const stop = stopGlobalStream;
+      stopGlobalStream = null;
+      globalConnected = false;
+      globalLastSnapshot = null;
+      stop();
+    }
+  };
 }

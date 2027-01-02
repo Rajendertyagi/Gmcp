@@ -569,7 +569,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
 
   let triggerShutdown: (reason: string, exitCode?: number) => void = () => {};
 
-  const applyLiveLimits = async (next: typeof runtime.config, prev?: typeof runtime.config): Promise<void> => {
+  const applyLiveLimitsSync = (next: typeof runtime.config): void => {
     gitApprovals.updateLimits({
       maxPending: next.limits.gitApprovalMaxPending,
       maxHistory: next.limits.gitApprovalMaxHistory,
@@ -588,10 +588,25 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       initialDelayMs: next.limits.tunnelInitialDelayMs,
     });
     updateStatefulSweepInterval(next.limits.statefulSweepIntervalMs);
+  };
+
+  const pruneSnapshotsForLimits = async (next: typeof runtime.config, prev?: typeof runtime.config): Promise<void> => {
     if (!prev || next.limits.maxSnapshotsPerRepo < prev.limits.maxSnapshotsPerRepo) {
       await maintenance.runDbOperation(() => runtime.stores.snapshots.pruneAllRepos());
     }
   };
+
+  const applyLiveLimits = async (next: typeof runtime.config, prev?: typeof runtime.config): Promise<void> => {
+    applyLiveLimitsSync(next);
+    await pruneSnapshotsForLimits(next, prev);
+  };
+
+  // Broadcast SSE config invalidation on EVERY committed configStore.update (config, gitPolicy, tool toggle, tunnel).
+  runtime.configStore.onChanged((configRevision) => {
+    if (runtime.isReady) {
+      runtime.stores.events.notifyConfigChanged({ scope: "global", configRevision });
+    }
+  });
 
   // Live-getter route dependencies: EVERY handler reads runtime.stores.* dynamically so
   // database restores and factory resets NEVER leave stale store references anywhere.
@@ -646,7 +661,8 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       instanceId,
       dataDir,
       getPublicBaseUrl,
-      onConfigUpdated: (saved, prev) => applyLiveLimits(saved, prev),
+      onConfigUpdatedSync: (saved) => applyLiveLimitsSync(saved),
+      onConfigPrune: (saved, prev) => pruneSnapshotsForLimits(saved, prev),
     }) as Record<string, RouteMapEntry>,
     UNGATED_ADMIN_PATHS,
   );
@@ -676,6 +692,10 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
         if (runtime.isReady) {
           await maintenance.runDbOperation(() => runtime.reloadConfigFromStorage());
           await applyLiveLimits(runtime.config);
+          runtime.stores.events.notifyConfigChanged({
+            scope: "global",
+            configRevision: runtime.configStore.getRevision(),
+          });
         }
       },
       version: VERSION,

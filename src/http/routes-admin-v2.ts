@@ -37,6 +37,10 @@ export function createAdminV2Routes(deps: AdminV2Deps): RouteMap {
     get audit() {
       return deps.audit;
     },
+    get events() {
+      return deps.events;
+    },
+    ...(deps.shutdownSignal ? { shutdownSignal: deps.shutdownSignal } : {}),
     ...(deps.gitService ? { gitService: deps.gitService } : {}),
     ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),
     guard,

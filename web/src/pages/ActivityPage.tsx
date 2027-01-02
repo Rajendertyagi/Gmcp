@@ -21,6 +21,7 @@ import {
   api,
   subscribeGlobalEvents,
   type ActiveCall,
+  type ActivityQueryResponse,
   type AdminState,
   type AuditItem,
   type DiffEvent,
@@ -98,6 +99,19 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
 
   // Persistent audit.jsonl history tab
   const [historyItems, setHistoryItems] = useState<AuditItem[]>([]);
+  const [historyMeta, setHistoryMeta] = useState<{
+    hasMore: boolean;
+    truncatedByBytes: boolean;
+    oversizedSkippedCount: number;
+    searchIncomplete: boolean;
+    scanTruncated: boolean;
+  }>({
+    hasMore: false,
+    truncatedByBytes: false,
+    oversizedSkippedCount: 0,
+    searchIncomplete: false,
+    scanTruncated: false,
+  });
   const [rawLog, setRawLog] = useState("");
   const [clearOpen, setClearOpen] = useState(false);
   const [revertTarget, setRevertTarget] = useState<DiffEventSummary | null>(null);
@@ -149,11 +163,18 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
       if (query.trim()) qs.set("q", query.trim());
       qs.set("limit", String(activityPageLimit));
       const [act, raw] = await Promise.all([
-        api<{ items: AuditItem[] }>(`/api/admin/activity?${qs.toString()}`),
+        api<ActivityQueryResponse>(`/api/admin/activity?${qs.toString()}`),
         api<{ tail: string }>("/api/admin/logs"),
       ]);
       if (seq !== historyReqSeqRef.current) return;
       setHistoryItems(act.items);
+      setHistoryMeta({
+        hasMore: Boolean(act.hasMore),
+        truncatedByBytes: Boolean(act.truncatedByBytes),
+        oversizedSkippedCount: act.oversizedSkippedCount ?? 0,
+        searchIncomplete: Boolean(act.searchIncomplete),
+        scanTruncated: Boolean(act.scanTruncated),
+      });
       setRawLog(raw.tail);
     } catch (err) {
       if (seq !== historyReqSeqRef.current) return;
@@ -721,6 +742,24 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
             </pre>
           </Card>
         ) : (
+          <div className="space-y-2">
+            {historyMeta.searchIncomplete || historyMeta.oversizedSkippedCount > 0 || historyMeta.truncatedByBytes || historyMeta.scanTruncated ? (
+              <div className="rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">
+                {[ 
+                  historyMeta.searchIncomplete
+                    ? `Search results may be incomplete because ${historyMeta.oversizedSkippedCount} oversized audit record(s) could not be scanned.`
+                    : historyMeta.oversizedSkippedCount > 0
+                      ? `Skipped ${historyMeta.oversizedSkippedCount} oversized audit record(s) that exceeded the byte budget.`
+                      : null,
+                  historyMeta.truncatedByBytes
+                    ? "Results were truncated to stay within the audit byte budget."
+                    : null,
+                  historyMeta.scanTruncated
+                    ? "Scan limit reached while filtering history; narrow filters to see older matches."
+                    : null,
+                ].filter(Boolean).join(" ")}
+              </div>
+            ) : null}
           <Card className="overflow-hidden">
             <div className="overflow-x-auto">
               <Table>
@@ -832,6 +871,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
               </Table>
             </div>
           </Card>
+          </div>
         )
       ) : null}
 

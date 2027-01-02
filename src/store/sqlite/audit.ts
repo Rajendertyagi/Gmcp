@@ -1,6 +1,8 @@
 import type {
   AuditEntry,
+  AuditQueryDetailedOptions,
   AuditQueryFilter,
+  AuditQueryResult,
   DailyAuditCount,
   DailyAuditCountsResult,
 } from "../../security/audit.ts";
@@ -221,31 +223,115 @@ export class SqliteAuditLog {
    */
   async query(filter: AuditQueryFilter = {}, maxReadBytes = 524_288): Promise<AuditEntry[]> {
     const readBudget = Math.max(0, Math.trunc(maxReadBytes));
+    const limit = Math.max(1, Math.min(filter.limit ?? 200, 2_000));
     if (readBudget === 0) return [];
     const gen = this.readCurrentGenerationSync();
-    const limit = Math.max(1, Math.min(filter.limit ?? 200, 2000));
     const q = filter.q?.trim().toLowerCase() ?? "";
-
-    using stmt = this.db.raw.prepare<
-      { generation: number; repo_id: string | null; tool: string | null; ok: number | null; record_json: string; byte_size: number },
-      []
-    >(
-      "SELECT generation, repo_id, tool, ok, record_json, byte_size FROM audit_events ORDER BY seq DESC",
-    );
-
-    const items: AuditEntry[] = [];
+    const out: AuditEntry[] = [];
     let readBytes = 0;
-    for (const row of stmt.iterate()) {
-      if (row.generation < gen) break;
-      if (row.generation !== gen) continue;
+
+    using stmt = this.db.raw.prepare<{ byte_size: number; record_json: string }, [number]>(
+      "SELECT byte_size, record_json FROM audit_events WHERE generation = ? ORDER BY seq DESC",
+    );
+    for (const row of stmt.iterate(gen)) {
       if (readBytes + row.byte_size > readBudget) {
         break;
       }
       readBytes += row.byte_size;
+      const parsed = JSON.parse(row.record_json) as AuditEntry;
+      if (filter.repoId && parsed.repoId !== filter.repoId) continue;
+      if (filter.tool && parsed.tool !== filter.tool) continue;
+      if (filter.ok !== undefined && parsed.ok !== filter.ok) continue;
+      if (q) {
+        const hay =
+          `${parsed.tool ?? ""} ${parsed.repoId ?? ""} ${parsed.summary ?? ""} ${parsed.error ?? ""} ${parsed.requestId ?? ""}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      out.push(parsed);
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
 
-      if (filter.repoId && row.repo_id !== filter.repoId) continue;
-      if (filter.tool && row.tool !== filter.tool) continue;
-      if (filter.ok !== undefined && (row.ok === 1) !== filter.ok) continue;
+  /**
+   * Queries the trailing `maxReadBytes` window of the current audit generation in reverse
+   * append order (`seq DESC`) with explicit byte-budget, oversized-record, and row-scan bounds.
+   */
+  async queryDetailed(
+    filter: AuditQueryFilter = {},
+    maxReadBytes = 524_288,
+    opts: AuditQueryDetailedOptions = {},
+  ): Promise<AuditQueryResult> {
+    const readBudget = Math.max(0, Math.trunc(maxReadBytes));
+    const maxLimit = Math.max(1, Math.trunc(opts.maxLimit ?? 10_000));
+    const requestedLimit = filter.limit ?? 200;
+    const limit = Math.max(1, Math.min(Math.trunc(requestedLimit), maxLimit));
+    const maxScannedRows = Math.max(
+      limit + 1,
+      Math.trunc(opts.maxScannedRows ?? Math.min(Math.max(limit * 10, 5_000), 25_000)),
+    );
+
+    if (readBudget === 0) {
+      return {
+        items: [],
+        appliedLimit: limit,
+        hasMore: false,
+        truncatedByBytes: false,
+        oversizedSkippedCount: 0,
+        searchIncomplete: false,
+        scanTruncated: false,
+        byteBudget: 0,
+        scannedBytes: 0,
+      };
+    }
+
+    const gen = this.readCurrentGenerationSync();
+    const q = filter.q?.trim().toLowerCase() ?? "";
+
+    const whereClauses: string[] = ["generation = ?"];
+    const params: Array<string | number> = [readBudget, gen];
+    if (filter.repoId) {
+      whereClauses.push("repo_id = ?");
+      params.push(filter.repoId);
+    }
+    if (filter.tool) {
+      whereClauses.push("tool = ?");
+      params.push(filter.tool);
+    }
+    if (filter.ok !== undefined) {
+      whereClauses.push("ok = ?");
+      params.push(filter.ok ? 1 : 0);
+    }
+
+    const sql = `SELECT byte_size, CASE WHEN byte_size <= ? THEN record_json ELSE NULL END AS record_json FROM audit_events WHERE ${whereClauses.join(" AND ")} ORDER BY seq DESC`;
+    using stmt = this.db.raw.prepare<{ byte_size: number; record_json: string | null }, Array<string | number>>(sql);
+
+    const items: AuditEntry[] = [];
+    let scannedBytes = 0;
+    let scannedRows = 0;
+    let hasMore = false;
+    let truncatedByBytes = false;
+    let oversizedSkippedCount = 0;
+    let scanTruncated = false;
+
+    for (const row of stmt.iterate(...params)) {
+      if (scannedRows >= maxScannedRows) {
+        scanTruncated = true;
+        break;
+      }
+      scannedRows += 1;
+
+      if (row.byte_size > readBudget || row.record_json === null) {
+        oversizedSkippedCount += 1;
+        truncatedByBytes = true;
+        continue;
+      }
+
+      if (scannedBytes + row.byte_size > readBudget) {
+        truncatedByBytes = true;
+        break;
+      }
+      scannedBytes += row.byte_size;
 
       const parsed = JSON.parse(row.record_json) as AuditEntry;
       if (q) {
@@ -254,11 +340,25 @@ export class SqliteAuditLog {
         if (!hay.includes(q)) continue;
       }
 
-      items.push(parsed);
-      if (items.length >= limit) break;
+      if (items.length < limit) {
+        items.push(parsed);
+      } else {
+        hasMore = true;
+        break;
+      }
     }
 
-    return items;
+    return {
+      items,
+      appliedLimit: limit,
+      hasMore,
+      truncatedByBytes,
+      oversizedSkippedCount,
+      searchIncomplete: Boolean(q) && oversizedSkippedCount > 0,
+      scanTruncated,
+      byteBudget: readBudget,
+      scannedBytes,
+    };
   }
   /**
    * Read-only aggregation of daily ok/fail counts across current and previous generation

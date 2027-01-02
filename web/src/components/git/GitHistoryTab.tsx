@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -29,6 +29,10 @@ export function GitHistoryTab({ repoId, onOpenFile, pageSize = 30 }: GitHistoryT
   const [hasMore, setHasMore] = useState(false);
   const [cursor, setCursor] = useState<string | undefined>(undefined);
   const [rangeFilter, setRangeFilter] = useState("");
+  const [truncatedByBytes, setTruncatedByBytes] = useState(false);
+  const [recordTruncated, setRecordTruncated] = useState(false);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const pinnedHeadRef = useRef<string | undefined>(undefined);
   const [expandedCommits, setExpandedCommits] = useState<
     Record<string, { loading: boolean; files: GitCommitFile[]; error?: string }>
   >({});
@@ -39,17 +43,36 @@ export function GitHistoryTab({ repoId, onOpenFile, pageSize = 30 }: GitHistoryT
   const loadLog = useCallback(
     async (opts: { append?: boolean; nextCursor?: string } = {}) => {
       setLoading(true);
+      setPageError(null);
+      const manualRange = rangeFilter.trim() || undefined;
+      if (!opts.append) {
+        pinnedHeadRef.current = undefined;
+      }
+      const effectiveRange = manualRange ?? (opts.append ? pinnedHeadRef.current : undefined);
       try {
         const res = await fetchRepoGitLog(repoId, {
           limit: effectivePageSize,
           cursor: opts.nextCursor,
-          range: rangeFilter.trim() || undefined,
+          range: effectiveRange,
         });
-        setCommits((prev) => (opts.append ? [...prev, ...(res.commits ?? [])] : (res.commits ?? [])));
+        const incoming = res.commits ?? [];
+        if (!opts.append && !manualRange && incoming.length > 0) {
+          pinnedHeadRef.current = incoming[0]!.hash;
+        }
+        setCommits((prev) => {
+          if (!opts.append) return incoming;
+          const seen = new Set(prev.map((c) => c.hash));
+          const unique = incoming.filter((c) => !seen.has(c.hash));
+          return [...prev, ...unique];
+        });
         setHasMore(Boolean(res.truncated && res.nextCursor));
         setCursor(res.nextCursor);
+        setTruncatedByBytes(Boolean(res.truncatedByBytes));
+        setRecordTruncated(Boolean(res.recordTruncated));
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Failed to load commit history");
+        const msg = err instanceof Error ? err.message : "Failed to load commit history";
+        setPageError(msg);
+        toast.error(msg);
       } finally {
         setLoading(false);
       }
@@ -147,6 +170,21 @@ export function GitHistoryTab({ repoId, onOpenFile, pageSize = 30 }: GitHistoryT
           <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
         </Button>
       </div>
+
+      {pageError ? (
+        <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          {pageError}
+        </div>
+      ) : null}
+
+      {truncatedByBytes || recordTruncated ? (
+        <div className="rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">
+          {truncatedByBytes
+            ? "This page was capped to stay within the Git output byte budget. Load more to continue." : null}
+          {truncatedByBytes && recordTruncated ? " " : null}
+          {recordTruncated ? "One or more long commit metadata fields were truncated for display." : null}
+        </div>
+      ) : null}
 
       {loading && commits.length === 0 ? (
         <div className="space-y-2">

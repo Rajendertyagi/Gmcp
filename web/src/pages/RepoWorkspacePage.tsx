@@ -266,12 +266,14 @@ export function RepoWorkspacePage({
                 selectedGitChange={files.selectedGitChange}
                 editStateKey={files.selectedFile ? files.getEditStateKey(files.selectedFile) : undefined}
                 onSave={(nextContent, editEpoch) => files.saveSelectedFile(nextContent, editEpoch)}
-                onReload={(relPath) => files.openFilePath(relPath, { force: true })}
+                onReload={(relPath) => files.openFilePath(relPath)}
                 onDirtyChange={files.setFileDirty}
                 onEditRevision={files.handleEditRevision}
                 onViewDiff={openGitDiffFor}
                 onCloseFile={files.closeSelectedFile}
                 maxEditableFileBytes={state?.config.limits.maxEditableFileBytes}
+                maxFileWriteBytes={state?.config.limits.maxFileWriteBytes}
+                maxJsonBodyBytes={state?.config.limits.maxJsonBodyBytes}
               />
             ) : null}
 

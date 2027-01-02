@@ -200,6 +200,7 @@ export interface AdminState {
   dataDir: string;
   auditPath: string;
   mcpTransportMode: "stateless" | "stateful";
+  configRevision?: string;
   config: AppConfig;
   limitSpecs?: LimitSpec[];
   repos: RepoRuntime[];
@@ -337,6 +338,7 @@ export interface GlobalEventsSnapshot {
   outputs: OutputEventSummary[];
   diffs: DiffEventSummary[];
   meta?: EventHistoryMeta;
+  configRevision?: string;
 }
 
 export interface AuditItem {
@@ -349,6 +351,17 @@ export interface AuditItem {
   ok: boolean;
   durationMs?: number;
   error?: string;
+}
+
+export interface ActivityQueryResponse {
+  ok: boolean;
+  items: AuditItem[];
+  appliedLimit?: number;
+  hasMore?: boolean;
+  truncatedByBytes?: boolean;
+  oversizedSkippedCount?: number;
+  searchIncomplete?: boolean;
+  scanTruncated?: boolean;
 }
 
 export interface WatchdogStatus {

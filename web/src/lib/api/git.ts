@@ -58,6 +58,8 @@ export interface GitLogResponse {
   isGit: boolean;
   count: number;
   truncated: boolean;
+  truncatedByBytes?: boolean;
+  recordTruncated?: boolean;
   nextCursor?: string;
   commits: GitLogCommit[];
 }
@@ -260,12 +262,28 @@ export interface GitActionResult {
   error?: string;
 }
 
+export interface ApprovalTimeoutBounds {
+  minSec: number;
+  maxSec: number;
+}
+
+export interface GlobalGitPolicyResponse {
+  ok: boolean;
+  policy: GitPolicyConfig;
+  revision: string;
+  effectiveApprovalTimeoutSec: number;
+  approvalTimeoutBounds: ApprovalTimeoutBounds;
+}
+
 export interface RepoGitPolicyResponse {
   ok: boolean;
   repoId: string;
   globalPolicy: GitPolicyConfig;
   override: GitPolicyOverride | null;
   effectivePolicy: GitPolicyConfig;
+  revision: string;
+  effectiveApprovalTimeoutSec: number;
+  approvalTimeoutBounds: ApprovalTimeoutBounds;
 }
 
 export interface GitCompareResponse {
@@ -342,16 +360,20 @@ export function fetchRepoGitRangeDiff(
   );
 }
 
-export function fetchGlobalGitPolicy(): Promise<{ ok: boolean; policy: GitPolicyConfig }> {
-  return api<{ ok: boolean; policy: GitPolicyConfig }>("/api/admin/git/policy");
+export function fetchGlobalGitPolicy(): Promise<GlobalGitPolicyResponse> {
+  return api<GlobalGitPolicyResponse>("/api/admin/git/policy");
 }
 
 export function updateGlobalGitPolicy(
   patch: GitPolicyOverride,
-): Promise<{ ok: boolean; policy: GitPolicyConfig }> {
-  return api<{ ok: boolean; policy: GitPolicyConfig }>("/api/admin/git/policy", {
+  expectedRevision?: string,
+): Promise<GlobalGitPolicyResponse> {
+  return api<GlobalGitPolicyResponse>("/api/admin/git/policy", {
     method: "POST",
-    body: JSON.stringify(patch),
+    body: JSON.stringify({
+      ...patch,
+      ...(expectedRevision ? { expectedRevision } : {}),
+    }),
   });
 }
 
@@ -362,10 +384,14 @@ export function fetchRepoGitPolicy(repoId: string): Promise<RepoGitPolicyRespons
 export function updateRepoGitPolicy(
   repoId: string,
   override: GitPolicyOverride | null,
+  expectedRevision?: string,
 ): Promise<RepoGitPolicyResponse> {
   return api<RepoGitPolicyResponse>(`/api/admin/repos/${encodeURIComponent(repoId)}/git/policy`, {
     method: "POST",
-    body: JSON.stringify({ override }),
+    body: JSON.stringify({
+      override,
+      ...(expectedRevision ? { expectedRevision } : {}),
+    }),
   });
 }
 

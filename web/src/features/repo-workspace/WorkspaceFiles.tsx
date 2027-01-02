@@ -57,6 +57,8 @@ export interface WorkspaceFilesProps {
   onViewDiff: (relPath: string) => void;
   onCloseFile: () => void;
   maxEditableFileBytes?: number;
+  maxFileWriteBytes?: number;
+  maxJsonBodyBytes?: number;
 }
 
 export function WorkspaceFiles({
@@ -72,10 +74,17 @@ export function WorkspaceFiles({
   onViewDiff,
   onCloseFile,
   maxEditableFileBytes = 524_288,
+  maxFileWriteBytes,
+  maxJsonBodyBytes,
 }: WorkspaceFilesProps) {
   const effectiveMaxEditableBytes =
     Number.isFinite(maxEditableFileBytes) && maxEditableFileBytes > 0 ? maxEditableFileBytes : 524_288;
-  if (fileLoading) {
+  const effectiveSaveLimitBytes =
+    typeof maxFileWriteBytes === "number" && Number.isFinite(maxFileWriteBytes) && maxFileWriteBytes > 0
+      ? Math.min(effectiveMaxEditableBytes, maxFileWriteBytes)
+      : effectiveMaxEditableBytes;
+
+  if (!selectedFile && fileLoading) {
     return (
       <div className="space-y-2 rounded-lg border border-border bg-background p-4">
         <Skeleton className="h-5 w-1/3" />
@@ -97,30 +106,43 @@ export function WorkspaceFiles({
   }
 
   return (
-    <FileViewer
-      path={selectedFile.path}
-      size={selectedFile.size}
-      content={selectedFile.content}
-      loadVersion={selectedFile.loadVersion}
-      editStateKey={editStateKey}
-      isBinary={selectedFile.isBinary}
-      readOnlyReason={
-        repo.pausedWrites
-          ? "Writes paused"
-          : !repo.allowWrite
-            ? "Read-only repo"
-            : selectedFile.size > effectiveMaxEditableBytes
-              ? `File > ${fmtBytes(effectiveMaxEditableBytes)}`
-              : null
-      }
-      gitChange={selectedGitChange}
-      onSave={onSave}
-      onReload={() => onReload(selectedFile.path)}
-      onDirtyChange={onDirtyChange}
-      onEditRevision={onEditRevision}
-      onViewDiff={selectedGitChange ? () => onViewDiff(selectedFile.path) : undefined}
-      onClose={onCloseFile}
-    />
+    <div className="relative h-full">
+      <FileViewer
+        path={selectedFile.path}
+        size={selectedFile.size}
+        content={selectedFile.content}
+        loadVersion={selectedFile.loadVersion}
+        editStateKey={editStateKey}
+        isBinary={selectedFile.isBinary}
+        maxSaveBytes={effectiveSaveLimitBytes}
+        maxJsonBodyBytes={maxJsonBodyBytes}
+        readOnlyReason={
+          repo.pausedWrites
+            ? "Writes paused"
+            : !repo.allowWrite
+              ? "Read-only repo"
+              : selectedFile.size > effectiveSaveLimitBytes
+                ? `File > ${fmtBytes(effectiveSaveLimitBytes)}`
+                : null
+        }
+        gitChange={selectedGitChange}
+        onSave={onSave}
+        onReload={() => onReload(selectedFile.path)}
+        onDirtyChange={onDirtyChange}
+        onEditRevision={onEditRevision}
+        onViewDiff={selectedGitChange ? () => onViewDiff(selectedFile.path) : undefined}
+        onClose={onCloseFile}
+      />
+      {fileLoading ? (
+        <div
+          className="pointer-events-none absolute top-11 right-3 rounded-md border border-border bg-background/90 px-2.5 py-1 text-xs text-muted-foreground shadow-sm backdrop-blur-xs"
+          role="status"
+          aria-live="polite"
+        >
+          Loading file…
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -153,7 +175,9 @@ export function WorkspaceFileDialogs({
         description={
           discardConfirm?.kind === "open"
             ? `You have unsaved edits in ${selectedPath ?? "this file"}. Discard them and open ${discardConfirm.path}?`
-            : `You have unsaved edits in ${selectedPath ?? "this file"}. Discard them and close?`
+            : discardConfirm?.kind === "reload"
+              ? `You have unsaved edits in ${selectedPath ?? "this file"}. Discard them and reload from disk?`
+              : `You have unsaved edits in ${selectedPath ?? "this file"}. Discard them and close?`
         }
         confirmLabel="Discard"
         destructive

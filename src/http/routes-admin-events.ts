@@ -1,5 +1,6 @@
 import type { RepoLiveSummaryMessage, GlobalLiveMessage } from "../mcp/events.ts";
 import { json, param, type AdminV2Context, type BunServer, type RouteMap } from "./admin-v2-shared.ts";
+import { parsePositiveIntQueryParam } from "./query-params.ts";
 
 export function createAdminEventsRoutes(ctx: AdminV2Context): RouteMap {
   const activity = async (req: Request): Promise<Response> => {
@@ -17,31 +18,56 @@ export function createAdminEventsRoutes(ctx: AdminV2Context): RouteMap {
       ctx.deps.config.limits.uiOverviewActivityLimit,
       ctx.deps.config.limits.uiActivityPageLimit,
     );
-    const limitParam = url.searchParams.get("limit");
-    const limitRaw = limitParam !== null ? Number(limitParam) : defaultLimit;
-    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), maxLimit) : defaultLimit;
+    const parsedLimit = parsePositiveIntQueryParam(url.searchParams.get("limit"), {
+      name: "limit",
+      defaultValue: defaultLimit,
+      max: maxLimit,
+    });
+    if (!parsedLimit.ok) {
+      return json({ ok: false, error: parsedLimit.error }, 400);
+    }
+    const limit = parsedLimit.value;
 
     const tzRaw = Number(url.searchParams.get("tzOffsetMinutes") ?? "0");
     const tzOffsetMinutes = Number.isFinite(tzRaw) ? tzRaw : 0;
     const daysRaw = Number(url.searchParams.get("days") ?? "7");
     const days = Number.isFinite(daysRaw) && daysRaw > 0 ? Math.min(31, Math.trunc(daysRaw)) : 7;
 
-    const [items, daily] = await Promise.all([
-      ctx.deps.audit.query(
-        {
-          ...(repoId ? { repoId } : {}),
-          ...(tool ? { tool } : {}),
-          ...(ok !== undefined ? { ok } : {}),
-          ...(q ? { q } : {}),
-          limit,
-        },
-        Math.max(ctx.deps.config.limits.maxLogTailBytes, 524_288),
-      ),
+    const filter = {
+      ...(repoId ? { repoId } : {}),
+      ...(tool ? { tool } : {}),
+      ...(ok !== undefined ? { ok } : {}),
+      ...(q ? { q } : {}),
+      limit,
+    };
+    const byteBudget = Math.max(ctx.deps.config.limits.maxLogTailBytes, 524_288);
+    const [auditResult, daily] = await Promise.all([
+      typeof ctx.deps.audit.queryDetailed === "function"
+        ? ctx.deps.audit.queryDetailed(filter, byteBudget, { maxLimit })
+        : ctx.deps.audit.query(filter, byteBudget).then((items) => ({
+            items,
+            appliedLimit: limit,
+            hasMore: false,
+            truncatedByBytes: false,
+            oversizedSkippedCount: 0,
+            searchIncomplete: false,
+            scanTruncated: false,
+            byteBudget,
+            scannedBytes: 0,
+          })),
       ctx.deps.audit.dailyCounts(days, tzOffsetMinutes),
     ]);
     return json({
       ok: true,
-      items,
+      items: auditResult.items,
+      appliedLimit: auditResult.appliedLimit,
+      hasMore: auditResult.hasMore,
+      truncatedByBytes: auditResult.truncatedByBytes,
+      oversizedSkippedCount: auditResult.oversizedSkippedCount,
+      searchIncomplete: auditResult.searchIncomplete,
+      scanTruncated: auditResult.scanTruncated,
+      byteBudget: auditResult.byteBudget,
+      scannedBytes: auditResult.scannedBytes,
       recentLive: ctx.deps.events.getGlobalRecentTools(10),
       dailyCounts: daily.days,
       auditCoverage: {
@@ -170,6 +196,7 @@ export function createAdminEventsRoutes(ctx: AdminV2Context): RouteMap {
       () => ({
         type: "snapshot",
         ...ctx.deps.events.getGlobalSnapshot(),
+        ...(ctx.deps.configStore?.getRevision ? { configRevision: ctx.deps.configStore.getRevision() } : {}),
         ...(ctx.deps.gitApprovals ? { approvals: ctx.deps.gitApprovals.listPending() } : {}),
       }),
       (send) => {

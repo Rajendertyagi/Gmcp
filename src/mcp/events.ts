@@ -110,7 +110,14 @@ export type GlobalLiveMessage =
   | { type: "active"; active: ActiveCall[] }
   | { type: "tool"; item: ToolEvent }
   | { type: "output"; item: OutputEventSummary }
-  | { type: "diff"; item: DiffEventSummary };
+  | { type: "diff"; item: DiffEventSummary }
+  | {
+      type: "config";
+      scope: "global" | "repo_git_policy";
+      configRevision: string;
+      repoId?: string;
+      updatedAt: string;
+    };
 
 export interface EventHistoryPolicy {
   retentionDays: number;

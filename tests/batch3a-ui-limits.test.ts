@@ -70,7 +70,8 @@ describe("Batch 3A: Backend routes honor live UI-consumed limits without hardcod
     const blockedGet = await fetch(`${srv.url}/api/admin/repos/r1/file?path=big.txt`, { headers });
     expect(blockedGet.status).toBe(413);
 
-    // 2. Raise maxEditableFileBytes to 1 MiB live (even with a smaller maxFileWriteBytes of 256 KiB)
+    // 2. Raise maxEditableFileBytes to 1 MiB live while maxFileWriteBytes is smaller (256 KiB).
+    //    Global maxFileWriteBytes MUST NOT be bypassed by maxEditableFileBytes.
     const patchRes = await fetch(`${srv.url}/api/admin/config`, {
       method: "POST",
       headers,
@@ -86,7 +87,7 @@ describe("Batch 3A: Backend routes honor live UI-consumed limits without hardcod
     expect(patchJson.ok).toBe(true);
     expect(patchJson.restartRequired).toBe(false);
 
-    // 3. GET /file now loads the 700 KiB file cleanly
+    // 3. GET /file loads the 700 KiB file cleanly (within maxFileReadBytes & maxEditableFileBytes)
     const okGet = await fetch(`${srv.url}/api/admin/repos/r1/file?path=big.txt`, { headers });
     expect(okGet.status).toBe(200);
     const okGetJson = (await okGet.json()) as { ok: boolean; sha256: string; content: string; size: number };
@@ -94,8 +95,27 @@ describe("Batch 3A: Backend routes honor live UI-consumed limits without hardcod
     expect(okGetJson.size).toBe(700 * 1024);
     expect(okGetJson.content.length).toBe(700 * 1024);
 
-    // 4. POST /file saves the 700 KiB file cleanly (honoring maxEditableFileBytes even when > maxFileWriteBytes)
+    // 4. POST /file rejects 700 KiB save with 413 because global maxFileWriteBytes (256 KiB) is binding
     const updatedContent = `updated:${"b".repeat(700 * 1024)}`;
+    const blockedSave = await fetch(`${srv.url}/api/admin/repos/r1/file`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        path: "big.txt",
+        content: updatedContent,
+        expectedSha256: okGetJson.sha256,
+      }),
+    });
+    expect(blockedSave.status).toBe(413);
+    expect(await readFile(path.join(repoDir, "big.txt"), "utf8")).toBe(bigContent);
+
+    // 5. Raising maxFileWriteBytes to 1 MiB allows the 700 KiB save cleanly
+    const raiseWriteRes = await fetch(`${srv.url}/api/admin/config`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ limits: { maxFileWriteBytes: 1_048_576 } }),
+    });
+    expect(raiseWriteRes.status).toBe(200);
     const saveRes = await fetch(`${srv.url}/api/admin/repos/r1/file`, {
       method: "POST",
       headers,
@@ -108,11 +128,44 @@ describe("Batch 3A: Backend routes honor live UI-consumed limits without hardcod
     expect(saveRes.status).toBe(200);
     expect(await readFile(path.join(repoDir, "big.txt"), "utf8")).toBe(updatedContent);
 
-    // 5. Lowering maxEditableFileBytes to 64 KiB still preserves 512 KiB read-only preview on GET /file
+    // 6. UTF-16LE + BOM + CRLF actual encoded byte check (character length < limit, encoded bytes > limit)
+    const utf16Path = path.join(repoDir, "utf16.txt");
+    const utf16Init = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("hello\r\n", "utf16le")]);
+    await writeFile(utf16Path, utf16Init);
+    await fetch(`${srv.url}/api/admin/config`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ limits: { maxEditableFileBytes: 4_096, maxFileWriteBytes: 4_096, maxJsonBodyBytes: 65_536 } }),
+    });
+    const utf16Get = await fetch(`${srv.url}/api/admin/repos/r1/file?path=utf16.txt`, { headers });
+    expect(utf16Get.status).toBe(200);
+    const utf16Json = (await utf16Get.json()) as { sha256: string };
+    // 2,500 ASCII chars = 5,002 bytes in UTF-16LE with BOM (> 4,096 B)
+    const utf16Save = await fetch(`${srv.url}/api/admin/repos/r1/file`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ path: "utf16.txt", content: "x".repeat(2_500), expectedSha256: utf16Json.sha256 }),
+    });
+    expect(utf16Save.status).toBe(413);
+
+    // 7. JSON escaping expansion triggers 413 against maxJsonBodyBytes even when raw content is smaller
+    await fetch(`${srv.url}/api/admin/config`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ limits: { maxEditableFileBytes: 65_536, maxFileWriteBytes: 65_536, maxJsonBodyBytes: 4_096 } }),
+    });
+    const escapedSave = await fetch(`${srv.url}/api/admin/repos/r1/file`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ path: "medium.txt", content: "\u0001".repeat(1_000), force: true }),
+    });
+    expect(escapedSave.status).toBe(413);
+
+    // 8. Lowering maxEditableFileBytes to 64 KiB still preserves 512 KiB read-only preview on GET /file
     const lowerRes = await fetch(`${srv.url}/api/admin/config`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ limits: { maxEditableFileBytes: 65_536 } }),
+      body: JSON.stringify({ limits: { maxEditableFileBytes: 65_536, maxJsonBodyBytes: 2_097_152 } }),
     });
     expect(lowerRes.status).toBe(200);
     const mediumGet = await fetch(`${srv.url}/api/admin/repos/r1/file?path=medium.txt`, { headers });
@@ -198,6 +251,68 @@ describe("Batch 3A: Backend routes honor live UI-consumed limits without hardcod
     expect(defaultRes.status).toBe(200);
     const defaultJson = (await defaultRes.json()) as { ok: boolean; items: unknown[] };
     expect(defaultJson.items.length).toBe(120);
+
+    // 5. Reject fractional / invalid limit with 400
+    const badLimit = await fetch(`${srv.url}/api/admin/activity?limit=0.5`, { headers });
+    expect(badLimit.status).toBe(400);
+
+    // 6. Seed > 2,000 rows + 1 oversized row (> 512 KiB) and verify >2,000 ceiling + oversized skip + searchIncomplete
+    rt.stores.db.immediate(() => {
+      const stmt = rt.stores.db.raw.prepare(
+        "INSERT INTO audit_events (generation, repo_id, ts_ms, tool, ok, record_json, byte_size) VALUES (?, 'r1', ?, 'fs_read_batch', 1, ?, ?)",
+      );
+      for (let i = 0; i < 1_200; i++) {
+        const tsMs = now + 10 + i;
+        const rec = JSON.stringify({
+          ts: new Date(tsMs).toISOString(),
+          repoId: "r1",
+          tool: "fs_read_batch",
+          summary: "normal_row",
+          ok: true,
+          durationMs: 1,
+        });
+        stmt.run(gen, tsMs, rec, Buffer.byteLength(`${rec}\n`, "utf8"));
+      }
+      const hugeRec = JSON.stringify({
+        ts: new Date(now + 5_000).toISOString(),
+        repoId: "r1",
+        tool: "fs_read_batch",
+        summary: `huge_needle_${"z".repeat(600 * 1024)}`,
+        ok: true,
+        durationMs: 1,
+      });
+      stmt.run(gen, now + 5_000, hugeRec, Buffer.byteLength(`${hugeRec}\n`, "utf8"));
+    });
+
+    await fetch(`${srv.url}/api/admin/config`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ limits: { uiActivityPageLimit: 2_500, maxLogTailBytes: 524_288 } }),
+    });
+    const over2kRes = await fetch(`${srv.url}/api/admin/activity?limit=2500`, { headers });
+    expect(over2kRes.status).toBe(200);
+    const over2kJson = (await over2kRes.json()) as {
+      items: unknown[];
+      oversizedSkippedCount: number;
+      truncatedByBytes: boolean;
+      searchIncomplete: boolean;
+    };
+    expect(over2kJson.items.length).toBeGreaterThan(2_000);
+    expect(over2kJson.oversizedSkippedCount).toBe(1);
+    expect(over2kJson.truncatedByBytes).toBe(true);
+    expect(over2kJson.searchIncomplete).toBe(false);
+
+    // Searching with q when an oversized row was skipped sets searchIncomplete: true
+    const searchRes = await fetch(`${srv.url}/api/admin/activity?limit=100&q=normal_row`, { headers });
+    expect(searchRes.status).toBe(200);
+    const searchJson = (await searchRes.json()) as {
+      items: unknown[];
+      oversizedSkippedCount: number;
+      searchIncomplete: boolean;
+    };
+    expect(searchJson.items.length).toBe(100);
+    expect(searchJson.oversizedSkippedCount).toBe(1);
+    expect(searchJson.searchIncomplete).toBe(true);
   });
 
   test("GET /api/admin/repos/:repoId/git/log honors live uiGitHistoryPageSize above 100", async () => {

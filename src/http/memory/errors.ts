@@ -60,23 +60,18 @@ export function mapMemoryHttpError(err: unknown): Response {
   return json({ ok: false, code: "INTERNAL_ERROR", error: "Internal memory error." }, 500);
 }
 
+import { BodyTooLargeError, InvalidJsonBodyError, readJsonCapped } from "../request-body.ts";
+
 export async function readMemoryJsonBody(req: Request, maxBytes: number): Promise<unknown> {
-  const contentLength = req.headers.get("content-length");
-  if (contentLength) {
-    const n = Number(contentLength);
-    if (Number.isFinite(n) && n > maxBytes) {
+  try {
+    return await readJsonCapped(req, maxBytes);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
       throw new Error("BODY_TOO_LARGE");
     }
-  }
-  const buf = await req.arrayBuffer();
-  if (buf.byteLength > maxBytes) {
-    throw new Error("BODY_TOO_LARGE");
-  }
-  const text = new TextDecoder().decode(buf);
-  if (!text.trim()) return {};
-  try {
-    return JSON.parse(text);
-  } catch {
+    if (err instanceof InvalidJsonBodyError) {
+      throw new MemoryError("MEMORY_VALIDATION", "Invalid JSON body.");
+    }
     throw new MemoryError("MEMORY_VALIDATION", "Invalid JSON body.");
   }
 }

@@ -45,6 +45,8 @@ export function FileViewer({
   editStateKey,
   isBinary,
   readOnlyReason,
+  maxSaveBytes,
+  maxJsonBodyBytes,
   gitChange,
   onSave,
   onReload,
@@ -60,6 +62,8 @@ export function FileViewer({
   editStateKey?: string;
   isBinary?: boolean;
   readOnlyReason?: string | null;
+  maxSaveBytes?: number;
+  maxJsonBodyBytes?: number;
   gitChange?: GitChangeFile | undefined;
   onSave?: (nextContent: string, editEpoch?: number) => Promise<void>;
   onReload?: () => Promise<void>;
@@ -98,7 +102,19 @@ export function FileViewer({
     ? "Binary file"
     : readOnlyReason || (!onSave ? "Read-only" : null);
   const readOnly = Boolean(effectiveReadOnlyReason);
-  const dirty = !readOnly && draft !== content;
+  const dirty = draft !== content;
+  const jsonPayloadBytes = useMemo(() => {
+    if (!dirty || !maxJsonBodyBytes) return 0;
+    return new TextEncoder().encode(
+      JSON.stringify({ path, content: draft, expectedSha256: "0".repeat(64) }),
+    ).byteLength;
+  }, [dirty, maxJsonBodyBytes, path, draft]);
+  const exceedsJsonBodyLimit = Boolean(maxJsonBodyBytes && jsonPayloadBytes > maxJsonBodyBytes);
+  const draftUtf8Bytes = useMemo(() => {
+    if (!dirty || !maxSaveBytes) return 0;
+    return new TextEncoder().encode(draft).byteLength;
+  }, [dirty, maxSaveBytes, draft]);
+  const exceedsSaveBytesHint = Boolean(maxSaveBytes && draftUtf8Bytes > maxSaveBytes);
 
   // Refs for stable callbacks inside Ctrl+S save handler
   const draftRef = useRef(draft);
@@ -126,11 +142,7 @@ export function FileViewer({
     }
   }, [path, content, loadVersion]);
 
-  useEffect(() => {
-    if (readOnly) {
-      setDraft(content);
-    }
-  }, [readOnly, content]);
+
   useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
@@ -149,6 +161,10 @@ export function FileViewer({
   const triggerSave = async () => {
     if (!mountedRef.current || readOnlyRef.current || savingRef.current || !onSaveRef.current) return;
     if (draftRef.current === contentRef.current) return;
+    if (exceedsJsonBodyLimit && maxJsonBodyBytes) {
+      toast.error(`Save payload (${fmtBytes(jsonPayloadBytes)}) exceeds JSON body limit (${fmtBytes(maxJsonBodyBytes)}). Your draft is preserved.`);
+      return;
+    }
     const saveEpoch = editEpochRef.current;
     const thisSaveGen = ++saveGenRef.current;
     setSaving(true);
@@ -322,6 +338,36 @@ export function FileViewer({
         </div>
       </div>
 
+      {dirty && (readOnly || exceedsJsonBodyLimit || exceedsSaveBytesHint) ? (
+        <div className="flex items-center justify-between gap-2 border-b border-warning/30 bg-warning/10 px-3 py-1.5 text-xs text-warning shrink-0 flex-wrap">
+          <span>
+            {readOnly
+              ? `Editor is now read-only (${effectiveReadOnlyReason}). Your unsaved draft is preserved.`
+              : exceedsJsonBodyLimit && maxJsonBodyBytes
+                ? `Draft payload (${fmtBytes(jsonPayloadBytes)}) exceeds request JSON body limit (${fmtBytes(maxJsonBodyBytes)}). Copy or trim before saving.`
+                : `Draft size (${fmtBytes(draftUtf8Bytes)}) likely exceeds the ${fmtBytes(maxSaveBytes ?? 0)} save limit.`}
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-6 px-2 text-xs"
+              onClick={() => copy(draft, "draft", "Draft copied")}
+            >
+              Copy Draft
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-6 px-2 text-xs"
+              onClick={handleRevert}
+            >
+              Discard Draft
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
       <div className={isCsv && csvMode === "table" && csvRows.length > 0 ? "flex-1 min-h-0 overflow-auto" : "flex-1 min-h-0 overflow-hidden"}>
         {isBinary ? (
           <div className="flex h-full min-h-[260px] flex-col items-center justify-center p-6 text-center text-xs text-muted-foreground gap-1.5">
@@ -357,7 +403,7 @@ export function FileViewer({
             ) : null}
             <PierreFileEditor
               filePath={path}
-              content={content}
+              content={dirty ? draft : content}
               readOnly={readOnly}
               wrap={wrap}
               resetKey={`${path}:${loadVersion}:${resetGen}`}

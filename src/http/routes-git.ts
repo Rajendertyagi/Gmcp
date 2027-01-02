@@ -10,8 +10,11 @@ import type { AppConfig } from "../types.ts";
 import type { AppConfigStore } from "../config.ts";
 import type { AuditLog } from "../security/audit.ts";
 import { GitService } from "../git/service.ts";
+import { runGitLogPage } from "../git/log-stream.ts";
 import { parseNumstatMap, sanitizeRepoRelPath } from "../git/validators.ts";
 import { GitApprovalQueue } from "../git/approvals.ts";
+import type { RepoEventBus } from "../mcp/events.ts";
+import { parseNonNegativeIntQueryParam, parsePositiveIntQueryParam } from "./query-params.ts";
 import { createAdminGitActionRoutes } from "./routes-git-actions.ts";
 
 export interface AdminGitRouteDeps {
@@ -19,6 +22,8 @@ export interface AdminGitRouteDeps {
   config?: AppConfig;
   configStore?: AppConfigStore;
   audit?: AuditLog;
+  events?: RepoEventBus;
+  shutdownSignal?: AbortSignal;
   gitService?: GitService;
   gitApprovals?: GitApprovalQueue;
   guard: (req: Request) => Promise<Response | null>;
@@ -406,11 +411,21 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
     const url = new URL(req.url);
     const defaultLimit = deps.config?.limits.uiGitHistoryPageSize ?? 30;
     const maxLimit = Math.max(100, defaultLimit);
-    const limitParam = url.searchParams.get("limit");
-    const limitRaw = limitParam !== null ? Number(limitParam) : defaultLimit;
-    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), maxLimit) : defaultLimit;
-    const cursorRaw = Number(url.searchParams.get("cursor") ?? "0");
-    const offset = Number.isFinite(cursorRaw) && cursorRaw > 0 ? Math.floor(cursorRaw) : 0;
+    const parsedLimit = parsePositiveIntQueryParam(url.searchParams.get("limit"), {
+      name: "limit",
+      defaultValue: defaultLimit,
+      max: maxLimit,
+    });
+    if (!parsedLimit.ok) return json({ ok: false, error: parsedLimit.error }, 400);
+    const limit = parsedLimit.value;
+
+    const parsedCursor = parseNonNegativeIntQueryParam(url.searchParams.get("cursor"), {
+      name: "cursor",
+      defaultValue: 0,
+    });
+    if (!parsedCursor.ok) return json({ ok: false, error: parsedCursor.error }, 400);
+    const offset = parsedCursor.value;
+
     const rawRange = url.searchParams.get("range")?.trim() ?? "";
     const rawRel = url.searchParams.get("path")?.trim() ?? "";
 
@@ -429,71 +444,58 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
     }
 
     const gitBin = resolveGitBin();
-    if (!gitBin) return json({ ok: true, isGit: false, count: 0, truncated: false, commits: [] });
+    if (!gitBin) return json({ ok: true, isGit: false, count: 0, truncated: false, truncatedByBytes: false, commits: [] });
 
-    const args = [
+    const maxOutputBytes = Math.min(Math.max(262_144, limit * 1_024), 4_194_304);
+    const pageRes = await runGitLogPage({
       gitBin,
-      "-c",
-      "core.pager=cat",
-      "log",
-      `--max-count=${limit + 1}`,
-      `--skip=${offset}`,
-      "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%D%x00",
-    ];
-    if (safeRange) args.push(safeRange);
-    if (relClean) args.push("--", relClean);
-
-    const maxStdoutBytes = Math.min(Math.max(262_144, limit * 1_024), 4_194_304);
-    const res = await runOneShotCommand({
-      cmd: args,
       cwd: repo.path,
+      limit,
+      offset,
+      ...(safeRange ? { safeRange } : {}),
+      ...(relClean ? { relClean } : {}),
       timeoutMs: deps.config?.limits.gitCommandTimeoutMs ?? 15_000,
-      maxStdoutBytes,
+      maxOutputBytes,
       maxStderrBytes: 16_384,
+      signal: req.signal,
+      ...(deps.shutdownSignal ? { shutdownSignal: deps.shutdownSignal } : {}),
     });
-    if (res.exitCode !== 0 && !res.timedOut) {
-      const low = res.stderr.toLowerCase();
-      if (low.includes("not a git repository")) {
-        return json({ ok: true, isGit: false, count: 0, truncated: false, commits: [] });
+    if (!pageRes.ok) {
+      if (pageRes.kind === "not_git") {
+        return json({ ok: true, isGit: false, count: 0, truncated: false, truncatedByBytes: false, commits: [] });
       }
-      if (low.includes("does not have any commits yet")) {
-        return json({ ok: true, isGit: true, count: 0, truncated: false, commits: [] });
+      if (pageRes.kind === "no_commits") {
+        return json({ ok: true, isGit: true, count: 0, truncated: false, truncatedByBytes: false, commits: [] });
       }
-      return json({ ok: false, error: res.stderr.trim() || `git exited ${res.exitCode}` }, 400);
+      if (pageRes.kind === "timed_out") {
+        return json({ ok: false, error: pageRes.error }, 504);
+      }
+      if (pageRes.kind === "aborted") {
+        return json({ ok: false, error: pageRes.error }, 499);
+      }
+      if (pageRes.kind === "record_too_large") {
+        return json(
+          {
+            ok: false,
+            code: pageRes.code,
+            error: pageRes.error,
+            offset,
+            maxRawReadBytes: pageRes.maxRawReadBytes,
+          },
+          422,
+        );
+      }
+      return json({ ok: false, error: pageRes.error }, 400);
     }
-    if (res.timedOut) return json({ ok: false, error: "git log timed out" }, 504);
 
-    const commits: Array<{
-      hash: string;
-      shortHash: string;
-      author: string;
-      date: string;
-      subject: string;
-      refs?: string;
-    }> = [];
-    for (const rec of res.stdout.split("\0")) {
-      const trimmed = rec.replace(/^\r?\n/, "");
-      if (!trimmed) continue;
-      const [hash, shortHash, author, date, subject, refs] = trimmed.split("\x1f");
-      if (!hash) continue;
-      commits.push({
-        hash,
-        shortHash: shortHash ?? hash.slice(0, 7),
-        author: author ?? "",
-        date: date ?? "",
-        subject: subject ?? "",
-        ...(refs ? { refs } : {}),
-      });
-    }
-    const hasMore = commits.length > limit;
-    const page = hasMore ? commits.slice(0, limit) : commits;
     return json({
       ok: true,
       isGit: true,
-      count: page.length,
-      truncated: hasMore,
-      ...(hasMore ? { nextCursor: String(offset + page.length) } : {}),
-      commits: page,
+      count: pageRes.commits.length,
+      truncated: pageRes.hasMore,
+      truncatedByBytes: pageRes.truncatedByBytes,
+      ...(pageRes.nextCursor !== undefined ? { nextCursor: pageRes.nextCursor } : {}),
+      commits: pageRes.commits,
     });
   };
 
@@ -669,6 +671,13 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
         enumerable: true,
         configurable: true,
         get: () => deps.audit,
+      });
+    }
+    if (deps.events !== undefined) {
+      Object.defineProperty(actionDeps, "events", {
+        enumerable: true,
+        configurable: true,
+        get: () => deps.events,
       });
     }
     actionRoutes = createAdminGitActionRoutes(actionDeps);

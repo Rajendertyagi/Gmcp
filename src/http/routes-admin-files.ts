@@ -4,6 +4,7 @@ import { z } from "zod";
 import { BackupRestoreError } from "../store/backup.ts";
 import { toRepoContext } from "../repos/registry.ts";
 import { PathAccessError, resolveRepoPath, toRepoRelative } from "../security/paths.ts";
+import { BodyTooLargeError, readJsonCapped } from "./request-body.ts";
 import { withWindowsRetry } from "../store/fs-durable.ts";
 import { withPathLocks } from "../store/file-lock.ts";
 import {
@@ -259,9 +260,9 @@ export function createAdminFilesRoutes(ctx: AdminV2Context): RouteMap {
     if (!rel) return json({ ok: false, error: "Missing path query param" }, 400);
     try {
       const root = path.resolve(repo.path);
-      const maxPreview = Math.max(
-        Math.min(ctx.deps.config.limits.maxFileReadBytes, 524_288),
-        ctx.deps.config.limits.maxEditableFileBytes,
+      const maxPreview = Math.min(
+        ctx.deps.config.limits.maxFileReadBytes,
+        Math.max(524_288, ctx.deps.config.limits.maxEditableFileBytes),
       );
       const fileState = await readRepoTextFile({ root, relPath: rel, maxBytes: maxPreview });
       return json({
@@ -299,8 +300,11 @@ export function createAdminFilesRoutes(ctx: AdminV2Context): RouteMap {
 
     let rawBody: unknown;
     try {
-      rawBody = await req.json();
-    } catch {
+      rawBody = await readJsonCapped(req, ctx.deps.config.limits.maxJsonBodyBytes);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return json({ ok: false, code: "BODY_TOO_LARGE", error: "Request body too large" }, 413);
+      }
       return json({ ok: false, error: "Invalid JSON body" }, 400);
     }
     const parsed = repoFilesManageSchema.safeParse(rawBody);
@@ -591,14 +595,21 @@ export function createAdminFilesRoutes(ctx: AdminV2Context): RouteMap {
 
     let rawBody: unknown;
     try {
-      rawBody = await req.json();
-    } catch {
+      rawBody = await readJsonCapped(req, ctx.deps.config.limits.maxJsonBodyBytes);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return json({ ok: false, code: "BODY_TOO_LARGE", error: "Request body too large" }, 413);
+      }
       return json({ ok: false, error: "Invalid JSON body" }, 400);
     }
     const parsed = repoFileSaveSchema.safeParse(rawBody);
     if (!parsed.success) {
       return json({ ok: false, error: parsed.error.issues[0]?.message ?? "Invalid save payload" }, 400);
     }
+
+    const { maxFileReadBytes, maxFileWriteBytes, maxEditableFileBytes } = ctx.deps.config.limits;
+    const effectiveWriteLimit = Math.min(maxFileWriteBytes, maxEditableFileBytes);
+    const bindingLimitName = maxEditableFileBytes < maxFileWriteBytes ? "maxEditableFileBytes" : "maxFileWriteBytes";
 
     try {
       const res = await writeRepoTextFile({
@@ -616,14 +627,8 @@ export function createAdminFilesRoutes(ctx: AdminV2Context): RouteMap {
         ...(parsed.data.expectedExists !== undefined ? { expectedExists: parsed.data.expectedExists } : {}),
         ...(parsed.data.force !== undefined ? { force: parsed.data.force } : {}),
         requireConflictGuard: true,
-        maxFileReadBytes: Math.max(
-          ctx.deps.config.limits.maxFileReadBytes,
-          ctx.deps.config.limits.maxEditableFileBytes,
-        ),
-        maxFileWriteBytes: Math.max(
-          ctx.deps.config.limits.maxFileWriteBytes,
-          ctx.deps.config.limits.maxEditableFileBytes,
-        ),
+        maxFileReadBytes,
+        maxFileWriteBytes: effectiveWriteLimit,
         snapshots: ctx.deps.snapshots,
         maintenance: ctx.deps.maintenance,
         allowEditsWithoutBackup: ctx.deps.config.allowEditsWithoutBackup,
@@ -672,7 +677,11 @@ export function createAdminFilesRoutes(ctx: AdminV2Context): RouteMap {
                   : err.code === "NOT_FOUND"
                     ? 404
                     : 400;
-        return json({ ok: false, code: err.code, error: err.message, ...(err.conflict ? { ...err.conflict } : {}) }, status);
+        const message =
+          err.code === "FILE_TOO_LARGE"
+            ? `${err.message} (limited by ${bindingLimitName})`
+            : err.message;
+        return json({ ok: false, code: err.code, error: message, ...(err.conflict ? { ...err.conflict } : {}) }, status);
       }
       return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
     }

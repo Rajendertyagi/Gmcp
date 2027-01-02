@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
-import { Shield, Plus, X, RotateCcw, Save, Lock, Terminal } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Shield, Plus, X, RotateCcw, Save, Lock, Terminal, AlertTriangle } from "lucide-react";
 import { toast } from "sonner";
 import {
+  ApiError,
   fetchGlobalGitPolicy,
   fetchRepoGitPolicy,
+  subscribeGlobalEvents,
   updateGlobalGitPolicy,
   updateRepoGitPolicy,
+  type ApprovalTimeoutBounds,
   type GitPolicyConfig,
   type GitPolicyDecision,
   type GitPolicyOverride,
@@ -192,44 +195,76 @@ export function GitPolicyEditor({
     Number.isFinite(approvalTimeoutMinSec) && approvalTimeoutMinSec >= 1 ? Math.floor(approvalTimeoutMinSec) : 15;
   const normalizedMax =
     Number.isFinite(approvalTimeoutMaxSec) && approvalTimeoutMaxSec >= 1 ? Math.floor(approvalTimeoutMaxSec) : 600;
-  const minTimeoutSec = Math.min(normalizedMin, normalizedMax);
-  const maxTimeoutSec = Math.max(normalizedMin, normalizedMax);
+  const propMinTimeoutSec = Math.min(normalizedMin, normalizedMax);
+  const propMaxTimeoutSec = Math.max(normalizedMin, normalizedMax);
   const [policy, setPolicy] = useState<GitPolicyConfig | null>(null);
   const [timeoutInput, setTimeoutInput] = useState("120");
+  const [baseRevision, setBaseRevision] = useState<string | undefined>(undefined);
+  const [serverBounds, setServerBounds] = useState<ApprovalTimeoutBounds | null>(null);
+  const [effectiveTimeoutSec, setEffectiveTimeoutSec] = useState<number | null>(null);
+  const [externalUpdatePending, setExternalUpdatePending] = useState(false);
+  const [conflictPending, setConflictPending] = useState(false);
   const [hasOverride, setHasOverride] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
   const [newBranch, setNewBranch] = useState("");
 
-  const syncLoadedPolicy = (next: GitPolicyConfig) => {
+  const minTimeoutSec = serverBounds ? serverBounds.minSec : propMinTimeoutSec;
+  const maxTimeoutSec = serverBounds ? serverBounds.maxSec : propMaxTimeoutSec;
+
+  const syncLoadedPolicy = (next: GitPolicyConfig, rev?: string, bounds?: ApprovalTimeoutBounds, effTimeout?: number) => {
     setPolicy(next);
     setTimeoutInput(String(next.approvalTimeoutSec));
+    if (rev !== undefined) setBaseRevision(rev);
+    if (bounds) setServerBounds(bounds);
+    if (effTimeout !== undefined) setEffectiveTimeoutSec(effTimeout);
+    setExternalUpdatePending(false);
+    setConflictPending(false);
   };
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!opts?.silent) setLoading(true);
     try {
       if (mode === "global") {
         const res = await fetchGlobalGitPolicy();
-        syncLoadedPolicy(res.policy);
+        syncLoadedPolicy(res.policy, res.revision, res.approvalTimeoutBounds, res.effectiveApprovalTimeoutSec);
         setHasOverride(false);
       } else if (repoId) {
         const res = await fetchRepoGitPolicy(repoId);
-        syncLoadedPolicy(res.effectivePolicy);
+        syncLoadedPolicy(res.effectivePolicy, res.revision, res.approvalTimeoutBounds, res.effectiveApprovalTimeoutSec);
         setHasOverride(Boolean(res.override && Object.keys(res.override).length > 0));
       }
       setDirty(false);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to load Git policy");
+      if (!opts?.silent) {
+        toast.error(err instanceof Error ? err.message : "Failed to load Git policy");
+      }
     } finally {
-      setLoading(false);
+      if (!opts?.silent) setLoading(false);
     }
   }, [mode, repoId]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    const stop = subscribeGlobalEvents((evt) => {
+      if (evt.type !== "config") return;
+      const relevant =
+        evt.scope === "global" || (mode === "repo" && evt.scope === "repo_git_policy" && evt.repoId === repoId);
+      if (!relevant) return;
+      if (dirtyRef.current) {
+        setExternalUpdatePending(true);
+      } else {
+        void load({ silent: true });
+      }
+    });
+    return stop;
+  }, [mode, repoId, load]);
 
   const setField = <K extends keyof GitPolicyConfig>(key: K, value: GitPolicyConfig[K]) => {
     setPolicy((prev) => (prev ? { ...prev, [key]: value } : prev));
@@ -265,7 +300,7 @@ export function GitPolicyEditor({
     return clamped;
   };
 
-  const save = async () => {
+  const save = async (opts?: { forceOverwrite?: boolean }) => {
     if (!policy) return;
     const timeoutSec = commitTimeoutInput();
     setSaving(true);
@@ -286,34 +321,47 @@ export function GitPolicyEditor({
         runCmdGitPolicyMode: policy.runCmdGitPolicyMode,
         approvalTimeoutSec: timeoutSec,
       };
+      const expectedRev = opts?.forceOverwrite ? undefined : baseRevision;
       if (mode === "global") {
-        const res = await updateGlobalGitPolicy(payload);
-        syncLoadedPolicy(res.policy);
+        const res = await updateGlobalGitPolicy(payload, expectedRev);
+        syncLoadedPolicy(res.policy, res.revision, res.approvalTimeoutBounds, res.effectiveApprovalTimeoutSec);
         toast.success("Global Agent Git permissions saved");
       } else if (repoId) {
-        const res = await updateRepoGitPolicy(repoId, payload);
-        syncLoadedPolicy(res.effectivePolicy);
+        const res = await updateRepoGitPolicy(repoId, payload, expectedRev);
+        syncLoadedPolicy(res.effectivePolicy, res.revision, res.approvalTimeoutBounds, res.effectiveApprovalTimeoutSec);
         setHasOverride(true);
         toast.success("Repository Git policy override saved");
       }
       setDirty(false);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.code === "POLICY_CONFLICT") {
+        setExternalUpdatePending(true);
+        setConflictPending(true);
+        toast.warning(err.message);
+        return;
+      }
       toast.error(err instanceof Error ? err.message : "Failed to save Git policy");
     } finally {
       setSaving(false);
     }
   };
 
-  const resetRepoOverride = async () => {
+  const resetRepoOverride = async (opts?: { forceOverwrite?: boolean }) => {
     if (mode !== "repo" || !repoId) return;
     setSaving(true);
     try {
-      const res = await updateRepoGitPolicy(repoId, null);
-      syncLoadedPolicy(res.effectivePolicy);
+      const res = await updateRepoGitPolicy(repoId, null, opts?.forceOverwrite ? undefined : baseRevision);
+      syncLoadedPolicy(res.effectivePolicy, res.revision, res.approvalTimeoutBounds, res.effectiveApprovalTimeoutSec);
       setHasOverride(false);
       setDirty(false);
       toast.success("Reset to global Git policy defaults");
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.code === "POLICY_CONFLICT") {
+        setExternalUpdatePending(true);
+        setConflictPending(true);
+        toast.warning(err.message);
+        return;
+      }
       toast.error(err instanceof Error ? err.message : "Failed to reset override");
     } finally {
       setSaving(false);
@@ -496,6 +544,39 @@ export function GitPolicyEditor({
             </div>
           </div>
         </div>
+
+        {externalUpdatePending ? (
+          <div className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {conflictPending
+                  ? "Policy or timeout bounds changed elsewhere before saving. Reload latest or force overwrite."
+                  : "Git policy or timeout bounds updated elsewhere. Your unsaved edits are preserved."}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-xs" onClick={() => void load()}>
+                Reload Latest
+              </Button>
+              {conflictPending ? (
+                <Button type="button" variant="destructive" size="sm" className="h-6 px-2 text-xs" disabled={saving} onClick={() => void save({ forceOverwrite: true })}>
+                  Force Overwrite
+                </Button>
+              ) : (
+                <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => setExternalUpdatePending(false)}>
+                  Keep Editing
+                </Button>
+              )}
+            </div>
+          </div>
+        ) : null}
+
+        {effectiveTimeoutSec !== null && (policy.approvalTimeoutSec < minTimeoutSec || policy.approvalTimeoutSec > maxTimeoutSec) ? (
+          <div className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">
+            Stored approval timeout ({policy.approvalTimeoutSec}s) is outside configured bounds ({minTimeoutSec}–{maxTimeoutSec}s); runtime enforces {effectiveTimeoutSec}s until updated.
+          </div>
+        ) : null}
 
         <div className="flex items-center justify-between gap-4 flex-wrap pt-1">
           <div className="flex items-center gap-2">

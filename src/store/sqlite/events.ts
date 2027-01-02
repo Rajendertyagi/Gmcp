@@ -383,6 +383,21 @@ export class SqliteEventBus {
     }
   }
 
+  notifyConfigChanged(params: {
+    scope: "global" | "repo_git_policy";
+    configRevision: string;
+    repoId?: string;
+    updatedAt?: string;
+  }): void {
+    this.emitGlobal({
+      type: "config",
+      scope: params.scope,
+      configRevision: params.configRevision,
+      ...(params.repoId ? { repoId: params.repoId } : {}),
+      updatedAt: params.updatedAt ?? new Date().toISOString(),
+    });
+  }
+
   subscribeAll(fn: (msg: GlobalLiveMessage) => void): () => void {
     this.globalListeners.add(fn);
     return () => {

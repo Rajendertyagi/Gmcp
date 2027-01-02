@@ -107,6 +107,7 @@ export interface SelectedFileState {
 
 export type DiscardConfirmState =
   | ({ kind: "open"; path: string } & FileSelectionToken)
+  | ({ kind: "reload"; path: string } & FileSelectionToken)
   | ({ kind: "close" } & FileSelectionToken)
   | null;
 

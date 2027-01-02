@@ -9,6 +9,7 @@ import {
 import { inspectDataDirArtifacts } from "../store/database.ts";
 import { CURRENT_SCHEMA_VERSION, GMCP_DB_FILENAME } from "../store/schema.ts";
 import { json, type AdminV2Context, type RouteMap } from "./admin-v2-shared.ts";
+import { BodyTooLargeError, readJsonCapped } from "./request-body.ts";
 
 const mapStorageError = (err: unknown): { status: number; code: string; error: string; retryAfter?: string } => {
   if (err instanceof BackupRestoreError) {
@@ -166,8 +167,11 @@ export function createAdminStorageRoutes(ctx: AdminV2Context): RouteMap {
     }
     let body: unknown;
     try {
-      body = await req.json();
-    } catch {
+      body = await readJsonCapped(req, ctx.deps.config.limits.maxJsonBodyBytes);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return json({ ok: false, code: "BODY_TOO_LARGE", error: "Request body too large" }, 413);
+      }
       return json({ ok: false, code: "INVALID_JSON", error: "Invalid JSON body" }, 400);
     }
     const parsed = storageRestoreSchema.safeParse(body);
@@ -181,6 +185,8 @@ export function createAdminStorageRoutes(ctx: AdminV2Context): RouteMap {
           revokeTokens: parsed.data.revokeTokens,
           reopenAfterCommit: true,
         });
+        const rev = ctx.deps.configStore?.getRevision?.();
+        if (rev) ctx.deps.events.notifyConfigChanged({ scope: "global", configRevision: rev });
         return json({ ok: true, kind: "backup", result });
       }
       const result = await ctx.deps.maintenance.recoverConfigFromBackup();
@@ -199,8 +205,11 @@ export function createAdminStorageRoutes(ctx: AdminV2Context): RouteMap {
     }
     let body: unknown;
     try {
-      body = await req.json();
-    } catch {
+      body = await readJsonCapped(req, ctx.deps.config.limits.maxJsonBodyBytes);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        return json({ ok: false, code: "BODY_TOO_LARGE", error: "Request body too large" }, 413);
+      }
       return json({ ok: false, code: "INVALID_JSON", error: "Invalid JSON body" }, 400);
     }
     const parsed = storageResetSchema.safeParse(body);
@@ -209,6 +218,8 @@ export function createAdminStorageRoutes(ctx: AdminV2Context): RouteMap {
     }
     try {
       const result = await ctx.deps.maintenance.factoryReset({ reopenAfterCommit: true });
+      const rev = ctx.deps.configStore?.getRevision?.();
+      if (rev) ctx.deps.events.notifyConfigChanged({ scope: "global", configRevision: rev });
       return json({ ok: true, result });
     } catch (err) {
       return storageErrorResponse(err);

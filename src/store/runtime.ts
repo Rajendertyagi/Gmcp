@@ -1,6 +1,7 @@
 import {
   appConfigSchema,
   applyEnvOverrides,
+  computeConfigRevision,
   DEFAULT_ALLOWED_REDIRECT_HOSTS,
   DEFAULT_CONFIG,
   type AppConfigStore,
@@ -85,6 +86,8 @@ export class SqliteAppConfigStore implements AppConfigStore {
   readonly current: AppConfig = structuredClone(DEFAULT_CONFIG);
   private persistedBootstrap: BootstrapConfig = { ...DEFAULT_BOOTSTRAP_CONFIG };
   private persistedRuntime: RuntimeSettings = extractRuntimeSettings(DEFAULT_CONFIG);
+  private revision: string = computeConfigRevision(DEFAULT_CONFIG, DEFAULT_CONFIG);
+  private readonly changeListeners = new Set<(revision: string) => void>();
   private bootstrapRecoveredFromBackup = false;
   private updateTail: Promise<void> = Promise.resolve();
 
@@ -126,6 +129,27 @@ export class SqliteAppConfigStore implements AppConfigStore {
     return this.current;
   }
 
+  getRevision(): string {
+    return this.revision;
+  }
+
+  onChanged(listener: (revision: string) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  private emitChanged(): void {
+    for (const fn of this.changeListeners) {
+      try {
+        fn(this.revision);
+      } catch {
+        // listener errors must not break config commits
+      }
+    }
+  }
+
   async syncFromStorage(stores: RuntimeStores): Promise<AppConfig> {
     return this.withUpdateLock(async () => {
       const boot = await loadBootstrapConfig(this.dataDir, this.env);
@@ -148,6 +172,7 @@ export class SqliteAppConfigStore implements AppConfigStore {
       this.persistedRuntime = extractRuntimeSettings(merged);
       const effective = applyEnvOverrides(merged, this.env);
       Object.assign(this.current, effective);
+      this.revision = computeConfigRevision(merged, effective);
       return this.current;
     });
   }
@@ -218,17 +243,20 @@ export class SqliteAppConfigStore implements AppConfigStore {
       }
 
       this.persistedRuntime = nextRuntime;
-      const effective = applyEnvOverrides(
-        appConfigSchema.parse({
-          ...DEFAULT_CONFIG,
-          ...this.persistedRuntime,
-          schemaVersion: 1,
-          bindHost: this.persistedBootstrap.bindHost,
-          port: this.persistedBootstrap.port,
-        }),
-        this.env,
-      );
+      const persistedNext = appConfigSchema.parse({
+        ...DEFAULT_CONFIG,
+        ...this.persistedRuntime,
+        schemaVersion: 1,
+        bindHost: this.persistedBootstrap.bindHost,
+        port: this.persistedBootstrap.port,
+      });
+      const effective = applyEnvOverrides(persistedNext, this.env);
       Object.assign(this.current, effective);
+      const prevRev = this.revision;
+      this.revision = computeConfigRevision(persistedNext, effective);
+      if (bootstrapChanged || hasRuntimeChanges || this.revision !== prevRev) {
+        this.emitChanged();
+      }
       return this.current;
     });
   }

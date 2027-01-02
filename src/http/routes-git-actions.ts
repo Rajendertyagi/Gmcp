@@ -1,21 +1,30 @@
 import path from "node:path";
 import { z } from "zod";
 import type { AppConfig, RepoEntry } from "../types.ts";
-import type { AppConfigStore } from "../config.ts";
+import {
+  computeGlobalGitPolicyRevision,
+  computeRepoGitPolicyRevision,
+  GitPolicyValidationError,
+  PolicyConflictError,
+  type AppConfigStore,
+} from "../config.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
 import type { AuditLog } from "../security/audit.ts";
+import type { RepoEventBus } from "../mcp/events.ts";
 import { GitService } from "../git/service.ts";
 import { isProtectedBranch, mergeGitPolicy } from "../git/policy.ts";
 import { invalidateAllSessions } from "../mcp/transport.ts";
 import { GitApprovalQueue } from "../git/approvals.ts";
 import { gitPolicyPatchSchema, gitPolicySchema } from "../git/types.ts";
 import { normalizeFsPath } from "../git/validators.ts";
+import { BodyTooLargeError, readJsonCapped } from "./request-body.ts";
 
 export interface AdminGitActionsDeps {
   repos: RepoRegistryStore;
   config: AppConfig;
   configStore?: AppConfigStore;
   audit?: AuditLog;
+  events?: RepoEventBus;
   gitService: GitService;
   gitApprovals: GitApprovalQueue;
   guard: (req: Request) => Promise<Response | null>;
@@ -31,11 +40,18 @@ function param(req: Request, key: string): string | undefined {
   return typeof val === "string" && val.length > 0 ? val : undefined;
 }
 
-async function readJsonBody<T>(req: Request, schema: z.ZodType<T>): Promise<{ ok: true; data: T } | { ok: false; res: Response }> {
+async function readJsonBody<T>(
+  req: Request,
+  schema: z.ZodType<T>,
+  maxBytes = 2_097_152,
+): Promise<{ ok: true; data: T } | { ok: false; res: Response }> {
   let raw: unknown;
   try {
-    raw = await req.json();
-  } catch {
+    raw = await readJsonCapped(req, maxBytes);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
+      return { ok: false, res: json({ ok: false, error: "Request body too large" }, 413) };
+    }
     return { ok: false, res: json({ ok: false, error: "Invalid JSON body" }, 400) };
   }
   const parsed = schema.safeParse(raw);
@@ -106,8 +122,13 @@ const stashSchema = z.object({
   ref: z.string().min(1).optional(),
 });
 
+const globalPolicyPostSchema = gitPolicyPatchSchema.extend({
+  expectedRevision: z.string().min(1).optional(),
+});
+
 const repoPolicyPostSchema = z.object({
   override: gitPolicyPatchSchema.nullable(),
+  expectedRevision: z.string().min(1).optional(),
 });
 
 const rejectSchema = z.object({
@@ -562,59 +583,157 @@ export function createAdminGitActionRoutes(deps: AdminGitActionsDeps) {
     });
   };
 
+  const getTimeoutBounds = (limits = deps.config.limits) => {
+    const minSec = Math.max(1, Math.floor(limits.approvalTimeoutMinSec));
+    const maxSec = Math.max(minSec, Math.floor(limits.approvalTimeoutMaxSec));
+    return { minSec, maxSec };
+  };
+
+  const clampEffectiveTimeout = (timeoutSec: number, bounds: { minSec: number; maxSec: number }): number =>
+    Math.max(bounds.minSec, Math.min(bounds.maxSec, timeoutSec));
+
   const globalGitPolicyGet = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
-    return json({ ok: true, policy: deps.config.gitPolicy });
+    const bounds = getTimeoutBounds();
+    const policy = deps.config.gitPolicy;
+    return json({
+      ok: true,
+      policy,
+      revision: computeGlobalGitPolicyRevision(policy, bounds),
+      effectiveApprovalTimeoutSec: clampEffectiveTimeout(policy.approvalTimeoutSec, bounds),
+      approvalTimeoutBounds: bounds,
+    });
   };
 
   const globalGitPolicyPost = async (req: Request): Promise<Response> => {
     const denied = await guard(req);
     if (denied) return denied;
-    const body = await readJsonBody(req, gitPolicyPatchSchema);
+    const body = await readJsonBody(req, globalPolicyPostSchema, deps.config.limits.maxJsonBodyBytes);
     if (!body.ok) return body.res;
-    const nextPolicy = gitPolicySchema.parse({ ...deps.config.gitPolicy, ...body.data });
-    if (deps.configStore) {
-      const saved = await deps.configStore.update((c) => ({ ...c, gitPolicy: nextPolicy }));
-      deps.config.gitPolicy = saved.gitPolicy;
-    } else {
-      deps.config.gitPolicy = nextPolicy;
+    const { expectedRevision, ...patch } = body.data;
+
+    try {
+      if (deps.configStore) {
+        const saved = await deps.configStore.update((current) => {
+          const bounds = getTimeoutBounds(current.limits);
+          const currentRev = computeGlobalGitPolicyRevision(current.gitPolicy, bounds);
+          if (expectedRevision !== undefined && expectedRevision !== currentRev) {
+            throw new PolicyConflictError(currentRev);
+          }
+          const nextPolicy = gitPolicySchema.parse({ ...current.gitPolicy, ...patch });
+          if (
+            patch.approvalTimeoutSec !== undefined &&
+            (nextPolicy.approvalTimeoutSec < bounds.minSec || nextPolicy.approvalTimeoutSec > bounds.maxSec)
+          ) {
+            throw new GitPolicyValidationError(
+              `approvalTimeoutSec (${nextPolicy.approvalTimeoutSec}s) must be between ${bounds.minSec} and ${bounds.maxSec} seconds.`,
+            );
+          }
+          return { ...current, gitPolicy: nextPolicy };
+        });
+        deps.config.gitPolicy = saved.gitPolicy;
+      } else {
+        const bounds = getTimeoutBounds(deps.config.limits);
+        const currentRev = computeGlobalGitPolicyRevision(deps.config.gitPolicy, bounds);
+        if (expectedRevision !== undefined && expectedRevision !== currentRev) {
+          throw new PolicyConflictError(currentRev);
+        }
+        const nextPolicy = gitPolicySchema.parse({ ...deps.config.gitPolicy, ...patch });
+        if (
+          patch.approvalTimeoutSec !== undefined &&
+          (nextPolicy.approvalTimeoutSec < bounds.minSec || nextPolicy.approvalTimeoutSec > bounds.maxSec)
+        ) {
+          throw new GitPolicyValidationError(
+            `approvalTimeoutSec (${nextPolicy.approvalTimeoutSec}s) must be between ${bounds.minSec} and ${bounds.maxSec} seconds.`,
+          );
+        }
+        deps.config.gitPolicy = nextPolicy;
+      }
+    } catch (err) {
+      if (err instanceof GitPolicyValidationError) {
+        return json({ ok: false, code: err.code, error: err.message }, 400);
+      }
+      if (err instanceof PolicyConflictError) {
+        return json({ ok: false, code: err.code, error: err.message, currentRevision: err.currentRevision }, 409);
+      }
+      throw err;
     }
+
     gitApprovals.invalidatePending("Git policy updated; pending approval cancelled.");
     await invalidateAllSessions();
-    return json({ ok: true, policy: deps.config.gitPolicy });
+    const bounds = getTimeoutBounds();
+    const policy = deps.config.gitPolicy;
+    return json({
+      ok: true,
+      policy,
+      revision: computeGlobalGitPolicyRevision(policy, bounds),
+      effectiveApprovalTimeoutSec: clampEffectiveTimeout(policy.approvalTimeoutSec, bounds),
+      approvalTimeoutBounds: bounds,
+    });
   };
 
   const repoGitPolicyGet = async (req: Request): Promise<Response> => {
     const r = await resolveRepo(req);
     if (!r.ok) return r.res;
+    const bounds = getTimeoutBounds();
+    const effectivePolicy = mergeGitPolicy(deps.config.gitPolicy, r.repo.gitPolicyOverride);
     return json({
       ok: true,
       repoId: r.repo.id,
       globalPolicy: deps.config.gitPolicy,
       override: r.repo.gitPolicyOverride ?? null,
-      effectivePolicy: mergeGitPolicy(deps.config.gitPolicy, r.repo.gitPolicyOverride),
+      effectivePolicy,
+      revision: computeRepoGitPolicyRevision(r.repo.gitPolicyOverride ?? null, effectivePolicy, bounds),
+      effectiveApprovalTimeoutSec: clampEffectiveTimeout(effectivePolicy.approvalTimeoutSec, bounds),
+      approvalTimeoutBounds: bounds,
     });
   };
 
   const repoGitPolicyPost = async (req: Request): Promise<Response> => {
     const r = await resolveRepo(req);
     if (!r.ok) return r.res;
-    const body = await readJsonBody(req, repoPolicyPostSchema);
+    const body = await readJsonBody(req, repoPolicyPostSchema, deps.config.limits.maxJsonBodyBytes);
     if (!body.ok) return body.res;
-    const updated = await deps.repos.setGitPolicyOverride(r.repo.id, body.data.override);
+
+    let updated: { found: boolean; revision?: string };
+    try {
+      updated = await deps.repos.setGitPolicyOverride(r.repo.id, body.data.override, {
+        ...(body.data.expectedRevision !== undefined ? { expectedRevision: body.data.expectedRevision } : {}),
+        validateBounds: true,
+      });
+    } catch (err) {
+      if (err instanceof GitPolicyValidationError) {
+        return json({ ok: false, code: err.code, error: err.message }, 400);
+      }
+      if (err instanceof PolicyConflictError) {
+        return json({ ok: false, code: err.code, error: err.message, currentRevision: err.currentRevision }, 409);
+      }
+      throw err;
+    }
     if (!updated.found) return json({ ok: false, error: "Repo not found" }, 404);
     gitApprovals.invalidatePending(
       "Repository git policy updated; pending approval cancelled.",
       r.repo.id,
     );
     const refreshed = await deps.repos.getById(r.repo.id);
+    const bounds = getTimeoutBounds();
+    const effectivePolicy = mergeGitPolicy(deps.config.gitPolicy, refreshed?.gitPolicyOverride);
+    const revision = updated.revision ?? computeRepoGitPolicyRevision(refreshed?.gitPolicyOverride ?? null, effectivePolicy, bounds);
+    deps.events?.notifyConfigChanged({
+      scope: "repo_git_policy",
+      configRevision: revision,
+      repoId: r.repo.id,
+    });
     return json({
       ok: true,
       repoId: r.repo.id,
       globalPolicy: deps.config.gitPolicy,
       override: refreshed?.gitPolicyOverride ?? null,
-      effectivePolicy: mergeGitPolicy(deps.config.gitPolicy, refreshed?.gitPolicyOverride),
+      effectivePolicy,
+      revision,
+      effectiveApprovalTimeoutSec: clampEffectiveTimeout(effectivePolicy.approvalTimeoutSec, bounds),
+      approvalTimeoutBounds: bounds,
     });
   };
 

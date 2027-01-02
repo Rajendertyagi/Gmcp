@@ -54,12 +54,17 @@ export function useWorkspaceFiles({
     async (relPath: string, opts?: { force?: boolean }) => {
       if (!guardRef.current.canStartRequest(repoId)) return;
       const currentFile = selectedFileRef.current;
-      if (fileDirtyRef.current && !opts?.force && currentFile?.path !== relPath) {
+      if (fileDirtyRef.current && !opts?.force) {
         const selToken = guardRef.current.currentFileSelectionToken();
-        setDiscardConfirm({ kind: "open", path: relPath, ...selToken });
+        setDiscardConfirm({
+          kind: currentFile?.path === relPath ? "reload" : "open",
+          path: relPath,
+          ...selToken,
+        });
         return;
       }
       const selToken = guardRef.current.advanceFileSelection();
+      const startEditEpoch = guardRef.current.currentEditEpoch();
       const reqToken = guardRef.current.beginChannel("openFile", repoId);
       setSaveConflict(null);
       setDiscardConfirm(null);
@@ -75,6 +80,18 @@ export function useWorkspaceFiles({
           decodeError?: string;
         }>(`/api/admin/repos/${encodeURIComponent(reqToken.repoId)}/file?path=${encodeURIComponent(relPath)}`);
         if (!guardRef.current.isChannelCurrent(reqToken) || !guardRef.current.isFileSelectionCurrent(selToken)) {
+          return;
+        }
+        const hasNewerEdits = !guardRef.current.isEditEpochUnchanged({ editEpoch: startEditEpoch });
+        const shouldProtectDraft = opts?.force ? hasNewerEdits : (fileDirtyRef.current || hasNewerEdits);
+        if (shouldProtectDraft) {
+          const latestFile = selectedFileRef.current;
+          const latestSelToken = guardRef.current.currentFileSelectionToken();
+          setDiscardConfirm({
+            kind: latestFile?.path === relPath ? "reload" : "open",
+            path: relPath,
+            ...latestSelToken,
+          });
           return;
         }
         if (opts?.force) {
@@ -154,11 +171,13 @@ export function useWorkspaceFiles({
             );
             setFileDirty(false);
           } else {
-            // Preserve newer unsaved draft in FileViewer while updating disk sha256 for the next save.
+            // Advance saved disk baseline (content, size, sha256) while keeping editorKeySha256
+            // unchanged so FileViewer preserves newer unsaved edits.
             setSelectedFile((prev) =>
               prev && prev.path === reqPath
                 ? {
                     ...prev,
+                    content: nextContent,
                     size: res.size,
                     sha256: res.sha256,
                   }
@@ -210,13 +229,13 @@ export function useWorkspaceFiles({
     const action = discardConfirm;
     setDiscardConfirm(null);
     if (!action || !guardRef.current.isFileSelectionCurrent(action)) return;
-    const currentFile = selectedFileRef.current;
-    if (currentFile) {
-      fileResetGenRef.current[currentFile.path] = (fileResetGenRef.current[currentFile.path] ?? 0) + 1;
-    }
-    if (action.kind === "open") {
+    if (action.kind === "open" || action.kind === "reload") {
       void openFilePath(action.path, { force: true });
     } else {
+      const currentFile = selectedFileRef.current;
+      if (currentFile) {
+        fileResetGenRef.current[currentFile.path] = (fileResetGenRef.current[currentFile.path] ?? 0) + 1;
+      }
       invalidateSelection();
       setSelectedFile(null);
       setFileDirty(false);

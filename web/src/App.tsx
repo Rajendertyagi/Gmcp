@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Route, Switch } from "wouter";
 import { Toaster, toast } from "sonner";
-import { api, setSseStallTimeoutMs, type AdminState, type TunnelHealth } from "@/lib/api";
+import { api, setSseStallTimeoutMs, subscribeGlobalEvents, type AdminState, type TunnelHealth } from "@/lib/api";
 import { ThemeProvider, useTheme } from "@/lib/theme";
 import { applyCustomTheme, loadCachedCustomTheme, saveCachedCustomTheme } from "@/lib/theme-override";
 import { AppShell } from "@/components/app-shell";
@@ -20,10 +20,15 @@ function AdminApp() {
   const [state, setState] = useState<AdminState | null>(null);
   const [tunnel, setTunnel] = useState<TunnelHealth | null>(null);
   const [restartRequired, setRestartRequired] = useState(false);
+  const lastConfigRevisionRef = useRef<string | null>(null);
+  const configRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const refreshState = useCallback(async () => {
     try {
       const s = await api<AdminState>("/api/admin/state");
+      if (s.configRevision) {
+        lastConfigRevisionRef.current = s.configRevision;
+      }
       setState(s);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to load GMcp state");
@@ -75,6 +80,36 @@ function AdminApp() {
       setSseStallTimeoutMs(ms);
     }
   }, [state?.config.limits.sseStallTimeoutMs]);
+
+  useEffect(() => {
+    const scheduleStateRefresh = () => {
+      if (configRefreshTimerRef.current) {
+        clearTimeout(configRefreshTimerRef.current);
+      }
+      configRefreshTimerRef.current = setTimeout(() => {
+        configRefreshTimerRef.current = null;
+        void refreshState();
+      }, 150);
+    };
+    const stop = subscribeGlobalEvents((evt) => {
+      if (evt.type === "config" && evt.scope === "global") {
+        if (evt.configRevision && evt.configRevision !== lastConfigRevisionRef.current) {
+          scheduleStateRefresh();
+        }
+      } else if (evt.type === "snapshot" && evt.configRevision) {
+        if (lastConfigRevisionRef.current && evt.configRevision !== lastConfigRevisionRef.current) {
+          scheduleStateRefresh();
+        }
+      }
+    });
+    return () => {
+      stop();
+      if (configRefreshTimerRef.current) {
+        clearTimeout(configRefreshTimerRef.current);
+        configRefreshTimerRef.current = null;
+      }
+    };
+  }, [refreshState]);
 
   return (
     <>

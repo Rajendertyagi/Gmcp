@@ -4,7 +4,7 @@ import { z } from "zod";
 import { BackupRestoreError, type MaintenanceController } from "../store/backup.ts";
 import { MemoryError, memoryPolicyPatchSchema } from "../store/memory.ts";
 import type { AppConfig, AppLimits } from "../types.ts";
-import { appConfigSchema, LIMIT_SPECS, limitsPatchSchema, LimitValidationError, validateLimitsPatch, type AppConfigStore, type LimitWarningInfo } from "../config.ts";
+import { appConfigSchema, computeConfigRevision, ConfigConflictError, LIMIT_SPECS, limitsPatchSchema, LimitValidationError, validateLimitsPatch, type AppConfigStore, type LimitWarningInfo } from "../config.ts";
 import type { OAuthStore } from "../auth/oauth.ts";
 import type { TokenStore } from "../auth/tokens.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
@@ -20,6 +20,7 @@ import type { TunnelWatchdog } from "../tunnel/watchdog.ts";
 import type { GitApprovalQueue } from "../git/approvals.ts";
 import { invalidateSessionsForConfigChange } from "../mcp/transport.ts";
 import { isDirectLoopback } from "./loopback.ts";
+import { BodyTooLargeError, readJsonCapped } from "./request-body.ts";
 
 export interface AdminRouteDeps {
   config: AppConfig;
@@ -39,28 +40,14 @@ export interface AdminRouteDeps {
   dataDir: string;
   getPublicBaseUrl: () => string;
   onConfigUpdated?: (next: AppConfig, prev?: AppConfig) => void | Promise<void>;
+  onConfigUpdatedSync?: (next: AppConfig, prev?: AppConfig) => void;
+  onConfigPrune?: (next: AppConfig, prev?: AppConfig) => void | Promise<void>;
 }
 
 function json(data: unknown, status = 200): Response {
   return Response.json(data, { status });
 }
 
-async function readJsonCapped(req: Request, maxBytes: number): Promise<unknown> {
-  const contentLength = req.headers.get("content-length");
-  if (contentLength) {
-    const n = Number(contentLength);
-    if (Number.isFinite(n) && n > maxBytes) {
-      throw new Error("BODY_TOO_LARGE");
-    }
-  }
-  const buf = await req.arrayBuffer();
-  if (buf.byteLength > maxBytes) {
-    throw new Error("BODY_TOO_LARGE");
-  }
-  const text = new TextDecoder().decode(buf);
-  if (!text.trim()) return {};
-  return JSON.parse(text);
-}
 
 function getBearerToken(req: Request): string | undefined {
   const auth = req.headers.get("authorization") ?? "";
@@ -153,6 +140,7 @@ const configUpdateSchema = z.object({
   allowedCorsOrigins: appConfigSchema.shape.allowedCorsOrigins.unwrap().optional(),
   limits: limitsPatchSchema.optional(),
   memory: memoryPolicyPatchSchema.optional(),
+  expectedConfigRevision: z.string().min(1).optional(),
 });
 
 const repoActionSchema = z.discriminatedUnion("action", [
@@ -209,6 +197,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
       }),
     );
 
+    const configRevision = deps.configStore?.getRevision?.() ?? computeConfigRevision(deps.config, deps.config);
     const body = {
       ok: true,
       name: "gmcp",
@@ -217,6 +206,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
       dataDir: deps.dataDir,
       auditPath: deps.audit.path,
       mcpTransportMode: deps.config.mcpTransportMode,
+      configRevision,
       config: redactConfig(deps.config),
       limitSpecs: LIMIT_SPECS,
       repos,
@@ -235,7 +225,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     try {
       payload = await readJsonCapped(req, deps.config.limits.maxJsonBodyBytes);
     } catch (err) {
-      if (err instanceof Error && err.message === "BODY_TOO_LARGE") {
+      if (err instanceof BodyTooLargeError) {
         return json({ ok: false, error: "Request body too large" }, 413);
       }
       return json({ ok: false, error: "Invalid JSON body" }, 400);
@@ -297,9 +287,9 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         patch.activeRepoId = trimmedRepoId;
       }
 
-      // Stop managed Tailscale Funnel (and cancel any in-flight boot/manual/watchdog operation)
-      // if user overrides or clears publicBaseUrl.
-      let stoppedManagedTailscale = false;
+      // Determine whether this update overrides or clears a managed Tailscale Funnel URL
+      // without mutating tunnel/watchdog state until AFTER configStore.update() commits.
+      let shouldStopManagedTailscale = false;
       if (patch.publicBaseUrl !== undefined) {
         const managedUrl = deps.tailscale?.getManagedUrl() ?? null;
         const norm = (s: string) => {
@@ -317,16 +307,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
               { status: 503, headers: { "Retry-After": "5" } },
             );
           }
-          // Advance unified operation ownership BEFORE stopping/updating so any in-flight
-          // boot auto-start, manual start, or watchdog recovery cannot overwrite this setting.
-          deps.tunnelCoordinator?.begin("external_url");
-          deps.watchdog?.cancelRecovery();
-          stoppedManagedTailscale = true;
-          if (deps.tailscale && (deps.tailscale.isRunning() || deps.tailscale.isManagedIntentActive())) {
-            await deps.tailscale.stop();
-          } else {
-            deps.tailscale?.setManagedIntent(false, null);
-          }
+          shouldStopManagedTailscale = true;
         }
       }
 
@@ -339,8 +320,15 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         memory: { ...deps.config.memory },
       };
       let restartRequired = false;
+      const expectedConfigRevision = patch.expectedConfigRevision;
 
       const saved = await deps.configStore.update((current) => {
+        if (expectedConfigRevision) {
+          const currentRevision = deps.configStore?.getRevision?.() ?? computeConfigRevision(current, current);
+          if (currentRevision !== expectedConfigRevision) {
+            throw new ConfigConflictError(currentRevision);
+          }
+        }
         // Re-validate inside the serialized update lock against authoritative current.limits
         // so concurrent patches cannot merge into contradictory bounds (e.g. min > max).
         validatedLimits = patch.limits
@@ -363,7 +351,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
           ...(patch.tailscaleHttpsPort !== undefined ? { tailscaleHttpsPort: patch.tailscaleHttpsPort } : {}),
           ...(patch.autoStartTailscaleFunnel !== undefined
             ? { autoStartTailscaleFunnel: patch.autoStartTailscaleFunnel }
-            : stoppedManagedTailscale
+            : shouldStopManagedTailscale
               ? { autoStartTailscaleFunnel: false }
               : {}),
           ...(patch.defaultProfile !== undefined ? { defaultProfile: patch.defaultProfile } : {}),
@@ -426,9 +414,39 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         deps.config.limits = { ...saved.limits };
         deps.config.memory = { ...saved.memory };
       }
-      await deps.onConfigUpdated?.(saved, prevConfigSnapshot);
-      await invalidateSessionsForConfigChange(prevConfigSnapshot, saved);
+      const configRevision = deps.configStore.getRevision?.() ?? computeConfigRevision(saved, saved);
 
+      // 1. Synchronous live-limit application (in-memory state updates).
+      deps.onConfigUpdatedSync?.(saved, prevConfigSnapshot);
+
+      // 2. Critical runtime side effects (tunnel shutdown, session invalidation, legacy hook).
+      const criticalErrors: string[] = [];
+      if (shouldStopManagedTailscale) {
+        try {
+          // Advance unified operation ownership now that the config write is committed.
+          deps.tunnelCoordinator?.begin("external_url");
+          deps.watchdog?.cancelRecovery();
+          if (deps.tailscale && (deps.tailscale.isRunning() || deps.tailscale.isManagedIntentActive())) {
+            await deps.tailscale.stop();
+          } else {
+            deps.tailscale?.setManagedIntent(false, null);
+          }
+        } catch (err) {
+          criticalErrors.push(`Tailscale stop failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      try {
+        await invalidateSessionsForConfigChange(prevConfigSnapshot, saved);
+      } catch (err) {
+        criticalErrors.push(`Session invalidation failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (deps.onConfigUpdated) {
+        try {
+          await deps.onConfigUpdated(saved, prevConfigSnapshot);
+        } catch (err) {
+          criticalErrors.push(`Live config hook failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
       if (patch.publicBaseUrl !== undefined && deps.watchdog) {
         if (!saved.publicBaseUrl) {
           deps.watchdog.markIdle();
@@ -436,20 +454,66 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
           void deps.watchdog.resetAndProbe();
         }
       }
-      const pruned = deps.events
-        ? (deps.maintenance
+
+      // 3. Retryable retention pruning (does not invalidate live config consistency).
+      const pruneWarnings: string[] = [];
+      if (deps.onConfigPrune) {
+        try {
+          await deps.onConfigPrune(saved, prevConfigSnapshot);
+        } catch (err) {
+          pruneWarnings.push(`Snapshot pruning deferred: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      let pruned = { tools: 0, outputs: 0, diffs: 0 };
+      if (deps.events) {
+        try {
+          pruned = deps.maintenance
             ? await deps.maintenance.runDbOperation(() => deps.events!.applyPolicy(saved.limits).pruned)
-            : deps.events.applyPolicy(saved.limits).pruned)
-        : { tools: 0, outputs: 0, diffs: 0 };
+            : deps.events.applyPolicy(saved.limits).pruned;
+        } catch (err) {
+          pruneWarnings.push(`Event retention pruning deferred: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      if (criticalErrors.length > 0) {
+        return json(
+          {
+            ok: false,
+            code: "LIVE_APPLY_FAILED",
+            error: `Configuration was saved, but live runtime application failed: ${criticalErrors.join("; ")}`,
+            persisted: true,
+            liveApplied: false,
+            restartRequired: true,
+            configRevision,
+            config: redactConfig(saved),
+            warnings: validatedLimits.warnings,
+            ...(pruneWarnings.length > 0 ? { pruneWarnings } : {}),
+          },
+          503,
+        );
+      }
 
       return json({
         ok: true,
         restartRequired,
+        configRevision,
         config: redactConfig(saved),
         warnings: validatedLimits.warnings,
         pruned,
+        ...(pruneWarnings.length > 0 ? { pruneWarnings } : {}),
       });
     } catch (err) {
+      if (err instanceof ConfigConflictError) {
+        return json(
+          {
+            ok: false,
+            code: "CONFIG_CONFLICT",
+            error: err.message,
+            currentRevision: err.currentRevision,
+          },
+          409,
+        );
+      }
       if (err instanceof LimitValidationError) {
         return json({ ok: false, error: err.message }, 400);
       }
@@ -479,7 +543,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     try {
       payload = await readJsonCapped(req, deps.config.limits.maxJsonBodyBytes);
     } catch (err) {
-      if (err instanceof Error && err.message === "BODY_TOO_LARGE") {
+      if (err instanceof BodyTooLargeError) {
         return json({ ok: false, error: "Request body too large" }, 413);
       }
       return json({ ok: false, error: "Invalid JSON body" }, 400);
@@ -550,7 +614,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     try {
       payload = await readJsonCapped(req, deps.config.limits.maxJsonBodyBytes);
     } catch (err) {
-      if (err instanceof Error && err.message === "BODY_TOO_LARGE") {
+      if (err instanceof BodyTooLargeError) {
         return json({ ok: false, error: "Request body too large" }, 413);
       }
       return json({ ok: false, error: "Invalid JSON body" }, 400);
@@ -573,7 +637,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     try {
       payload = await readJsonCapped(req, deps.config.limits.maxJsonBodyBytes);
     } catch (err) {
-      if (err instanceof Error && err.message === "BODY_TOO_LARGE") {
+      if (err instanceof BodyTooLargeError) {
         return json({ ok: false, error: "Request body too large" }, 413);
       }
       return json({ ok: false, error: "Invalid JSON body" }, 400);
@@ -602,7 +666,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
     try {
       payload = await readJsonCapped(req, deps.config.limits.maxJsonBodyBytes);
     } catch (err) {
-      if (err instanceof Error && err.message === "BODY_TOO_LARGE") {
+      if (err instanceof BodyTooLargeError) {
         return json({ ok: false, error: "Request body too large" }, 413);
       }
       return json({ ok: false, error: "Invalid JSON body" }, 400);

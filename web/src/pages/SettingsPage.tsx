@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Download,
   Stethoscope,
@@ -23,6 +23,7 @@ import {
 import { toast } from "sonner";
 import {
   api,
+  ApiError,
   fetchServerInstanceId,
   getAdminToken,
   waitForServerRestart,
@@ -339,9 +340,34 @@ export function SettingsPage({
     void refreshStorageStatus();
   }, []);
 
-  useEffect(() => {
-    const c = state?.config;
-    if (!c) return;
+  const [baseConfigRevision, setBaseConfigRevision] = useState<string | null>(null);
+  const [staleExternalUpdate, setStaleExternalUpdate] = useState(false);
+  const [conflictConfirmOpen, setConflictConfirmOpen] = useState(false);
+  const [liveApplyFailure, setLiveApplyFailure] = useState<string | null>(null);
+  const lastSyncedConfigRef = useRef<AdminState["config"] | null>(null);
+
+  const isDraftDirtyAgainst = (base: AdminState["config"] | null): boolean => {
+    if (!base) return false;
+    if (publicBaseUrl.trim() !== base.publicBaseUrl) return true;
+    if (bindHost.trim() !== base.bindHost) return true;
+    if (Number(port) !== base.port) return true;
+    if (autoStartTailscaleFunnel !== Boolean(base.autoStartTailscaleFunnel)) return true;
+    if (defaultProfile !== base.defaultProfile) return true;
+    if (transportMode !== base.mcpTransportMode) return true;
+    if (localAuthMode !== (base.localAuthMode ?? "loopback_open")) return true;
+    if (allowEditsWithoutBackup !== Boolean(base.allowEditsWithoutBackup)) return true;
+    const nextRedirect = redirectHosts.split(",").map((s) => s.trim()).filter(Boolean);
+    if (JSON.stringify(nextRedirect) !== JSON.stringify(base.allowedRedirectHosts)) return true;
+    const nextCors = corsOrigins.split(",").map((s) => s.trim()).filter(Boolean);
+    if (JSON.stringify(nextCors) !== JSON.stringify(base.allowedCorsOrigins)) return true;
+    for (const [k, v] of Object.entries(base.limits)) {
+      if ((limits[k] ?? String(v)).trim() !== String(v)) return true;
+    }
+    return false;
+  };
+
+  const syncFormFromState = (s: AdminState) => {
+    const c = s.config;
     setPublicBaseUrl(c.publicBaseUrl);
     setBindHost(c.bindHost);
     setPort(c.port);
@@ -357,6 +383,27 @@ export function SettingsPage({
       nextLimits[k] = String(v);
     }
     setLimits(nextLimits);
+    lastSyncedConfigRef.current = c;
+    setBaseConfigRevision(s.configRevision ?? null);
+    setStaleExternalUpdate(false);
+    setConflictConfirmOpen(false);
+  };
+
+  useEffect(() => {
+    if (!state?.config) return;
+    if (!lastSyncedConfigRef.current) {
+      syncFormFromState(state);
+      return;
+    }
+    const incomingRev = state.configRevision ?? null;
+    const changed = incomingRev !== baseConfigRevision;
+    if (!changed) return;
+    if (isDraftDirtyAgainst(lastSyncedConfigRef.current)) {
+      setStaleExternalUpdate(true);
+    } else {
+      syncFormFromState(state);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state]);
 
   const { limitErrors, limitWarnings } = useMemo(() => {
@@ -400,6 +447,26 @@ export function SettingsPage({
         const upperLabel = specByKey.get(upperKey)?.label ?? upperKey;
         errs[lowerKey] = `Must be <= ${upperLabel} (${formatNumber(upperVal)})`;
         errs[upperKey] = `Must be >= ${lowerLabel} (${formatNumber(lowerVal)})`;
+      }
+    }
+    const editableVal = parsedValues.maxEditableFileBytes;
+    const writeVal = parsedValues.maxFileWriteBytes;
+    const readVal = parsedValues.maxFileReadBytes;
+    const jsonVal = parsedValues.maxJsonBodyBytes;
+    if (editableVal !== undefined) {
+      const conflicts: string[] = [];
+      if (writeVal !== undefined && editableVal > writeVal) {
+        conflicts.push(`Max File Write (${formatNumber(writeVal)} B)`);
+      }
+      if (readVal !== undefined && editableVal > readVal) {
+        conflicts.push(`Max File Read (${formatNumber(readVal)} B)`);
+      }
+      if (jsonVal !== undefined && editableVal > jsonVal) {
+        conflicts.push(`Max JSON Body (${formatNumber(jsonVal)} B)`);
+      }
+      if (conflicts.length > 0 && !errs.maxEditableFileBytes) {
+        const note = `Effective inline editing is additionally capped by ${conflicts.join(", ")}.`;
+        warns.maxEditableFileBytes = warns.maxEditableFileBytes ? `${warns.maxEditableFileBytes} ${note}` : note;
       }
     }
     return { limitErrors: errs, limitWarnings: warns };
@@ -509,10 +576,10 @@ export function SettingsPage({
     toast.info("Defaults filled in — click Save settings to apply.");
   };
 
-  const commitSave = async () => {
+  const commitSave = async (opts?: { forceOverwrite?: boolean }) => {
     setSaving(true);
     try {
-      const cur = state?.config;
+      const cur = lastSyncedConfigRef.current ?? state?.config;
       const currentLimits = cur?.limits;
       const modifiedLimits: Record<string, number> = {};
       for (const [k, raw] of Object.entries(limits)) {
@@ -552,15 +619,31 @@ export function SettingsPage({
         toast.info("No changes to save");
         return;
       }
+      if (!opts?.forceOverwrite && baseConfigRevision) {
+        patch.expectedConfigRevision = baseConfigRevision;
+      }
 
       const res = await api<{
         restartRequired: boolean;
+        configRevision?: string;
+        config?: AdminState["config"];
         warnings?: LimitWarningInfo[];
         pruned?: PrunedCounts;
+        pruneWarnings?: string[];
       }>("/api/admin/config", {
         method: "POST",
         body: JSON.stringify(patch),
       });
+
+      setLiveApplyFailure(null);
+      setStaleExternalUpdate(false);
+      setConflictConfirmOpen(false);
+      if (res.config) {
+        lastSyncedConfigRef.current = res.config;
+      }
+      if (res.configRevision) {
+        setBaseConfigRevision(res.configRevision);
+      }
 
       const notes: string[] = [];
       if (res.warnings && res.warnings.length > 0) {
@@ -578,18 +661,38 @@ export function SettingsPage({
           );
         }
       }
+      if (res.pruneWarnings && res.pruneWarnings.length > 0) {
+        notes.push(...res.pruneWarnings);
+      }
 
       const baseMsg = res.restartRequired
         ? "Settings saved (restart required for one or more changed settings)"
         : "Runtime settings saved to SQLite & applied live";
       const fullMsg = notes.length > 0 ? `${baseMsg}. ${notes.join("; ")}.` : baseMsg;
-      if (res.warnings && res.warnings.length > 0) {
+      if ((res.warnings && res.warnings.length > 0) || (res.pruneWarnings && res.pruneWarnings.length > 0)) {
         toast.warning(fullMsg);
       } else {
         toast.success(fullMsg);
       }
       onSaved(res.restartRequired);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.code === "CONFIG_CONFLICT") {
+        setStaleExternalUpdate(true);
+        setConflictConfirmOpen(true);
+        toast.warning(err.message);
+        return;
+      }
+      if (err instanceof ApiError && err.data?.persisted === true) {
+        const nextRev = typeof err.data.configRevision === "string" ? err.data.configRevision : null;
+        if (nextRev) setBaseConfigRevision(nextRev);
+        if (err.data.config && typeof err.data.config === "object") {
+          lastSyncedConfigRef.current = err.data.config as AdminState["config"];
+        }
+        setLiveApplyFailure(err.message);
+        toast.error(err.message);
+        onSaved(err.data.restartRequired !== false);
+        return;
+      }
       toast.error(err instanceof Error ? err.message : "Failed to save config");
     } finally {
       setSaving(false);
@@ -801,6 +904,64 @@ export function SettingsPage({
           </>
         }
       />
+
+      {liveApplyFailure ? (
+        <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-xs text-destructive flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2 min-w-0">
+            <ShieldAlert className="h-4 w-4 shrink-0" />
+            <span>{liveApplyFailure}</span>
+          </div>
+          <Button type="button" variant="destructive" size="sm" onClick={() => void restartServer()}>
+            <RotateCw className="h-3.5 w-3.5" />
+            Restart Server
+          </Button>
+        </div>
+      ) : null}
+
+      {staleExternalUpdate ? (
+        <div className="rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-xs text-warning flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>
+              {conflictConfirmOpen
+                ? "Settings were updated elsewhere before your save. Reload the latest settings or force overwrite with your current draft."
+                : "Settings were updated in another tab or API client. Your unsaved edits are preserved."}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                if (state) syncFormFromState(state);
+              }}
+            >
+              Reload Latest
+            </Button>
+            {conflictConfirmOpen ? (
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                disabled={saving}
+                onClick={() => void commitSave({ forceOverwrite: true })}
+              >
+                Force Overwrite
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setStaleExternalUpdate(false)}
+              >
+                Keep Editing
+              </Button>
+            )}
+          </div>
+        </div>
+      ) : null}
 
       {doctorChecks ? (
         <Card>

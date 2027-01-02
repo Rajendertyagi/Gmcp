@@ -1266,7 +1266,88 @@ export function applyEnvOverrides(config: AppConfig, env: Record<string, string 
   return appConfigSchema.parse({ ...config, ...readEnvOverrides(env) });
 }
 
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue);
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) {
+        out[key] = canonicalizeValue(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function sha256Prefix16(input: unknown): string {
+  const hasher = new Bun.CryptoHasher("sha256");
+  hasher.update(JSON.stringify(canonicalizeValue(input)));
+  return hasher.digest("hex").slice(0, 16);
+}
+
+/**
+ * Deterministic content-addressed revision covering BOTH persisted config
+ * (including redacted fields like `blockedCommandPatterns`) AND active
+ * env-overridden effective config. Survives restarts, restores, and resets
+ * without counter collisions or SQLite schema migrations.
+ */
+export function computeConfigRevision(persisted: AppConfig, effective: AppConfig): string {
+  return sha256Prefix16({ persisted, effective });
+}
+
+export function computeGlobalGitPolicyRevision(
+  policy: AppConfig["gitPolicy"],
+  bounds: { minSec: number; maxSec: number },
+): string {
+  return sha256Prefix16({ policy, bounds });
+}
+
+export function computeRepoGitPolicyRevision(
+  override: { [K in keyof AppConfig["gitPolicy"]]?: AppConfig["gitPolicy"][K] | undefined } | null | undefined,
+  effectivePolicy: AppConfig["gitPolicy"],
+  bounds: { minSec: number; maxSec: number },
+): string {
+  return sha256Prefix16({ override: override ?? null, effectivePolicy, bounds });
+}
+
+export class ConfigConflictError extends Error {
+  readonly code = "CONFIG_CONFLICT";
+  readonly currentRevision: string;
+
+  constructor(currentRevision: string, message = "Configuration was modified by another request. Reload latest settings before saving.") {
+    super(message);
+    this.name = "ConfigConflictError";
+    this.currentRevision = currentRevision;
+  }
+}
+
+export class GitPolicyValidationError extends Error {
+  readonly code = "GIT_POLICY_VALIDATION";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "GitPolicyValidationError";
+  }
+}
+
+export class PolicyConflictError extends Error {
+  readonly code = "POLICY_CONFLICT";
+  readonly currentRevision: string;
+
+  constructor(currentRevision: string, message = "Git policy was modified by another request. Reload latest policy before saving.") {
+    super(message);
+    this.name = "PolicyConflictError";
+    this.currentRevision = currentRevision;
+  }
+}
+
 export interface AppConfigStore {
   get(): AppConfig;
+  getRevision?(): string;
+  onChanged?(listener: (revision: string) => void): () => void;
   update(updater: (current: AppConfig) => AppConfig): Promise<AppConfig>;
 }
