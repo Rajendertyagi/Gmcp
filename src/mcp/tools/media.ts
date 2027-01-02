@@ -146,6 +146,7 @@ async function maybeSaveToRepo(
       },
       relPath: saveTo,
       bytes,
+      ...(exec.signal ? { signal: exec.signal } : {}),
       maxFileWriteBytes: limits.maxFileWriteBytes,
       snapshots: exec.snapshots,
       maintenance: exec.maintenance,

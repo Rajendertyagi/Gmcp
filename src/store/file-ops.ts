@@ -123,10 +123,18 @@ export interface WriteRawBytesOptions {
   expectedExists?: boolean;
   expectedSha256?: string;
   force?: boolean;
+  signal?: AbortSignal;
   maxFileWriteBytes: number;
   snapshots?: SnapshotStore | undefined;
   maintenance?: MaintenanceController | undefined;
   allowEditsWithoutBackup?: boolean | undefined;
+}
+
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const reason = signal.reason;
+  if (reason instanceof Error) throw reason;
+  throw new Error(typeof reason === "string" && reason.length > 0 ? reason : "Operation aborted");
 }
 
 export interface WriteRawBytesResult {
@@ -626,7 +634,9 @@ export async function writeRepoTextFile(opts: WriteTextOptions): Promise<WriteTe
     const preserveEncoding = opts.preserveEncoding !== false;
 
     return withFileLock(abs, async () => {
+      throwIfAborted(opts.signal);
       const state = await readRawFileState(abs, opts.maxFileReadBytes);
+      throwIfAborted(opts.signal);
       validateConflictGuards(relClean, state, {
         expectedExists: opts.expectedExists,
         expectedSha256: opts.expectedSha256,
@@ -741,6 +751,7 @@ export async function writeRepoTextFile(opts: WriteTextOptions): Promise<WriteTe
       }
 
       try {
+        throwIfAborted(opts.signal);
         await commitBytesToDisk(abs, relClean, nextBytes, mode === "create" || opts.expectedExists === false);
 
         const nextSha256 = sha256HexBytes(nextBytes);
@@ -823,7 +834,9 @@ export async function writeRepoRawBytes(opts: WriteRawBytesOptions): Promise<Wri
     const mode = opts.mode ?? "overwrite";
 
     return withFileLock(abs, async () => {
+      throwIfAborted(opts.signal);
       const state = await readRawFileState(abs);
+      throwIfAborted(opts.signal);
       validateConflictGuards(relClean, state, {
         expectedExists: opts.expectedExists,
         expectedSha256: opts.expectedSha256,
@@ -856,6 +869,7 @@ export async function writeRepoRawBytes(opts: WriteRawBytesOptions): Promise<Wri
       }
 
       try {
+        throwIfAborted(opts.signal);
         await commitBytesToDisk(abs, relClean, opts.bytes, mode === "create" || opts.expectedExists === false);
 
         return {
@@ -871,7 +885,7 @@ export async function writeRepoRawBytes(opts: WriteRawBytesOptions): Promise<Wri
       } finally {
         await guardRes.release?.();
       }
-    });
+    }, opts.signal);
   });
 }
 

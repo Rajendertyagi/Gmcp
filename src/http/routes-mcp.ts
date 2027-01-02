@@ -399,6 +399,7 @@ export async function withMcpDiagnostics<T extends Response>(
     subscriptionsListen?: boolean;
     slowThresholdMs?: number;
     requestTimeoutMs?: number;
+    cancelGraceMs?: number;
     jsonRpcId?: JsonRpcId;
   },
   fn: (signal: AbortSignal) => Promise<T>,
@@ -469,15 +470,31 @@ export async function withMcpDiagnostics<T extends Response>(
       );
       const winner = await Promise.race([settledWork, timeoutPromise]);
       if (winner === "timeout" || timedOut) {
-        // Wait briefly for the aborted operation (e.g. child process termination or lock release)
-        // to finish stopping before returning 504 so a client retry cannot race with it.
-        await Promise.race([settledWork, Bun.sleep(1500)]);
+        const cancelGraceMs = Math.max(1, info.cancelGraceMs ?? 1500);
+        // Wait up to cancelGraceMs for the aborted operation (e.g. child process termination or lock release)
+        // to finish stopping before returning 504, and explicitly report whether cancellation settled.
+        const cancelOutcome = await Promise.race([
+          settledWork.then(() => "settled" as const),
+          Bun.sleep(cancelGraceMs).then(() => "pending" as const),
+        ]);
+        if (cancelOutcome === "pending") {
+          console.warn(
+            `[gmcp] mcp_request_timeout_cancel_pending requestId=${info.requestId} repo=${info.repoId} method=${rpcMethod} tool=${toolLabel} timeoutMs=${timeoutMs} cancelGraceMs=${cancelGraceMs}`,
+          );
+        }
         res = Response.json(
           {
             jsonrpc: "2.0",
             error: {
               code: -32000,
-              message: `MCP request timed out after ${timeoutMs}ms`,
+              message:
+                cancelOutcome === "settled"
+                  ? `MCP request timed out after ${timeoutMs}ms`
+                  : `MCP request timed out after ${timeoutMs}ms; underlying operation did not finish cancelling within ${cancelGraceMs}ms and may still complete`,
+              data:
+                cancelOutcome === "settled"
+                  ? { timedOut: true, cancelled: true, retrySafe: true }
+                  : { timedOut: true, cancelled: false, cancellationPending: true, retrySafe: false },
             },
             id: info.jsonRpcId ?? null,
           },

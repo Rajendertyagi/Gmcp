@@ -182,6 +182,7 @@ export function registerWebDebugTools(
             },
             relPath: saveTo.trim(),
             bytes: compressed.bytes,
+            ...(exec.signal ? { signal: exec.signal } : {}),
             maxFileWriteBytes: limits.maxFileWriteBytes,
             snapshots: exec.snapshots,
             maintenance: exec.maintenance,

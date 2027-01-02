@@ -17,9 +17,14 @@ import {
   DEFAULT_STABLE_UPTIME_MS,
   type CrashLogEntry,
 } from "../src/ops/supervisor.ts";
+import { withMcpDiagnostics } from "../src/http/routes-mcp.ts";
+import { registerGitWriteTools } from "../src/mcp/tools/git.ts";
+import type { ToolExecContext, ToolRegistrar } from "../src/mcp/tools/index.ts";
 import { GmcpDatabase } from "../src/store/database.ts";
 import { GMCP_DB_FILENAME } from "../src/store/schema.ts";
 import { withFileLock } from "../src/store/file-lock.ts";
+import { writeRepoRawBytes, writeRepoTextFile } from "../src/store/file-ops.ts";
+import type { SnapshotStore } from "../src/store/snapshots.ts";
 import { startGmcpServer, type GmcpServerHandle } from "../src/server.ts";
 import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
@@ -604,8 +609,12 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
       },
     });
     expect(timeoutRes.status).toBe(504);
-    const timeoutJson = (await timeoutRes.json()) as { error?: { message?: string }; id?: number };
+    const timeoutJson = (await timeoutRes.json()) as {
+      error?: { message?: string; data?: { timedOut?: boolean; cancelled?: boolean; retrySafe?: boolean } };
+      id?: number;
+    };
     expect(timeoutJson.error?.message).toContain("timed out after 150ms");
+    expect(timeoutJson.error?.data).toEqual({ timedOut: true, cancelled: true, retrySafe: true });
     expect(timeoutJson.id).toBe(5);
     await Bun.sleep(600);
     expect(existsSync(sentinelPath)).toBe(false);
@@ -716,5 +725,156 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
     expect(events.length).toBe(1);
     expect(events[0]!.action).toBe("restart_limit_reached");
     expect(events[0]!.maxRestarts).toBe(0);
+  });
+
+  test("in-flight mutation cancellation: active text/raw-byte writes, git_commit, and uninterruptible 504 reporting", async () => {
+    const repoDir = await makeTempDir("gmcp-inflight-cancel-");
+    const textPath = path.join(repoDir, "active.txt");
+    const binPath = path.join(repoDir, "capture.bin");
+    await writeFile(textPath, "ORIGINAL_TEXT", "utf8");
+    await writeFile(binPath, new Uint8Array([1, 2, 3]));
+
+    const makeFakePostReq = (): Request =>
+      ({
+        method: "POST",
+        headers: new Headers(),
+        signal: new AbortController().signal,
+      }) as unknown as Request;
+
+    const makeSlowSnapshots = (delayMs: number) => {
+      let releaseCount = 0;
+      const stub = {
+        savePinned: async () => {
+          await Bun.sleep(delayMs);
+          return {
+            record: {
+              id: "snap_test",
+              repoId: "r1",
+              relPath: "active.txt",
+              existed: true,
+              createdAt: new Date().toISOString(),
+              originalSha256: "0".repeat(64),
+              bytes: 13,
+            },
+            release: async () => {
+              releaseCount += 1;
+            },
+          };
+        },
+      } as unknown as SnapshotStore;
+      return { stub, getReleaseCount: () => releaseCount };
+    };
+
+    // 1. Active in-flight writeRepoTextFile (already holding the file lock when timeout fires)
+    const textSnaps = makeSlowSnapshots(120);
+    const textRes = await withMcpDiagnostics(
+      makeFakePostReq(),
+      { requestId: "req-inflight-text", repoId: "r1", method: "tools/call", tool: "fs_write_batch", requestTimeoutMs: 40, cancelGraceMs: 500, jsonRpcId: 11 },
+      async (signal) => {
+        await writeRepoTextFile({
+          policy: { repoId: "r1", root: repoDir, allowWrite: true, readOnly: false },
+          relPath: "active.txt",
+          content: "SHOULD_NOT_COMMIT",
+          mode: "overwrite",
+          signal,
+          maxFileReadBytes: 1_048_576,
+          maxFileWriteBytes: 1_048_576,
+          snapshots: textSnaps.stub,
+        });
+        return Response.json({ ok: true });
+      },
+    );
+    expect(textRes.status).toBe(504);
+    const textBody = (await textRes.json()) as { error?: { data?: Record<string, unknown> } };
+    expect(textBody.error?.data).toEqual({ timedOut: true, cancelled: true, retrySafe: true });
+    expect(textSnaps.getReleaseCount()).toBe(1);
+    expect(await readFile(textPath, "utf8")).toBe("ORIGINAL_TEXT");
+
+    // 2. Active in-flight writeRepoRawBytes (used by media.ts and web-debug.ts)
+    const binSnaps = makeSlowSnapshots(120);
+    const binRes = await withMcpDiagnostics(
+      makeFakePostReq(),
+      { requestId: "req-inflight-raw", repoId: "r1", method: "tools/call", tool: "capture_screenshot", requestTimeoutMs: 40, cancelGraceMs: 500, jsonRpcId: 12 },
+      async (signal) => {
+        await writeRepoRawBytes({
+          policy: { repoId: "r1", root: repoDir, allowWrite: true, readOnly: false },
+          relPath: "capture.bin",
+          bytes: new Uint8Array([9, 9, 9, 9]),
+          signal,
+          maxFileWriteBytes: 1_048_576,
+          snapshots: binSnaps.stub,
+        });
+        return Response.json({ ok: true });
+      },
+    );
+    expect(binRes.status).toBe(504);
+    const binBody = (await binRes.json()) as { error?: { data?: Record<string, unknown> } };
+    expect(binBody.error?.data).toEqual({ timedOut: true, cancelled: true, retrySafe: true });
+    expect(binSnaps.getReleaseCount()).toBe(1);
+    expect(Array.from(await Bun.file(binPath).bytes())).toEqual([1, 2, 3]);
+
+    // 3. In-flight git_commit respects exec.signal and does not create a commit after abort
+    const gitRepo = await makeTempDir("gmcp-inflight-git-");
+    const runGitInit = (args: string[]) => Bun.spawnSync(["git", ...args], { cwd: gitRepo });
+    runGitInit(["init"]);
+    runGitInit(["config", "user.name", "Test"]);
+    runGitInit(["config", "user.email", "test@example.com"]);
+    await writeFile(path.join(gitRepo, "f.txt"), "v1\n", "utf8");
+    runGitInit(["add", "f.txt"]);
+    runGitInit(["commit", "-m", "initial"]);
+    await writeFile(path.join(gitRepo, "f.txt"), "v2\n", "utf8");
+
+    let commitHandler: ((args: { paths: string[]; message: string }) => Promise<unknown>) | undefined;
+    const registrar = ((name: string, _meta: unknown, handler: unknown) => {
+      if (name === "git_commit") commitHandler = handler as typeof commitHandler;
+      return {};
+    }) as unknown as ToolRegistrar;
+    const ac = new AbortController();
+    const gitExec: ToolExecContext = {
+      requestId: "req-git-cancel",
+      get signal() {
+        return ac.signal;
+      },
+      getGitPolicy: async () => {
+        await Bun.sleep(100);
+        return DEFAULT_CONFIG.gitPolicy;
+      },
+    };
+    registerGitWriteTools(
+      registrar,
+      { repoId: "g1", root: gitRepo, allowWrite: true, allowShell: false, readOnly: false, profile: "standard" },
+      DEFAULT_CONFIG.limits,
+      gitExec,
+    );
+    const abortTimer = setTimeout(() => ac.abort(new Error("timeout")), 30);
+    const commitOut = (await commitHandler!({ paths: ["f.txt"], message: "should abort" })) as { isError?: boolean };
+    clearTimeout(abortTimer);
+    expect(commitOut.isError).toBe(true);
+    const revCount = Bun.spawnSync(["git", "rev-list", "--count", "HEAD"], { cwd: gitRepo }).stdout.toString().trim();
+    expect(revCount).toBe("1");
+
+    // 4. Uninterruptible operation past cancelGraceMs reports cancellationPending: true, retrySafe: false
+    let finishUninterruptible!: () => void;
+    const pendingWork = new Promise<void>((resolve) => {
+      finishUninterruptible = resolve;
+    });
+    const pendingRes = await withMcpDiagnostics(
+      makeFakePostReq(),
+      { requestId: "req-uninterruptible", repoId: "r1", method: "tools/call", tool: "slow_tool", requestTimeoutMs: 30, cancelGraceMs: 50, jsonRpcId: 13 },
+      async () => {
+        await pendingWork;
+        return Response.json({ ok: true });
+      },
+    );
+    expect(pendingRes.status).toBe(504);
+    const pendingBody = (await pendingRes.json()) as { error?: { message?: string; data?: Record<string, unknown> } };
+    expect(pendingBody.error?.message).toContain("did not finish cancelling");
+    expect(pendingBody.error?.data).toEqual({
+      timedOut: true,
+      cancelled: false,
+      cancellationPending: true,
+      retrySafe: false,
+    });
+    finishUninterruptible();
   });
 });

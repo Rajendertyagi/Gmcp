@@ -18,6 +18,7 @@ import {
   runUnderMaintenanceLease,
   sha256HexBytes,
   sha256HexText,
+  throwIfAborted,
   writeRepoTextFile,
 } from "../../store/file-ops.ts";
 
@@ -967,6 +968,7 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
         let currentStateAfterConflict: { exists: boolean; sha256: string | null } | undefined;
 
         try {
+          throwIfAborted(exec.signal);
           if (nextLf !== originalLf) {
             await atomicWriteFile(abs, nextRawBytes);
           }
@@ -1227,6 +1229,7 @@ export async function executeFsManage(
         if (action === "mkdir") {
           return await runUnderMaintenanceLease(exec.maintenance, () =>
             withPathLocks([{ path: abs, mode: "subtree" }], async () => {
+              throwIfAborted(exec.signal);
               await mkdir(abs, { recursive: true });
               await auditTool(exec, ctx, "fs_manage", started, true, summary);
               return textResult(JSON.stringify({ ok: true, action, path: relClean }, null, 2));
@@ -1415,6 +1418,7 @@ export async function executeFsManage(
                 }
                 const bk = { snapshotId: copySnapshotId, warning: copyWarning };
                 try {
+                  throwIfAborted(exec.signal);
                   await mkdir(path.dirname(destAbs), { recursive: true });
                   await cp(abs, destAbs, { recursive: srcSt.isDirectory() });
                 } finally {
@@ -1468,6 +1472,7 @@ export async function executeFsManage(
                   return textResult(msg, true);
                 }
                 try {
+                  throwIfAborted(exec.signal);
                   await mkdir(path.dirname(destAbs), { recursive: true });
                   await withWindowsRetry(() => rename(abs, destAbs));
                 } finally {
@@ -1765,6 +1770,7 @@ export async function executeFsManage(
 
             let recycled = false;
             try {
+              throwIfAborted(exec.signal);
               if (!permanent && process.platform === "win32") {
                 const ps = Bun.which("powershell") ?? Bun.which("pwsh");
                 if (ps) {

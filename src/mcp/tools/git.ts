@@ -93,7 +93,11 @@ async function runGit(
   args: string[],
   maxBytes: number,
   timeoutMs: number,
-): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number; truncated: boolean }> {
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number; truncated: boolean; aborted?: boolean }> {
+  if (signal?.aborted) {
+    return { ok: false, stdout: "", stderr: "git command aborted", exitCode: -1, truncated: false, aborted: true };
+  }
   const gitBin = getGitBin();
   if (!gitBin) {
     return { ok: false, stdout: "", stderr: "git binary not found in PATH", exitCode: -1, truncated: false };
@@ -107,6 +111,7 @@ async function runGit(
   });
 
   let timedOut = false;
+  let aborted = false;
   const killProc = () => {
     try {
       proc.kill();
@@ -114,25 +119,40 @@ async function runGit(
       // ignore
     }
   };
+  const onAbort = () => {
+    aborted = true;
+    killProc();
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
   const timer = setTimeout(() => {
     timedOut = true;
     killProc();
   }, Math.min(timeoutMs, 15_000));
 
-  const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-    readStreamCappedBytes(proc.stdout as ReadableStream<Uint8Array> | null, maxBytes, killProc),
-    readStreamCappedBytes(proc.stderr as ReadableStream<Uint8Array> | null, 16_384),
-    proc.exited.catch(() => -1),
-  ]);
-  clearTimeout(timer);
-
-  return {
-    ok: !timedOut && !stdoutRes.truncated && exitCode === 0,
-    stdout: stdoutRes.text,
-    stderr: timedOut ? "git command timed out" : stderrRes.text,
-    exitCode,
-    truncated: stdoutRes.truncated,
-  };
+  try {
+    const [stdoutRes, stderrRes, exitCode] = await Promise.all([
+      readStreamCappedBytes(proc.stdout as ReadableStream<Uint8Array> | null, maxBytes, killProc),
+      readStreamCappedBytes(proc.stderr as ReadableStream<Uint8Array> | null, 16_384),
+      proc.exited.catch(() => -1),
+    ]);
+    return {
+      ok: !timedOut && !aborted && !stdoutRes.truncated && exitCode === 0,
+      stdout: stdoutRes.text,
+      stderr: aborted ? "git command aborted" : timedOut ? "git command timed out" : stderrRes.text,
+      exitCode,
+      truncated: stdoutRes.truncated,
+      ...(aborted ? { aborted: true } : {}),
+    };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 function isNotGitError(res: { exitCode: number; stderr: string }): boolean {
@@ -239,6 +259,7 @@ export function registerGitTools(registerTool: ToolRegistrar, ctx: RepoContext, 
           ["status", "--porcelain=v2", "--branch", "-z"],
           Math.max(limits.maxCmdOutputBytes, 65_536),
           limits.cmdTimeoutMs,
+          exec.signal,
         );
         if (!res.ok && isNotGitError(res)) {
           await auditTool(exec, ctx, "git_status", started, true, summary);
@@ -331,7 +352,7 @@ export function registerGitTools(registerTool: ToolRegistrar, ctx: RepoContext, 
         const DIFF_HARD_CAP = 4_194_304;
         // Fetch up to offset + pageBytes + 1 so we can slice accurately (capped at 4 MB).
         const fetchCap = Math.min(Math.max(offset + pageBytes + 1, pageBytes), DIFF_HARD_CAP);
-        const res = await runGit(ctx.root, args, fetchCap, limits.cmdTimeoutMs);
+        const res = await runGit(ctx.root, args, fetchCap, limits.cmdTimeoutMs, exec.signal);
         if (res.exitCode !== 0 && !res.truncated) {
           if (isNotGitError(res)) {
             await auditTool(exec, ctx, "git_diff", started, true, summary);
@@ -425,7 +446,7 @@ export function registerGitTools(registerTool: ToolRegistrar, ctx: RepoContext, 
           args.push("--", toRepoRelative(ctx.root, abs).replaceAll("\\", "/"));
         }
 
-        const res = await runGit(ctx.root, args, Math.max(limits.maxCmdOutputBytes, 65_536), limits.cmdTimeoutMs);
+        const res = await runGit(ctx.root, args, Math.max(limits.maxCmdOutputBytes, 65_536), limits.cmdTimeoutMs, exec.signal);
         if (!res.ok) {
           if (isNotGitError(res)) {
             await auditTool(exec, ctx, "git_log", started, true, summary);
@@ -533,7 +554,10 @@ export function registerGitWriteTools(registerTool: ToolRegistrar, ctx: RepoCont
           output?: string;
           error?: string;
         }> => {
-          const addRes = await runGit(ctx.root, ["add", "--", ...safePaths], 65_536, limits.cmdTimeoutMs);
+          if (exec.signal?.aborted) {
+            return { ok: false, stage: "add", error: "git commit aborted" };
+          }
+          const addRes = await runGit(ctx.root, ["add", "--", ...safePaths], 65_536, limits.cmdTimeoutMs, exec.signal);
           if (!addRes.ok) {
             if (isNotGitError(addRes)) {
               return { ok: false, isGit: false, error: "Not a git repository" };
@@ -541,19 +565,23 @@ export function registerGitWriteTools(registerTool: ToolRegistrar, ctx: RepoCont
             const err = addRes.stderr.trim() || `git add exited ${addRes.exitCode}`;
             return { ok: false, stage: "add", error: err };
           }
+          if (exec.signal?.aborted) {
+            return { ok: false, stage: "commit", error: "git commit aborted" };
+          }
 
           const commitRes = await runGit(
             ctx.root,
             ["commit", "--only", "-m", msgTrim, "--", ...safePaths],
             65_536,
             limits.cmdTimeoutMs,
+            exec.signal,
           );
           if (!commitRes.ok) {
             const err = commitRes.stderr.trim() || commitRes.stdout.trim() || `git commit exited ${commitRes.exitCode}`;
             return { ok: false, stage: "commit", error: err };
           }
 
-          const revRes = await runGit(ctx.root, ["rev-parse", "--short", "HEAD"], 4096, limits.cmdTimeoutMs);
+          const revRes = await runGit(ctx.root, ["rev-parse", "--short", "HEAD"], 4096, limits.cmdTimeoutMs, exec.signal);
           return {
             ok: true,
             ...(revRes.ok ? { commit: revRes.stdout.trim() } : {}),
@@ -565,7 +593,7 @@ export function registerGitWriteTools(registerTool: ToolRegistrar, ctx: RepoCont
         const policyRevision = exec.gitApprovals?.getPolicyRevision(ctx.repoId);
         const activePolicy = exec.getGitPolicy ? await exec.getGitPolicy() : exec.gitPolicy;
         if (activePolicy) {
-          const branchRes = await runGit(ctx.root, ["symbolic-ref", "--short", "HEAD"], 4096, 4_000);
+          const branchRes = await runGit(ctx.root, ["symbolic-ref", "--short", "HEAD"], 4096, 4_000, exec.signal);
           const currentBranch = branchRes.ok ? branchRes.stdout.trim() : null;
           const check = evaluateGitPolicy({
             policy: activePolicy,
@@ -599,7 +627,10 @@ export function registerGitWriteTools(registerTool: ToolRegistrar, ctx: RepoCont
               timeoutSec: activePolicy.approvalTimeoutSec,
               ...(policyRevision !== undefined ? { expectedPolicyRevision: policyRevision } : {}),
               execute: async () => {
-                const branchNowRes = await runGit(ctx.root, ["symbolic-ref", "--short", "HEAD"], 4096, 4_000);
+                if (exec.signal?.aborted) {
+                  throw new Error("git commit aborted");
+                }
+                const branchNowRes = await runGit(ctx.root, ["symbolic-ref", "--short", "HEAD"], 4096, 4_000, exec.signal);
                 const branchNow = branchNowRes.ok ? branchNowRes.stdout.trim() : null;
                 if (branchNow !== currentBranch) {
                   throw new Error(
