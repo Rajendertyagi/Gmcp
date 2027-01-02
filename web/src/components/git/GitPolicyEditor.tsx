@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
+import { resolvePolicyLoadAction, shouldRevalidateOnSseStatus } from "./gitPolicySync";
 
 interface GitPolicyEditorProps {
   mode: "global" | "repo";
@@ -210,15 +211,39 @@ export function GitPolicyEditor({
   const [dirty, setDirty] = useState(false);
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
+  const baseRevisionRef = useRef<string | undefined>(undefined);
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const sawSseDisconnectRef = useRef(false);
   const [newBranch, setNewBranch] = useState("");
 
   const minTimeoutSec = serverBounds ? serverBounds.minSec : propMinTimeoutSec;
   const maxTimeoutSec = serverBounds ? serverBounds.maxSec : propMaxTimeoutSec;
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const markDirty = () => {
+    dirtyRef.current = true;
+    setDirty(true);
+  };
+
+  const clearDirty = () => {
+    dirtyRef.current = false;
+    setDirty(false);
+  };
+
   const syncLoadedPolicy = (next: GitPolicyConfig, rev?: string, bounds?: ApprovalTimeoutBounds, effTimeout?: number) => {
     setPolicy(next);
     setTimeoutInput(String(next.approvalTimeoutSec));
-    if (rev !== undefined) setBaseRevision(rev);
+    if (rev !== undefined) {
+      baseRevisionRef.current = rev;
+      setBaseRevision(rev);
+    }
     if (bounds) setServerBounds(bounds);
     if (effTimeout !== undefined) setEffectiveTimeoutSec(effTimeout);
     setExternalUpdatePending(false);
@@ -226,24 +251,56 @@ export function GitPolicyEditor({
   };
 
   const load = useCallback(async (opts?: { silent?: boolean }) => {
-    if (!opts?.silent) setLoading(true);
+    const silent = Boolean(opts?.silent);
+    const seq = ++loadSeqRef.current;
+    if (!silent) setLoading(true);
     try {
       if (mode === "global") {
         const res = await fetchGlobalGitPolicy();
+        if (!mountedRef.current) return;
+        const action = resolvePolicyLoadAction({
+          silent,
+          isLatestRequest: seq === loadSeqRef.current,
+          isDirty: dirtyRef.current,
+          baseRevision: baseRevisionRef.current,
+          incomingRevision: res.revision,
+        });
+        if (action.kind === "ignore") return;
+        if (action.kind === "preserve_draft") {
+          if (action.externalUpdateChanged) {
+            setExternalUpdatePending(true);
+          }
+          return;
+        }
         syncLoadedPolicy(res.policy, res.revision, res.approvalTimeoutBounds, res.effectiveApprovalTimeoutSec);
         setHasOverride(false);
       } else if (repoId) {
         const res = await fetchRepoGitPolicy(repoId);
+        if (!mountedRef.current) return;
+        const action = resolvePolicyLoadAction({
+          silent,
+          isLatestRequest: seq === loadSeqRef.current,
+          isDirty: dirtyRef.current,
+          baseRevision: baseRevisionRef.current,
+          incomingRevision: res.revision,
+        });
+        if (action.kind === "ignore") return;
+        if (action.kind === "preserve_draft") {
+          if (action.externalUpdateChanged) {
+            setExternalUpdatePending(true);
+          }
+          return;
+        }
         syncLoadedPolicy(res.effectivePolicy, res.revision, res.approvalTimeoutBounds, res.effectiveApprovalTimeoutSec);
         setHasOverride(Boolean(res.override && Object.keys(res.override).length > 0));
       }
-      setDirty(false);
+      clearDirty();
     } catch (err) {
-      if (!opts?.silent) {
+      if (!silent && mountedRef.current && seq === loadSeqRef.current) {
         toast.error(err instanceof Error ? err.message : "Failed to load Git policy");
       }
     } finally {
-      if (!opts?.silent) setLoading(false);
+      if (!silent && mountedRef.current && seq === loadSeqRef.current) setLoading(false);
     }
   }, [mode, repoId]);
 
@@ -252,23 +309,33 @@ export function GitPolicyEditor({
   }, [load]);
 
   useEffect(() => {
-    const stop = subscribeGlobalEvents((evt) => {
-      if (evt.type !== "config") return;
-      const relevant =
-        evt.scope === "global" || (mode === "repo" && evt.scope === "repo_git_policy" && evt.repoId === repoId);
-      if (!relevant) return;
-      if (dirtyRef.current) {
-        setExternalUpdatePending(true);
-      } else {
-        void load({ silent: true });
-      }
-    });
+    sawSseDisconnectRef.current = false;
+    const stop = subscribeGlobalEvents(
+      (evt) => {
+        if (evt.type !== "config") return;
+        const relevant =
+          evt.scope === "global" || (mode === "repo" && evt.scope === "repo_git_policy" && evt.repoId === repoId);
+        if (!relevant) return;
+        if (dirtyRef.current) {
+          setExternalUpdatePending(true);
+        } else {
+          void load({ silent: true });
+        }
+      },
+      (connected) => {
+        const next = shouldRevalidateOnSseStatus(sawSseDisconnectRef.current, connected);
+        sawSseDisconnectRef.current = next.nextSawDisconnect;
+        if (next.revalidate) {
+          void load({ silent: true });
+        }
+      },
+    );
     return stop;
   }, [mode, repoId, load]);
 
   const setField = <K extends keyof GitPolicyConfig>(key: K, value: GitPolicyConfig[K]) => {
     setPolicy((prev) => (prev ? { ...prev, [key]: value } : prev));
-    setDirty(true);
+    markDirty();
   };
 
   const addProtectedBranch = () => {
@@ -303,6 +370,7 @@ export function GitPolicyEditor({
   const save = async (opts?: { forceOverwrite?: boolean }) => {
     if (!policy) return;
     const timeoutSec = commitTimeoutInput();
+    loadSeqRef.current += 1;
     setSaving(true);
     try {
       const payload: GitPolicyOverride = {
@@ -332,7 +400,7 @@ export function GitPolicyEditor({
         setHasOverride(true);
         toast.success("Repository Git policy override saved");
       }
-      setDirty(false);
+      clearDirty();
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.code === "POLICY_CONFLICT") {
         setExternalUpdatePending(true);
@@ -348,12 +416,13 @@ export function GitPolicyEditor({
 
   const resetRepoOverride = async (opts?: { forceOverwrite?: boolean }) => {
     if (mode !== "repo" || !repoId) return;
+    loadSeqRef.current += 1;
     setSaving(true);
     try {
       const res = await updateRepoGitPolicy(repoId, null, opts?.forceOverwrite ? undefined : baseRevision);
       syncLoadedPolicy(res.effectivePolicy, res.revision, res.approvalTimeoutBounds, res.effectiveApprovalTimeoutSec);
       setHasOverride(false);
-      setDirty(false);
+      clearDirty();
       toast.success("Reset to global Git policy defaults");
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.code === "POLICY_CONFLICT") {
@@ -588,7 +657,7 @@ export function GitPolicyEditor({
               value={timeoutInput}
               onChange={(e) => {
                 setTimeoutInput(e.target.value);
-                setDirty(true);
+                markDirty();
               }}
               onBlur={commitTimeoutInput}
               className="w-20 h-8 font-mono text-xs"
