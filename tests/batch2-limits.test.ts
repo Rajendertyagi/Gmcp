@@ -45,6 +45,7 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
     expect(groups.size).toBe(9);
     expect(LIMIT_SPECS.every((s) => s.tier === "common" || s.tier === "advanced")).toBe(true);
     expect(LIMIT_SPECS.some((s) => (s.key as string) === "eventPersistMinIntervalMs")).toBe(false);
+    expect(LIMIT_SPECS.some((s) => (s.key as string) === "tunnelMaxHealAttempts")).toBe(false);
 
     // Every LIMIT_SPECS key matches DEFAULT_CONFIG.limits defaultValue
     for (const spec of LIMIT_SPECS) {

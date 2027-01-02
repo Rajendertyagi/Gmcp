@@ -486,7 +486,7 @@ export class GitService {
     const trimmed = message.trim();
     if (!trimmed) return { ok: false, summary: "", error: "Commit message is required" };
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 20_000);
+      const git = this.createClient(repoRoot, this.commandTimeoutMs());
       try {
         if (paths && paths.length > 0) {
           const clean = paths.map(sanitizeRepoRelPath);
@@ -519,7 +519,7 @@ export class GitService {
   }
 
   async fetch(repoRoot: string, remote?: string, prune = true): Promise<GitActionResult> {
-    const git = this.createClient(repoRoot, 30_000);
+    const git = this.createClient(repoRoot, this.commandTimeoutMs() * 2);
     try {
       if (remote?.trim()) {
         const safeRemote = sanitizeBranchName(remote);
@@ -554,7 +554,7 @@ export class GitService {
     if (branch?.trim() && !safeBranch) return { ok: false, summary: "", error: `Invalid branch: ${branch}` };
 
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 30_000);
+      const git = this.createClient(repoRoot, this.commandTimeoutMs() * 2);
       try {
         const options: Record<string, null> =
           mode === "ff-only"
@@ -583,7 +583,7 @@ export class GitService {
     if (!safeRemote) return { ok: false, summary: "", error: `Invalid remote: ${remote}` };
 
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 30_000);
+      const git = this.createClient(repoRoot, this.commandTimeoutMs() * 2);
       try {
         const status = await git.status();
         const targetBranch = branch?.trim() ? sanitizeBranchName(branch) : status.current;
@@ -617,7 +617,7 @@ export class GitService {
     if (!safeSource) return { ok: false, summary: "", error: `Invalid branch: ${sourceBranch}` };
 
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 20_000);
+      const git = this.createClient(repoRoot, this.commandTimeoutMs());
       try {
         if (opts.noFf && opts.squash) {
           await git.cmd`merge --no-ff --squash ${refName(safeSource)}`;
@@ -783,7 +783,7 @@ export class GitService {
     if (!safeBase || !safeHead) {
       return { ok: false, error: "Invalid base or head ref" };
     }
-    const git = this.createClient(repoRoot, 15_000, true);
+    const git = this.createClient(repoRoot, this.commandTimeoutMs(), true);
     try {
       const triple = `${safeBase}...${safeHead}`;
       const doubleDot = `${safeBase}..${safeHead}`;
@@ -970,7 +970,7 @@ export class GitService {
     }
 
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 20_000);
+      const git = this.createClient(repoRoot, this.commandTimeoutMs());
       try {
         if (newBranch) {
           if (startPoint) {
@@ -1028,7 +1028,7 @@ export class GitService {
         return { ok: false, summary: "", error: "Cannot remove the currently active worktree" };
       }
 
-      const git = this.createClient(repoRoot, 20_000);
+      const git = this.createClient(repoRoot, this.commandTimeoutMs());
       try {
         if (force) {
           await git.cmd`worktree remove --force -- ${match.path}`;

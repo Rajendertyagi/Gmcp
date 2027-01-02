@@ -605,7 +605,7 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
           uptimeMs,
           error: `Worker crashed with exit code ${exitCode} after ${decision.attempt}/${maxRestarts} restarts`,
         };
-        logCrashCause(options.dataDir, entry);
+        logCrashCause(options.dataDir, entry, maxCrashLogBytes);
         options.onEvent?.(entry);
         console.error(
           `[gmcp-supervisor] restart limit reached (${decision.attempt}/${maxRestarts}) after exit code ${exitCode}; see ${getCrashLogPath(options.dataDir)}`,
@@ -622,7 +622,7 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
         uptimeMs,
         error: `Worker crashed with exit code ${exitCode}; restarting (${decision.attempt}/${maxRestarts})`,
       };
-      logCrashCause(options.dataDir, entry);
+      logCrashCause(options.dataDir, entry, maxCrashLogBytes);
       options.onEvent?.(entry);
       console.warn(
         `[gmcp-supervisor] worker exited with code ${exitCode}; restarting ${decision.attempt}/${maxRestarts} in ${restartDelayMs}ms (see ${getCrashLogPath(options.dataDir)})`,

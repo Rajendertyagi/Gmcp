@@ -12,7 +12,7 @@ import {
   DEFAULT_OUTPUT_BYTES,
   DEFAULT_RUN_WAIT_MS,
   MAX_RUN_WAIT_MS,
-  TailBuffer,
+
   buildShellArgv,
   detectShell,
   killAllManagedProcesses,
@@ -154,9 +154,18 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
           }
 
           const cwdRel = toRepoRelative(ctx.root, cwdAbs).replaceAll("\\", "/");
-          const bufCap = Math.min(limits.maxCmdOutputBytes, DEFAULT_OUTPUT_BYTES);
-          const headCap = Math.max(1, Math.floor(bufCap / 6));
-          const tailCap = Math.max(1, bufCap - headCap);
+          const configuredHead = Math.max(1, limits.procHeadBytes);
+          const configuredTail = Math.max(1, limits.procTailBytes);
+          const configuredSum = configuredHead + configuredTail;
+          const effectiveCap =
+            limits.maxCmdOutputBytes < configuredSum && limits.maxCmdOutputBytes < DEFAULT_OUTPUT_BYTES
+              ? Math.max(2, limits.maxCmdOutputBytes)
+              : configuredSum;
+          const headCap =
+            effectiveCap === configuredSum
+              ? configuredHead
+              : Math.max(1, Math.floor((effectiveCap * configuredHead) / configuredSum));
+          const tailCap = effectiveCap === configuredSum ? configuredTail : Math.max(1, effectiveCap - headCap);
           const entry = spawnManagedProcess({
             repoId: ctx.repoId,
             label,
@@ -166,10 +175,8 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
             shell,
             maxPerRepo: limits.maxManagedProcsPerRepo,
             maxTotal: limits.maxManagedProcsTotal,
-            headBytes: limits.procHeadBytes,
-            tailBytes: limits.procTailBytes,
-            stdout: new TailBuffer(headCap, tailCap),
-            stderr: new TailBuffer(headCap, tailCap),
+            headBytes: headCap,
+            tailBytes: tailCap,
           });
 
           trackedPid = entry.pid;

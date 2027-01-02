@@ -1238,7 +1238,7 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     const commonSpecs = LIMIT_SPECS.filter((s) => s.tier === "common");
     const advancedSpecs = LIMIT_SPECS.filter((s) => s.tier === "advanced");
     expect(commonSpecs.length).toBe(14);
-    expect(advancedSpecs.length).toBe(72);
+    expect(advancedSpecs.length).toBe(71);
     expect(commonSpecs.length + advancedSpecs.length).toBe(LIMIT_SPECS.length);
 
     const dataDir = await makeTempDir("gmcp-wp6-g10-");

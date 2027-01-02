@@ -757,18 +757,7 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     applies: "live",
     description: "Minimum JSON response byte size before applying gzip compression.",
   },
-  {
-    key: "tunnelMaxHealAttempts",
-    label: "Tunnel max heal attempts",
-    group: "Server & Ops",
-    tier: "advanced",
-    unit: "attempts",
-    defaultValue: 3,
-    min: 1,
-    max: 10,
-    applies: "live",
-    description: "Consecutive Tailscale Funnel auto-heal attempts reported in watchdog status before escalating backoff.",
-  },
+
   {
     key: "tunnelIntervalMs",
     label: "Tunnel health check interval",

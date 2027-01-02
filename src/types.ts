@@ -73,7 +73,7 @@ export interface AppLimits {
   httpIdleTimeoutSec: number;
   httpSlowRequestThresholdMs: number;
   httpGzipMinBytes: number;
-  tunnelMaxHealAttempts: number;
+
   tunnelIntervalMs: number;
   tunnelProbeTimeoutMs: number;
   tunnelInitialDelayMs: number;
