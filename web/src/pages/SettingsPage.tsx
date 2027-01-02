@@ -344,6 +344,7 @@ export function SettingsPage({
   const [staleExternalUpdate, setStaleExternalUpdate] = useState(false);
   const [conflictConfirmOpen, setConflictConfirmOpen] = useState(false);
   const [liveApplyFailure, setLiveApplyFailure] = useState<string | null>(null);
+  const [reloadingLatest, setReloadingLatest] = useState(false);
   const lastSyncedConfigRef = useRef<AdminState["config"] | null>(null);
 
   const isDraftDirtyAgainst = (base: AdminState["config"] | null): boolean => {
@@ -387,6 +388,22 @@ export function SettingsPage({
     setBaseConfigRevision(s.configRevision ?? null);
     setStaleExternalUpdate(false);
     setConflictConfirmOpen(false);
+  };
+
+  const reloadLatest = async () => {
+    setReloadingLatest(true);
+    try {
+      const fresh = await api<AdminState>("/api/admin/state");
+      if (!fresh?.config) {
+        throw new Error("Invalid settings response from server");
+      }
+      syncFormFromState(fresh);
+      onSaved(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to reload latest settings");
+    } finally {
+      setReloadingLatest(false);
+    }
   };
 
   useEffect(() => {
@@ -933,18 +950,17 @@ export function SettingsPage({
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => {
-                if (state) syncFormFromState(state);
-              }}
+              disabled={saving || reloadingLatest}
+              onClick={() => void reloadLatest()}
             >
-              Reload Latest
+              {reloadingLatest ? "Reloading..." : "Reload Latest"}
             </Button>
             {conflictConfirmOpen ? (
               <Button
                 type="button"
                 variant="destructive"
                 size="sm"
-                disabled={saving}
+                disabled={saving || reloadingLatest}
                 onClick={() => void commitSave({ forceOverwrite: true })}
               >
                 Force Overwrite

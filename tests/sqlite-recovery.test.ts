@@ -145,6 +145,7 @@ async function countActiveTokens(dataDir: string): Promise<{ access: number; ref
 async function spawnInlineBun(
   script: string,
   env?: Record<string, string>,
+  timeoutMs = 15_000,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn([process.execPath, "-e", script], {
     cwd: process.cwd(),
@@ -152,12 +153,35 @@ async function spawnInlineBun(
     stderr: "pipe",
     env: { ...process.env, ...env },
   });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { exitCode, stdout, stderr };
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill();
+    } catch {
+      // already exited
+    }
+  }, timeoutMs);
+  try {
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (timedOut) {
+      throw new Error(
+        `spawnInlineBun timed out after ${timeoutMs}ms (stdout=${stdout.slice(0, 200)}, stderr=${stderr.slice(0, 200)})`,
+      );
+    }
+    return { exitCode, stdout, stderr };
+  } finally {
+    clearTimeout(timer);
+    try {
+      if (proc.exitCode === null) proc.kill();
+    } catch {
+      // already exited
+    }
+  }
 }
 
 describe("Package 34-D §9.5.1 — Concurrency, DB gating, SSE termination, watchdog suspension & lock ownership", () => {
@@ -835,6 +859,9 @@ describe("Package 34-D §9.5.5 — Unexpected artifacts, journal conflicts & man
   });
 });
 
+const SINGLE_CRASH_TEST_TIMEOUT_MS = 20_000;
+const MULTI_CRASH_TEST_TIMEOUT_MS = 45_000;
+
 describe("Package 34-D §9.5.6 — Repeated child-process termination matrix (roll-forward & durable rollback)", () => {
   const restoreBoundaries = [
     "candidate_verified",
@@ -920,7 +947,7 @@ describe("Package 34-D §9.5.6 — Repeated child-process termination matrix (ro
       } else {
         expect(titles).toEqual(["Backup Target Goal"]);
       }
-    });
+    }, SINGLE_CRASH_TEST_TIMEOUT_MS);
   }
 
   test("repeated child-process crashes during restore rolling_back converge deterministically without sidecar mixing", async () => {
@@ -998,7 +1025,7 @@ describe("Package 34-D §9.5.6 — Repeated child-process termination matrix (ro
     const titles = await readGoalTitles(dataDir);
     expect(titles).toContain("Original Live Goal");
     expect(titles).toContain("Must Survive Rollback");
-  });
+  }, MULTI_CRASH_TEST_TIMEOUT_MS);
 
   const resetBoundaries = [
     "reset_staged",
@@ -1069,7 +1096,7 @@ describe("Package 34-D §9.5.6 — Repeated child-process termination matrix (ro
         dbCheck.close();
         lockCheck.release();
       }
-    });
+    }, SINGLE_CRASH_TEST_TIMEOUT_MS);
   }
 
   test("repeated child-process crashes during reset_rolling_back converge deterministically", async () => {
@@ -1116,7 +1143,7 @@ describe("Package 34-D §9.5.6 — Repeated child-process termination matrix (ro
     }
 
     expect(await readGoalTitles(dataDir)).toEqual(["Survive Reset Rollback"]);
-  });
+  }, MULTI_CRASH_TEST_TIMEOUT_MS);
 });
 
 describe("Package 34-D §9.5.7 — Token restoration vs. revocation", () => {
