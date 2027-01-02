@@ -184,6 +184,9 @@ export interface ExtractPdfOptions {
   ocrLanguage?: string | undefined;
   pdfPath?: string | undefined;
   password?: string | undefined;
+  maxScannedOcrPages?: number;
+  ocrTimeoutMs?: number;
+  pdfRenderTimeoutMs?: number;
 }
 
 export interface ExtractPdfResult {
@@ -227,13 +230,14 @@ export async function extractPdf(
     const extracted = await extractText(pdf, { pages: selectedPages, mergePages: false });
     const pageTexts = [...extracted.text];
 
-    // Optional OCR fallback for scanned/sparse PDF pages (Windows only, capped at 10 pages per call).
+    // Optional OCR fallback for scanned/sparse PDF pages (Windows only).
+    const maxScannedOcrPages = Math.max(1, opts.maxScannedOcrPages ?? MAX_SCANNED_OCR_PAGES);
     const ocrUsedPages: number[] = [];
     if (opts.ocr && opts.pdfPath && process.platform === "win32") {
       const sparsePages: Array<{ page: number; idx: number }> = [];
       for (let i = 0; i < selectedPages.length; i++) {
         const t = (pageTexts[i] ?? "").trim();
-        if (t.length < 20 && sparsePages.length < MAX_SCANNED_OCR_PAGES) {
+        if (t.length < 20 && sparsePages.length < maxScannedOcrPages) {
           sparsePages.push({ page: selectedPages[i]!, idx: i });
         }
       }
@@ -242,14 +246,18 @@ export async function extractPdf(
         try {
           const rendered = await renderPdfPagesWindows(opts.pdfPath, workDir, {
             pages: sparsePages.map((s) => s.page),
-            maxPages: MAX_SCANNED_OCR_PAGES,
+            maxPages: maxScannedOcrPages,
             tileWidth: 1400,
+            ...(opts.pdfRenderTimeoutMs !== undefined ? { timeoutMs: opts.pdfRenderTimeoutMs } : {}),
           });
           if (rendered.ok) {
             for (const sp of sparsePages) {
               const r = rendered.rendered.find((x) => x.page === sp.page);
               if (r?.path) {
-                const ocrRes = await runWinOcr(r.path, { language: opts.ocrLanguage });
+                const ocrRes = await runWinOcr(r.path, {
+                  language: opts.ocrLanguage,
+                  ...(opts.ocrTimeoutMs !== undefined ? { timeoutMs: opts.ocrTimeoutMs } : {}),
+                });
                 if (ocrRes.ok && ocrRes.text.trim()) {
                   pageTexts[sp.idx] = ocrRes.text.trim();
                   ocrUsedPages.push(sp.page);
@@ -315,6 +323,7 @@ export interface ExtractOfficeOptions {
   startRow?: number;
   maxRows?: number;
   timeoutMs?: number;
+  maxOutputBytes?: number;
 }
 
 export interface ExtractOfficeResult {
@@ -355,12 +364,13 @@ export async function extractOffice(
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), opts.timeoutMs ?? 30_000);
 
+  const maxOutputBytes = Math.max(1, opts.maxOutputBytes ?? MAX_OFFICE_OUTPUT_BYTES);
   try {
     const converted = await convert(bytes, {
       name: fileName,
       to: target,
       ...(parsedSheet !== undefined ? { sheet: parsedSheet } : {}),
-      maxOutput: MAX_OFFICE_OUTPUT_BYTES,
+      maxOutput: maxOutputBytes,
       signal: ac.signal,
     });
     const decodedRaw = new TextDecoder("utf-8", { fatal: false }).decode(converted.data);

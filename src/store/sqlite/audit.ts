@@ -36,14 +36,16 @@ function parseTsMs(ts: string): number {
 export class SqliteAuditLog {
   private readonly db: GmcpDatabase;
   private readonly maxBytes: () => number;
+  private readonly getDailyCacheTtlMs: (() => number) | undefined;
   private currentGenBytes: number | null = null;
   private cachedGeneration: number | null = null;
   private writeQueue: Promise<void> = Promise.resolve();
   private readonly dailyCache = new Map<string, { expiresAt: number; value: DailyAuditCountsResult }>();
 
-  constructor(db: GmcpDatabase, maxBytes: () => number) {
+  constructor(db: GmcpDatabase, maxBytes: () => number, getDailyCacheTtlMs?: () => number) {
     this.db = db;
     this.maxBytes = maxBytes;
+    this.getDailyCacheTtlMs = getDailyCacheTtlMs;
   }
 
   get path(): string {
@@ -337,8 +339,9 @@ export class SqliteAuditLog {
     };
 
     if (useCache) {
+      const ttlMs = Math.max(1, this.getDailyCacheTtlMs?.() ?? DAILY_CACHE_TTL_MS);
       this.dailyCache.set(cacheKey, {
-        expiresAt: effectiveNow + DAILY_CACHE_TTL_MS,
+        expiresAt: effectiveNow + ttlMs,
         value: result,
       });
     }

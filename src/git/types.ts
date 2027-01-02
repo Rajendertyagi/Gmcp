@@ -20,7 +20,7 @@ export type GitOperationGroup =
 export const DEFAULT_PROTECTED_BRANCHES = ["main", "master"] as const;
 
 const protectedBranchesField = z.array(z.string().trim().min(1).max(120)).max(50);
-const approvalTimeoutSecField = z.number().int().min(15).max(600);
+const approvalTimeoutSecField = z.number().int().min(1);
 
 export const gitPolicySchema = z.object({
   read: gitReadDecisionSchema.default("allow"),

@@ -99,11 +99,12 @@ const screenshotSchema = z.object({
 async function runOcrOnBytes(
   rawBytes: Uint8Array,
   language: string | undefined,
+  timeoutMs?: number,
 ): Promise<{ ocrText?: string; ocrLanguage?: string; ocrWarning?: string }> {
   const tmpFile = path.join(os.tmpdir(), `gmcp-ocr-${Bun.randomUUIDv7()}.png`);
   try {
     await atomicWriteFile(tmpFile, rawBytes);
-    const ocr = await runWinOcr(tmpFile, { language });
+    const ocr = await runWinOcr(tmpFile, { language, ...(timeoutMs !== undefined ? { timeoutMs } : {}) });
     return {
       ...(ocr.ok ? { ocrText: ocr.text } : {}),
       ...(ocr.language ? { ocrLanguage: ocr.language } : {}),
@@ -163,7 +164,7 @@ function buildImageResponse(
   includeImage: boolean,
   limits: AppLimits,
 ): { content: ToolContent[] } {
-  const inlineCap = Math.min(limits.maxFileReadBytes, MAX_INLINE_IMAGE_BYTES);
+  const inlineCap = Math.min(limits.maxFileReadBytes, limits.mediaMaxInlineImageBytes ?? MAX_INLINE_IMAGE_BYTES);
   const content: ToolContent[] = [];
   if (includeImage && compressed.bytes.byteLength <= inlineCap) {
     content.push({ type: "text", text: JSON.stringify(meta, null, 2) });
@@ -251,7 +252,7 @@ export function registerMediaTools(
           return textResult(msg, true);
         }
 
-        const ocrInfo = ocr ? await runOcrOnBytes(rawBytes, ocrLanguage) : {};
+        const ocrInfo = ocr ? await runOcrOnBytes(rawBytes, ocrLanguage, limits.winMediaTimeoutMs) : {};
         const compressed = await compressImage(rawBytes, {
           maxDim,
           format: format as ImageOutputFormat,
@@ -314,7 +315,7 @@ export function registerMediaTools(
           return textResult(saveCheck.error, true);
         }
 
-        const shot = await captureScreenWindows({ mode, monitorIndex });
+        const shot = await captureScreenWindows({ mode, monitorIndex, timeoutMs: limits.winMediaTimeoutMs });
         if (!shot.ok || !shot.bytes) {
           const msg = shot.error ?? "Screenshot capture failed.";
           await auditTool(exec, ctx, "capture_screenshot", started, false, summary, msg);
@@ -322,7 +323,7 @@ export function registerMediaTools(
         }
 
         // Run OCR on the raw capture BEFORE downscaling for maximum accuracy.
-        const ocrInfo = ocr ? await runOcrOnBytes(shot.bytes, ocrLanguage) : {};
+        const ocrInfo = ocr ? await runOcrOnBytes(shot.bytes, ocrLanguage, limits.winMediaTimeoutMs) : {};
         const compressed = await compressImage(shot.bytes, {
           maxDim,
           format: format as ImageOutputFormat,
@@ -384,7 +385,7 @@ export function registerMediaTools(
       const summary = `list_windows${query ? ` (${query.slice(0, 40)})` : ""}`;
       const callId = exec.events?.startCall({ repoId: ctx.repoId, tool: "list_windows", summary });
       try {
-        const res = await listWindowsWindows({ query, includeMinimized });
+        const res = await listWindowsWindows({ query, includeMinimized, timeoutMs: limits.winMediaTimeoutMs });
         if (!res.ok) {
           const msg = res.error ?? "list_windows failed.";
           await auditTool(exec, ctx, "list_windows", started, false, summary, msg);
@@ -439,7 +440,7 @@ export function registerMediaTools(
           await auditTool(exec, ctx, "window_screenshot", started, false, summary, saveCheck.error);
           return textResult(saveCheck.error, true);
         }
-        const shot = await captureWindowWindows({ hwnd, title, pid, processName });
+        const shot = await captureWindowWindows({ hwnd, title, pid, processName, timeoutMs: limits.winMediaTimeoutMs });
         if (!shot.ok || !shot.bytes || !shot.window) {
           const msg = shot.error ?? "Window screenshot failed.";
           await auditTool(exec, ctx, "window_screenshot", started, false, summary, msg);
@@ -449,7 +450,7 @@ export function registerMediaTools(
           return textResult(msg, true);
         }
 
-        const ocrInfo = ocr ? await runOcrOnBytes(shot.bytes, ocrLanguage) : {};
+        const ocrInfo = ocr ? await runOcrOnBytes(shot.bytes, ocrLanguage, limits.winMediaTimeoutMs) : {};
         const compressed = await compressImage(shot.bytes, {
           maxDim,
           format: format as ImageOutputFormat,
@@ -584,6 +585,7 @@ export function registerMediaTools(
             pages: requestedPages,
             maxPages: maxTiles,
             tileWidth: tileSize,
+            timeoutMs: limits.winPdfRenderTimeoutMs,
           });
           if (!renderRes.ok) {
             const msg = renderRes.error ?? "PDF rendering failed.";
@@ -674,6 +676,7 @@ export function registerMediaTools(
           cols,
           tileSize,
           maxSheetDim: maxDim,
+          timeoutMs: limits.winMediaTimeoutMs,
         });
         if (!stitched.ok || !stitched.bytes) {
           const msg = stitched.error ?? "Contact sheet stitching failed.";
@@ -792,7 +795,7 @@ export function registerMediaTools(
 
         // 1. Images
         if (MEDIA_IMAGE_EXTS.has(ext)) {
-          const ocrInfo = ocr ? await runOcrOnBytes(bytes, ocrLanguage) : {};
+          const ocrInfo = ocr ? await runOcrOnBytes(bytes, ocrLanguage, limits.winMediaTimeoutMs) : {};
           const compressed = await compressImage(bytes, { maxDim, format: format as ImageOutputFormat });
           const meta: Record<string, unknown> = {
             ok: true,
@@ -852,6 +855,9 @@ export function registerMediaTools(
             ocrLanguage,
             pdfPath: abs,
             password,
+            maxScannedOcrPages: limits.mediaMaxScannedOcrPages,
+            ocrTimeoutMs: limits.winMediaTimeoutMs,
+            pdfRenderTimeoutMs: limits.winPdfRenderTimeoutMs,
           });
           if (!pdfRes.ok) {
             const msg = pdfRes.error ?? "PDF extraction failed.";
@@ -889,6 +895,7 @@ export function registerMediaTools(
             sheet,
             startRow,
             maxRows,
+            maxOutputBytes: limits.mediaMaxOfficeOutputBytes,
           });
           if (!offRes.ok) {
             const msg = offRes.error ?? "Office extraction failed.";

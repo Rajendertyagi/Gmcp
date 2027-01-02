@@ -63,6 +63,7 @@ export function createAdminV2Routes(deps: AdminV2Deps): RouteMap {
     },
     ...(deps.gitService ? { gitService: deps.gitService } : {}),
     ...(deps.gitApprovals ? { gitApprovals: deps.gitApprovals } : {}),
+    ...(deps.monitorService ? { monitorService: deps.monitorService } : {}),
     guard,
   }) as RouteMap;
 

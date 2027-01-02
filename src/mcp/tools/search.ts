@@ -33,7 +33,6 @@ const searchInputSchema = z.object({
     .number()
     .int()
     .positive()
-    .max(5000)
     .optional()
     .describe("Maximum number of matches to return per page"),
   cursor: z.string().optional().describe("Pagination offset cursor from a previous truncated search"),
@@ -97,6 +96,7 @@ export async function searchContentWithRg(
     limit: number;
     byteCap: number;
     timeoutMs: number;
+    maxStderrBytes?: number;
   },
 ): Promise<{ engine: "ripgrep"; matches: ContentMatch[]; truncated: boolean; nextCursor?: string; error?: string }> {
   const args = ["--json", "--line-number", "--column", "--color", "never"];
@@ -121,7 +121,7 @@ export async function searchContentWithRg(
   });
 
   // Always drain stderr concurrently so pipe buffer can never fill and deadlock rg.
-  const stderrPromise = readStreamCapped(proc.stderr, MAX_STDERR_BYTES);
+  const stderrPromise = readStreamCapped(proc.stderr, Math.max(1, opts.maxStderrBytes ?? MAX_STDERR_BYTES));
 
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -406,7 +406,9 @@ export function registerSearchTools(registerTool: ToolRegistrar, ctx: RepoContex
           return textResult(`Not a directory: ${searchPath}`, true);
         }
 
-        const limit = Math.min(maxResults ?? DEFAULT_MAX_RESULTS, ABSOLUTE_MAX_RESULTS);
+        const defaultMax = Math.max(1, limits.searchDefaultMaxResults ?? DEFAULT_MAX_RESULTS);
+        const absoluteMax = Math.max(1, limits.searchAbsoluteMaxResults ?? ABSOLUTE_MAX_RESULTS);
+        const limit = Math.min(maxResults ?? defaultMax, absoluteMax);
         const offsetRaw = cursor ? Number.parseInt(cursor, 10) : 0;
         const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0;
         const byteCap = limits.maxCmdOutputBytes;
@@ -425,6 +427,7 @@ export function registerSearchTools(registerTool: ToolRegistrar, ctx: RepoContex
                 limit,
                 byteCap,
                 timeoutMs: limits.cmdTimeoutMs,
+                maxStderrBytes: limits.searchMaxStderrBytes,
               })
             : await searchContentFallback(ctx.root, baseAbs, {
                 query,

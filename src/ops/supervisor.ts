@@ -1,4 +1,5 @@
-import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
 import path from "node:path";
 import { killPidTreeSafe } from "../mcp/tools/proc.ts";
 import { redactString } from "../security/redact.ts";
@@ -7,6 +8,7 @@ import {
   DEFAULT_BOOTSTRAP_CONFIG,
   loadBootstrapConfig,
 } from "../store/bootstrap-config.ts";
+import { GMCP_DB_FILENAME } from "../store/schema.ts";
 import {
   evaluateRestartBudget,
   isPortAvailable,
@@ -48,7 +50,61 @@ export function getCrashLogPath(dataDir: string): string {
  * Synchronously appends a crash cause record to `<dataDir>/crash.log`
  * so the entry is guaranteed on disk even during uncaughtException exits.
  */
-export function logCrashCause(dataDir: string, entry: CrashLogEntry): void {
+export interface SupervisorBootLimits {
+  maxRestarts: number;
+  restartDelayMs: number;
+  stableUptimeMs: number;
+  maxCrashLogBytes: number;
+}
+
+/**
+ * Reads supervisor limits once from `gmcp.sqlite` using a short-lived read-only connection
+ * and closes the DB immediately in `finally`. Falls back to defaults if absent or unreadable.
+ */
+export function readSupervisorLimitsFromSqlite(dataDir: string): SupervisorBootLimits {
+  const defaults: SupervisorBootLimits = {
+    maxRestarts: DEFAULT_MAX_CRASH_RESTARTS,
+    restartDelayMs: DEFAULT_RESTART_DELAY_MS,
+    stableUptimeMs: DEFAULT_STABLE_UPTIME_MS,
+    maxCrashLogBytes: MAX_CRASH_LOG_BYTES,
+  };
+  const dbPath = path.join(dataDir, GMCP_DB_FILENAME);
+  if (!existsSync(dbPath)) return defaults;
+
+  let db: Database | null = null;
+  try {
+    db = new Database(dbPath, { readonly: true });
+    const row = db
+      .query<{ value_json: string }, [string]>("SELECT value_json FROM settings WHERE key = ?")
+      .get("limits");
+    if (!row?.value_json) return defaults;
+    const parsed = JSON.parse(row.value_json) as Record<string, unknown>;
+    const pickInt = (key: string, min: number, fallback: number): number => {
+      const v = parsed?.[key];
+      return typeof v === "number" && Number.isInteger(v) && v >= min ? v : fallback;
+    };
+    return {
+      maxRestarts: pickInt("supervisorMaxCrashRestarts", 0, defaults.maxRestarts),
+      restartDelayMs: pickInt("supervisorRestartDelayMs", 1, defaults.restartDelayMs),
+      stableUptimeMs: pickInt("supervisorStableUptimeMs", 1, defaults.stableUptimeMs),
+      maxCrashLogBytes: pickInt("supervisorMaxCrashLogBytes", 1, defaults.maxCrashLogBytes),
+    };
+  } catch {
+    return defaults;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+export function logCrashCause(
+  dataDir: string,
+  entry: CrashLogEntry,
+  maxCrashLogBytes: number = MAX_CRASH_LOG_BYTES,
+): void {
   try {
     mkdirSync(dataDir, { recursive: true });
     const payload = {
@@ -62,9 +118,10 @@ export function logCrashCause(dataDir: string, entry: CrashLogEntry): void {
       ...(entry.error ? { error: redactString(entry.error).slice(0, 2000) } : {}),
     };
     const logPath = getCrashLogPath(dataDir);
+    const rotateAt = Math.max(1, maxCrashLogBytes);
     try {
       const st = statSync(logPath);
-      if (st.size >= MAX_CRASH_LOG_BYTES) {
+      if (st.size >= rotateAt) {
         renameSync(logPath, `${logPath}.1`);
       }
     } catch {
@@ -100,6 +157,7 @@ export interface SupervisorOptions {
   maxRestarts?: number;
   restartDelayMs?: number;
   stableUptimeMs?: number;
+  maxCrashLogBytes?: number;
   gracefulStopTimeoutMs?: number;
   portReleaseTimeoutMs?: number;
   jobBarrierTimeoutMs?: number;
@@ -161,9 +219,11 @@ async function resolvePortTarget(
 }
 
 export async function runSupervised(options: SupervisorOptions): Promise<number> {
-  const maxRestarts = Math.max(0, options.maxRestarts ?? DEFAULT_MAX_CRASH_RESTARTS);
-  const restartDelayMs = Math.max(0, options.restartDelayMs ?? DEFAULT_RESTART_DELAY_MS);
-  const stableUptimeMs = Math.max(0, options.stableUptimeMs ?? DEFAULT_STABLE_UPTIME_MS);
+  const bootLimits = readSupervisorLimitsFromSqlite(options.dataDir);
+  const maxRestarts = Math.max(0, options.maxRestarts ?? bootLimits.maxRestarts);
+  const restartDelayMs = Math.max(0, options.restartDelayMs ?? bootLimits.restartDelayMs);
+  const stableUptimeMs = Math.max(0, options.stableUptimeMs ?? bootLimits.stableUptimeMs);
+  const maxCrashLogBytes = Math.max(1, options.maxCrashLogBytes ?? bootLimits.maxCrashLogBytes);
   const gracefulStopTimeoutMs = Math.max(50, options.gracefulStopTimeoutMs ?? DEFAULT_GRACEFUL_STOP_TIMEOUT_MS);
   const portReleaseTimeoutMs = Math.max(0, options.portReleaseTimeoutMs ?? DEFAULT_PORT_RELEASE_TIMEOUT_MS);
   const jobBarrierTimeoutMs = Math.max(50, options.jobBarrierTimeoutMs ?? DEFAULT_JOB_BARRIER_TIMEOUT_MS);
@@ -506,7 +566,7 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
             uptimeMs,
             error: `Port ${target.bindHost}:${target.port} still occupied after ${portRes.waitedMs}ms; refusing to terminate unrelated process`,
           };
-          logCrashCause(options.dataDir, entry);
+          logCrashCause(options.dataDir, entry, maxCrashLogBytes);
           options.onEvent?.(entry);
           console.error(
             `[gmcp-supervisor] port ${target.bindHost}:${target.port} still occupied after ${portRes.waitedMs}ms; refusing to terminate unrelated process`,

@@ -1,12 +1,13 @@
 import { rm } from "node:fs/promises";
+import type { AppLimits } from "../../types.ts";
 import { resolveRepoPath } from "../../security/paths.ts";
 import type { GmcpDatabase } from "../database.ts";
 import { withFileLock } from "../file-lock.ts";
 import { atomicWriteFile } from "../fs-durable.ts";
 import type { SnapshotRecord, SnapshotSummary } from "../snapshots.ts";
 
-const MAX_SNAPSHOTS_PER_REPO = 50;
-const MAX_SNAPSHOT_BYTES = 1_048_576; // 1 MB cap per snapshot measured in raw bytes
+const DEFAULT_MAX_SNAPSHOTS_PER_REPO = 50;
+const DEFAULT_MAX_SNAPSHOT_BYTES = 1_048_576; // 1 MB cap per snapshot measured in raw bytes
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
 const EMPTY_BYTES_SHA256 =
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -93,13 +94,25 @@ export interface SaveSnapshotParams {
   originalContent?: string | undefined;
 }
 
+export type SnapshotLimitsProvider = () => Pick<AppLimits, "maxSnapshotsPerRepo" | "maxSnapshotBytes">;
+
 export class SqliteSnapshotStore {
   private readonly db: GmcpDatabase;
+  private readonly getLimits: SnapshotLimitsProvider | undefined;
   private readonly activePins = new Map<string, number>();
   private readonly pruneQueues = new Map<string, Promise<void>>();
 
-  constructor(db: GmcpDatabase) {
+  constructor(db: GmcpDatabase, getLimits?: SnapshotLimitsProvider) {
     this.db = db;
+    this.getLimits = getLimits;
+  }
+
+  private getMaxSnapshotsPerRepo(): number {
+    return Math.max(1, this.getLimits?.().maxSnapshotsPerRepo ?? DEFAULT_MAX_SNAPSHOTS_PER_REPO);
+  }
+
+  private getMaxSnapshotBytes(): number {
+    return Math.max(1, this.getLimits?.().maxSnapshotBytes ?? DEFAULT_MAX_SNAPSHOT_BYTES);
   }
 
   /**
@@ -153,7 +166,7 @@ export class SqliteSnapshotStore {
   ): Promise<{ snapshot: SnapshotRecord; release: () => Promise<void> } | null> {
     const contentBlob = resolveSnapshotBytes(params);
     const byteLength = contentBlob ? contentBlob.byteLength : 0;
-    if (byteLength > MAX_SNAPSHOT_BYTES) {
+    if (byteLength > this.getMaxSnapshotBytes()) {
       return null;
     }
 
@@ -185,7 +198,7 @@ export class SqliteSnapshotStore {
   async save(params: SaveSnapshotParams): Promise<SnapshotRecord | null> {
     const contentBlob = resolveSnapshotBytes(params);
     const byteLength = contentBlob ? contentBlob.byteLength : 0;
-    if (byteLength > MAX_SNAPSHOT_BYTES) {
+    if (byteLength > this.getMaxSnapshotBytes()) {
       return null;
     }
     const id = Bun.randomUUIDv7();
@@ -290,7 +303,7 @@ export class SqliteSnapshotStore {
     opts?: { path?: string | undefined; limit?: number | undefined },
   ): Promise<SnapshotSummary[]> {
     const filterPath = opts?.path?.replaceAll("\\", "/").replace(/^\.\//, "");
-    const limit = Math.min(Math.max(1, opts?.limit ?? 30), MAX_SNAPSHOTS_PER_REPO);
+    const limit = Math.min(Math.max(1, opts?.limit ?? 30), this.getMaxSnapshotsPerRepo());
 
     // Never select `content` BLOB for metadata listings.
     const rows = filterPath
@@ -408,10 +421,29 @@ export class SqliteSnapshotStore {
     });
   }
 
-  private pruneAfterCommit(repoId: string, protectedId?: string): Promise<void> {
+  /**
+   * Prunes excess unpinned snapshots across all repositories according to the current
+   * `maxSnapshotsPerRepo` limit. Called live when Settings lowers `maxSnapshotsPerRepo`.
+   */
+  async pruneAllRepos(): Promise<number> {
+    if (this.db.isClosed) return 0;
+    const repoRows = this.db.raw
+      .query<{ repo_id: string }, []>("SELECT DISTINCT repo_id FROM snapshots")
+      .all();
+    let totalDeleted = 0;
+    for (const row of repoRows) {
+      totalDeleted += await this.pruneRepoNow(row.repo_id);
+    }
+    return totalDeleted;
+  }
+
+  private pruneRepoNow(repoId: string, protectedId?: string): Promise<number> {
     const prev = this.pruneQueues.get(repoId) ?? Promise.resolve();
+    let deleted = 0;
     const run = async () => {
       try {
+        if (this.db.isClosed) return;
+        const maxPerRepo = this.getMaxSnapshotsPerRepo();
         await this.db.withBusyRetry(() =>
           this.db.immediate(() => {
             const count =
@@ -420,10 +452,10 @@ export class SqliteSnapshotStore {
                   "SELECT COUNT(*) AS cnt FROM snapshots WHERE repo_id = ?",
                 )
                 .get(repoId)?.cnt ?? 0;
-            if (count <= MAX_SNAPSHOTS_PER_REPO) return;
+            if (count <= maxPerRepo) return;
 
             const pinnedIds = this.getPinnedIdsForRepo(repoId, protectedId);
-            const excess = count - MAX_SNAPSHOTS_PER_REPO;
+            const excess = count - maxPerRepo;
             // Fetch oldest snapshots via snapshots_repo_time index; skip any pinned/protected IDs.
             const oldestRows = this.db.raw
               .query<{ id: string }, [string, number]>(
@@ -441,7 +473,7 @@ export class SqliteSnapshotStore {
 
             const delStmt = this.db.raw.query("DELETE FROM snapshots WHERE repo_id = ? AND id = ?");
             for (const id of toDelete) {
-              delStmt.run(repoId, id);
+              deleted += delStmt.run(repoId, id).changes;
             }
           }),
         );
@@ -456,6 +488,10 @@ export class SqliteSnapshotStore {
         this.pruneQueues.delete(repoId);
       }
     });
-    return next;
+    return next.then(() => deleted);
+  }
+
+  private pruneAfterCommit(repoId: string, protectedId?: string): Promise<void> {
+    return this.pruneRepoNow(repoId, protectedId).then(() => undefined);
   }
 }

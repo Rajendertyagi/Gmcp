@@ -4,7 +4,7 @@ import { createAdminRoutes, guardAdminPageRequest } from "./http/routes-admin.ts
 import { createAdminV2Routes } from "./http/routes-admin-v2.ts";
 import { createMcpRoutes } from "./http/routes-mcp.ts";
 import { createOAuthRoutes } from "./http/routes-oauth.ts";
-import { closeAllSessions } from "./mcp/transport.ts";
+import { closeAllSessions, updateStatefulSweepInterval } from "./mcp/transport.ts";
 import { killActiveCommands } from "./mcp/tools/cmd.ts";
 import { closeWebDebugSession } from "./util/cdp-client.ts";
 import { serveBrandIconPng, serveBrandIconSvg } from "./util/brand-icon.ts";
@@ -18,6 +18,7 @@ import {
 import { TunnelWatchdog, type TunnelWatchdogOptions } from "./tunnel/watchdog.ts";
 import { GitService } from "./git/service.ts";
 import { GitApprovalQueue } from "./git/approvals.ts";
+import { MonitorTelemetryService } from "./monitor/telemetry.ts";
 import {
   BackupRestoreError,
   inspectStartupJournals,
@@ -405,8 +406,23 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
   });
   tailscale = tailscaleController;
 
-  const gitService = new GitService();
-  const gitApprovals = new GitApprovalQueue();
+  const gitService = new GitService(() => runtime.config.limits);
+  const gitApprovals = new GitApprovalQueue({
+    maxPending: runtime.config.limits.gitApprovalMaxPending,
+    maxHistory: runtime.config.limits.gitApprovalMaxHistory,
+    timeoutMinSec: runtime.config.limits.approvalTimeoutMinSec,
+    timeoutMaxSec: runtime.config.limits.approvalTimeoutMaxSec,
+  });
+  const monitorService = new MonitorTelemetryService({
+    get repos() { return runtime.stores.repos; },
+    get events() { return runtime.stores.events; },
+    gitService,
+    gitApprovals,
+    probeTimeoutMs: runtime.config.limits.monitorProbeTimeoutMs,
+    cacheTtlMs: runtime.config.limits.monitorCacheTtlMs,
+    maxConcurrentProbes: runtime.config.limits.monitorMaxConcurrentProbes,
+    maxConcurrentFetches: runtime.config.limits.monitorMaxConcurrentFetches,
+  });
 
   const persistManagedTunnelConfig = async (
     op: { isCurrent(): boolean },
@@ -472,9 +488,9 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
     port: listenPort,
     instanceId,
     getPublicBaseUrl,
-    intervalMs: 60_000,
-    probeTimeoutMs: 4_000,
-    initialDelayMs: 3_000,
+    intervalMs: runtime.config.limits.tunnelIntervalMs,
+    probeTimeoutMs: runtime.config.limits.tunnelProbeTimeoutMs,
+    initialDelayMs: runtime.config.limits.tunnelInitialDelayMs,
     ...options.watchdogOptions,
     allowAutoHeal: true,
     isManagedTailscaleActive: () => tailscaleController.isManagedIntentActive(),
@@ -553,6 +569,30 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
 
   let triggerShutdown: (reason: string, exitCode?: number) => void = () => {};
 
+  const applyLiveLimits = async (next: typeof runtime.config, prev?: typeof runtime.config): Promise<void> => {
+    gitApprovals.updateLimits({
+      maxPending: next.limits.gitApprovalMaxPending,
+      maxHistory: next.limits.gitApprovalMaxHistory,
+      timeoutMinSec: next.limits.approvalTimeoutMinSec,
+      timeoutMaxSec: next.limits.approvalTimeoutMaxSec,
+    });
+    monitorService.updateLimits({
+      probeTimeoutMs: next.limits.monitorProbeTimeoutMs,
+      cacheTtlMs: next.limits.monitorCacheTtlMs,
+      maxConcurrentProbes: next.limits.monitorMaxConcurrentProbes,
+      maxConcurrentFetches: next.limits.monitorMaxConcurrentFetches,
+    });
+    watchdog.updateLimits({
+      intervalMs: next.limits.tunnelIntervalMs,
+      probeTimeoutMs: next.limits.tunnelProbeTimeoutMs,
+      initialDelayMs: next.limits.tunnelInitialDelayMs,
+    });
+    updateStatefulSweepInterval(next.limits.statefulSweepIntervalMs);
+    if (!prev || next.limits.maxSnapshotsPerRepo < prev.limits.maxSnapshotsPerRepo) {
+      await maintenance.runDbOperation(() => runtime.stores.snapshots.pruneAllRepos());
+    }
+  };
+
   // Live-getter route dependencies: EVERY handler reads runtime.stores.* dynamically so
   // database restores and factory resets NEVER leave stale store references anywhere.
   const oauthRoutes = gateRouteMap(
@@ -564,6 +604,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       dataDir,
       getPublicBaseUrl,
       getAllowedRedirectHosts: () => runtime.config.allowedRedirectHosts,
+      getLimits: () => runtime.config.limits,
       get maxBodyBytes() { return runtime.config.limits.maxJsonBodyBytes; },
     }) as Record<string, RouteMapEntry>,
   );
@@ -605,6 +646,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       instanceId,
       dataDir,
       getPublicBaseUrl,
+      onConfigUpdated: (saved, prev) => applyLiveLimits(saved, prev),
     }) as Record<string, RouteMapEntry>,
     UNGATED_ADMIN_PATHS,
   );
@@ -633,6 +675,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       onConfigReloaded: async () => {
         if (runtime.isReady) {
           await maintenance.runDbOperation(() => runtime.reloadConfigFromStorage());
+          await applyLiveLimits(runtime.config);
         }
       },
       version: VERSION,
@@ -645,6 +688,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
       ...(options.jobObjectAttached !== undefined ? { jobObjectAttached: options.jobObjectAttached } : {}),
       gitService,
       gitApprovals,
+      monitorService,
     }) as Record<string, RouteMapEntry>,
     UNGATED_ADMIN_PATHS,
   );
@@ -680,7 +724,7 @@ export async function startGmcpServer(options: StartGmcpServerOptions = {}): Pro
   const server = Bun.serve({
     hostname: runtime.config.bindHost,
     port: listenPort,
-    idleTimeout: HTTP_IDLE_TIMEOUT_SEC,
+    idleTimeout: Math.min(255, Math.max(1, runtime.config.limits.httpIdleTimeoutSec ?? HTTP_IDLE_TIMEOUT_SEC)),
     routes: {
       "/health": () => handleHealth({ version: VERSION, instanceId }),
       "/icon.svg": serveBrandIconSvg,

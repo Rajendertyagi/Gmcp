@@ -11,6 +11,7 @@ import { registerProcManageTools } from "../src/mcp/tools/proc.ts";
 import type { ToolExecContext, ToolRegistrar } from "../src/mcp/tools/index.ts";
 import type { ToolResult } from "../src/mcp/tools/shared.ts";
 import type { AuditEntry, AuditLog } from "../src/security/audit.ts";
+import { DEFAULT_CONFIG } from "../src/config.ts";
 import type { AppLimits, RepoContext } from "../src/types.ts";
 
 describe("detectGitCommandsInShell", () => {
@@ -289,6 +290,7 @@ describe("run_cmd unified git policy integration", () => {
   let approvals: GitApprovalQueue;
 
   const limits: AppLimits = {
+    ...DEFAULT_CONFIG.limits,
     maxJsonBodyBytes: 2_097_152,
     maxToolArgBytes: 262_144,
     maxFileReadBytes: 1_048_576,

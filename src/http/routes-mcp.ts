@@ -172,7 +172,7 @@ function withCors(response: Response, origin: string | null): Response {
 const GZIP_MIN_BYTES = 4096;
 const DEFAULT_SLOW_THRESHOLD_MS = 45_000;
 
-export async function maybeCompressResponse(req: Request, res: Response): Promise<Response> {
+export async function maybeCompressResponse(req: Request, res: Response, minBytes = GZIP_MIN_BYTES): Promise<Response> {
   const acceptEnc = req.headers.get("accept-encoding")?.toLowerCase() ?? "";
   if (!acceptEnc.includes("gzip")) return res;
   if (res.status < 200 || res.status >= 300) return res;
@@ -181,7 +181,7 @@ export async function maybeCompressResponse(req: Request, res: Response): Promis
   if (!ct.includes("application/json")) return res;
 
   const bytes = new Uint8Array(await res.arrayBuffer());
-  if (bytes.byteLength < GZIP_MIN_BYTES) {
+  if (bytes.byteLength < Math.max(1, minBytes)) {
     return new Response(bytes, { status: res.status, statusText: res.statusText, headers: res.headers });
   }
 
@@ -494,6 +494,7 @@ async function handleRepoMcpRequest(
         ...(bodyResult.kind === "parsed" && bodyResult.toolName ? { tool: bodyResult.toolName } : {}),
         protocolVersion: bodyResult.protocolVersion,
         subscriptionsListen: bodyResult.subscriptionsListen,
+        slowThresholdMs: deps.config.limits.httpSlowRequestThresholdMs,
       },
       () =>
         handleMcpRequest({
@@ -534,7 +535,7 @@ async function handleRepoMcpRequest(
           },
         }),
     );
-    return withCors(await maybeCompressResponse(req, res), origin);
+    return withCors(await maybeCompressResponse(req, res, deps.config.limits.httpGzipMinBytes), origin);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[gmcp] mcp request error requestId=${requestId} repoId=${repoId}`, err);
@@ -685,6 +686,7 @@ async function handleUniversalMcpRequest(
         ...(bodyResult.kind === "parsed" && bodyResult.toolName ? { tool: bodyResult.toolName } : {}),
         protocolVersion: bodyResult.protocolVersion,
         subscriptionsListen: bodyResult.subscriptionsListen,
+        slowThresholdMs: deps.config.limits.httpSlowRequestThresholdMs,
       },
       () =>
         handleMcpRequest({
@@ -717,7 +719,7 @@ async function handleUniversalMcpRequest(
           },
         }),
     );
-    return withCors(await maybeCompressResponse(req, res), origin);
+    return withCors(await maybeCompressResponse(req, res, deps.config.limits.httpGzipMinBytes), origin);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[gmcp] universal mcp error requestId=${requestId}`, err);

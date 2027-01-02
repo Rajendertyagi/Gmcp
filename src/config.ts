@@ -5,7 +5,16 @@ import { DEFAULT_BLOCKED_COMMAND_PATTERNS } from "./security/command-guard.ts";
 import { gitPolicySchema } from "./git/types.ts";
 import { memoryPolicySchema } from "./store/memory.ts";
 
-export type LimitGroup = "Activity & History" | "MCP & Requests" | "Files & Logs";
+export type LimitGroup =
+  | "Activity & History"
+  | "Processes & Shell"
+  | "Git & Approvals"
+  | "MCP & Requests"
+  | "Auth & Security"
+  | "Live Monitor"
+  | "Server & Ops"
+  | "Files & Logs"
+  | "Media & Browser";
 export type LimitTier = "common" | "advanced";
 
 export interface LimitSpec {
@@ -17,27 +26,30 @@ export interface LimitSpec {
   defaultValue: number;
   min: number;
   max: number;
+  /** Absolute minimum accepted (defaults to 1; 0 for keys where 0 disables/skips). */
+  hardMin?: number;
+  /** Optional absolute maximum accepted (defaults to Number.MAX_SAFE_INTEGER). */
+  hardMax?: number;
   applies: "live" | "restart";
   description: string;
   /** True when lowering this limit immediately deletes older retained history. */
   destructiveOnLower?: boolean;
 }
 
-export interface ClampedLimitInfo {
+export interface LimitWarningInfo {
   key: keyof AppLimits;
-  requested: number;
-  saved: number;
+  value: number;
   bound: "min" | "max";
-  limit: number;
+  recommended: number;
 }
 
 /**
- * Single source of truth for all configurable limits: defaults, Settings min/max bounds,
- * and UI metadata. Safety ceilings (snapshots, 100-session cap, 5s persist gap) stay
- * internal by design.
+ * Single source of truth for all configurable limits: defaults, recommended min/max bounds,
+ * hard safety bounds, and UI metadata.
  *
- * Clamping applies ONLY when edited through Settings (`clampLimitsPatch`), NEVER when
- * loading `config.json` from disk so legacy configs with large values load unchanged.
+ * Warn-don't-block: values outside `[spec.min, spec.max]` save unclamped and return structured
+ * `warnings[]`. Values failing `< hardMin`, `> hardMax`, `NaN`, or non-integer fail validation
+ * with HTTP 400.
  */
 export const LIMIT_SPECS: readonly LimitSpec[] = [
   // Activity & History
@@ -116,6 +128,301 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     applies: "live",
     description: "Maximum characters kept per new file diff. Existing items are only removed by the byte budget.",
   },
+  {
+    key: "maxSnapshotsPerRepo",
+    label: "Max snapshots per repo",
+    group: "Activity & History",
+    tier: "common",
+    unit: "snapshots",
+    defaultValue: 50,
+    min: 5,
+    max: 500,
+    applies: "live",
+    description: "Maximum pre-edit rollback snapshots retained per repository. Oldest unpinned snapshots are pruned when lowered.",
+    destructiveOnLower: true,
+  },
+  {
+    key: "maxSnapshotBytes",
+    label: "Max snapshot file size",
+    group: "Activity & History",
+    tier: "advanced",
+    unit: "bytes",
+    defaultValue: 1_048_576,
+    min: 65_536,
+    max: 10_485_760,
+    applies: "live",
+    description: "Maximum raw byte size of a single file captured as a pre-edit rollback snapshot.",
+  },
+  {
+    key: "maxGoalsPerRepo",
+    label: "Max goals per repo",
+    group: "Activity & History",
+    tier: "advanced",
+    unit: "goals",
+    defaultValue: 500,
+    min: 20,
+    max: 5_000,
+    applies: "live",
+    description: "Maximum persistent goals retained per repository.",
+  },
+  {
+    key: "steerMaxNotesPerRepo",
+    label: "Max steering notes per repo",
+    group: "Activity & History",
+    tier: "advanced",
+    unit: "notes",
+    defaultValue: 50,
+    min: 10,
+    max: 500,
+    applies: "live",
+    description: "Maximum total steering notes retained per repository before oldest acknowledged notes are pruned.",
+  },
+  {
+    key: "steerMaxQueuedPerRepo",
+    label: "Max queued steering notes",
+    group: "Activity & History",
+    tier: "advanced",
+    unit: "notes",
+    defaultValue: 20,
+    min: 5,
+    max: 200,
+    applies: "live",
+    description: "Maximum unacknowledged steering notes allowed in queue per repository.",
+  },
+  {
+    key: "steerMaxNoteChars",
+    label: "Max steering note length",
+    group: "Activity & History",
+    tier: "advanced",
+    unit: "characters",
+    defaultValue: 2_000,
+    min: 200,
+    max: 16_000,
+    applies: "live",
+    description: "Maximum character length allowed for a single steering note.",
+  },
+  {
+    key: "uiOverviewActivityLimit",
+    label: "Overview activity fetch limit",
+    group: "Activity & History",
+    tier: "advanced",
+    unit: "items",
+    defaultValue: 200,
+    min: 50,
+    max: 1_000,
+    applies: "live",
+    description: "Default number of recent activity items loaded on the Overview page.",
+  },
+  {
+    key: "uiActivityPageLimit",
+    label: "Activity page fetch limit",
+    group: "Activity & History",
+    tier: "advanced",
+    unit: "items",
+    defaultValue: 300,
+    min: 50,
+    max: 2_000,
+    applies: "live",
+    description: "Default number of activity items loaded on the Activity page.",
+  },
+  {
+    key: "uiGitHistoryPageSize",
+    label: "Git history page size",
+    group: "Activity & History",
+    tier: "advanced",
+    unit: "commits",
+    defaultValue: 30,
+    min: 10,
+    max: 200,
+    applies: "live",
+    description: "Default number of commits fetched per page in the Git History tab.",
+  },
+
+  // Processes & Shell
+  {
+    key: "maxManagedProcsPerRepo",
+    label: "Max background processes per repo",
+    group: "Processes & Shell",
+    tier: "common",
+    unit: "processes",
+    defaultValue: 8,
+    min: 1,
+    max: 32,
+    applies: "live",
+    description: "Maximum concurrent managed background processes allowed per repository.",
+  },
+  {
+    key: "maxManagedProcsTotal",
+    label: "Max background processes total",
+    group: "Processes & Shell",
+    tier: "advanced",
+    unit: "processes",
+    defaultValue: 24,
+    min: 2,
+    max: 128,
+    applies: "live",
+    description: "Maximum concurrent managed background processes across all repositories.",
+  },
+  {
+    key: "runCmdWaitMs",
+    label: "Default run_cmd handoff wait",
+    group: "Processes & Shell",
+    tier: "common",
+    unit: "ms",
+    defaultValue: 10_000,
+    min: 1_000,
+    max: 60_000,
+    applies: "live",
+    description: "Default wait time before a long-running shell command auto-hands off to background tracking.",
+  },
+  {
+    key: "runCmdMaxWaitMs",
+    label: "Max run_cmd handoff wait",
+    group: "Processes & Shell",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 20_000,
+    min: 5_000,
+    max: 120_000,
+    applies: "live",
+    description: "Maximum allowed waitMs parameter for shell command auto-handoff.",
+  },
+  {
+    key: "procHeadBytes",
+    label: "Managed process head buffer",
+    group: "Processes & Shell",
+    tier: "advanced",
+    unit: "bytes",
+    defaultValue: 8_192,
+    min: 1_024,
+    max: 65_536,
+    applies: "live",
+    description: "Initial output bytes preserved at the start of a managed process ring buffer.",
+  },
+  {
+    key: "procTailBytes",
+    label: "Managed process tail buffer",
+    group: "Processes & Shell",
+    tier: "advanced",
+    unit: "bytes",
+    defaultValue: 40_960,
+    min: 4_096,
+    max: 262_144,
+    applies: "live",
+    description: "Rolling tail output bytes preserved at the end of a managed process ring buffer.",
+  },
+
+  // Git & Approvals
+  {
+    key: "approvalTimeoutMinSec",
+    label: "Min approval timeout",
+    group: "Git & Approvals",
+    tier: "advanced",
+    unit: "seconds",
+    defaultValue: 15,
+    min: 5,
+    max: 120,
+    applies: "live",
+    description: "Minimum allowed timeout in seconds for interactive Git approval prompts.",
+  },
+  {
+    key: "approvalTimeoutMaxSec",
+    label: "Max approval timeout",
+    group: "Git & Approvals",
+    tier: "advanced",
+    unit: "seconds",
+    defaultValue: 600,
+    min: 60,
+    max: 3_600,
+    applies: "live",
+    description: "Maximum allowed timeout in seconds for interactive Git approval prompts.",
+  },
+  {
+    key: "gitApprovalMaxPending",
+    label: "Max pending Git approvals",
+    group: "Git & Approvals",
+    tier: "advanced",
+    unit: "requests",
+    defaultValue: 50,
+    min: 5,
+    max: 500,
+    applies: "live",
+    description: "Maximum simultaneous pending Git approval requests queued before new ones are rejected.",
+  },
+  {
+    key: "gitApprovalMaxHistory",
+    label: "Max Git approval history",
+    group: "Git & Approvals",
+    tier: "advanced",
+    unit: "records",
+    defaultValue: 100,
+    min: 20,
+    max: 1_000,
+    applies: "live",
+    description: "Maximum resolved Git approval records kept in memory. Excess history is trimmed when lowered.",
+    destructiveOnLower: true,
+  },
+  {
+    key: "gitProbeTimeoutMs",
+    label: "Git probe timeout",
+    group: "Git & Approvals",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 4_000,
+    min: 1_000,
+    max: 30_000,
+    applies: "live",
+    description: "Timeout in milliseconds for quick Git metadata/branch probes.",
+  },
+  {
+    key: "gitStatusTimeoutMs",
+    label: "Git status timeout",
+    group: "Git & Approvals",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 8_000,
+    min: 2_000,
+    max: 60_000,
+    applies: "live",
+    description: "Timeout in milliseconds for Git status and diff-stat queries.",
+  },
+  {
+    key: "gitCommandTimeoutMs",
+    label: "Git command timeout",
+    group: "Git & Approvals",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 15_000,
+    min: 5_000,
+    max: 120_000,
+    applies: "live",
+    description: "Default timeout in milliseconds for Git operations (commit, fetch, push, checkout).",
+  },
+  {
+    key: "gitMaxConcurrentProcesses",
+    label: "Max concurrent Git processes",
+    group: "Git & Approvals",
+    tier: "advanced",
+    unit: "processes",
+    defaultValue: 4,
+    min: 1,
+    max: 16,
+    applies: "live",
+    description: "Maximum concurrent child git processes spawned per Git client instance.",
+  },
+  {
+    key: "gitMaxDiffBytes",
+    label: "Max Git diff payload",
+    group: "Git & Approvals",
+    tier: "advanced",
+    unit: "bytes",
+    defaultValue: 524_288,
+    min: 65_536,
+    max: 10_485_760,
+    applies: "live",
+    description: "Maximum byte size of Git diff and inline diff-file payloads returned by admin routes.",
+  },
+
   // MCP & Requests
   {
     key: "statefulSessionIdleMinutes",
@@ -189,6 +496,317 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     applies: "live",
     description: "Default timeout in milliseconds for shell commands.",
   },
+  {
+    key: "maxStatefulSessions",
+    label: "Max stateful MCP sessions",
+    group: "MCP & Requests",
+    tier: "advanced",
+    unit: "sessions",
+    defaultValue: 100,
+    min: 10,
+    max: 1_000,
+    applies: "live",
+    description: "Maximum concurrent stateful MCP sessions held in memory.",
+  },
+  {
+    key: "statefulSweepIntervalMs",
+    label: "Stateful session sweep interval",
+    group: "MCP & Requests",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 30_000,
+    min: 5_000,
+    max: 300_000,
+    applies: "restart",
+    description: "Interval in milliseconds between idle stateful MCP session cleanup sweeps.",
+  },
+  {
+    key: "sseStallTimeoutMs",
+    label: "SSE stall watchdog timeout",
+    group: "MCP & Requests",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 45_000,
+    min: 10_000,
+    max: 180_000,
+    applies: "live",
+    description: "Client-side SSE inactivity threshold before triggering automatic reconnection.",
+  },
+
+  // Auth & Security
+  {
+    key: "oauthAccessTtlHours",
+    label: "OAuth access token TTL",
+    group: "Auth & Security",
+    tier: "advanced",
+    unit: "hours",
+    defaultValue: 24,
+    min: 1,
+    max: 168,
+    applies: "live",
+    description: "Lifetime in hours for newly issued or refreshed OAuth access tokens.",
+  },
+  {
+    key: "oauthRefreshTtlDays",
+    label: "OAuth refresh token TTL",
+    group: "Auth & Security",
+    tier: "advanced",
+    unit: "days",
+    defaultValue: 90,
+    min: 1,
+    max: 365,
+    applies: "live",
+    description: "Lifetime in days for newly issued OAuth refresh tokens.",
+  },
+  {
+    key: "oauthAuthCodeTtlMin",
+    label: "OAuth authorization code TTL",
+    group: "Auth & Security",
+    tier: "advanced",
+    unit: "minutes",
+    defaultValue: 10,
+    min: 1,
+    max: 30,
+    applies: "live",
+    description: "Lifetime in minutes for one-time OAuth authorization codes.",
+  },
+  {
+    key: "pinMaxFailures",
+    label: "PIN max failed attempts",
+    group: "Auth & Security",
+    tier: "common",
+    unit: "attempts",
+    defaultValue: 5,
+    min: 3,
+    max: 20,
+    applies: "live",
+    description: "Failed OAuth approval PIN attempts allowed within the lockout window before rate-limiting.",
+  },
+  {
+    key: "pinWindowSec",
+    label: "PIN lockout window",
+    group: "Auth & Security",
+    tier: "advanced",
+    unit: "seconds",
+    defaultValue: 300,
+    min: 30,
+    max: 3_600,
+    applies: "live",
+    description: "Duration in seconds for counting failed PIN attempts and enforcing temporary lockout.",
+  },
+  {
+    key: "pinMaxTrackedKeys",
+    label: "PIN rate-limit max tracked keys",
+    group: "Auth & Security",
+    tier: "advanced",
+    unit: "keys",
+    defaultValue: 500,
+    min: 50,
+    max: 5_000,
+    applies: "live",
+    description: "Maximum client IP/key buckets tracked simultaneously by the PIN brute-force limiter.",
+  },
+
+  // Live Monitor
+  {
+    key: "monitorProbeTimeoutMs",
+    label: "Monitor Git probe timeout",
+    group: "Live Monitor",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 4_000,
+    min: 1_000,
+    max: 30_000,
+    applies: "live",
+    description: "Timeout in milliseconds for per-repository fleet telemetry probes.",
+  },
+  {
+    key: "monitorCacheTtlMs",
+    label: "Monitor fleet cache TTL",
+    group: "Live Monitor",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 10_000,
+    min: 2_000,
+    max: 120_000,
+    applies: "live",
+    description: "Milliseconds to cache fleet Git telemetry snapshots between refreshes.",
+  },
+  {
+    key: "monitorMaxConcurrentProbes",
+    label: "Monitor max concurrent probes",
+    group: "Live Monitor",
+    tier: "advanced",
+    unit: "probes",
+    defaultValue: 4,
+    min: 1,
+    max: 16,
+    applies: "live",
+    description: "Maximum simultaneous repository probes executed during fleet telemetry refresh.",
+  },
+  {
+    key: "monitorMaxConcurrentFetches",
+    label: "Monitor max concurrent fetches",
+    group: "Live Monitor",
+    tier: "advanced",
+    unit: "fetches",
+    defaultValue: 3,
+    min: 1,
+    max: 16,
+    applies: "live",
+    description: "Maximum simultaneous git fetch operations executed during Fetch All.",
+  },
+  {
+    key: "monitorPollIntervalMs",
+    label: "System health poll interval",
+    group: "Live Monitor",
+    tier: "common",
+    unit: "ms",
+    defaultValue: 3_000,
+    min: 1_000,
+    max: 30_000,
+    applies: "live",
+    description: "Web UI polling interval in milliseconds for the live system health strip.",
+  },
+
+  // Server & Ops
+  {
+    key: "supervisorMaxCrashRestarts",
+    label: "Supervisor max crash restarts",
+    group: "Server & Ops",
+    tier: "advanced",
+    unit: "restarts",
+    defaultValue: 3,
+    min: 0,
+    max: 20,
+    hardMin: 0,
+    applies: "restart",
+    description: "Maximum consecutive worker crash restarts before the supervisor stops (0 disables auto-restart).",
+  },
+  {
+    key: "supervisorRestartDelayMs",
+    label: "Supervisor restart delay",
+    group: "Server & Ops",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 1_000,
+    min: 100,
+    max: 30_000,
+    applies: "restart",
+    description: "Delay in milliseconds before the supervisor respawns a crashed worker.",
+  },
+  {
+    key: "supervisorStableUptimeMs",
+    label: "Supervisor stable uptime window",
+    group: "Server & Ops",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 60_000,
+    min: 5_000,
+    max: 600_000,
+    applies: "restart",
+    description: "Uptime in milliseconds after which a worker is considered stable and the crash counter resets.",
+  },
+  {
+    key: "supervisorMaxCrashLogBytes",
+    label: "Max crash log size",
+    group: "Server & Ops",
+    tier: "advanced",
+    unit: "bytes",
+    defaultValue: 1_048_576,
+    min: 65_536,
+    max: 20_971_520,
+    applies: "restart",
+    description: "Maximum byte size of crash.log before rotation to crash.log.1.",
+  },
+  {
+    key: "httpIdleTimeoutSec",
+    label: "HTTP idle timeout",
+    group: "Server & Ops",
+    tier: "advanced",
+    unit: "seconds",
+    defaultValue: 120,
+    min: 10,
+    max: 255,
+    hardMin: 1,
+    hardMax: 255,
+    applies: "restart",
+    description: "Bun HTTP server connection idle timeout in seconds (Bun ceiling: 255s).",
+  },
+  {
+    key: "httpSlowRequestThresholdMs",
+    label: "Slow request log threshold",
+    group: "Server & Ops",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 45_000,
+    min: 1_000,
+    max: 300_000,
+    applies: "live",
+    description: "Duration in milliseconds above which an MCP HTTP request is logged as slow.",
+  },
+  {
+    key: "httpGzipMinBytes",
+    label: "HTTP gzip minimum size",
+    group: "Server & Ops",
+    tier: "advanced",
+    unit: "bytes",
+    defaultValue: 4_096,
+    min: 512,
+    max: 1_048_576,
+    applies: "live",
+    description: "Minimum JSON response byte size before applying gzip compression.",
+  },
+  {
+    key: "tunnelMaxHealAttempts",
+    label: "Tunnel max heal attempts",
+    group: "Server & Ops",
+    tier: "advanced",
+    unit: "attempts",
+    defaultValue: 3,
+    min: 1,
+    max: 10,
+    applies: "live",
+    description: "Consecutive Tailscale Funnel auto-heal attempts reported in watchdog status before escalating backoff.",
+  },
+  {
+    key: "tunnelIntervalMs",
+    label: "Tunnel health check interval",
+    group: "Server & Ops",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 60_000,
+    min: 10_000,
+    max: 600_000,
+    applies: "restart",
+    description: "Interval in milliseconds between healthy public tunnel probes.",
+  },
+  {
+    key: "tunnelProbeTimeoutMs",
+    label: "Tunnel probe timeout",
+    group: "Server & Ops",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 4_000,
+    min: 1_000,
+    max: 30_000,
+    applies: "restart",
+    description: "Timeout in milliseconds for each public tunnel health probe.",
+  },
+  {
+    key: "tunnelInitialDelayMs",
+    label: "Tunnel initial probe delay",
+    group: "Server & Ops",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 3_000,
+    min: 0,
+    max: 30_000,
+    hardMin: 0,
+    applies: "restart",
+    description: "Initial delay in milliseconds after startup before the first tunnel health probe (0 starts immediately).",
+  },
+
   // Files & Logs
   {
     key: "maxFileReadBytes",
@@ -250,6 +868,248 @@ export const LIMIT_SPECS: readonly LimitSpec[] = [
     applies: "live",
     description: "Logical size threshold in bytes for audit log generation rotation.",
   },
+  {
+    key: "searchDefaultMaxResults",
+    label: "Default search max results",
+    group: "Files & Logs",
+    tier: "common",
+    unit: "matches",
+    defaultValue: 200,
+    min: 10,
+    max: 1_000,
+    applies: "live",
+    description: "Default number of matches returned per page by search_files when maxResults is omitted.",
+  },
+  {
+    key: "searchAbsoluteMaxResults",
+    label: "Absolute search max results",
+    group: "Files & Logs",
+    tier: "advanced",
+    unit: "matches",
+    defaultValue: 5_000,
+    min: 100,
+    max: 50_000,
+    applies: "live",
+    description: "Hard upper ceiling for the maxResults parameter in search_files.",
+  },
+  {
+    key: "searchMaxStderrBytes",
+    label: "Search stderr capture cap",
+    group: "Files & Logs",
+    tier: "advanced",
+    unit: "bytes",
+    defaultValue: 16_384,
+    min: 2_048,
+    max: 262_144,
+    applies: "live",
+    description: "Maximum ripgrep stderr bytes captured during content search.",
+  },
+  {
+    key: "fsOpCacheMax",
+    label: "FS idempotency cache size",
+    group: "Files & Logs",
+    tier: "advanced",
+    unit: "entries",
+    defaultValue: 128,
+    min: 16,
+    max: 1_024,
+    applies: "live",
+    description: "Maximum operationId entries cached for fs_write_batch idempotency replay.",
+  },
+  {
+    key: "fsOpCacheTtlMs",
+    label: "FS idempotency cache TTL",
+    group: "Files & Logs",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 600_000,
+    min: 60_000,
+    max: 3_600_000,
+    applies: "live",
+    description: "Time-to-live in milliseconds for cached fs_write_batch operationId entries.",
+  },
+  {
+    key: "zipMaxEntries",
+    label: "Zip max archive entries",
+    group: "Files & Logs",
+    tier: "advanced",
+    unit: "entries",
+    defaultValue: 5_000,
+    min: 100,
+    max: 100_000,
+    applies: "live",
+    description: "Maximum entries allowed when extracting or listing zip archives.",
+  },
+  {
+    key: "zipMaxUncompressedBytes",
+    label: "Zip max uncompressed bytes",
+    group: "Files & Logs",
+    tier: "advanced",
+    unit: "bytes",
+    defaultValue: 536_870_912,
+    min: 10_485_760,
+    max: 4_294_967_296,
+    applies: "live",
+    description: "Zip-bomb protection ceiling for total uncompressed bytes during archive extraction.",
+  },
+  {
+    key: "zipMaxListBytes",
+    label: "Zip max list output bytes",
+    group: "Files & Logs",
+    tier: "advanced",
+    unit: "bytes",
+    defaultValue: 2_097_152,
+    min: 131_072,
+    max: 16_777_216,
+    applies: "live",
+    description: "Maximum output bytes captured when listing zip archive contents.",
+  },
+  {
+    key: "duplicateMaxDirEntries",
+    label: "Duplicate dir max entries",
+    group: "Files & Logs",
+    tier: "advanced",
+    unit: "entries",
+    defaultValue: 1_000,
+    min: 50,
+    max: 20_000,
+    applies: "live",
+    description: "Maximum entries allowed when duplicating a directory via fs_manage.",
+  },
+  {
+    key: "duplicateMaxDirBytes",
+    label: "Duplicate dir max bytes",
+    group: "Files & Logs",
+    tier: "advanced",
+    unit: "bytes",
+    defaultValue: 104_857_600,
+    min: 1_048_576,
+    max: 1_073_741_824,
+    applies: "live",
+    description: "Maximum total bytes allowed when duplicating a directory via fs_manage.",
+  },
+  {
+    key: "auditDailyCacheTtlMs",
+    label: "Audit daily summary cache TTL",
+    group: "Files & Logs",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 60_000,
+    min: 5_000,
+    max: 300_000,
+    applies: "live",
+    description: "Cache duration in milliseconds for 7-day daily audit count summaries.",
+  },
+  {
+    key: "maxEditableFileBytes",
+    label: "Max inline-editable file size",
+    group: "Files & Logs",
+    tier: "common",
+    unit: "bytes",
+    defaultValue: 524_288,
+    min: 65_536,
+    max: 5_242_880,
+    applies: "live",
+    description: "Maximum file size in bytes allowed for inline editing in the Web UI workspace.",
+  },
+
+  // Media & Browser
+  {
+    key: "mediaMaxOfficeOutputBytes",
+    label: "Max office extraction bytes",
+    group: "Media & Browser",
+    tier: "advanced",
+    unit: "bytes",
+    defaultValue: 20_971_520,
+    min: 1_048_576,
+    max: 104_857_600,
+    applies: "live",
+    description: "Maximum extracted text byte ceiling for Office documents (DOCX, XLSX, PPTX).",
+  },
+  {
+    key: "mediaMaxScannedOcrPages",
+    label: "Max scanned PDF OCR pages",
+    group: "Media & Browser",
+    tier: "common",
+    unit: "pages",
+    defaultValue: 10,
+    min: 1,
+    max: 100,
+    applies: "live",
+    description: "Maximum pages processed via Windows OCR fallback for scanned PDFs.",
+  },
+  {
+    key: "mediaMaxInlineImageBytes",
+    label: "Max inline image bytes",
+    group: "Media & Browser",
+    tier: "advanced",
+    unit: "bytes",
+    defaultValue: 2_097_152,
+    min: 262_144,
+    max: 20_971_520,
+    applies: "live",
+    description: "Maximum byte size of inline base64 images returned to MCP clients.",
+  },
+  {
+    key: "winMediaTimeoutMs",
+    label: "Windows media/OCR timeout",
+    group: "Media & Browser",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 15_000,
+    min: 3_000,
+    max: 120_000,
+    applies: "live",
+    description: "Timeout in milliseconds for Windows OCR, screenshot, and window-capture commands.",
+  },
+  {
+    key: "winPdfRenderTimeoutMs",
+    label: "Windows PDF render timeout",
+    group: "Media & Browser",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 30_000,
+    min: 5_000,
+    max: 300_000,
+    applies: "live",
+    description: "Timeout in milliseconds for rendering scanned PDF pages via Windows WinRT.",
+  },
+  {
+    key: "cdpMaxLogEntries",
+    label: "Headless browser max log entries",
+    group: "Media & Browser",
+    tier: "advanced",
+    unit: "entries",
+    defaultValue: 100,
+    min: 20,
+    max: 1_000,
+    applies: "live",
+    description: "Maximum console and network log entries retained per headless CDP browser session.",
+  },
+  {
+    key: "cdpIdleTimeoutMs",
+    label: "Headless browser idle timeout",
+    group: "Media & Browser",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 180_000,
+    min: 15_000,
+    max: 900_000,
+    applies: "live",
+    description: "Idle timeout in milliseconds before an inactive headless CDP browser session closes.",
+  },
+  {
+    key: "cdpCmdTimeoutMs",
+    label: "Headless browser command timeout",
+    group: "Media & Browser",
+    tier: "advanced",
+    unit: "ms",
+    defaultValue: 15_000,
+    min: 2_000,
+    max: 120_000,
+    applies: "live",
+    description: "Default timeout in milliseconds for individual CDP protocol commands.",
+  },
 ] as const;
 
 export const LIMIT_SPEC_MAP: Record<keyof AppLimits, LimitSpec> = Object.fromEntries(
@@ -260,75 +1120,59 @@ export const DEFAULT_LIMITS: AppLimits = Object.fromEntries(
   LIMIT_SPECS.map((s) => [s.key, s.defaultValue]),
 ) as unknown as AppLimits;
 
-// Loading config.json only requires positive integers (never clamps legacy values).
-const limitsBaseSchema = z.object({
-  maxJsonBodyBytes: z.number().int().positive(),
-  maxToolArgBytes: z.number().int().positive(),
-  maxFileReadBytes: z.number().int().positive(),
-  maxFileWriteBytes: z.number().int().positive(),
-  maxCmdOutputBytes: z.number().int().positive(),
-  maxLogTailBytes: z.number().int().positive(),
-  maxAuditFileBytes: z.number().int().positive(),
-  maxConcurrentCmdPerRepo: z.number().int().positive(),
-  requestTimeoutMs: z.number().int().positive(),
-  cmdTimeoutMs: z.number().int().positive(),
-  eventRetentionDays: z.number().int().positive(),
-  eventMaxItemsPerRepo: z.number().int().positive(),
-  eventInitialPageSize: z.number().int().positive(),
-  eventTotalByteBudgetMb: z.number().int().positive(),
-  eventMaxOutputChars: z.number().int().positive(),
-  eventMaxDiffChars: z.number().int().positive(),
-  statefulSessionIdleMinutes: z.number().int().positive(),
-});
+function buildLimitNumberSchema(spec: LimitSpec): z.ZodNumber {
+  const hardMin = spec.hardMin ?? 1;
+  let schema = z.number().int().min(hardMin);
+  if (spec.hardMax !== undefined) {
+    schema = schema.max(spec.hardMax);
+  }
+  return schema;
+}
 
-// Settings PATCH accepts any finite integer per key so out-of-range edits can be clamped
-// and reported cleanly; NaN / non-integers still fail validation with HTTP 400.
-// Derived directly from LIMIT_SPECS so there is a single source of truth.
-const limitsPatchShape = Object.fromEntries(
-  LIMIT_SPECS.map((s) => [s.key, z.number().int()]),
+// Single source of truth derived directly from LIMIT_SPECS for both load-time and PATCH validation.
+const limitsBaseShape = Object.fromEntries(
+  LIMIT_SPECS.map((s) => [s.key, buildLimitNumberSchema(s)]),
 ) as Record<keyof AppLimits, z.ZodNumber>;
-export const limitsPatchSchema = z.object(limitsPatchShape).partial();
+export const limitsBaseSchema = z.object(limitsBaseShape);
 
-export function clampLimitsPatch(
+// Settings PATCH accepts any finite integer within [hardMin, hardMax] per key.
+// Values outside [spec.min, spec.max] save unclamped and emit warnings[]; values violating
+// hardMin/hardMax, NaN, or non-integer fail validation with HTTP 400.
+export const limitsPatchSchema = limitsBaseSchema.partial();
+
+export function validateLimitsPatch(
   patch: Partial<Record<keyof AppLimits, number | undefined>>,
-): { limits: Partial<AppLimits>; clamped: ClampedLimitInfo[] } {
+): { limits: Partial<AppLimits>; warnings: LimitWarningInfo[] } {
   const limits: Partial<AppLimits> = {};
-  const clamped: ClampedLimitInfo[] = [];
+  const warnings: LimitWarningInfo[] = [];
   for (const spec of LIMIT_SPECS) {
     const raw = patch[spec.key];
     if (raw === undefined) continue;
+    const hardMin = spec.hardMin ?? 1;
+    if (
+      typeof raw !== "number" ||
+      !Number.isInteger(raw) ||
+      raw < hardMin ||
+      (spec.hardMax !== undefined && raw > spec.hardMax)
+    ) {
+      const boundDesc =
+        spec.hardMax !== undefined ? `an integer between ${hardMin} and ${spec.hardMax}` : `an integer >= ${hardMin}`;
+      throw new Error(`Invalid limit "${spec.key}": expected ${boundDesc}, received ${String(raw)}`);
+    }
+    limits[spec.key] = raw;
     if (raw < spec.min) {
-      limits[spec.key] = spec.min;
-      clamped.push({ key: spec.key, requested: raw, saved: spec.min, bound: "min", limit: spec.min });
+      warnings.push({ key: spec.key, value: raw, bound: "min", recommended: spec.min });
     } else if (raw > spec.max) {
-      limits[spec.key] = spec.max;
-      clamped.push({ key: spec.key, requested: raw, saved: spec.max, bound: "max", limit: spec.max });
-    } else {
-      limits[spec.key] = raw;
+      warnings.push({ key: spec.key, value: raw, bound: "max", recommended: spec.max });
     }
   }
-  return { limits, clamped };
+  return { limits, warnings };
 }
 
-const limitsSchema = z.object({
-  maxJsonBodyBytes: limitsBaseSchema.shape.maxJsonBodyBytes.default(DEFAULT_LIMITS.maxJsonBodyBytes),
-  maxToolArgBytes: limitsBaseSchema.shape.maxToolArgBytes.default(DEFAULT_LIMITS.maxToolArgBytes),
-  maxFileReadBytes: limitsBaseSchema.shape.maxFileReadBytes.default(DEFAULT_LIMITS.maxFileReadBytes),
-  maxFileWriteBytes: limitsBaseSchema.shape.maxFileWriteBytes.default(DEFAULT_LIMITS.maxFileWriteBytes),
-  maxCmdOutputBytes: limitsBaseSchema.shape.maxCmdOutputBytes.default(DEFAULT_LIMITS.maxCmdOutputBytes),
-  maxLogTailBytes: limitsBaseSchema.shape.maxLogTailBytes.default(DEFAULT_LIMITS.maxLogTailBytes),
-  maxAuditFileBytes: limitsBaseSchema.shape.maxAuditFileBytes.default(DEFAULT_LIMITS.maxAuditFileBytes),
-  maxConcurrentCmdPerRepo: limitsBaseSchema.shape.maxConcurrentCmdPerRepo.default(DEFAULT_LIMITS.maxConcurrentCmdPerRepo),
-  requestTimeoutMs: limitsBaseSchema.shape.requestTimeoutMs.default(DEFAULT_LIMITS.requestTimeoutMs),
-  cmdTimeoutMs: limitsBaseSchema.shape.cmdTimeoutMs.default(DEFAULT_LIMITS.cmdTimeoutMs),
-  eventRetentionDays: limitsBaseSchema.shape.eventRetentionDays.default(DEFAULT_LIMITS.eventRetentionDays),
-  eventMaxItemsPerRepo: limitsBaseSchema.shape.eventMaxItemsPerRepo.default(DEFAULT_LIMITS.eventMaxItemsPerRepo),
-  eventInitialPageSize: limitsBaseSchema.shape.eventInitialPageSize.default(DEFAULT_LIMITS.eventInitialPageSize),
-  eventTotalByteBudgetMb: limitsBaseSchema.shape.eventTotalByteBudgetMb.default(DEFAULT_LIMITS.eventTotalByteBudgetMb),
-  eventMaxOutputChars: limitsBaseSchema.shape.eventMaxOutputChars.default(DEFAULT_LIMITS.eventMaxOutputChars),
-  eventMaxDiffChars: limitsBaseSchema.shape.eventMaxDiffChars.default(DEFAULT_LIMITS.eventMaxDiffChars),
-  statefulSessionIdleMinutes: limitsBaseSchema.shape.statefulSessionIdleMinutes.default(DEFAULT_LIMITS.statefulSessionIdleMinutes),
-});
+const limitsSchemaShape = Object.fromEntries(
+  LIMIT_SPECS.map((s) => [s.key, buildLimitNumberSchema(s).default(s.defaultValue)]),
+) as Record<keyof AppLimits, z.ZodDefault<z.ZodNumber>>;
+const limitsSchema = z.object(limitsSchemaShape);
 
 export const DEFAULT_ALLOWED_REDIRECT_HOSTS: string[] = [
   "gemini.google.com",

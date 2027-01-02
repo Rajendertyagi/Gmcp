@@ -133,7 +133,7 @@ describe("Stage 1: Config compatibility, clamping & local-only data-dir", () => 
     });
     expect(badRes.status).toBe(400);
 
-    // Out-of-range edits clamped & reported, and lowering item cap prunes live events
+    // Out-of-recommended edits save unclamped & report warnings[], and lowering item cap prunes live events
     const saveRes = await fetch(`${base}/api/admin/config`, {
       method: "POST",
       headers,
@@ -149,16 +149,26 @@ describe("Stage 1: Config compatibility, clamping & local-only data-dir", () => 
     const saveJson = (await saveRes.json()) as {
       ok: boolean;
       config: { limits: typeof config.limits };
-      clamped: Array<{ key: string; requested: number; saved: number; bound: string }>;
+      warnings: Array<{ key: string; value: number; bound: string; recommended: number }>;
       pruned: { tools: number; outputs: number; diffs: number };
     };
     expect(saveJson.ok).toBe(true);
-    expect(saveJson.config.limits.eventRetentionDays).toBe(90);
-    expect(saveJson.config.limits.eventInitialPageSize).toBe(10);
+    expect(saveJson.config.limits.eventRetentionDays).toBe(999);
+    expect(saveJson.config.limits.eventInitialPageSize).toBe(1);
     expect(saveJson.config.limits.eventMaxItemsPerRepo).toBe(50);
-    expect(saveJson.clamped.length).toBe(2);
-    expect(saveJson.clamped.find((c) => c.key === "eventRetentionDays")?.bound).toBe("max");
-    expect(saveJson.clamped.find((c) => c.key === "eventInitialPageSize")?.bound).toBe("min");
+    expect(saveJson.warnings.length).toBe(2);
+    expect(saveJson.warnings.find((w) => w.key === "eventRetentionDays")).toEqual({
+      key: "eventRetentionDays",
+      value: 999,
+      bound: "max",
+      recommended: 90,
+    });
+    expect(saveJson.warnings.find((w) => w.key === "eventInitialPageSize")).toEqual({
+      key: "eventInitialPageSize",
+      value: 1,
+      bound: "min",
+      recommended: 10,
+    });
     expect(saveJson.pruned.tools).toBe(10);
 
     // Non-local POST /api/admin/data-dir/open returns 403

@@ -1237,8 +1237,9 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
   test("G10: curated settings expose common/advanced tiers, validate/clamp limits, and separate SQLite vs bootstrap restart flags", async () => {
     const commonSpecs = LIMIT_SPECS.filter((s) => s.tier === "common");
     const advancedSpecs = LIMIT_SPECS.filter((s) => s.tier === "advanced");
-    expect(commonSpecs.length).toBe(6);
-    expect(advancedSpecs.length).toBe(11);
+    expect(commonSpecs.length).toBe(14);
+    expect(advancedSpecs.length).toBe(72);
+    expect(commonSpecs.length + advancedSpecs.length).toBe(LIMIT_SPECS.length);
 
     const dataDir = await makeTempDir("gmcp-wp6-g10-");
     const h = await startGmcpServer({
@@ -1263,8 +1264,8 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     const stateJson = (await stateRes.json()) as {
       limitSpecs: Array<{ key: string; tier: string }>;
     };
-    expect(stateJson.limitSpecs.filter((s) => s.tier === "common").length).toBe(6);
-    expect(stateJson.limitSpecs.filter((s) => s.tier === "advanced").length).toBe(11);
+    expect(stateJson.limitSpecs.filter((s) => s.tier === "common").length).toBe(commonSpecs.length);
+    expect(stateJson.limitSpecs.filter((s) => s.tier === "advanced").length).toBe(advancedSpecs.length);
 
     const badRes = await fetch(`${h!.url}/api/admin/config`, {
       method: "POST",
@@ -1286,15 +1287,15 @@ describe("WP6 Lifecycle, Tunnel Auto-Recovery & Curated Settings (G1-G11)", () =
     const liveJson = (await liveRes.json()) as {
       ok: boolean;
       restartRequired: boolean;
-      clamped?: Array<{ key: string; saved: number; bound: string }>;
+      warnings?: Array<{ key: string; value: number; bound: string; recommended: number }>;
       config: { autoStartTailscaleFunnel: boolean; allowEditsWithoutBackup: boolean; limits: { requestTimeoutMs: number } };
     };
     expect(liveJson.ok).toBe(true);
     expect(liveJson.restartRequired).toBe(false);
     expect(liveJson.config.autoStartTailscaleFunnel).toBe(true);
     expect(liveJson.config.allowEditsWithoutBackup).toBe(true);
-    expect(liveJson.config.limits.requestTimeoutMs).toBe(3_600_000);
-    expect(liveJson.clamped?.some((c) => c.key === "requestTimeoutMs" && c.bound === "max")).toBe(true);
+    expect(liveJson.config.limits.requestTimeoutMs).toBe(999_999_999);
+    expect(liveJson.warnings?.some((w) => w.key === "requestTimeoutMs" && w.bound === "max" && w.recommended === 3_600_000)).toBe(true);
 
     const bootRes = await fetch(`${h!.url}/api/admin/config`, {
       method: "POST",

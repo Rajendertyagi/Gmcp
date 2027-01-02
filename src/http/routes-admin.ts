@@ -4,7 +4,7 @@ import { z } from "zod";
 import { BackupRestoreError, type MaintenanceController } from "../store/backup.ts";
 import { MemoryError, memoryPolicyPatchSchema } from "../store/memory.ts";
 import type { AppConfig } from "../types.ts";
-import { appConfigSchema, clampLimitsPatch, LIMIT_SPECS, limitsPatchSchema, type AppConfigStore } from "../config.ts";
+import { appConfigSchema, LIMIT_SPECS, limitsPatchSchema, validateLimitsPatch, type AppConfigStore } from "../config.ts";
 import type { OAuthStore } from "../auth/oauth.ts";
 import type { TokenStore } from "../auth/tokens.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
@@ -38,7 +38,7 @@ export interface AdminRouteDeps {
   instanceId: string;
   dataDir: string;
   getPublicBaseUrl: () => string;
-  onConfigUpdated?: (next: AppConfig) => void;
+  onConfigUpdated?: (next: AppConfig, prev?: AppConfig) => void | Promise<void>;
 }
 
 function json(data: unknown, status = 200): Response {
@@ -271,7 +271,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
       patch.publicBaseUrl = trimmed;
     }
 
-    const clampedResult = patch.limits ? clampLimitsPatch(patch.limits) : { limits: {}, clamped: [] };
+    const validatedLimits = patch.limits ? validateLimitsPatch(patch.limits) : { limits: {}, warnings: [] };
 
     try {
       if (patch.activeRepoId !== undefined) {
@@ -365,7 +365,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
             : {}),
           limits: {
             ...current.limits,
-            ...clampedResult.limits,
+            ...validatedLimits.limits,
           },
           ...(patch.memory
             ? {
@@ -389,7 +389,10 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
               }
             : {}),
         });
-        restartRequired = merged.port !== current.port || merged.bindHost !== current.bindHost;
+        const restartLimitChanged = LIMIT_SPECS.some(
+          (spec) => spec.applies === "restart" && merged.limits[spec.key] !== current.limits[spec.key],
+        );
+        restartRequired = merged.port !== current.port || merged.bindHost !== current.bindHost || restartLimitChanged;
         return merged;
       });
 
@@ -408,7 +411,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         deps.config.limits = { ...saved.limits };
         deps.config.memory = { ...saved.memory };
       }
-      deps.onConfigUpdated?.(saved);
+      await deps.onConfigUpdated?.(saved, prevConfigSnapshot);
       await invalidateSessionsForConfigChange(prevConfigSnapshot, saved);
 
       if (patch.publicBaseUrl !== undefined && deps.watchdog) {
@@ -428,7 +431,7 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         ok: true,
         restartRequired,
         config: redactConfig(saved),
-        clamped: clampedResult.clamped,
+        warnings: validatedLimits.warnings,
         pruned,
       });
     } catch (err) {

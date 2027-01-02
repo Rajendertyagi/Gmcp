@@ -298,14 +298,18 @@ export class GmcpRuntime {
   async rebuildStores(nextDb: GmcpDatabase): Promise<RuntimeStores> {
     const settings = new SqliteSettingsStore(nextDb);
     const secrets = new SqliteSecretsStore(nextDb);
-    const tokens = new SqliteTokenStore(nextDb);
-    const oauth = new SqliteOAuthStore(nextDb);
+    const tokens = new SqliteTokenStore(nextDb, () => this.config.limits);
+    const oauth = new SqliteOAuthStore(nextDb, () => this.config.limits);
     const repos = new SqliteRepoRegistryStore(nextDb);
-    const audit = new SqliteAuditLog(nextDb, () => this.config.limits.maxAuditFileBytes);
+    const audit = new SqliteAuditLog(
+      nextDb,
+      () => this.config.limits.maxAuditFileBytes,
+      () => this.config.limits.auditDailyCacheTtlMs,
+    );
     const events = new SqliteEventBus(nextDb, this.config.limits);
-    const snapshots = new SqliteSnapshotStore(nextDb);
-    const goals = new SqliteGoalsStore(nextDb);
-    const steer = new SqliteSteerStore(nextDb);
+    const snapshots = new SqliteSnapshotStore(nextDb, () => this.config.limits);
+    const goals = new SqliteGoalsStore(nextDb, () => this.config.limits);
+    const steer = new SqliteSteerStore(nextDb, { getLimits: () => this.config.limits });
     const theme = new SqliteThemeStore(nextDb);
     const memory = new SqliteMemoryStore(nextDb, () => this.config.memory);
 

@@ -85,7 +85,11 @@ export function registerWebDebugTools(
           return textResult(JSON.stringify({ ok: true, action: "close" }, null, 2));
         }
 
-        const session = await getOrCreateWebDebugSession(engine as DebugBrowserEngine);
+        const session = await getOrCreateWebDebugSession(engine as DebugBrowserEngine, {
+          maxLogEntries: limits.cdpMaxLogEntries,
+          idleTimeoutMs: limits.cdpIdleTimeoutMs,
+          cmdTimeoutMs: limits.cdpCmdTimeoutMs,
+        });
 
         if (action === "navigate") {
           if (!url?.trim()) {
@@ -153,7 +157,7 @@ export function registerWebDebugTools(
           const tmp = path.join(os.tmpdir(), `gmcp-wdbg-ocr-${Bun.randomUUIDv7()}.png`);
           try {
             await atomicWriteFile(tmp, rawPng);
-            const res = await runWinOcr(tmp, { language: ocrLanguage });
+            const res = await runWinOcr(tmp, { language: ocrLanguage, timeoutMs: limits.winMediaTimeoutMs });
             ocrInfo = res.ok
               ? { ocrText: res.text, ...(res.language ? { ocrLanguage: res.language } : {}) }
               : { ocrWarning: res.warning ?? "OCR failed" };

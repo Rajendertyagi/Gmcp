@@ -1,154 +1,163 @@
-# GMcp Next-Phase Roadmap — Configurable Limits, Visual Custom Pills, OpenChamber UX & Stage 2 Release
+# GMcp Next-Phase Master Plan — Configurable Limits, Git Policy, OpenChamber UX & Custom Pills
 
-**Branch:** `feat/git-manager-live-monitor` (baseline `3087569`; `master` / `origin/master` untouched at `97e5521`)  
-**Status:** Ready for phased execution — implement one phase at a time with full `check` + `typecheck` + `build:ui` + `bun test` verification after each phase.
-
----
-
-## 1. Zero-New-Package Verdict
-
-**No new npm packages or plugins are required** for any phase in this plan. Everything builds cleanly on packages and runtime APIs already installed in GMcp:
-
-| Capability | Already Installed / Built-In | Why No New Package Is Needed |
-| --- | --- | --- |
-| Schema validation & live clamping | `zod@^4.6.7`, `LIMIT_SPECS` (`src/config.ts`) | Extending `LIMIT_SPECS` automatically wires Settings validation, min/max bounds, Reset buttons, and live clamping. |
-| Visual Custom Metric Pills UI | `radix-ui@^1.10.1` (`Dialog`, `Select`, `Switch`, `Tabs`), `lucide-react`, Tailwind v4 | All form controls, modals, toggles, and icons already exist in `web/src/components/ui/`. |
-| Custom Pill backend probes | Bun 1.5.0 (`Bun.spawn`, `fetch`, `net.connect`), `simple-git@^4.3.0` | Disk free, TCP port check, HTTP health, Git dirty count, and custom command probes run natively with timeouts and single-flight caching. |
-| Markdown / HTML / SVG preview | Bun 1.5.0 `Bun.markdown.html()`, sandboxed `<iframe sandbox="" srcDoc>` | Native zero-dependency Markdown-to-HTML rendering on the backend; sandboxed iframe isolates HTML/SVG/Markdown safely with zero XSS risk. |
-| CSV table upgrade (RFC-4180 + `;`) | Pure TypeScript (~50-line RFC-4180 parser) | Replaces the current naive `split(delimiter)` in `file-viewer.tsx` cleanly with quoted-field, escaped-quote, and delimiter auto-detection support. |
-| Code editing, diffs & inline diff edits | `@pierre/diffs@^1.7.3` (`PierreCodeView`, `<PatchDiff edit />`) | Already integrated across `FileViewer` and `GitPanel`. |
-| Context menus & OS actions | `web/src/components/ui/context-menu.tsx`, `src/mcp/tools/panel.ts` | Radix `ContextMenu` and safe allowlisted `reveal`/`open` OS helpers already exist. |
-| UI token safety | `tests/ui-token-guard.test.ts` | Existing automated guard prevents arbitrary Tailwind colors or off-token styles. |
+**Branch:** `feat/ai-memory-v2` (current verified head `07d9e7e`; `master` / `origin/master` untouched)  
+**Storage Baseline:** SQLite runtime (`data/gmcp.sqlite` via `SqliteAppConfigStore` / `SqliteSettingsStore`) + bootstrap `<dataDir>/config.json` (`{ schemaVersion: 1, bindHost, port }`).  
+**Status:**
+- **Batch 1 (Git Policy + Unified `run_cmd`/`proc_manage` Gate):** **COMPLETE & PASSED** (`07d9e7e`, Windows CI `#53189484701`).
+- **Batch 2 (Backend Configurable Limits Inventory + Warn-Don't-Block Contract):** **READY TO EXECUTE**.
+- **Batch 3 (Settings UX + `@pierre/diffs` Bundle Test + Phases 6–8):** **GATED ON BATCH 2**.
+**Dependencies:** Zero new npm packages or plugins required.
 
 ---
 
-## 2. Phased Implementation Plan
+## Core Principles
 
-Each phase is independently shippable, testable, and reversible.
-
----
-
-### Phase 5 — Configurable Limits & Retention (Zero Hardcoding)
-
-**Goal:** Eliminate hardcoded retention/viewer/monitor constants and expose them cleanly through the Settings WebUI (`LIMIT_SPECS`).
-
-#### 5.1 Snapshot Retention & Size Limits (`src/config.ts`, `src/store/snapshots.ts`)
-- Remove hardcoded `MAX_SNAPSHOTS_PER_REPO = 50` and `MAX_SNAPSHOT_BYTES = 1_048_576` in `src/store/snapshots.ts`.
-- Add two new entries to `LIMIT_SPECS` in `src/config.ts` (under `"Activity & History"` or `"Files & Logs"`):
-  - `maxSnapshotsPerRepo`: default `50`, min `5`, max `500`, unit `snapshots`, `applies: "live"`, `destructiveOnLower: true`.
-  - `maxSnapshotBytes`: default `1_048_576` (1 MB), min `65_536` (64 KB), max `10_485_760` (10 MB), unit `bytes`, `applies: "live"`.
-- Update `SnapshotStore` constructor to accept a live getter `getLimits: () => { maxSnapshotsPerRepo: number; maxSnapshotBytes: number }` wired to `configStore.get().limits`.
-- Add `maxSnapshotsPerRepo` to `PRUNING_LIMIT_KEYS` in `web/src/pages/SettingsPage.tsx` so lowering it triggers the existing prune-confirmation dialog and trims excess snapshots immediately on save.
-
-#### 5.2 Configurable File-Viewer & Live-Monitor Limits
-- Add `maxEditableFileBytes` to `LIMIT_SPECS` (default `524_288` = 512 KB, min `65_536`, max `5_242_880`, `applies: "live"`), replacing the hardcoded `524_288` check in `web/src/pages/RepoWorkspacePage.tsx`.
-- Add `monitorPollIntervalMs` to `LIMIT_SPECS` (default `3_000`, min `1_000`, max `30_000`, `applies: "live"`), replacing the hardcoded `POLL_INTERVAL_MS = 3_000` in `web/src/components/monitor/SystemHealthStrip.tsx`.
-- Add lightweight UI preferences persisted in `localStorage` (also editable via a small popover/toggle in the viewer):
-  - `editorFontSizePx` (`11`–`20`, default `13`)
-  - `rememberScrollAndCursor` (boolean, default `true`)
-  - `gitDiffLayout` (`"stacked" | "split-tree"`, default `"stacked"`)
-
-#### 5.3 Verification Gate (Phase 5)
-- Unit tests in `tests/snapshots.test.ts` & `tests/config-limits.test.ts`: live limit updates take effect without restart; lowering `maxSnapshotsPerRepo` prunes oldest snapshots; `maxSnapshotBytes` rejects oversized snapshots.
-- `bun run check`, `bun --cwd web run typecheck`, `bun run build:ui`, `bun test`.
+1. **No hardcoded tunables.** Every value that affects behavior and that an owner might reasonably want to change becomes a setting in `LIMIT_SPECS` / `AppLimits` (`src/config.ts`, `src/types.ts`), persisted in SQLite `settings.limits` (`src/store/sqlite/settings.ts`), with a sensible default matching today's behavior and applied live where possible. Do not invent a second limits mechanism.
+2. **Existing admin guard only.** Every new admin route uses the existing `guardAdmin(req, deps)` helper (`src/http/routes-admin.ts`) and is registered in both `src/server.ts` and `tests/wp7-route-parity.test.ts`. Do not add ad-hoc extra auth layers.
+3. **No permanent hard blocks.** Policy decisions use `allow` / `ask` / `deny`, and risky actions (`forcePush`, `protectedDeleteBranch`) always write to the audit log when executed.
+4. **Warn, don't block.** Values outside the recommended min–max range save unclamped and return structured warnings (`warnings: LimitWarningInfo[]`). Hard-reject (HTTP 400) only values that would break GMcp: non-number, `NaN`, non-integer, `< spec.hardMin` (default `1`; `0` for `0`-allowed keys such as `supervisorMaxCrashRestarts` and `tunnelInitialDelayMs`), or `> spec.hardMax` (when defined). Keep the existing confirmation dialog when lowering any `destructiveOnLower: true` limit.
+5. **Keep internal only:** Protocol constants, unit conversions (`MS_PER_DAY`), `RESTART_EXIT_CODE`, argument-safety validators (`src/git/validators.ts`), functional limits (worktree-inside-repo, binary inline-edit guard), and cosmetic UI animation/toast ticks.
 
 ---
 
-### Phase 6 — Visual WebUI Custom Metric Pills Builder (No Hand-Edited JSON)
+## Batch 1 — Git Policy & Unified Shell Gate (COMPLETE — `07d9e7e`)
 
-**Goal:** Let a non-coder add, toggle, configure, reorder, and remove custom Live Monitor health pills directly inside the WebUI — with optional View/Import/Export JSON for power users or backups.
-
-#### 6.1 Typed Pill Schema in `AppConfig` (`src/config.ts`)
-Store custom pills in `config.json` under `monitor.customPills: CustomMetricPill[]` (max `12` pills, validated by Zod):
-- Common fields: `id`, `label`, `enabled`, `intervalSec` (min `5`, max `300`, default `15`), `warnThreshold?`, `critThreshold?`, `order`.
-- 5 built-in GUI pill types (selected from a visual dropdown/card picker):
-  1. **`disk_free`** — Drive path (e.g., `C:\`, `E:\`) → shows free GB / `%` free; warn/crit by `%` used.
-  2. **`tcp_port`** — Host (`127.0.0.1` default) + Port (e.g., `5173`, `3000`, `8788`) → Up/Down badge + latency ms.
-  3. **`http_health`** — Local or remote URL + expected status (`200`) + timeout ms → Healthy/Error + latency ms.
-  4. **`git_dirty_count`** — Repo ID (dropdown of configured GMcp repos) → count of modified/untracked files; warn/crit by count.
-  5. **`custom_cmd`** — Optional advanced shell/arg-array probe (gated on local admin + short timeout `3000ms`, stdout trimmed to `32` chars, exit code `0` = ok, non-zero = crit).
-
-#### 6.2 Bounded Probe Runner (`src/monitor/telemetry.ts`)
-- Extend `MonitorTelemetryService` with per-pill single-flight execution, per-pill `intervalSec` cache, hard `3_000ms` timeout per probe, and sanitized output (`valueText`, `status: "ok" | "warn" | "crit" | "error"`, `detail`, `updatedAt`).
-- Never block the main `/api/admin/monitor/health` response: return cached pill values immediately and refresh stale pills asynchronously.
-- Add admin routes in `src/http/routes-admin-v2.ts`:
-  - `GET /api/admin/monitor/pills` — list configured pills + latest probe results.
-  - `PUT /api/admin/monitor/pills` — validate & save full pill array to `config.json` (live, no restart).
-  - `POST /api/admin/monitor/pills/test` — test a single unsaved pill definition live from the modal and return its preview result.
-
-#### 6.3 WebUI "Customize Pills" Builder (`web/src/components/monitor/CustomPillsModal.tsx`)
-- Add a small `+ Customize` / sliders icon button on the right edge of `SystemHealthStrip.tsx`.
-- Modal features (100% point-and-click, zero manual JSON editing required):
-  - **Quick-Add Presets:** One-click templates (e.g., *"Check Drive E: Free Space"*, *"Check Dev Server Port 5173"*, *"Watch Git Dirty Count"*).
-  - **Pill List:** Enable/disable `Switch`, Move Up / Move Down, Edit, Test Now (live preview badge), Delete.
-  - **Visual Editor Form:** Type selector (`Select`), dynamic type-specific fields (e.g., Repo dropdown for `git_dirty_count`, Drive input for `disk_free`, Port number for `tcp_port`), and Warn/Critical threshold inputs.
-  - **Optional Advanced Drawer:** Collapsible *"View / Import / Export JSON"* section for backup or sharing — hidden by default.
-
-#### 6.4 Verification Gate (Phase 6)
-- Unit tests for all 5 probe types (timeout, single-flight dedupe, threshold classification, Zod validation).
-- `tests/ui-token-guard.test.ts` stays green.
-- `bun run check`, `bun --cwd web run typecheck`, `bun run build:ui`, `bun test`.
+All Batch 1 deliverables are implemented, audited, and passing Windows CI (`#53189484701`):
+- Configurable `forcePush` (`deny`), `protectedDeleteBranch` (`deny`), `push` (default `allow`), `protectedPush` (`deny`), and `runCmdGitPolicyMode` (`enforce`) in `src/git/types.ts`, `src/git/policy.ts`, and `web/src/components/git/GitPolicyEditor.tsx`.
+- Unified `enforceShellGitPolicy()` (`src/mcp/tools/shell-git-gate.ts`) covering `run_cmd` (`src/mcp/tools/cmd.ts`) and `proc_manage` (`start`, `input` with chunked-line buffering, `restart` in `src/mcp/tools/proc.ts`).
+- `src/git/cmd-detector.ts` covering wrapped shells (`env -S`, bounded depth fail-closed), bulk/wildcard/matching (`:` / `+:`) / symbolic (`HEAD` / `@`) push refspecs, repo `git config` push rules, and chained branch switches (`switch`, `checkout`, `symbolic-ref HEAD`, `branch -m/-M`, `update-ref HEAD`/`--stdin`) with monotonic `possibleBranchesByDir` tracking.
+- Unborn `HEAD` resolution (`git symbolic-ref --short HEAD`) and approval branch-drift + policy-revision race guards in `src/mcp/tools/git.ts`, `src/mcp/tools/shell-git-gate.ts`, `src/git/approvals.ts`, and `src/http/routes-admin.ts`.
 
 ---
 
-### Phase 7 — OpenChamber-Inspired File Viewer, Toolbar, Multi-Tab & Context Menu Upgrade
+## Batch 2 — Backend Configurable Limits Inventory & Validation Contract
 
-**Goal:** Bring OpenChamber's best file-browsing, previewing, context-menu, and Git diff ergonomics into GMcp cleanly without bloat.
+### A. API, Schema & Persistence Contracts (Must Match Exactly)
 
-#### 7.1 Multi-Tab File Strip (`web/src/pages/RepoWorkspacePage.tsx`, `web/src/components/file-viewer.tsx`)
-- Upgrade `selectedFile` single-file state to an ordered `openTabs[]` array (capped cleanly, e.g., 12 tabs, LRU eviction for clean tabs) + `activeTabPath`.
-- Each tab retains its own draft buffer, dirty dot indicator, `sha256`, `loadVersion`, and scroll/cursor position (when `rememberScrollAndCursor` is enabled).
-- Tab bar interactions:
-  - Click to switch; middle-click or `×` to close (prompts discard confirm only if dirty).
-  - Right-click tab context menu: *Close*, *Close Others*, *Close Clean Tabs*, *Copy Relative Path*, *Reveal in Explorer*, *Open in Default App*.
+1. **`LimitTier` & `LimitGroup` (`src/config.ts`, `web/src/lib/api/types.ts`):**
+   - **Preserve `LimitTier = "common" | "advanced"`** (required by `tests/lifecycle-recovery.test.ts:1238` and existing API consumers). The Web UI renders `"common"` as **Basic** and `"advanced"` as **Advanced**.
+   - Expand `LimitGroup` in both `src/config.ts` and `web/src/lib/api/types.ts` to the 9 groups:
+     `"Activity & History" | "Processes & Shell" | "Git & Approvals" | "MCP & Requests" | "Auth & Security" | "Live Monitor" | "Server & Ops" | "Files & Logs" | "Media & Browser"`.
+2. **`LimitSpec` Hard Bounds vs. Recommended Bounds (`src/config.ts`, `web/src/lib/api/types.ts`):**
+   - Keep `min` / `max` as the **recommended** bounds (preserving UI metadata compatibility).
+   - Add optional `hardMin?: number` (defaults to `1`; set to `0` for `supervisorMaxCrashRestarts` and `tunnelInitialDelayMs`) and optional `hardMax?: number` (defaults to `Number.MAX_SAFE_INTEGER`).
+   - Derive **both** `limitsBaseSchema` (load-time) and `limitsPatchSchema` (Settings PATCH) directly from `LIMIT_SPECS` so `hardMin` (`0` vs `1`) is never duplicated or contradictory.
+3. **`POST /api/admin/config` Warn-Don't-Block Contract (`src/config.ts`, `src/http/routes-admin.ts`, `web/src/lib/api/types.ts`):**
+   - Replace `clampLimitsPatch()` with `validateLimitsPatch()` returning `{ limits: Partial<AppLimits>; warnings: LimitWarningInfo[] }`, where:
+     ```ts
+     export interface LimitWarningInfo {
+       key: keyof AppLimits;
+       value: number;
+       bound: "min" | "max";
+       recommended: number;
+     }
+     ```
+   - Values failing `< hardMin`, `> hardMax`, `NaN`, or non-integer fail `configUpdateSchema` validation with **HTTP 400**.
+   - Valid values outside `[spec.min, spec.max]` save **unclamped** and are returned in `warnings: LimitWarningInfo[]` (keep `clamped: []` on the response payload during migration or update `tests/stage1-hardening.test.ts:79` and `web/src/pages/SettingsPage.tsx` atomically in the same batch so no test or UI caller breaks).
+4. **`restartRequired` for `applies: "restart"` Limits (`src/http/routes-admin.ts:392`):**
+   - Update `configPost` so `restartRequired` is `true` when `port` changes, `bindHost` changes, **or any `LIMIT_SPECS` entry with `applies: "restart"` changes value**.
+5. **SQLite Persistence & Supervisor Boot Read (`src/store/sqlite/settings.ts`, `src/ops/supervisor.ts`):**
+   - All `AppLimits` keys persist automatically inside the existing `"limits"` row of the SQLite `settings` table (`RUNTIME_SETTINGS_KEYS` already contains `"limits"`). Legacy `config.json` migration (`parseConfigFile`) fills missing new keys from `DEFAULT_LIMITS`.
+   - **`src/ops/supervisor.ts` boot read:** The supervisor runs before spawning the worker and does not hold a long-lived DB handle. Read `settings.limits` once via a short-lived `{ readonly: true }` SQLite open before spawning the worker, close it immediately in `finally`, and fall back to defaults if `gmcp.sqlite` does not exist yet or cannot be read. This avoids duplicating supervisor limits into `bootstrap-config.ts` and prevents WAL lock contention.
+6. **Live-Apply Wiring (`src/http/routes-admin.ts`, `src/server.ts`):**
+   - `onConfigUpdated(saved)` propagates updated `saved.limits` live to `GitApprovalQueue` (maxPending, maxHistory, timeout bounds), `SqliteSnapshotStore` (pruning excess snapshots when `maxSnapshotsPerRepo` is lowered), `MonitorTelemetryService`, `TunnelWatchdog`, and tool handlers reading `deps.config.limits` dynamically on each invocation.
 
-#### 7.2 File Viewer Toolbar & Rich Previews (`web/src/components/file-viewer.tsx`, `src/http/routes-admin-v2.ts`)
-- **Preview ↔ Source Toggle** for renderable files:
-  - **Markdown (`.md`, `.markdown`):** Backend endpoint `POST /api/admin/repos/:repoId/files/render-markdown` using Bun's built-in `Bun.markdown.html()`, rendered inside a themed, sandboxed `<iframe sandbox="" srcDoc={...}>` (also previews unsaved edits live!).
-  - **HTML / SVG (`.html`, `.htm`, `.svg`):** Sandboxed `<iframe sandbox="" srcDoc={...}>` preview toggle alongside Source editor.
-  - **CSV / TSV (`.csv`, `.tsv`):** Upgrade existing Table/Raw toggle to a proper RFC-4180 parser with quoted fields, escaped quotes, `;` / `,` / `\t` auto-detection, and configurable row preview cap.
-- **Unified Font-Size Zoom Controls:** Compact `A-` / `13px` / `A+` (plus `Ctrl+=` / `Ctrl+-` / `Ctrl+0` when focused) shared across `FileViewer` and `GitPanel` via a CSS variable on `PierreCodeView`.
-- **OS Action Buttons (Localhost-only):**
-  - **Reveal in Explorer** (wires into existing `POST /api/admin/repos/:repoId/files/manage` with `action: "reveal"`).
-  - **Open in Default App** (extend `/files/manage` with `action: "open"` reusing the safe extension allowlist from `src/mcp/tools/panel.ts`, localhost-only, blocking scripts/executables).
-- **Viewer Right-Click Context Menu:** Copy Selection, Copy Relative Path, Copy Full Path, Toggle Word Wrap, Toggle Preview (when renderable), View Git Diff (when changed), Reveal in Explorer, Open in Default App.
+### B. Existing `LIMIT_SPECS` (17 settings — already in `src/config.ts`)
 
-#### 7.3 File Tree & Context Menu Polish (`web/src/components/file-tree.tsx`, `web/src/components/ui/context-menu.tsx`)
-- **Auto-Reveal Active File in Tree:** When `selectedPath` changes (e.g., from switching tabs or clicking a file in Git Changes), automatically expand ancestor directories and scroll the active row into view.
-- **Add "Open in Default App"** to `FileTree`'s right-click and `•••` menus alongside *Reveal in Explorer* (localhost-only, files only).
-- **Window-Blur Auto-Close:** In `web/src/components/ui/context-menu.tsx`, dispatch Escape / close open Radix context menus on `window.blur` so menus never linger when switching Windows apps (inspired by OpenChamber UX fixes).
+Keep all 17 existing keys, defaults, and `tier` (`"common" | "advanced"`) values unchanged; they inherit the new warn-don't-block validation (`hardMin: 1`).
 
-#### 7.4 Git Diff Layout Toggle (`web/src/components/git/GitPanel.tsx`)
-- Add a clean layout toggle in the Git Changes toolbar:
-  - **Stacked List** (current default — expandable accordion per file).
-  - **Tree + Single-File Pane** (OpenChamber-style: compact changed-files sidebar on the left, full-height focused diff + inline editor on the right, using existing `react-resizable-panels`).
-- Persist the user's choice in `localStorage` (`gitDiffLayout`).
+### C. New Settings Inventory (Verified Against Live SQLite Codebase)
 
-#### 7.5 Verification Gate (Phase 7)
-- Unit tests for RFC-4180 CSV parser, `/files/manage` `action: "open"` allowlist & localhost guard, and `/files/render-markdown`.
-- `tests/ui-token-guard.test.ts` stays green.
-- `bun run check`, `bun --cwd web run typecheck`, `bun run build:ui`, `bun test`.
+*(Note: Legacy `eventPersistMinIntervalMs` from `src/mcp/events.ts` is **dropped** — production `SqliteEventStore` writes directly to SQLite with no JSON flush timer.)*
+
+| Live Production Location | Setting Key | Default | Rec. Min–Max | Hard Min | Group | Tier | Apply | Destr. on Lower | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `src/store/sqlite/snapshots.ts:8` | `maxSnapshotsPerRepo` | `50` | `5–500` | `1` | Activity & History | `common` | Live | Yes | Oldest unpinned snapshots pruned on lower |
+| `src/store/sqlite/snapshots.ts:9` | `maxSnapshotBytes` | `1048576` | `65536–10485760` | `1` | Activity & History | `advanced` | Live | No | Single-file snapshot raw byte cap |
+| `src/store/sqlite/goals.ts:4` | `maxGoalsPerRepo` | `500` | `20–5000` | `1` | Activity & History | `advanced` | Live | No | Persistent goals cap per repo |
+| `src/store/sqlite/steer.ts:11-13` | `steerMaxNotesPerRepo` / `steerMaxQueuedPerRepo` / `steerMaxNoteChars` | `50` / `20` / `2000` | `10–500` / `5–200` / `200–16000` | `1` | Activity & History | `advanced` | Live | No | Steer note retention & length caps |
+| `web/src/pages/OverviewPage.tsx`, `ActivityPage.tsx`, `GitHistoryTab.tsx` | `uiOverviewActivityLimit` / `uiActivityPageLimit` / `uiGitHistoryPageSize` | `200` / `300` / `30` | `50–1000` / `50–2000` / `10–200` | `1` | Activity & History | `advanced` | Live | No | Default UI list/page fetch sizes (consumed in Batch 3) |
+| `src/mcp/tools/proc.ts:19-20` | `maxManagedProcsPerRepo` / `maxManagedProcsTotal` | `8` / `24` | `1–32` / `2–128` | `1` | Processes & Shell | `common` / `advanced` | Live | No | Concurrent background processes |
+| `src/mcp/tools/proc.ts:13-14` | `runCmdWaitMs` / `runCmdMaxWaitMs` | `10000` / `20000` | `1000–60000` / `5000–120000` | `1` | Processes & Shell | `common` / `advanced` | Live | No | Auto-handoff wait default & ceiling |
+| `src/mcp/tools/proc.ts:15-17` | `procHeadBytes` / `procTailBytes` | `8192` / `40960` | `1024–65536` / `4096–262144` | `1` | Processes & Shell | `advanced` | Live | No | Managed process ring buffer caps |
+| `src/git/types.ts`, `src/git/approvals.ts`, `GitPolicyEditor.tsx` | `approvalTimeoutMinSec` / `approvalTimeoutMaxSec` | `15` / `600` | `5–120` / `60–3600` | `1` | Git & Approvals | `advanced` | Live | No | Replaces hardcoded 15–600 s clamp |
+| `src/git/approvals.ts:31-32` | `gitApprovalMaxPending` / `gitApprovalMaxHistory` | `50` / `100` | `5–500` / `20–1000` | `1` | Git & Approvals | `advanced` | Live | No / Yes | Pending queue cap & resolved history cap |
+| `src/git/service.ts` | `gitProbeTimeoutMs` / `gitStatusTimeoutMs` / `gitCommandTimeoutMs` | `4000` / `8000` / `15000` | `1000–30000` / `2000–60000` / `5000–120000` | `1` | Git & Approvals | `advanced` | Live | No | Git read/status/command timeouts |
+| `src/git/service.ts` | `gitMaxConcurrentProcesses` | `4` | `1–16` | `1` | Git & Approvals | `advanced` | Live | No | `simple-git` `maxConcurrentProcesses` |
+| `src/http/routes-git.ts` | `gitMaxDiffBytes` | `524288` | `65536–10485760` | `1` | Git & Approvals | `advanced` | Live | No | Max diff / inline diff-file payload bytes |
+| `src/mcp/transport.ts:49` | `maxStatefulSessions` / `statefulSweepIntervalMs` | `100` / `30000` | `10–1000` / `5000–300000` | `1` | MCP & Requests | `advanced` | Live / Restart | No | Stateful MCP session cap & sweep timer |
+| `web/src/lib/api/events.ts:32` | `sseStallTimeoutMs` | `45000` | `10000–180000` | `1` | MCP & Requests | `advanced` | Live | No | SSE stream stall watchdog (consumed in Batch 3) |
+| `src/store/sqlite/auth.ts:22-24` | `oauthAccessTtlHours` / `oauthRefreshTtlDays` / `oauthAuthCodeTtlMin` | `24` / `90` / `10` | `1–168` / `1–365` / `1–30` | `1` | Auth & Security | `advanced` | Live | No | Applies to newly issued/refreshed tokens & codes |
+| `src/http/routes-oauth.ts` | `pinMaxFailures` / `pinWindowSec` / `pinMaxTrackedKeys` | `5` / `300` / `500` | `3–20` / `30–3600` / `50–5000` | `1` | Auth & Security | `common` / `advanced` / `advanced` | Live | No | PIN brute-force lockout controls |
+| `src/monitor/telemetry.ts:115-118` | `monitorProbeTimeoutMs` / `monitorCacheTtlMs` / `monitorMaxConcurrentProbes` / `monitorMaxConcurrentFetches` | `4000` / `10000` / `4` / `3` | `1000–30000` / `2000–120000` / `1–16` / `1–16` | `1` | Live Monitor | `advanced` | Live | No | Fleet probe/cache/concurrency limits |
+| `web/src/components/monitor/SystemHealthStrip.tsx` | `monitorPollIntervalMs` | `3000` | `1000–30000` | `1` | Live Monitor | `common` | Live | No | Web UI system health polling interval (consumed in Batch 3) |
+| `src/ops/supervisor.ts:23-30` | `supervisorMaxCrashRestarts` / `supervisorRestartDelayMs` / `supervisorStableUptimeMs` / `supervisorMaxCrashLogBytes` | `3` / `1000` / `60000` / `1048576` | `0–20` / `100–30000` / `5000–600000` / `65536–20971520` | `0` / `1` / `1` / `1` | Server & Ops | `advanced` | Restart | No | Read once from SQLite before worker spawn |
+| `src/server.ts:45,683` | `httpIdleTimeoutSec` | `120` | `10–255` | `1` (hardMax `255` — Bun v1.5.0 `idleTimeout` ceiling) | Server & Ops | `advanced` | Restart | No | Bun HTTP server `idleTimeout` |
+| `src/http/routes-mcp.ts:172` | `httpSlowRequestThresholdMs` / `httpGzipMinBytes` | `45000` / `4096` | `1000–300000` / `512–1048576` | `1` | Server & Ops | `advanced` | Live | No | Slow-request log threshold & gzip threshold |
+| `src/tunnel/watchdog.ts` | `tunnelMaxHealAttempts` / `tunnelIntervalMs` / `tunnelProbeTimeoutMs` / `tunnelInitialDelayMs` | `3` / `60000` / `4000` / `3000` | `1–10` / `10000–600000` / `1000–30000` / `0–30000` | `1` / `1` / `1` / `0` | Server & Ops | `advanced` | Live / Restart / Restart / Restart | No | Tunnel watchdog retries & timers |
+| `src/mcp/tools/search.ts:17-18,51` | `searchDefaultMaxResults` / `searchAbsoluteMaxResults` / `searchMaxStderrBytes` | `200` / `5000` / `16384` | `10–1000` / `100–50000` / `2048–262144` | `1` | Files & Logs | `common` / `advanced` / `advanced` | Live | No | `search_files` result & stderr caps |
+| `src/mcp/tools/fs.ts:38,418-420` | `fsOpCacheMax` / `fsOpCacheTtlMs` / `zipMaxEntries` / `zipMaxUncompressedBytes` / `zipMaxListBytes` / `duplicateMaxDirEntries` / `duplicateMaxDirBytes` | `128` / `600000` / `5000` / `536870912` / `2097152` / `1000` / `104857600` | `16–1024` / `60000–3600000` / `100–100000` / `10485760–4294967296` / `131072–16777216` / `50–20000` / `1048576–1073741824` | `1` | Files & Logs | `advanced` | Live | No | FS idempotency, zip-bomb & duplicate caps |
+| `src/store/sqlite/audit.ts:10` | `auditDailyCacheTtlMs` | `60000` | `5000–300000` | `1` | Files & Logs | `advanced` | Live | No | Daily audit summary cache TTL |
+| `web/src/pages/RepoWorkspacePage.tsx` | `maxEditableFileBytes` | `524288` | `65536–5242880` | `1` | Files & Logs | `common` | Live | No | Inline editor ceiling (consumed in Batch 3) |
+| `src/util/media-extract.ts:65-66` | `mediaMaxOfficeOutputBytes` / `mediaMaxScannedOcrPages` | `20971520` / `10` | `1048576–104857600` / `1–100` | `1` | Media & Browser | `advanced` / `common` | Live | No | Office extraction & scanned PDF OCR caps |
+| `src/mcp/tools/media.ts:39` | `mediaMaxInlineImageBytes` | `2097152` | `262144–20971520` | `1` | Media & Browser | `advanced` | Live | No | Inline image return cap |
+| `src/util/win-media.ts` | `winMediaTimeoutMs` / `winPdfRenderTimeoutMs` | `15000` / `30000` | `3000–120000` / `5000–300000` | `1` | Media & Browser | `advanced` | Live | No | Windows OCR/screenshot & PDF render timeouts |
+| `src/util/cdp-client.ts:34-36` | `cdpMaxLogEntries` / `cdpIdleTimeoutMs` / `cdpCmdTimeoutMs` | `100` / `180000` / `15000` | `20–1000` / `15000–900000` / `2000–120000` | `1` | Media & Browser | `advanced` | Live | No | Headless CDP browser caps & timeouts |
 
 ---
 
-### Phase 8 — Stage 2 Portability (`gmcp.bootstrap.json`) & `master` Merge Release Gate
+## Batch 3 — Settings UX, `@pierre/diffs` Bundle Test & Phases 6–8
 
-**Goal:** Close out the remaining Stage 2 portability item from `docs/GIT_MANAGER_LIVE_MONITOR_PLAN.md` and prepare a clean, audited merge of `feat/git-manager-live-monitor` into `master`.
+### 1. Settings UX (`web/src/pages/SettingsPage.tsx`, `web/src/lib/api/types.ts`, UI limit consumers)
+- Group all `LIMIT_SPECS` by `LimitGroup` (9 groups), showing `tier === "common"` (labeled **Basic**) by default with a collapsed **`Advanced settings (N)`** accordion per group.
+- Per-field label, description, default, recommended range (`Recommended: min–max unit`), **`Live`** / **`Restart`** badge, per-field **Reset**, and per-group **Reset group**.
+- **Warn, don't block:** Render amber warnings from `warnings[]` (and inline client-side preview when outside `[min, max]`) while allowing save; hard-reject `< hardMin` / `NaN` / non-integer. Keep confirmation dialog for `destructiveOnLower: true`.
+- **Restart banner:** When `POST /api/admin/config` returns `restartRequired: true`, show inline **"Restart now"** button wired to `POST /api/admin/server/restart`.
+- Wire UI-consumed limits (`monitorPollIntervalMs`, `maxEditableFileBytes`, `sseStallTimeoutMs`, `uiOverviewActivityLimit`, `uiActivityPageLimit`, `uiGitHistoryPageSize`, `approvalTimeoutMinSec` / `approvalTimeoutMaxSec`) from `AdminState.config.limits`.
+- Keep `tests/ui-token-guard.test.ts` green and responsive (`grid-cols-1 sm:grid-cols-2`).
 
-#### 8.1 Portable Data Folder (`gmcp.bootstrap.json`)
-- Support optional `gmcp.bootstrap.json` next to `gmcp.exe` (e.g., `{ "dataDir": "E:\\GMcpData" }`) resolved with clear precedence: `GMCP_DATA_DIR` env var > `gmcp.bootstrap.json` > default AppData path.
-- Surface the active Data Folder, its source (`env` / `bootstrap` / `default`), and a **Change Data Folder / Export Starter Config** helper in `SettingsPage.tsx` (with clear restart notice — never mutating files blindly).
+### 2. `@pierre/diffs` Built-Bundle Regression Test
+- `"@pierre/diffs": "1.7.3"` is **already pinned** in `web/package.json:12`.
+- Add a test asserting the built `web/dist/index.html` bundle still contains `@pierre/diffs` syntax-highlighting output.
 
-#### 8.2 Final Pre-Merge Release Gate
-- Full self-audit across all changed files on `feat/git-manager-live-monitor`.
-- Run complete verification suite: `bun run check`, `bun --cwd web run typecheck`, `bun run build:ui`, `bun test`, and side-by-side `gmcp.next.exe` build + smoke test.
-- Review `git log master..feat/git-manager-live-monitor` and merge to `master` only upon explicit user approval (never pushing or swapping live `gmcp.exe` automatically).
+### 3. Phase 6 — Visual WebUI Custom Metric Pills Builder
+- **Storage & Schema Contract (SQLite):**
+  - Add `monitor: { customPills: CustomMetricPill[] }` (max `12` pills, Zod-validated) to `AppConfig` (`src/types.ts`, `src/config.ts`, `web/src/lib/api/types.ts`).
+  - Register `"monitor"` in **`RUNTIME_SETTINGS_KEYS`** and `extractRuntimeSettings()` in `src/store/sqlite/settings.ts`, and wire partial updates in `src/http/routes-admin.ts` (`configUpdateSchema`, `prevConfigSnapshot`, `configPost`, `deps.config` sync).
+- **Probe Engine & Routes:**
+  - 5 GUI pill types: `disk_free`, `tcp_port`, `http_health`, `git_dirty_count`, `custom_cmd` (command probes run with configurable timeout and are labeled **Command** in UI).
+  - Bounded probe runner in `MonitorTelemetryService` (`src/monitor/telemetry.ts`: single-flight + per-pill cache + timeout), surfaced in `GET /api/admin/monitor/telemetry`.
+  - Add `POST /api/admin/monitor/pills/test` (using `guardAdmin(req, deps)`) in `src/http/routes-monitor.ts`, registered in `src/server.ts` and **`tests/wp7-route-parity.test.ts`**.
+- **UI:** `web/src/components/monitor/CustomPillsModal.tsx` on `SystemHealthStrip` with presets, enable/disable switches, reorder, **Test Now**, threshold inputs, and a collapsed JSON view/import/export drawer.
+
+### 4. Phase 7 — OpenChamber-Inspired File Viewer, Multi-Tab, Previews & Context Menus
+- **Backend additions (registered in `src/server.ts` & `tests/wp7-route-parity.test.ts`):**
+  - Extend `POST /api/admin/repos/:repoId/files/manage` (`src/http/routes-admin-files.ts:71`) to add `"open"` alongside `"reveal"`, reusing the allowlisted safe-extension OS-open helper from `src/mcp/tools/panel.ts`.
+  - Add `POST /api/admin/repos/:repoId/files/render-markdown` (or `GET` equivalent) using server-side **`Bun.markdown.html()`** so the browser never attempts to call a Bun-only API client-side; return HTML for `<iframe sandbox="" srcDoc={...}>` (empty `sandbox` attribute, never injected into main DOM).
+- **Frontend (`file-viewer.tsx`, `file-tree.tsx`, `context-menu.tsx`, `GitPanel.tsx`):**
+  - Multi-tab file strip with dirty dots, close/middle-click, and tab right-click menu.
+  - Preview ↔ Source toggle using sandboxed `<iframe sandbox="" srcDoc={...}>` for Markdown, HTML, and SVG.
+  - Upgrade `parseSimpleCsv` in `file-viewer.tsx` to an RFC-4180 parser with `;`/`,`/`\t` auto-detection.
+  - Unified font-size zoom (`A-` / `A+` / `Ctrl+=`/`-`/`0`), **Reveal in Explorer** & **Open in Default App**, viewer right-click context menu, auto-reveal active file in `FileTree`, window-blur auto-close in `context-menu.tsx`, and **Stacked vs. Tree + Single-File** layout toggle in `GitPanel.tsx`.
+
+### 5. Phase 8 — Stage 2 Portability (`gmcp.bootstrap.json`) & `master` Merge Gate
+- Support optional `gmcp.bootstrap.json` next to `gmcp.exe` strictly as a **data-directory pointer** (`GMCP_DATA_DIR` > `gmcp.bootstrap.json` `{ dataDir }` > default `<exeDir>/data`) in `resolveDataDir()` (`src/config.ts:369`), keeping `<dataDir>/config.json` (`src/store/bootstrap-config.ts`) as the bindHost/port bootstrap file — with a read/export helper in `SettingsPage.tsx`.
+- Final pre-merge audit and `master` merge only on explicit user approval (never pushing or swapping live `gmcp.exe` automatically).
 
 ---
 
-## 3. Recommended Execution Order
+## Required Verification Tests
 
-1. **Phase 5** (smallest, cleanest foundation — removes all hardcoded limits first).
-2. **Phase 6** (Visual WebUI Custom Metric Pills Builder — high daily visibility in Live Monitor).
-3. **Phase 7** (OpenChamber-inspired File Viewer, Multi-Tab, Previews, Context Menus & Git Diff Layout).
-4. **Phase 8** (`gmcp.bootstrap.json` portability + final `master` merge gate).
+- **Batch 2:**
+  - Legacy `config.json` and SQLite `settings` missing new limit keys load cleanly with exact defaults matching today's constants.
+  - `validateLimitsPatch` + `POST /api/admin/config`: out-of-recommended-range values save unclamped and return `warnings[]`; `< hardMin` (`0` allowed for `supervisorMaxCrashRestarts` and `tunnelInitialDelayMs`, `<= 0` rejected for all others) and `NaN`/non-integer return HTTP 400.
+  - `POST /api/admin/config` returns `restartRequired: true` when any `applies: "restart"` limit changes, and `false` for `applies: "live"` limits.
+  - Live-apply verification without restart for snapshots (`maxSnapshotsPerRepo` pruning), approvals (`gitApprovalMaxPending`/`gitApprovalMaxHistory`), and `gitMaxDiffBytes`.
+  - Supervisor read-only boot read of `settings.limits` closes SQLite cleanly and falls back to defaults when DB is absent.
+  - Update `tests/stage1-hardening.test.ts` for the warn-don't-block contract while keeping `tests/lifecycle-recovery.test.ts` (`tier === "common" | "advanced"`) green.
+- **Batch 3:**
+  - Per-field Reset and group Reset restore exact defaults in `SettingsPage.tsx`; `tests/ui-token-guard.test.ts` stays green.
+  - Built-bundle test verifies `@pierre/diffs` syntax-highlighting output in `web/dist/index.html`.
+  - `tests/wp7-route-parity.test.ts` covers every new admin route (`pills/test`, `render-markdown`, etc.).
+  - SQLite `RUNTIME_SETTINGS_KEYS` migration/parity tests pass with `"monitor"` added.
+- **Per-Batch Gate:** `bun run check`, `bun --cwd web run typecheck`, `bun run lint`, `bun run build:ui`, and full `bun test` + green Windows CI.

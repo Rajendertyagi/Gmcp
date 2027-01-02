@@ -16,12 +16,13 @@ import type {
   TokenValidationFailure,
   TokenValidationResult,
 } from "../../auth/tokens.ts";
+import type { AppLimits } from "../../types.ts";
 import type { GmcpDatabase } from "../database.ts";
 import { SqliteSecretsStore } from "./settings.ts";
 
-const ACCESS_TTL_MS = 24 * 60 * 60 * 1000;
-const REFRESH_TTL_MS = 90 * 24 * 60 * 60 * 1000;
-const AUTH_CODE_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_ACCESS_TTL_HOURS = 24;
+const DEFAULT_REFRESH_TTL_DAYS = 90;
+const DEFAULT_AUTH_CODE_TTL_MIN = 10;
 
 function hashToken(raw: string): string {
   return createHash("sha256").update(raw, "utf8").digest("hex");
@@ -174,13 +175,25 @@ function assertGrantPrincipalsActiveInTx(
   }
 }
 
+export type TokenTtlLimitsProvider = () => Pick<AppLimits, "oauthAccessTtlHours" | "oauthRefreshTtlDays">;
+
 export class SqliteTokenStore {
   private readonly db: GmcpDatabase;
   private readonly secrets: SqliteSecretsStore;
+  private readonly getLimits: TokenTtlLimitsProvider | undefined;
 
-  constructor(db: GmcpDatabase) {
+  constructor(db: GmcpDatabase, getLimits?: TokenTtlLimitsProvider) {
     this.db = db;
     this.secrets = new SqliteSecretsStore(db);
+    this.getLimits = getLimits;
+  }
+
+  private getDefaultAccessTtlMs(): number {
+    return Math.max(1, this.getLimits?.().oauthAccessTtlHours ?? DEFAULT_ACCESS_TTL_HOURS) * 60 * 60 * 1000;
+  }
+
+  private getDefaultRefreshTtlMs(): number {
+    return Math.max(1, this.getLimits?.().oauthRefreshTtlDays ?? DEFAULT_REFRESH_TTL_DAYS) * 24 * 60 * 60 * 1000;
   }
 
   async load(): Promise<TokenStoreData> {
@@ -255,8 +268,8 @@ export class SqliteTokenStore {
     const accessHash = hashToken(accessToken);
     const refreshHash = hashToken(refreshToken);
     const now = Date.now();
-    const accessTtl = params.accessTtlMs ?? ACCESS_TTL_MS;
-    const refreshTtl = params.refreshTtlMs ?? REFRESH_TTL_MS;
+    const accessTtl = params.accessTtlMs ?? this.getDefaultAccessTtlMs();
+    const refreshTtl = params.refreshTtlMs ?? this.getDefaultRefreshTtlMs();
     const accessExpires = now + accessTtl;
     const refreshExpires = now + refreshTtl;
 
@@ -389,7 +402,9 @@ export class SqliteTokenStore {
           return null;
         }
 
-        const nextRefreshExpires = now + REFRESH_TTL_MS;
+        const refreshTtlMs = this.getDefaultRefreshTtlMs();
+        const accessTtlMs = this.getDefaultAccessTtlMs();
+        const nextRefreshExpires = now + refreshTtlMs;
         const updatedRefresh: StoredRefreshToken = {
           ...existing,
           expiresAt: nextRefreshExpires,
@@ -401,7 +416,7 @@ export class SqliteTokenStore {
 
         const accessToken = `at_${randomBytes(28).toString("hex")}`;
         const accessHash = hashToken(accessToken);
-        const accessExpires = now + ACCESS_TTL_MS;
+        const accessExpires = now + accessTtlMs;
         const accessRecord: StoredAccessToken = {
           clientId: existing.clientId,
           repoId: existing.repoId,
@@ -428,7 +443,7 @@ export class SqliteTokenStore {
         return {
           accessToken,
           refreshToken,
-          expiresInSeconds: Math.floor(ACCESS_TTL_MS / 1000),
+          expiresInSeconds: Math.floor(accessTtlMs / 1000),
           scope: params?.scope ?? "mcp",
           resource: existing.resource,
         };
@@ -621,16 +636,24 @@ export class SqliteTokenStore {
   }
 }
 
+export type OAuthCodeLimitsProvider = () => Pick<AppLimits, "oauthAuthCodeTtlMin">;
+
 export class SqliteOAuthStore {
   private readonly db: GmcpDatabase;
   private readonly secrets: SqliteSecretsStore;
+  private readonly getLimits: OAuthCodeLimitsProvider | undefined;
   // PKCE auth codes and 2-minute pairing codes remain ephemeral in memory only.
   private readonly codes = new Map<string, AuthCodeRecord>();
   private readonly pairingCodes = new Map<string, number>();
 
-  constructor(db: GmcpDatabase) {
+  constructor(db: GmcpDatabase, getLimits?: OAuthCodeLimitsProvider) {
     this.db = db;
     this.secrets = new SqliteSecretsStore(db);
+    this.getLimits = getLimits;
+  }
+
+  private getAuthCodeTtlMs(): number {
+    return Math.max(1, this.getLimits?.().oauthAuthCodeTtlMin ?? DEFAULT_AUTH_CODE_TTL_MIN) * 60 * 1000;
   }
 
   async load(): Promise<OAuthStoreData> {
@@ -810,7 +833,7 @@ export class SqliteOAuthStore {
     const record: AuthCodeRecord = {
       ...params,
       code: `code_${randomBytes(24).toString("hex")}`,
-      expiresAt: Date.now() + AUTH_CODE_TTL_MS,
+      expiresAt: Date.now() + this.getAuthCodeTtlMs(),
     };
     this.codes.set(record.code, record);
     return record;

@@ -1,3 +1,4 @@
+import type { AppLimits } from "../../types.ts";
 import type { GmcpDatabase } from "../database.ts";
 import type {
   SteerCheckAckResult,
@@ -8,9 +9,9 @@ import type {
   SteerStatus,
 } from "../steer.ts";
 
-const MAX_NOTES_PER_REPO = 50;
-const MAX_UNACKED_PER_REPO = 20;
-const MAX_NOTE_CHARS = 2000;
+const DEFAULT_MAX_NOTES_PER_REPO = 50;
+const DEFAULT_MAX_UNACKED_PER_REPO = 20;
+const DEFAULT_MAX_NOTE_CHARS = 2000;
 
 interface SteerRow {
   repo_id: string;
@@ -40,6 +41,11 @@ function rowToNote(row: SteerRow): SteerNote {
   };
 }
 
+export type SteerLimitsProvider = () => Pick<
+  AppLimits,
+  "steerMaxNotesPerRepo" | "steerMaxQueuedPerRepo" | "steerMaxNoteChars"
+>;
+
 export interface SqliteSteerStoreOptions {
   /**
    * Optional post-commit notification callback (e.g. `eventBus.notifySteerChanged`).
@@ -47,16 +53,31 @@ export interface SqliteSteerStoreOptions {
    * Listener exceptions are caught so notification failures never fail committed writes.
    */
   onChanged?: (repoId: string) => void;
+  getLimits?: SteerLimitsProvider;
 }
 
 export class SqliteSteerStore {
   private readonly db: GmcpDatabase;
   private readonly onChanged: ((repoId: string) => void) | undefined;
+  private readonly getLimits: SteerLimitsProvider | undefined;
   private ready = false;
 
   constructor(db: GmcpDatabase, options?: SqliteSteerStoreOptions) {
     this.db = db;
     this.onChanged = options?.onChanged;
+    this.getLimits = options?.getLimits;
+  }
+
+  private getMaxNotesPerRepo(): number {
+    return Math.max(1, this.getLimits?.().steerMaxNotesPerRepo ?? DEFAULT_MAX_NOTES_PER_REPO);
+  }
+
+  private getMaxUnackedPerRepo(): number {
+    return Math.max(1, this.getLimits?.().steerMaxQueuedPerRepo ?? DEFAULT_MAX_UNACKED_PER_REPO);
+  }
+
+  private getMaxNoteChars(): number {
+    return Math.max(1, this.getLimits?.().steerMaxNoteChars ?? DEFAULT_MAX_NOTE_CHARS);
   }
 
   private assertReady(): void {
@@ -80,16 +101,17 @@ export class SqliteSteerStore {
    * migrated overflow — are never automatically pruned.
    */
   private pruneAckedOnlyInTx(repoId: string): void {
+    const maxNotes = this.getMaxNotesPerRepo();
     using countsStmt = this.db.raw.prepare<{ total: number; unacked: number }, [string]>(
       "SELECT COUNT(*) AS total, SUM(CASE WHEN status != 'acked' THEN 1 ELSE 0 END) AS unacked FROM steer_notes WHERE repo_id = ?",
     );
     const counts = countsStmt.get(repoId);
     const total = counts?.total ?? 0;
-    if (total <= MAX_NOTES_PER_REPO) return;
+    if (total <= maxNotes) return;
 
     const unacked = counts?.unacked ?? 0;
     const acked = total - unacked;
-    const keepAcked = Math.max(0, MAX_NOTES_PER_REPO - unacked);
+    const keepAcked = Math.max(0, maxNotes - unacked);
     const dropAcked = acked - keepAcked;
     if (dropAcked <= 0) return;
 
@@ -136,8 +158,9 @@ export class SqliteSteerStore {
     this.assertReady();
     const clean = text.trim();
     if (!clean) return { ok: false, error: "Note text cannot be empty" };
-    if (clean.length > MAX_NOTE_CHARS) {
-      return { ok: false, error: `Note text exceeds maximum length (${MAX_NOTE_CHARS} characters)` };
+    const maxChars = this.getMaxNoteChars();
+    if (clean.length > maxChars) {
+      return { ok: false, error: `Note text exceeds maximum length (${maxChars} characters)` };
     }
 
     const nowMs = Date.now();
@@ -153,14 +176,15 @@ export class SqliteSteerStore {
 
     const result = await this.db.withBusyRetry(() =>
       this.db.immediate((): { ok: boolean; note?: SteerNote; error?: string } => {
+        const maxUnacked = this.getMaxUnackedPerRepo();
         using unackedStmt = this.db.raw.prepare<{ cnt: number }, [string]>(
           "SELECT COUNT(*) AS cnt FROM steer_notes WHERE repo_id = ? AND status IN ('pending', 'shown')",
         );
         const unackedCount = unackedStmt.get(repoId)?.cnt ?? 0;
-        if (unackedCount >= MAX_UNACKED_PER_REPO) {
+        if (unackedCount >= maxUnacked) {
           return {
             ok: false,
-            error: `Maximum ${MAX_UNACKED_PER_REPO} unacknowledged notes reached for this repo`,
+            error: `Maximum ${maxUnacked} unacknowledged notes reached for this repo`,
           };
         }
 

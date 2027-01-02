@@ -35,6 +35,12 @@ const MAX_LOG_ENTRIES = 100;
 const IDLE_TIMEOUT_MS = 180_000;
 const DEFAULT_CMD_TIMEOUT_MS = 15_000;
 
+export interface CdpSessionLimits {
+  maxLogEntries?: number;
+  idleTimeoutMs?: number;
+  cmdTimeoutMs?: number;
+}
+
 export function validateLocalDebugUrl(
   rawUrl: string,
   ownPort?: number,
@@ -138,9 +144,9 @@ function formatRemoteArg(arg: unknown): string {
   return String(a.type ?? "");
 }
 
-function pushRing<T>(arr: T[], item: T): void {
+function pushRing<T>(arr: T[], item: T, maxEntries: number): void {
   arr.push(item);
-  if (arr.length > MAX_LOG_ENTRIES) arr.shift();
+  while (arr.length > maxEntries) arr.shift();
 }
 
 export class CdpBrowserSession {
@@ -161,23 +167,48 @@ export class CdpBrowserSession {
   private networkOrder: string[] = [];
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
+  private maxLogEntries: number;
+  private idleTimeoutMs: number;
+  private cmdTimeoutMs: number;
 
-  constructor(engine: DebugBrowserEngine) {
+  constructor(engine: DebugBrowserEngine, limits?: CdpSessionLimits) {
     this.engine = engine;
+    this.maxLogEntries = Math.max(1, limits?.maxLogEntries ?? MAX_LOG_ENTRIES);
+    this.idleTimeoutMs = Math.max(1000, limits?.idleTimeoutMs ?? IDLE_TIMEOUT_MS);
+    this.cmdTimeoutMs = Math.max(500, limits?.cmdTimeoutMs ?? DEFAULT_CMD_TIMEOUT_MS);
+  }
+
+  updateLimits(limits?: CdpSessionLimits): void {
+    if (!limits) return;
+    if (limits.maxLogEntries !== undefined) {
+      this.maxLogEntries = Math.max(1, limits.maxLogEntries);
+      while (this.consoleEntries.length > this.maxLogEntries) this.consoleEntries.shift();
+      while (this.networkOrder.length > this.maxLogEntries) {
+        const old = this.networkOrder.shift();
+        if (old) this.networkMap.delete(old);
+      }
+    }
+    if (limits.idleTimeoutMs !== undefined) {
+      this.idleTimeoutMs = Math.max(1000, limits.idleTimeoutMs);
+      if (this.idleTimer) this.touchIdle();
+    }
+    if (limits.cmdTimeoutMs !== undefined) {
+      this.cmdTimeoutMs = Math.max(500, limits.cmdTimeoutMs);
+    }
   }
 
   private touchIdle(): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = setTimeout(() => {
       void this.close();
-    }, IDLE_TIMEOUT_MS);
+    }, this.idleTimeoutMs);
     this.idleTimer.unref?.();
   }
 
   private recordNetwork(entry: DebugNetworkEntry): void {
     if (!this.networkMap.has(entry.requestId)) {
       this.networkOrder.push(entry.requestId);
-      if (this.networkOrder.length > MAX_LOG_ENTRIES) {
+      while (this.networkOrder.length > this.maxLogEntries) {
         const old = this.networkOrder.shift();
         if (old) this.networkMap.delete(old);
       }
@@ -375,21 +406,29 @@ export class CdpBrowserSession {
       for (const fn of waiters) fn();
     } else if (msg.method === "Runtime.consoleAPICalled") {
       const args = Array.isArray(params.args) ? params.args : [];
-      pushRing(this.consoleEntries, {
-        type: String(params.type ?? "log"),
-        text: args.map(formatRemoteArg).join(" ").slice(0, 1000),
-        ts: new Date().toISOString(),
-      });
+      pushRing(
+        this.consoleEntries,
+        {
+          type: String(params.type ?? "log"),
+          text: args.map(formatRemoteArg).join(" ").slice(0, 1000),
+          ts: new Date().toISOString(),
+        },
+        this.maxLogEntries,
+      );
     } else if (msg.method === "Runtime.exceptionThrown") {
       const details = (params.exceptionDetails ?? {}) as {
         text?: string;
         exception?: { description?: string };
       };
-      pushRing(this.consoleEntries, {
-        type: "exception",
-        text: String(details.exception?.description ?? details.text ?? "Uncaught exception").slice(0, 1000),
-        ts: new Date().toISOString(),
-      });
+      pushRing(
+        this.consoleEntries,
+        {
+          type: "exception",
+          text: String(details.exception?.description ?? details.text ?? "Uncaught exception").slice(0, 1000),
+          ts: new Date().toISOString(),
+        },
+        this.maxLogEntries,
+      );
     } else if (msg.method === "Network.requestWillBeSent") {
       const req = (params.request ?? {}) as { url?: string; method?: string };
       const id = String(params.requestId ?? "");
@@ -431,8 +470,9 @@ export class CdpBrowserSession {
     method: string,
     params: Record<string, unknown> = {},
     sessionId?: string,
-    timeoutMs = DEFAULT_CMD_TIMEOUT_MS,
+    timeoutMs?: number,
   ): Promise<Record<string, unknown>> {
+    const effectiveTimeout = timeoutMs ?? this.cmdTimeoutMs;
     this.touchIdle();
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error("CDP WebSocket is not open.");
@@ -445,19 +485,19 @@ export class CdpBrowserSession {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`CDP command timed out: ${method}`));
-      }, timeoutMs);
+      }, effectiveTimeout);
       this.pending.set(id, { resolve, reject, timer });
       this.ws!.send(JSON.stringify(payload));
     });
   }
 
-  private async evalValue<T>(expression: string, timeoutMs = DEFAULT_CMD_TIMEOUT_MS): Promise<T> {
+  private async evalValue<T>(expression: string, timeoutMs?: number): Promise<T> {
     if (!this.sessionId) throw new Error("No active CDP page session.");
     const res = await this.send(
       "Runtime.evaluate",
       { expression, returnByValue: true, awaitPromise: true },
       this.sessionId,
-      timeoutMs,
+      timeoutMs ?? this.cmdTimeoutMs,
     );
     const exception = res.exceptionDetails as { text?: string; exception?: { description?: string } } | undefined;
     if (exception) {
@@ -628,15 +668,19 @@ export class CdpBrowserSession {
 
 let activeSession: CdpBrowserSession | null = null;
 
-export async function getOrCreateWebDebugSession(engine: DebugBrowserEngine = "chrome"): Promise<CdpBrowserSession> {
+export async function getOrCreateWebDebugSession(
+  engine: DebugBrowserEngine = "chrome",
+  limits?: CdpSessionLimits,
+): Promise<CdpBrowserSession> {
   if (activeSession && activeSession.engine === engine) {
+    activeSession.updateLimits(limits);
     return activeSession;
   }
   if (activeSession) {
     await activeSession.close();
   }
-  const next = new CdpBrowserSession(engine);
-  await next.start();
+  const next = new CdpBrowserSession(engine, limits);
+  await next.start(limits?.cmdTimeoutMs);
   activeSession = next;
   return next;
 }

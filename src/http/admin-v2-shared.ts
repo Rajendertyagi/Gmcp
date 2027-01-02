@@ -16,6 +16,7 @@ import type { TunnelWatchdog } from "../tunnel/watchdog.ts";
 import type { TailscaleFunnelController } from "../tunnel/tailscale.ts";
 import type { GitService } from "../git/service.ts";
 import type { GitApprovalQueue } from "../git/approvals.ts";
+import type { MonitorTelemetryService } from "../monitor/telemetry.ts";
 
 export type BunServer = {
   timeout(req: Request, seconds: number): void;
@@ -51,6 +52,7 @@ export interface AdminV2Deps {
   jobObjectAttached?: boolean;
   gitService?: GitService;
   gitApprovals?: GitApprovalQueue;
+  monitorService?: MonitorTelemetryService;
 }
 
 export interface AdminV2Context {

@@ -55,8 +55,32 @@ function isUnbornHeadError(err: unknown): boolean {
   );
 }
 
+export interface GitServiceLimits {
+  gitProbeTimeoutMs: number;
+  gitStatusTimeoutMs: number;
+  gitCommandTimeoutMs: number;
+  gitMaxConcurrentProcesses: number;
+}
+
 export class GitService {
   private readonly repoLocks = new Map<string, Promise<void>>();
+  private readonly getLimits: (() => GitServiceLimits) | undefined;
+
+  constructor(getLimits?: () => GitServiceLimits) {
+    this.getLimits = getLimits;
+  }
+
+  private probeTimeoutMs(): number {
+    return Math.max(500, this.getLimits?.().gitProbeTimeoutMs ?? 4_000);
+  }
+
+  private statusTimeoutMs(): number {
+    return Math.max(500, this.getLimits?.().gitStatusTimeoutMs ?? 8_000);
+  }
+
+  private commandTimeoutMs(): number {
+    return Math.max(500, this.getLimits?.().gitCommandTimeoutMs ?? 15_000);
+  }
 
   /**
    * Serialize mutating Git operations per repository root to prevent
@@ -83,18 +107,20 @@ export class GitService {
     }
   }
 
-  private createClient(repoRoot: string, timeoutMs = 15_000, hardTimeout = false): SimpleGit {
+  private createClient(repoRoot: string, timeoutMs?: number, hardTimeout = false): SimpleGit {
     const gitBin = resolveGitBin() ?? "git";
+    const effectiveTimeout = timeoutMs ?? this.commandTimeoutMs();
+    const maxConcurrent = Math.max(1, this.getLimits?.().gitMaxConcurrentProcesses ?? 4);
     return simpleGit({
       baseDir: repoRoot,
       binary: gitBin,
-      maxConcurrentProcesses: 4,
+      maxConcurrentProcesses: maxConcurrent,
       trimmed: false,
       strict: true,
       allowEnvironment: ["GIT_TERMINAL_PROMPT"],
       timeout: hardTimeout
-        ? { block: timeoutMs, stdOut: false, stdErr: false }
-        : { block: timeoutMs },
+        ? { block: effectiveTimeout, stdOut: false, stdErr: false }
+        : { block: effectiveTimeout },
     }).env("GIT_TERMINAL_PROMPT", "0");
   }
 
@@ -117,7 +143,7 @@ export class GitService {
     };
   }
 
-  async getStatus(repoRoot: string, timeoutMs = 8_000): Promise<GitRepoStatus> {
+  async getStatus(repoRoot: string, timeoutMs?: number): Promise<GitRepoStatus> {
     const empty: GitRepoStatus = {
       isGit: false,
       branch: null,
@@ -132,7 +158,7 @@ export class GitService {
       conflicted: [],
     };
 
-    const git = this.createClient(repoRoot, timeoutMs, true);
+    const git = this.createClient(repoRoot, timeoutMs ?? this.statusTimeoutMs(), true);
     const isRepo = await git.checkIsRepo().catch(() => false);
     if (!isRepo) return empty;
 
@@ -212,9 +238,9 @@ export class GitService {
    */
   async getWorkingTreeDiffSummary(
     repoRoot: string,
-    timeoutMs = 4_000,
+    timeoutMs?: number,
   ): Promise<{ insertions: number; deletions: number; changed: number }> {
-    const git = this.createClient(repoRoot, timeoutMs, true);
+    const git = this.createClient(repoRoot, timeoutMs ?? this.probeTimeoutMs(), true);
     try {
       const summary = await git.diffSummary(["HEAD"]);
       return {
@@ -239,7 +265,7 @@ export class GitService {
     repoRoot: string,
     protectedBranches: readonly string[] = DEFAULT_PROTECTED_BRANCHES,
   ): Promise<{ current: string | null; branches: GitBranchInfo[] }> {
-    const git = this.createClient(repoRoot, 8_000, true);
+    const git = this.createClient(repoRoot, this.statusTimeoutMs(), true);
     const summary = await git.branch(["-a"]);
     const branches: GitBranchInfo[] = [];
 
@@ -270,7 +296,7 @@ export class GitService {
     const safe = sanitizeBranchName(branch);
     if (!safe) return { ok: false, summary: "", error: `Invalid branch name: ${branch}` };
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 15_000);
+      const git = this.createClient(repoRoot);
       try {
         await git.cmd`checkout ${refName(safe)}`;
         return { ok: true, branch: safe, summary: `Switched to branch ${safe}` };
@@ -296,7 +322,7 @@ export class GitService {
     }
 
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 15_000);
+      const git = this.createClient(repoRoot);
       try {
         if (checkout) {
           if (safeStart) {
@@ -325,7 +351,7 @@ export class GitService {
       return { ok: false, summary: "", error: "Invalid branch name" };
     }
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 15_000);
+      const git = this.createClient(repoRoot);
       try {
         await git.cmd`branch -m ${refName(safeOld)} ${refName(safeNew)}`;
         return { ok: true, branch: safeNew, summary: `Renamed branch ${safeOld} to ${safeNew}` };
@@ -339,7 +365,7 @@ export class GitService {
     const safeName = sanitizeBranchName(name);
     if (!safeName) return { ok: false, summary: "", error: `Invalid branch name: ${name}` };
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 15_000);
+      const git = this.createClient(repoRoot);
       try {
         if (force) {
           await git.cmd`branch -D ${refName(safeName)}`;
@@ -355,7 +381,7 @@ export class GitService {
 
   async stageFiles(repoRoot: string, paths: string[] | "all"): Promise<GitActionResult> {
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 15_000);
+      const git = this.createClient(repoRoot);
       try {
         if (paths === "all") {
           await git.cmd`add -A`;
@@ -375,7 +401,7 @@ export class GitService {
 
   async unstageFiles(repoRoot: string, paths: string[] | "all"): Promise<GitActionResult> {
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 15_000);
+      const git = this.createClient(repoRoot);
       try {
         if (paths === "all") {
           try {
@@ -414,7 +440,7 @@ export class GitService {
       return { ok: false, summary: "", error: "Invalid file path" };
     }
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 15_000);
+      const git = this.createClient(repoRoot);
       try {
         const status = await git.status();
         const untrackedSet = new Set(status.not_added.map((p) => p.replaceAll("\\", "/")));
@@ -621,7 +647,7 @@ export class GitService {
 
   async abortMerge(repoRoot: string): Promise<GitActionResult> {
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 15_000);
+      const git = this.createClient(repoRoot);
       try {
         await git.cmd`merge --abort`;
         return { ok: true, summary: "Aborted in-progress merge" };
@@ -633,7 +659,7 @@ export class GitService {
 
   async abortRebase(repoRoot: string): Promise<GitActionResult> {
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 15_000);
+      const git = this.createClient(repoRoot);
       try {
         await git.cmd`rebase --abort`;
         return { ok: true, summary: "Aborted in-progress rebase" };
@@ -645,7 +671,7 @@ export class GitService {
 
   async abortCherryPick(repoRoot: string): Promise<GitActionResult> {
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 15_000);
+      const git = this.createClient(repoRoot);
       try {
         await git.cmd`cherry-pick --abort`;
         return { ok: true, summary: "Aborted in-progress cherry-pick" };
@@ -656,7 +682,7 @@ export class GitService {
   }
 
   async listStashes(repoRoot: string): Promise<GitStashEntry[]> {
-    const git = this.createClient(repoRoot, 8_000, true);
+    const git = this.createClient(repoRoot, this.statusTimeoutMs(), true);
     const raw = await git.cmd`stash list --format=%gd%x1f%aI%x1f%gs`.catch(() => "");
     const entries: GitStashEntry[] = [];
     for (const line of raw.split(/\r?\n/)) {
@@ -679,7 +705,7 @@ export class GitService {
     includeUntracked = true,
   ): Promise<GitActionResult> {
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 15_000);
+      const git = this.createClient(repoRoot);
       const msg = message?.trim();
       try {
         let out: string;
@@ -708,7 +734,7 @@ export class GitService {
       return { ok: false, summary: "", error: `Invalid stash ref: ${ref}` };
     }
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 15_000);
+      const git = this.createClient(repoRoot);
       try {
         if (pop) {
           await git.cmd`stash pop ${trimmed}`;
@@ -728,7 +754,7 @@ export class GitService {
       return { ok: false, summary: "", error: `Invalid stash ref: ${ref}` };
     }
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 15_000);
+      const git = this.createClient(repoRoot);
       try {
         await git.cmd`stash drop ${trimmed}`;
         return { ok: true, summary: `Dropped ${trimmed}` };
@@ -831,7 +857,7 @@ export class GitService {
   }
 
   async listWorktrees(repoRoot: string): Promise<GitWorktreeInfo[]> {
-    const git = this.createClient(repoRoot, 8_000, true);
+    const git = this.createClient(repoRoot, this.statusTimeoutMs(), true);
     const raw = await git.cmd`worktree list --porcelain -z`.catch(() => "");
     if (!raw) return [];
 
@@ -1036,7 +1062,7 @@ export class GitService {
         return { ok: false, summary: "", error: "Cannot lock or unlock the main worktree" };
       }
 
-      const git = this.createClient(repoRoot, 15_000);
+      const git = this.createClient(repoRoot);
       try {
         if (lock) {
           const cleanReason = reason?.trim();
@@ -1057,7 +1083,7 @@ export class GitService {
 
   async pruneWorktrees(repoRoot: string): Promise<GitActionResult> {
     return this.withRepoLock(repoRoot, async () => {
-      const git = this.createClient(repoRoot, 15_000);
+      const git = this.createClient(repoRoot);
       try {
         await git.cmd`worktree prune`;
         return { ok: true, summary: "Pruned stale worktree metadata" };

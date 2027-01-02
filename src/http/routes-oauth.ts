@@ -9,6 +9,7 @@ import {
 } from "../auth/oauth.ts";
 import type { TokenStore } from "../auth/tokens.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
+import type { AppLimits } from "../types.ts";
 
 export interface OAuthRouteDeps {
   oauth: OAuthStore;
@@ -17,6 +18,7 @@ export interface OAuthRouteDeps {
   dataDir: string;
   getPublicBaseUrl: () => string;
   getAllowedRedirectHosts?: () => string[];
+  getLimits?: () => Pick<AppLimits, "pinMaxFailures" | "pinWindowSec" | "pinMaxTrackedKeys">;
   maxBodyBytes: number;
 }
 
@@ -187,14 +189,22 @@ ${params.errorMessage ? `<div class="err" role="alert">${escapeHtml(params.error
 export function createOAuthRoutes(deps: OAuthRouteDeps) {
   const pinFailures = new Map<string, number[]>();
 
+  const getPinWindowMs = () => {
+    const sec = deps.getLimits?.().pinWindowSec;
+    return sec !== undefined ? Math.max(1, sec) * 1000 : PIN_WINDOW_MS;
+  };
+  const getMaxPinTrackedKeys = () => Math.max(1, deps.getLimits?.().pinMaxTrackedKeys ?? MAX_PIN_TRACKED_KEYS);
+  const getMaxPinFailures = () => Math.max(1, deps.getLimits?.().pinMaxFailures ?? MAX_PIN_FAILURES);
+
   const pruneFailures = () => {
-    const cutoff = Date.now() - PIN_WINDOW_MS;
+    const cutoff = Date.now() - getPinWindowMs();
     for (const [k, v] of pinFailures) {
       const active = v.filter((ts) => ts > cutoff);
       if (active.length === 0) pinFailures.delete(k);
       else pinFailures.set(k, active);
     }
-    while (pinFailures.size > MAX_PIN_TRACKED_KEYS) {
+    const maxTracked = getMaxPinTrackedKeys();
+    while (pinFailures.size > maxTracked) {
       const oldest = pinFailures.keys().next().value;
       if (oldest === undefined) break;
       pinFailures.delete(oldest);
@@ -202,7 +212,7 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
   };
 
   const getRecentFailures = (key: string): number[] => {
-    const cutoff = Date.now() - PIN_WINDOW_MS;
+    const cutoff = Date.now() - getPinWindowMs();
     const list = (pinFailures.get(key) ?? []).filter((ts) => ts > cutoff);
     if (list.length === 0) pinFailures.delete(key);
     else pinFailures.set(key, list);
@@ -314,7 +324,7 @@ export function createOAuthRoutes(deps: OAuthRouteDeps) {
     const rlKey = getRateLimitKey(clientId);
     pruneFailures();
     const recent = getRecentFailures(rlKey);
-    if (recent.length >= MAX_PIN_FAILURES) {
+    if (recent.length >= getMaxPinFailures()) {
       return html(
         renderAuthorizePage({
           clientId,

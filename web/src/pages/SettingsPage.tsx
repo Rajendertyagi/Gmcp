@@ -26,10 +26,10 @@ import {
   waitForServerRestart,
   type AdminState,
   type AppLimits,
-  type ClampedLimitInfo,
   type DoctorCheck,
   type LimitGroup,
   type LimitSpec,
+  type LimitWarningInfo,
   type PrunedCounts,
   type StorageStatusResponse,
 } from "@/lib/api";
@@ -207,16 +207,18 @@ export function SettingsPage({
         errs[spec.key] = "Must be a whole number";
         continue;
       }
-      const outOfRange = n < spec.min || n > spec.max;
-      if (outOfRange && unchanged) {
-        // Preserve legacy config.json values untouched until the user edits the field.
-        legacy[spec.key] = true;
+      const hardMin = spec.hardMin ?? 1;
+      if (n < hardMin) {
+        errs[spec.key] = `Minimum allowed is ${formatNumber(hardMin)} ${spec.unit}`;
         continue;
       }
-      if (n < spec.min) {
-        errs[spec.key] = `Minimum is ${formatNumber(spec.min)} ${spec.unit}`;
-      } else if (n > spec.max) {
-        errs[spec.key] = `Maximum is ${formatNumber(spec.max)} ${spec.unit}`;
+      if (spec.hardMax !== undefined && n > spec.hardMax) {
+        errs[spec.key] = `Maximum allowed is ${formatNumber(spec.hardMax)} ${spec.unit}`;
+        continue;
+      }
+      const outOfRange = n < spec.min || n > spec.max;
+      if (outOfRange && unchanged) {
+        legacy[spec.key] = true;
       }
     }
     return { limitErrors: errs, legacyOutOfRange: legacy };
@@ -363,7 +365,7 @@ export function SettingsPage({
 
       const res = await api<{
         restartRequired: boolean;
-        clamped?: ClampedLimitInfo[];
+        warnings?: LimitWarningInfo[];
         pruned?: PrunedCounts;
       }>("/api/admin/config", {
         method: "POST",
@@ -371,11 +373,11 @@ export function SettingsPage({
       });
 
       const notes: string[] = [];
-      if (res.clamped && res.clamped.length > 0) {
-        for (const c of res.clamped) {
-          const spec = limitSpecs.find((s) => s.key === c.key);
-          const bound = c.bound === "max" ? "maximum" : "minimum";
-          notes.push(`${spec?.label ?? c.key} saved as ${formatNumber(c.saved)} (${bound})`);
+      if (res.warnings && res.warnings.length > 0) {
+        for (const w of res.warnings) {
+          const spec = limitSpecs.find((s) => s.key === w.key);
+          const bound = w.bound === "max" ? "above recommended" : "below recommended";
+          notes.push(`${spec?.label ?? w.key} saved as ${formatNumber(w.value)} (${bound} ${formatNumber(w.recommended)})`);
         }
       }
       if (res.pruned) {
@@ -388,7 +390,7 @@ export function SettingsPage({
       }
 
       const baseMsg = res.restartRequired
-        ? "Bootstrap settings saved to config.json (restart required for port/bindHost)"
+        ? "Settings saved (restart required for one or more changed settings)"
         : "Runtime settings saved to SQLite & applied live";
       toast.success(notes.length > 0 ? `${baseMsg}. ${notes.join("; ")}.` : baseMsg);
       onSaved(res.restartRequired);

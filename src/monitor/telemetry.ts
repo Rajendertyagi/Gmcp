@@ -214,6 +214,8 @@ export interface MonitorTelemetryDeps {
   gitApprovals?: GitApprovalQueue;
   probeTimeoutMs?: number;
   cacheTtlMs?: number;
+  maxConcurrentProbes?: number;
+  maxConcurrentFetches?: number;
   preSampleCpu?: boolean;
   readCpus?: () => readonly CpuTimesSample[];
   readMemory?: () => { total: number; free: number };
@@ -229,8 +231,10 @@ export class MonitorTelemetryService {
   private readonly events: RepoEventBus;
   private readonly gitService: GitService;
   private readonly gitApprovals: GitApprovalQueue | undefined;
-  private readonly probeTimeoutMs: number;
-  private readonly cacheTtlMs: number;
+  private probeTimeoutMs: number;
+  private cacheTtlMs: number;
+  private maxConcurrentProbes: number;
+  private maxConcurrentFetches: number;
   private readonly readCpus: () => readonly CpuTimesSample[];
   private readonly readMemory: () => { total: number; free: number };
   private readonly readHostUptime: () => number;
@@ -251,6 +255,8 @@ export class MonitorTelemetryService {
     this.gitApprovals = deps.gitApprovals;
     this.probeTimeoutMs = Math.max(500, deps.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS);
     this.cacheTtlMs = Math.max(0, deps.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS);
+    this.maxConcurrentProbes = Math.max(1, deps.maxConcurrentProbes ?? MAX_CONCURRENT_PROBES);
+    this.maxConcurrentFetches = Math.max(1, deps.maxConcurrentFetches ?? MAX_CONCURRENT_FETCHES);
     this.readCpus = deps.readCpus ?? (() => os.cpus());
     this.readMemory = deps.readMemory ?? (() => ({ total: os.totalmem(), free: os.freemem() }));
     this.readHostUptime = deps.readHostUptime ?? (() => os.uptime());
@@ -264,6 +270,26 @@ export class MonitorTelemetryService {
       if (initial.length > 0) {
         this.prevCpuTicks = sumCpuTicks(initial);
       }
+    }
+  }
+
+  updateLimits(limits: {
+    probeTimeoutMs?: number;
+    cacheTtlMs?: number;
+    maxConcurrentProbes?: number;
+    maxConcurrentFetches?: number;
+  }): void {
+    if (limits.probeTimeoutMs !== undefined) {
+      this.probeTimeoutMs = Math.max(500, limits.probeTimeoutMs);
+    }
+    if (limits.cacheTtlMs !== undefined) {
+      this.cacheTtlMs = Math.max(0, limits.cacheTtlMs);
+    }
+    if (limits.maxConcurrentProbes !== undefined) {
+      this.maxConcurrentProbes = Math.max(1, limits.maxConcurrentProbes);
+    }
+    if (limits.maxConcurrentFetches !== undefined) {
+      this.maxConcurrentFetches = Math.max(1, limits.maxConcurrentFetches);
     }
   }
 
@@ -484,7 +510,7 @@ export class MonitorTelemetryService {
       procsByRepo.set(proc.repoId, (procsByRepo.get(proc.repoId) ?? 0) + 1);
     }
 
-    const items = await runWithConcurrency(repos, MAX_CONCURRENT_PROBES, async (repo) => {
+    const items = await runWithConcurrency(repos, this.maxConcurrentProbes, async (repo) => {
       const repoActive = activeByRepo.get(repo.id) ?? [];
       const pendingApprovals = approvalsByRepo.get(repo.id) ?? 0;
       const runningProcesses = procsByRepo.get(repo.id) ?? 0;
@@ -554,7 +580,7 @@ export class MonitorTelemetryService {
     failed: number;
   }> {
     const repos = (await this.repos.listRuntime()).filter((r) => r.enabled && r.available);
-    const results = await runWithConcurrency(repos, MAX_CONCURRENT_FETCHES, async (repo) => {
+    const results = await runWithConcurrency(repos, this.maxConcurrentFetches, async (repo) => {
       const root = path.resolve(repo.path);
       const status = await this.gitService.getStatus(root, this.probeTimeoutMs).catch(() => null);
       if (!status?.isGit) {

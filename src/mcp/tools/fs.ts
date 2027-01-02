@@ -50,22 +50,24 @@ interface CachedWriteOp {
 const opCache = new Map<string, CachedWriteOp>();
 const inFlightOps = new Map<string, { fingerprint: string; promise: Promise<{ ok: boolean; replayedAll: boolean; results: Record<string, unknown>[] }> }>();
 
-function getCachedOp(key: string): CachedWriteOp | null {
+function getCachedOp(key: string, ttlMs = OP_CACHE_TTL_MS): CachedWriteOp | null {
   const entry = opCache.get(key);
   if (!entry) return null;
-  if (Date.now() - entry.ts > OP_CACHE_TTL_MS) {
+  if (Date.now() - entry.ts > Math.max(1, ttlMs)) {
     opCache.delete(key);
     return null;
   }
   return entry;
 }
 
-function getOrCreateCachedOp(key: string): CachedWriteOp {
-  const existing = getCachedOp(key);
+function getOrCreateCachedOp(key: string, maxEntries = OP_CACHE_MAX, ttlMs = OP_CACHE_TTL_MS): CachedWriteOp {
+  const existing = getCachedOp(key, ttlMs);
   if (existing) return existing;
-  if (opCache.size >= OP_CACHE_MAX) {
+  const cap = Math.max(1, maxEntries);
+  while (opCache.size >= cap) {
     const oldest = opCache.keys().next().value;
-    if (oldest !== undefined) opCache.delete(oldest);
+    if (oldest === undefined) break;
+    opCache.delete(oldest);
   }
   const created: CachedWriteOp = { ts: Date.now(), items: new Map() };
   opCache.set(key, created);
@@ -529,7 +531,7 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
 
         const executeBatch = async (): Promise<{ ok: boolean; replayedAll: boolean; results: Array<Record<string, unknown>> }> => {
           const results: Array<Record<string, unknown>> = [];
-          const existingOp = opKey ? getCachedOp(opKey) : null;
+          const existingOp = opKey ? getCachedOp(opKey, limits.fsOpCacheTtlMs) : null;
           const pathCounts = new Map<string, number>();
           let replayedCount = 0;
 
@@ -601,7 +603,7 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
                 ...(res.warning ? { warning: res.warning } : {}),
               };
               if (opKey) {
-                const opEntry = getOrCreateCachedOp(opKey);
+                const opEntry = getOrCreateCachedOp(opKey, limits.fsOpCacheMax, limits.fsOpCacheTtlMs);
                 opEntry.ts = Date.now();
                 opEntry.items.set(itemKey, { fingerprint: fp, result: itemResult });
               }
@@ -1302,10 +1304,11 @@ export async function executeFsManage(
                 snapshotCount: 0,
               };
             }
+            const maxDirEntries = Math.max(1, limits.duplicateMaxDirEntries ?? MAX_DUPLICATE_DIR_ENTRIES);
             for (const ent of entries) {
-              if (++visited > MAX_DUPLICATE_DIR_ENTRIES) {
+              if (++visited > maxDirEntries) {
                 for (const rel of releases) await rel();
-                return { ok: false, error: `Directory has more than ${MAX_DUPLICATE_DIR_ENTRIES} entries for safe snapshot backup`, releases: [], snapshotCount: 0 };
+                return { ok: false, error: `Directory has more than ${maxDirEntries} entries for safe snapshot backup`, releases: [], snapshotCount: 0 };
               }
               const full = path.join(cur, ent.name);
               const entryRel = path.posix.join(rootRel, path.relative(dirAbs, full).replaceAll("\\", "/"));
@@ -1571,11 +1574,14 @@ export async function executeFsManage(
               ],
               async () => {
                 const zFileSt = await stat(abs);
+                const zipMaxListBytes = Math.max(1, limits.zipMaxListBytes ?? ZIP_MAX_LIST_BYTES);
+                const zipMaxEntries = Math.max(1, limits.zipMaxEntries ?? ZIP_MAX_ENTRIES);
+                const zipMaxUncompressedBytes = Math.max(1, limits.zipMaxUncompressedBytes ?? ZIP_MAX_UNCOMPRESSED_BYTES);
                 // Inspect archive entries first to block zip-slip, ADS, drive letters, symlinks/hardlinks, and zip bombs.
                 const listRes = await runOneShotCommand({
                   cmd: [tarBin, "-tvf", abs],
                   timeoutMs: limits.cmdTimeoutMs,
-                  maxStdoutBytes: ZIP_MAX_LIST_BYTES,
+                  maxStdoutBytes: zipMaxListBytes,
                   maxStderrBytes: 16_384,
                 });
                 if (listRes.timedOut || listRes.stdoutTruncated || listRes.exitCode !== 0) {
@@ -1588,8 +1594,8 @@ export async function executeFsManage(
                   return textResult(msg, true);
                 }
                 const lines = listRes.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
-                if (lines.length > ZIP_MAX_ENTRIES) {
-                  const msg = `Archive has too many entries (${lines.length} > ${ZIP_MAX_ENTRIES})`;
+                if (lines.length > zipMaxEntries) {
+                  const msg = `Archive has too many entries (${lines.length} > ${zipMaxEntries})`;
                   await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
                   return textResult(msg, true);
                 }
@@ -1606,8 +1612,8 @@ export async function executeFsManage(
                   const sizeField = Number.parseInt(parts[4] ?? "0", 10);
                   if (Number.isFinite(sizeField) && sizeField > 0) {
                     totalUncompressed += sizeField;
-                    if (totalUncompressed > ZIP_MAX_UNCOMPRESSED_BYTES) {
-                      const msg = `Archive uncompressed size exceeds cap (${totalUncompressed} > ${ZIP_MAX_UNCOMPRESSED_BYTES})`;
+                    if (totalUncompressed > zipMaxUncompressedBytes) {
+                      const msg = `Archive uncompressed size exceeds cap (${totalUncompressed} > ${zipMaxUncompressedBytes})`;
                       await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
                       return textResult(msg, true);
                     }

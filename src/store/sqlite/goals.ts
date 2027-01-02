@@ -1,13 +1,16 @@
+import type { AppLimits } from "../../types.ts";
 import type { GoalItem, GoalStatus } from "../goals.ts";
 import type { GmcpDatabase } from "../database.ts";
 
-const MAX_GOALS_PER_REPO = 500;
+const DEFAULT_MAX_GOALS_PER_REPO = 500;
 
 export class SqliteGoalsStore {
   private readonly db: GmcpDatabase;
+  private readonly getLimits: (() => Pick<AppLimits, "maxGoalsPerRepo">) | undefined;
 
-  constructor(db: GmcpDatabase) {
+  constructor(db: GmcpDatabase, getLimits?: () => Pick<AppLimits, "maxGoalsPerRepo">) {
     this.db = db;
+    this.getLimits = getLimits;
   }
 
   async load(): Promise<void> {
@@ -87,12 +90,13 @@ export class SqliteGoalsStore {
         );
         insertStmt.run(repoId, item.id, nextSeq, item.status, nowMs, JSON.stringify(item));
 
+        const maxGoalsPerRepo = Math.max(1, this.getLimits?.().maxGoalsPerRepo ?? DEFAULT_MAX_GOALS_PER_REPO);
         using countStmt = this.db.raw.prepare<{ cnt: number }, [string]>(
           "SELECT COUNT(*) AS cnt FROM goals WHERE repo_id = ?",
         );
         const count = countStmt.get(repoId)?.cnt ?? 0;
-        if (count > MAX_GOALS_PER_REPO) {
-          const excess = count - MAX_GOALS_PER_REPO;
+        if (count > maxGoalsPerRepo) {
+          const excess = count - maxGoalsPerRepo;
           using pruneStmt = this.db.raw.prepare(
             "DELETE FROM goals WHERE repo_id = ? AND id IN (SELECT id FROM goals WHERE repo_id = ? ORDER BY seq DESC LIMIT ?)",
           );

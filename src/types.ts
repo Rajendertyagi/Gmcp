@@ -9,23 +9,101 @@ export type RepoProfile = "readonly" | "standard" | "power";
 export type DefaultProfile = RepoProfile;
 
 export interface AppLimits {
-  maxJsonBodyBytes: number;
-  maxToolArgBytes: number;
-  maxFileReadBytes: number;
-  maxFileWriteBytes: number;
-  maxCmdOutputBytes: number;
-  maxLogTailBytes: number;
-  maxAuditFileBytes: number;
-  maxConcurrentCmdPerRepo: number;
-  requestTimeoutMs: number;
-  cmdTimeoutMs: number;
+  // Activity & History
   eventRetentionDays: number;
   eventMaxItemsPerRepo: number;
   eventInitialPageSize: number;
   eventTotalByteBudgetMb: number;
   eventMaxOutputChars: number;
   eventMaxDiffChars: number;
+  maxSnapshotsPerRepo: number;
+  maxSnapshotBytes: number;
+  maxGoalsPerRepo: number;
+  steerMaxNotesPerRepo: number;
+  steerMaxQueuedPerRepo: number;
+  steerMaxNoteChars: number;
+  uiOverviewActivityLimit: number;
+  uiActivityPageLimit: number;
+  uiGitHistoryPageSize: number;
+  // Processes & Shell
+  maxManagedProcsPerRepo: number;
+  maxManagedProcsTotal: number;
+  runCmdWaitMs: number;
+  runCmdMaxWaitMs: number;
+  procHeadBytes: number;
+  procTailBytes: number;
+  // Git & Approvals
+  approvalTimeoutMinSec: number;
+  approvalTimeoutMaxSec: number;
+  gitApprovalMaxPending: number;
+  gitApprovalMaxHistory: number;
+  gitProbeTimeoutMs: number;
+  gitStatusTimeoutMs: number;
+  gitCommandTimeoutMs: number;
+  gitMaxConcurrentProcesses: number;
+  gitMaxDiffBytes: number;
+  // MCP & Requests
   statefulSessionIdleMinutes: number;
+  maxJsonBodyBytes: number;
+  maxToolArgBytes: number;
+  maxConcurrentCmdPerRepo: number;
+  requestTimeoutMs: number;
+  cmdTimeoutMs: number;
+  maxStatefulSessions: number;
+  statefulSweepIntervalMs: number;
+  sseStallTimeoutMs: number;
+  // Auth & Security
+  oauthAccessTtlHours: number;
+  oauthRefreshTtlDays: number;
+  oauthAuthCodeTtlMin: number;
+  pinMaxFailures: number;
+  pinWindowSec: number;
+  pinMaxTrackedKeys: number;
+  // Live Monitor
+  monitorProbeTimeoutMs: number;
+  monitorCacheTtlMs: number;
+  monitorMaxConcurrentProbes: number;
+  monitorMaxConcurrentFetches: number;
+  monitorPollIntervalMs: number;
+  // Server & Ops
+  supervisorMaxCrashRestarts: number;
+  supervisorRestartDelayMs: number;
+  supervisorStableUptimeMs: number;
+  supervisorMaxCrashLogBytes: number;
+  httpIdleTimeoutSec: number;
+  httpSlowRequestThresholdMs: number;
+  httpGzipMinBytes: number;
+  tunnelMaxHealAttempts: number;
+  tunnelIntervalMs: number;
+  tunnelProbeTimeoutMs: number;
+  tunnelInitialDelayMs: number;
+  // Files & Logs
+  maxFileReadBytes: number;
+  maxFileWriteBytes: number;
+  maxCmdOutputBytes: number;
+  maxLogTailBytes: number;
+  maxAuditFileBytes: number;
+  searchDefaultMaxResults: number;
+  searchAbsoluteMaxResults: number;
+  searchMaxStderrBytes: number;
+  fsOpCacheMax: number;
+  fsOpCacheTtlMs: number;
+  zipMaxEntries: number;
+  zipMaxUncompressedBytes: number;
+  zipMaxListBytes: number;
+  duplicateMaxDirEntries: number;
+  duplicateMaxDirBytes: number;
+  auditDailyCacheTtlMs: number;
+  maxEditableFileBytes: number;
+  // Media & Browser
+  mediaMaxOfficeOutputBytes: number;
+  mediaMaxScannedOcrPages: number;
+  mediaMaxInlineImageBytes: number;
+  winMediaTimeoutMs: number;
+  winPdfRenderTimeoutMs: number;
+  cdpMaxLogEntries: number;
+  cdpIdleTimeoutMs: number;
+  cdpCmdTimeoutMs: number;
 }
 
 export type TailscaleHttpsPort = 443 | 8443 | 10000;

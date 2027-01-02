@@ -73,13 +73,31 @@ let globalGeneration = 0;
 const repoGenerations = new Map<string, number>();
 let pendingInits = 0;
 let sweepTimer: ReturnType<typeof setInterval> | null = null;
+let currentSweepIntervalMs = STATEFUL_SWEEP_INTERVAL_MS;
 
-function ensureSweepTimer(): void {
+function ensureSweepTimer(intervalMs?: number): void {
+  const nextInterval = Math.max(1_000, intervalMs ?? currentSweepIntervalMs);
+  if (sweepTimer && nextInterval !== currentSweepIntervalMs) {
+    clearInterval(sweepTimer);
+    sweepTimer = null;
+  }
+  currentSweepIntervalMs = nextInterval;
   if (sweepTimer || sessions.size === 0) return;
   sweepTimer = setInterval(() => {
     void sweepIdleSessions();
-  }, STATEFUL_SWEEP_INTERVAL_MS);
+  }, currentSweepIntervalMs);
   sweepTimer.unref?.();
+}
+
+export function updateStatefulSweepInterval(intervalMs: number): void {
+  const nextInterval = Math.max(1_000, intervalMs);
+  if (nextInterval === currentSweepIntervalMs) return;
+  currentSweepIntervalMs = nextInterval;
+  if (sweepTimer) {
+    clearInterval(sweepTimer);
+    sweepTimer = null;
+    ensureSweepTimer(nextInterval);
+  }
 }
 
 function stopSweepTimerIfEmpty(): void {
@@ -320,7 +338,7 @@ async function createConnected(
         };
         sessions.set(sessionId, entry);
         onSessionRegistered?.(entry);
-        ensureSweepTimer();
+        ensureSweepTimer(options.config.limits.statefulSweepIntervalMs);
       }
     },
     onsessionclosed: async (sessionId) => {
@@ -600,10 +618,11 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
   };
   try {
     if (mode === "stateful" && !requestSessionId) {
+      const maxSessions = Math.max(1, options.config.limits.maxStatefulSessions ?? MAX_STATEFUL_SESSIONS);
       pendingInits++;
       reservedInitSlot = true;
       await sweepIdleSessions();
-      while (sessions.size + pendingInits > MAX_STATEFUL_SESSIONS) {
+      while (sessions.size + pendingInits > maxSessions) {
         const victimId = findOldestIdleSessionId();
         if (victimId) {
           await closeSession(victimId);

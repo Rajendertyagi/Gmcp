@@ -28,7 +28,7 @@ const runCmdInputSchema = z.object({
   cmd: z.array(z.string().min(1)).min(1).optional().describe("Arg-array command (no shell wrapper)"),
   command: z.string().min(1).max(16_000).optional().describe("Shell command string (auto-detects pwsh -> powershell -> cmd)"),
   cwd: z.string().optional().describe("Repo-relative working directory (defaults to repo root)"),
-  waitMs: z.number().int().positive().max(MAX_RUN_WAIT_MS).optional().describe("Max wait time before auto-handoff to proc_manage (default 10000ms, max 20000ms)"),
+  waitMs: z.number().int().positive().optional().describe("Max wait time before auto-handoff to proc_manage (clamped to configured runCmdMaxWaitMs)"),
   timeoutMs: z.number().int().positive().optional().describe("Legacy timeout alias (used as hard kill timeout when autoHandoff:false, or capped waitMs)"),
   autoHandoff: z.boolean().default(true).describe("If still running after waitMs, promote cleanly to proc_manage instead of killing"),
 });
@@ -164,6 +164,10 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
             cwdAbs,
             cwdRel,
             shell,
+            maxPerRepo: limits.maxManagedProcsPerRepo,
+            maxTotal: limits.maxManagedProcsTotal,
+            headBytes: limits.procHeadBytes,
+            tailBytes: limits.procTailBytes,
             stdout: new TailBuffer(headCap, tailCap),
             stderr: new TailBuffer(headCap, tailCap),
           });
@@ -172,9 +176,11 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
           trackActivePid(entry.pid, ctx.repoId);
           if (callId) exec.events?.attachPid(callId, entry.pid);
 
+          const defaultRunWaitMs = Math.max(1, limits.runCmdWaitMs ?? DEFAULT_RUN_WAIT_MS);
+          const maxRunWaitMs = Math.max(1, limits.runCmdMaxWaitMs ?? MAX_RUN_WAIT_MS);
           const effectiveWait = autoHandoff
-            ? Math.max(100, Math.min(waitMs ?? timeoutMs ?? DEFAULT_RUN_WAIT_MS, MAX_RUN_WAIT_MS))
-            : Math.max(1, Math.min(timeoutMs ?? waitMs ?? limits.cmdTimeoutMs, MAX_RUN_WAIT_MS));
+            ? Math.max(100, Math.min(waitMs ?? timeoutMs ?? defaultRunWaitMs, maxRunWaitMs))
+            : Math.max(1, Math.min(timeoutMs ?? waitMs ?? limits.cmdTimeoutMs, maxRunWaitMs));
 
           const raced = await Promise.race([
             entry.drainPromise.then(() => "exited" as const),

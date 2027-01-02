@@ -116,9 +116,9 @@ export function computeBackoffDelayMs(
 export class TunnelWatchdog {
   private readonly instanceId: string;
   private readonly getPublicBaseUrl: () => string;
-  private readonly intervalMs: number;
-  private readonly probeTimeoutMs: number;
-  private readonly initialDelayMs: number;
+  private intervalMs: number;
+  private probeTimeoutMs: number;
+  private initialDelayMs: number;
   private readonly allowAutoHeal: boolean;
   private readonly isManagedTailscaleActive: () => boolean;
   private readonly getManagedTailscaleUrl: () => string | null;
@@ -187,6 +187,22 @@ export class TunnelWatchdog {
         clearTimeout(handle as ReturnType<typeof setTimeout>);
       });
     this.probeFn = opts.probeFn ?? checkPublicHealth;
+  }
+
+  updateLimits(limits: {
+    intervalMs?: number;
+    probeTimeoutMs?: number;
+    initialDelayMs?: number;
+  }): void {
+    if (limits.intervalMs !== undefined) {
+      this.intervalMs = Math.max(1_000, limits.intervalMs);
+    }
+    if (limits.probeTimeoutMs !== undefined) {
+      this.probeTimeoutMs = Math.max(500, limits.probeTimeoutMs);
+    }
+    if (limits.initialDelayMs !== undefined) {
+      this.initialDelayMs = Math.max(0, limits.initialDelayMs);
+    }
   }
 
   private clearNextTimer(): void {

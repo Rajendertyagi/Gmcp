@@ -449,7 +449,11 @@ export function createAdminFilesRoutes(ctx: AdminV2Context): RouteMap {
         if (srcRel === ".") return json({ ok: false, error: "Cannot duplicate repository root" }, 400);
         const srcSt = await stat(srcAbs);
         if (srcSt.isDirectory()) {
-          const limitRes = await checkDirectoryCopyLimit(srcAbs);
+          const limitRes = await checkDirectoryCopyLimit(
+            srcAbs,
+            ctx.deps.config.limits.duplicateMaxDirEntries,
+            ctx.deps.config.limits.duplicateMaxDirBytes,
+          );
           if (!limitRes.ok) {
             return json({ ok: false, error: limitRes.error ?? "Folder is too large to duplicate." }, 413);
           }

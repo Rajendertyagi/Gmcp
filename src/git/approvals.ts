@@ -30,18 +30,61 @@ export interface RequestApprovalInput<T = unknown> {
 
 const MAX_HISTORY = 100;
 const MAX_PENDING = 50;
+const DEFAULT_TIMEOUT_MIN_SEC = 15;
+const DEFAULT_TIMEOUT_MAX_SEC = 600;
+
+export interface GitApprovalQueueLimits {
+  maxPending?: number;
+  maxHistory?: number;
+  timeoutMinSec?: number;
+  timeoutMaxSec?: number;
+}
 
 export class GitApprovalQueue {
   private readonly pending = new Map<string, PendingApprovalEntry<unknown>>();
   private readonly inFlight = new Map<string, GitApprovalRecord>();
   private readonly history: GitApprovalRecord[] = [];
   private readonly listeners = new Set<(pending: GitApprovalRecord[]) => void>();
-  private readonly maxPending: number;
+  private maxPending: number;
+  private maxHistory: number;
+  private timeoutMinSec: number;
+  private timeoutMaxSec: number;
   private globalPolicyRevision = 0;
   private readonly repoPolicyRevisions = new Map<string, number>();
 
-  constructor(maxPending = MAX_PENDING) {
-    this.maxPending = Math.max(1, maxPending);
+  constructor(maxPendingOrLimits: number | GitApprovalQueueLimits = MAX_PENDING) {
+    if (typeof maxPendingOrLimits === "number") {
+      this.maxPending = Math.max(1, maxPendingOrLimits);
+      this.maxHistory = MAX_HISTORY;
+      this.timeoutMinSec = DEFAULT_TIMEOUT_MIN_SEC;
+      this.timeoutMaxSec = DEFAULT_TIMEOUT_MAX_SEC;
+    } else {
+      this.maxPending = Math.max(1, maxPendingOrLimits.maxPending ?? MAX_PENDING);
+      this.maxHistory = Math.max(1, maxPendingOrLimits.maxHistory ?? MAX_HISTORY);
+      this.timeoutMinSec = Math.max(1, maxPendingOrLimits.timeoutMinSec ?? DEFAULT_TIMEOUT_MIN_SEC);
+      this.timeoutMaxSec = Math.max(this.timeoutMinSec, maxPendingOrLimits.timeoutMaxSec ?? DEFAULT_TIMEOUT_MAX_SEC);
+    }
+  }
+
+  updateLimits(limits: GitApprovalQueueLimits): void {
+    if (limits.maxPending !== undefined) {
+      this.maxPending = Math.max(1, limits.maxPending);
+    }
+    if (limits.maxHistory !== undefined) {
+      this.maxHistory = Math.max(1, limits.maxHistory);
+      if (this.history.length > this.maxHistory) {
+        this.history.length = this.maxHistory;
+      }
+    }
+    if (limits.timeoutMinSec !== undefined) {
+      this.timeoutMinSec = Math.max(1, limits.timeoutMinSec);
+    }
+    if (limits.timeoutMaxSec !== undefined) {
+      this.timeoutMaxSec = Math.max(1, limits.timeoutMaxSec);
+    }
+    if (this.timeoutMaxSec < this.timeoutMinSec) {
+      this.timeoutMaxSec = this.timeoutMinSec;
+    }
   }
 
   getPolicyRevision(repoId: string): string {
@@ -68,8 +111,8 @@ export class GitApprovalQueue {
 
   private pushHistory(record: GitApprovalRecord): void {
     this.history.unshift(record);
-    if (this.history.length > MAX_HISTORY) {
-      this.history.length = MAX_HISTORY;
+    if (this.history.length > this.maxHistory) {
+      this.history.length = this.maxHistory;
     }
   }
 
@@ -100,7 +143,9 @@ export class GitApprovalQueue {
   requestApproval<T>(input: RequestApprovalInput<T>): Promise<ApprovalResolution<T>> {
     const id = `apr_${Bun.randomUUIDv7().replaceAll("-", "")}`;
     const now = Date.now();
-    const timeoutMs = Math.max(15, Math.min(600, input.timeoutSec)) * 1000;
+    const minSec = Math.max(1, this.timeoutMinSec);
+    const maxSec = Math.max(minSec, this.timeoutMaxSec);
+    const timeoutMs = Math.max(minSec, Math.min(maxSec, input.timeoutSec)) * 1000;
     const record: GitApprovalRecord = {
       id,
       repoId: input.repoId,

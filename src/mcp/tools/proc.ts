@@ -249,6 +249,10 @@ export interface SpawnManagedProcessSpec {
   restartOnCrash?: boolean;
   maxRestarts?: number;
   restartDelayMs?: number;
+  maxPerRepo?: number;
+  maxTotal?: number;
+  headBytes?: number;
+  tailBytes?: number;
   onCrash?: ManagedProcess["onCrash"];
 }
 
@@ -296,11 +300,11 @@ export interface ManagedProcess {
 
 const managed = new Map<string, ManagedProcess>();
 
-function pruneExited(): void {
+function pruneExited(maxTotal = MAX_MANAGED_TOTAL): void {
   const exited = [...managed.values()]
     .filter((p) => p.status === "exited" || p.status === "fatal")
     .sort((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0));
-  while (managed.size > MAX_MANAGED_TOTAL && exited.length > 0) {
+  while (managed.size > maxTotal && exited.length > 0) {
     const old = exited.shift()!;
     managed.delete(old.id);
   }
@@ -486,17 +490,21 @@ export function spawnManagedProcess(
     stderr?: TailBuffer;
   },
 ): ManagedProcess {
-  pruneExited();
+  const maxTotal = Math.max(1, params.maxTotal ?? MAX_MANAGED_TOTAL);
+  const maxPerRepo = Math.max(1, params.maxPerRepo ?? MAX_MANAGED_PER_REPO);
+  pruneExited(maxTotal);
   const runningForRepo = [...managed.values()].filter(
     (p) => p.repoId === params.repoId && (p.status === "running" || p.status === "backoff"),
   ).length;
-  if (runningForRepo >= MAX_MANAGED_PER_REPO) {
-    throw new Error(`Managed process limit reached for repo (${MAX_MANAGED_PER_REPO})`);
+  if (runningForRepo >= maxPerRepo) {
+    throw new Error(`Managed process limit reached for repo (${maxPerRepo})`);
   }
 
   const id = `proc_${Bun.randomUUIDv7().replace(/-/g, "").slice(0, 12)}`;
-  const stdout = params.stdout ?? new TailBuffer();
-  const stderr = params.stderr ?? new TailBuffer();
+  const headCap = params.headBytes ?? HEAD_BYTES;
+  const tailCap = params.tailBytes ?? TAIL_BYTES;
+  const stdout = params.stdout ?? new TailBuffer(headCap, tailCap);
+  const stderr = params.stderr ?? new TailBuffer(headCap, tailCap);
   const proc = Bun.spawn(params.argv, {
     cwd: params.cwdAbs,
     stdin: "pipe",
@@ -516,6 +524,10 @@ export function spawnManagedProcess(
     ...(params.restartOnCrash !== undefined ? { restartOnCrash: params.restartOnCrash } : {}),
     ...(params.maxRestarts !== undefined ? { maxRestarts: params.maxRestarts } : {}),
     ...(params.restartDelayMs !== undefined ? { restartDelayMs: params.restartDelayMs } : {}),
+    ...(params.maxPerRepo !== undefined ? { maxPerRepo: params.maxPerRepo } : {}),
+    ...(params.maxTotal !== undefined ? { maxTotal: params.maxTotal } : {}),
+    ...(params.headBytes !== undefined ? { headBytes: params.headBytes } : {}),
+    ...(params.tailBytes !== undefined ? { tailBytes: params.tailBytes } : {}),
     ...(params.onCrash ? { onCrash: params.onCrash } : {}),
   };
 
@@ -627,7 +639,7 @@ const procManageSchema = z.object({
 export function registerProcManageTools(
   registerTool: ToolRegistrar,
   ctx: RepoContext,
-  _limits: AppLimits,
+  limits: AppLimits,
   exec: ToolExecContext,
 ): void {
   registerTool(
@@ -711,6 +723,10 @@ export function registerProcManageTools(
                 restartOnCrash,
                 maxRestarts,
                 restartDelayMs,
+                maxPerRepo: limits.maxManagedProcsPerRepo,
+                maxTotal: limits.maxManagedProcsTotal,
+                headBytes: limits.procHeadBytes,
+                tailBytes: limits.procTailBytes,
                 onCrash: (info) => {
                   void exec.audit?.append({
                     ts: new Date().toISOString(),
@@ -889,7 +905,13 @@ export function registerProcManageTools(
           summary,
           executeAction: async () => {
             await stopManagedProcess(entry);
-            const restarted = spawnManagedProcess(entry.spec);
+            const restarted = spawnManagedProcess({
+              ...entry.spec,
+              maxPerRepo: limits.maxManagedProcsPerRepo,
+              maxTotal: limits.maxManagedProcsTotal,
+              headBytes: limits.procHeadBytes,
+              tailBytes: limits.procTailBytes,
+            });
             await auditTool(exec, ctx, "proc_manage", started, true, summary);
             return textResult(
               JSON.stringify({ ok: true, stoppedProcessId: entry.id, ...serializeProcess(restarted) }, null, 2),

@@ -195,7 +195,7 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
     const gitBin = resolveGitBin();
     if (!gitBin) return json({ ok: true, path: relClean, scope, diff: "", truncated: false });
 
-    const MAX_DIFF_BYTES = 512 * 1024;
+    const MAX_DIFF_BYTES = deps.config?.limits.gitMaxDiffBytes ?? 512 * 1024;
     const pathArgs = relClean ? ["--", relClean] : [];
     const args =
       scope === "staged"
@@ -319,7 +319,7 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
       oldRel = checkedOld;
     }
 
-    const MAX_DIFF_FILE_BYTES = 512 * 1024;
+    const MAX_DIFF_FILE_BYTES = deps.config?.limits.gitMaxDiffBytes ?? 512 * 1024;
     const gitBin = resolveGitBin();
 
     const readGitBlob = async (revSpec: string): Promise<{ text: string | null; isBinary: boolean; tooLarge: boolean }> => {
@@ -601,7 +601,7 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
     const gitBin = resolveGitBin();
     if (!gitBin) return json({ ok: true, path: relClean, diff: "", truncated: false });
 
-    const MAX_DIFF_BYTES = 512 * 1024;
+    const MAX_DIFF_BYTES = deps.config?.limits.gitMaxDiffBytes ?? 512 * 1024;
     const pathArgs = relClean ? ["--", relClean] : [];
     let cmd: string[];
     let meta: { sha?: string; base?: string; head?: string };
