@@ -3,8 +3,8 @@ import path from "node:path";
 import { z } from "zod";
 import { BackupRestoreError, type MaintenanceController } from "../store/backup.ts";
 import { MemoryError, memoryPolicyPatchSchema } from "../store/memory.ts";
-import type { AppConfig } from "../types.ts";
-import { appConfigSchema, LIMIT_SPECS, limitsPatchSchema, validateLimitsPatch, type AppConfigStore } from "../config.ts";
+import type { AppConfig, AppLimits } from "../types.ts";
+import { appConfigSchema, LIMIT_SPECS, limitsPatchSchema, validateLimitsPatch, type AppConfigStore, type LimitWarningInfo } from "../config.ts";
 import type { OAuthStore } from "../auth/oauth.ts";
 import type { TokenStore } from "../auth/tokens.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
@@ -271,7 +271,17 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
       patch.publicBaseUrl = trimmed;
     }
 
-    const validatedLimits = patch.limits ? validateLimitsPatch(patch.limits) : { limits: {}, warnings: [] };
+    let validatedLimits: { limits: Partial<AppLimits>; warnings: LimitWarningInfo[] };
+    try {
+      validatedLimits = patch.limits
+        ? validateLimitsPatch(patch.limits, deps.config.limits)
+        : { limits: {}, warnings: [] };
+    } catch (err) {
+      return json(
+        { ok: false, error: err instanceof Error ? err.message : "Invalid limits update" },
+        400,
+      );
+    }
 
     try {
       if (patch.activeRepoId !== undefined) {

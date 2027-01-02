@@ -1131,6 +1131,7 @@ export const limitsPatchSchema = limitsBaseSchema.partial();
 
 export function validateLimitsPatch(
   patch: Partial<Record<keyof AppLimits, number | undefined>>,
+  currentLimits?: Partial<Pick<AppLimits, "approvalTimeoutMinSec" | "approvalTimeoutMaxSec">>,
 ): { limits: Partial<AppLimits>; warnings: LimitWarningInfo[] } {
   const limits: Partial<AppLimits> = {};
   const warnings: LimitWarningInfo[] = [];
@@ -1153,6 +1154,17 @@ export function validateLimitsPatch(
       warnings.push({ key: spec.key, value: raw, bound: "min", recommended: spec.min });
     } else if (raw > spec.max) {
       warnings.push({ key: spec.key, value: raw, bound: "max", recommended: spec.max });
+    }
+  }
+  if (limits.approvalTimeoutMinSec !== undefined || limits.approvalTimeoutMaxSec !== undefined) {
+    const effectiveMin =
+      limits.approvalTimeoutMinSec ?? currentLimits?.approvalTimeoutMinSec ?? DEFAULT_LIMITS.approvalTimeoutMinSec;
+    const effectiveMax =
+      limits.approvalTimeoutMaxSec ?? currentLimits?.approvalTimeoutMaxSec ?? DEFAULT_LIMITS.approvalTimeoutMaxSec;
+    if (effectiveMin > effectiveMax) {
+      throw new Error(
+        `Invalid limits: "approvalTimeoutMinSec" (${effectiveMin}) cannot exceed "approvalTimeoutMaxSec" (${effectiveMax})`,
+      );
     }
   }
   return { limits, warnings };

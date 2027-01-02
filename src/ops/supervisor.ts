@@ -220,10 +220,10 @@ async function resolvePortTarget(
 
 export async function runSupervised(options: SupervisorOptions): Promise<number> {
   const bootLimits = readSupervisorLimitsFromSqlite(options.dataDir);
-  const maxRestarts = Math.max(0, options.maxRestarts ?? bootLimits.maxRestarts);
-  const restartDelayMs = Math.max(0, options.restartDelayMs ?? bootLimits.restartDelayMs);
-  const stableUptimeMs = Math.max(0, options.stableUptimeMs ?? bootLimits.stableUptimeMs);
-  const maxCrashLogBytes = Math.max(1, options.maxCrashLogBytes ?? bootLimits.maxCrashLogBytes);
+  let maxRestarts = Math.max(0, options.maxRestarts ?? bootLimits.maxRestarts);
+  let restartDelayMs = Math.max(0, options.restartDelayMs ?? bootLimits.restartDelayMs);
+  let stableUptimeMs = Math.max(0, options.stableUptimeMs ?? bootLimits.stableUptimeMs);
+  let maxCrashLogBytes = Math.max(1, options.maxCrashLogBytes ?? bootLimits.maxCrashLogBytes);
   const gracefulStopTimeoutMs = Math.max(50, options.gracefulStopTimeoutMs ?? DEFAULT_GRACEFUL_STOP_TIMEOUT_MS);
   const portReleaseTimeoutMs = Math.max(0, options.portReleaseTimeoutMs ?? DEFAULT_PORT_RELEASE_TIMEOUT_MS);
   const jobBarrierTimeoutMs = Math.max(50, options.jobBarrierTimeoutMs ?? DEFAULT_JOB_BARRIER_TIMEOUT_MS);
@@ -578,6 +578,11 @@ export async function runSupervised(options: SupervisorOptions): Promise<number>
 
       if (exitCode === RESTART_EXIT_CODE) {
         restarts = 0;
+        const refreshedLimits = readSupervisorLimitsFromSqlite(options.dataDir);
+        maxRestarts = Math.max(0, options.maxRestarts ?? refreshedLimits.maxRestarts);
+        restartDelayMs = Math.max(0, options.restartDelayMs ?? refreshedLimits.restartDelayMs);
+        stableUptimeMs = Math.max(0, options.stableUptimeMs ?? refreshedLimits.stableUptimeMs);
+        maxCrashLogBytes = Math.max(1, options.maxCrashLogBytes ?? refreshedLimits.maxCrashLogBytes);
         console.log(`[gmcp-supervisor] restart requested (exit code ${RESTART_EXIT_CODE}); restarting worker`);
         const keepGoing = await waitForRestartDelay(Math.min(restartDelayMs, 200), stopSignal);
         if (!keepGoing) return 0;

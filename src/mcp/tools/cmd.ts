@@ -9,10 +9,8 @@ import type { ToolExecContext } from "./index.ts";
 import { asErrorMessage, auditTool, textResult, type ToolResult } from "./shared.ts";
 import { enforceShellGitPolicy } from "./shell-git-gate.ts";
 import {
-  DEFAULT_OUTPUT_BYTES,
   DEFAULT_RUN_WAIT_MS,
   MAX_RUN_WAIT_MS,
-
   buildShellArgv,
   detectShell,
   killAllManagedProcesses,
@@ -157,10 +155,7 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
           const configuredHead = Math.max(1, limits.procHeadBytes);
           const configuredTail = Math.max(1, limits.procTailBytes);
           const configuredSum = configuredHead + configuredTail;
-          const effectiveCap =
-            limits.maxCmdOutputBytes < configuredSum && limits.maxCmdOutputBytes < DEFAULT_OUTPUT_BYTES
-              ? Math.max(2, limits.maxCmdOutputBytes)
-              : configuredSum;
+          const effectiveCap = Math.max(2, Math.min(configuredSum, limits.maxCmdOutputBytes));
           const headCap =
             effectiveCap === configuredSum
               ? configuredHead

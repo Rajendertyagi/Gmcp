@@ -7,7 +7,15 @@ import { createAdminRoutes } from "../src/http/routes-admin.ts";
 import { createAdminGitRoutes } from "../src/http/routes-git.ts";
 import { GitApprovalQueue } from "../src/git/approvals.ts";
 import { GitService } from "../src/git/service.ts";
-import { readSupervisorLimitsFromSqlite, DEFAULT_MAX_CRASH_RESTARTS, DEFAULT_RESTART_DELAY_MS, DEFAULT_STABLE_UPTIME_MS } from "../src/ops/supervisor.ts";
+import {
+  readSupervisorLimitsFromSqlite,
+  runSupervised,
+  RESTART_EXIT_CODE,
+  DEFAULT_MAX_CRASH_RESTARTS,
+  DEFAULT_RESTART_DELAY_MS,
+  DEFAULT_STABLE_UPTIME_MS,
+  type CrashLogEntry,
+} from "../src/ops/supervisor.ts";
 import { GmcpDatabase } from "../src/store/database.ts";
 import { GMCP_DB_FILENAME } from "../src/store/schema.ts";
 import { startGmcpServer, type GmcpServerHandle } from "../src/server.ts";
@@ -125,6 +133,9 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
       { limits: { gitMaxDiffBytes: 12.5 } },
       { limits: { gitMaxDiffBytes: "NaN" } },
       { limits: { httpIdleTimeoutSec: 300 } }, // exceeds Bun 255s hardMax
+      { limits: { approvalTimeoutMinSec: 300, approvalTimeoutMaxSec: 120 } }, // min > max
+      { limits: { approvalTimeoutMinSec: 700 } }, // exceeds default approvalTimeoutMaxSec (600)
+      { limits: { approvalTimeoutMaxSec: 10 } }, // below default approvalTimeoutMinSec (15)
     ];
     for (const payload of invalidPayloads) {
       const res = await fetch(`${base}/api/admin/config`, {
@@ -135,8 +146,15 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
       expect(res.status).toBe(400);
     }
 
-    // Direct unit check for NaN
+    // Direct unit checks for NaN and contradictory approval timeout bounds
     expect(() => validateLimitsPatch({ maxSnapshotsPerRepo: Number.NaN })).toThrow();
+    expect(() => validateLimitsPatch({ approvalTimeoutMinSec: 60, approvalTimeoutMaxSec: 30 })).toThrow();
+    expect(() => validateLimitsPatch({ approvalTimeoutMinSec: 100 }, { approvalTimeoutMaxSec: 50 })).toThrow();
+    expect(() => validateLimitsPatch({ approvalTimeoutMaxSec: 20 }, { approvalTimeoutMinSec: 30 })).toThrow();
+    expect(validateLimitsPatch({ approvalTimeoutMinSec: 30, approvalTimeoutMaxSec: 30 }).limits).toEqual({
+      approvalTimeoutMinSec: 30,
+      approvalTimeoutMaxSec: 30,
+    });
 
     // 2. Out-of-recommended values save unclamped with warnings[]; applies:"live" -> restartRequired: false
     const liveRes = await fetch(`${base}/api/admin/config`, {
@@ -377,5 +395,226 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
 
     // Verify DB handle was closed cleanly by immediately removing gmcp.sqlite (fails on Windows if still open)
     await rm(path.join(dbDir, GMCP_DB_FILENAME));
+  });
+
+  test("MCP enforces maxToolArgBytes (413), requestTimeoutMs (504), fs_manage directory copy caps, and run_cmd maxCmdOutputBytes > 48 KiB", async () => {
+    const dir = await makeTempDir();
+    const dataDir = path.join(dir, "data");
+    const repoDir = path.join(dir, "repo");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(path.join(repoDir, "src-dir"), { recursive: true });
+    await writeFile(path.join(repoDir, "src-dir", "a.txt"), "A".repeat(400), "utf8");
+    await writeFile(path.join(repoDir, "src-dir", "b.txt"), "B".repeat(400), "utf8");
+    await writeFile(path.join(repoDir, "src-dir", "c.txt"), "C".repeat(400), "utf8");
+
+    const started = await startGmcpServer({
+      dataDir,
+      env: { GMCP_BIND_HOST: "127.0.0.1" },
+      portOverride: 0,
+      disableBrowserOpen: true,
+      registerSignalHandlers: false,
+      disableBackgroundServices: true,
+      logger: () => {},
+    });
+    expect(started).not.toBeNull();
+    const srv = started!;
+    startedServers.push(srv);
+    const rt = srv.runtime!;
+    const adminToken = await rt.stores.tokens.getAdminToken();
+    const adminHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${adminToken}`,
+    };
+
+    await fetch(`${srv.url}/api/admin/repos`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        action: "upsert",
+        repo: { id: "r1", name: "Repo 1", path: repoDir, profile: "power", allowWrite: true, allowShell: true },
+      }),
+    });
+
+    const mcpHeaders = {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    };
+    const callMcp = (body: unknown) =>
+      fetch(`${srv.url}/mcp/r1`, {
+        method: "POST",
+        headers: mcpHeaders,
+        body: JSON.stringify(body),
+      });
+
+    // 1. maxToolArgBytes: lower to 128 bytes (while maxJsonBodyBytes stays 2 MiB) -> 413 on oversized tool args
+    const argLimitRes = await fetch(`${srv.url}/api/admin/config`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ limits: { maxToolArgBytes: 128 } }),
+    });
+    expect(argLimitRes.status).toBe(200);
+    const oversizedArgRes = await callMcp({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "fs_read_batch",
+        arguments: { files: [{ path: "x".repeat(300) }] },
+      },
+    });
+    expect(oversizedArgRes.status).toBe(413);
+    const oversizedArgJson = (await oversizedArgRes.json()) as { error?: { message?: string }; id?: number };
+    expect(oversizedArgJson.error?.message).toContain("maxToolArgBytes");
+    expect(oversizedArgJson.id).toBe(1);
+
+    // Restore maxToolArgBytes
+    await fetch(`${srv.url}/api/admin/config`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ limits: { maxToolArgBytes: 1_048_576 } }),
+    });
+
+    // 2. fs_manage directory copy enforces duplicateMaxDirEntries and duplicateMaxDirBytes
+    await fetch(`${srv.url}/api/admin/config`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ limits: { duplicateMaxDirEntries: 2, duplicateMaxDirBytes: 100_000 } }),
+    });
+    const copyEntriesRes = await callMcp({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "fs_manage",
+        arguments: { action: "copy", path: "src-dir", newPath: "dst-entries", recursive: true },
+      },
+    });
+    expect(copyEntriesRes.status).toBe(200);
+    const copyEntriesText = await copyEntriesRes.text();
+    expect(copyEntriesText).toContain("exceeds 2 items");
+
+    await fetch(`${srv.url}/api/admin/config`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ limits: { duplicateMaxDirEntries: 100, duplicateMaxDirBytes: 500 } }),
+    });
+    const copyBytesRes = await callMcp({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "fs_manage",
+        arguments: { action: "copy", path: "src-dir", newPath: "dst-bytes", recursive: true },
+      },
+    });
+    expect(copyBytesRes.status).toBe(200);
+    const copyBytesText = await copyBytesRes.text();
+    expect(copyBytesText).toContain("exceeds 500 bytes");
+
+    // 3. run_cmd caps output at maxCmdOutputBytes even when maxCmdOutputBytes > 48 KiB default (< procHeadBytes + procTailBytes)
+    await fetch(`${srv.url}/api/admin/config`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        limits: {
+          procHeadBytes: 40_000,
+          procTailBytes: 40_000,
+          maxCmdOutputBytes: 55_000,
+        },
+      }),
+    });
+    const cmdRes = await callMcp({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "run_cmd",
+        arguments: {
+          cmd: [process.execPath, "-e", "process.stdout.write('X'.repeat(90000))"],
+          autoHandoff: false,
+        },
+      },
+    });
+    expect(cmdRes.status).toBe(200);
+    const cmdText = await cmdRes.text();
+    // Parse JSON-RPC result payload (may be SSE or JSON)
+    const dataLine = cmdText.split("\n").find((l) => l.startsWith("data: "));
+    const rpcPayload = JSON.parse(dataLine ? dataLine.slice(6) : cmdText) as {
+      result?: { content?: Array<{ text?: string }> };
+    };
+    const toolPayload = JSON.parse(rpcPayload.result!.content![0]!.text!) as { stdout: string; outputTruncated: boolean };
+    expect(toolPayload.outputTruncated).toBe(true);
+    expect(Buffer.byteLength(toolPayload.stdout, "utf8")).toBeLessThan(60_000);
+
+    // 4. requestTimeoutMs: lower to 120ms and run a command that sleeps 1500ms -> HTTP 504
+    await fetch(`${srv.url}/api/admin/config`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ limits: { requestTimeoutMs: 120 } }),
+    });
+    const timeoutRes = await callMcp({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "run_cmd",
+        arguments: {
+          cmd: [process.execPath, "-e", "setTimeout(() => {}, 1500)"],
+          waitMs: 2000,
+          autoHandoff: false,
+        },
+      },
+    });
+    expect(timeoutRes.status).toBe(504);
+    const timeoutJson = (await timeoutRes.json()) as { error?: { message?: string }; id?: number };
+    expect(timeoutJson.error?.message).toContain("timed out after 120ms");
+    expect(timeoutJson.id).toBe(5);
+  });
+
+  test("runSupervised reloads supervisor limits from SQLite on RESTART_EXIT_CODE (75)", async () => {
+    const dbDir = await makeTempDir("gmcp-sup-reload-");
+    const markerPath = path.join(dbDir, "run-count.txt");
+    const db = GmcpDatabase.open({ dataDir: dbDir, mode: "create_fresh" });
+    db.raw.prepare("INSERT OR REPLACE INTO settings (key, value_json) VALUES (?, ?)").run(
+      "limits",
+      JSON.stringify({ supervisorMaxCrashRestarts: 2, supervisorRestartDelayMs: 50 }),
+    );
+    db.close();
+
+    // Run 1: update SQLite supervisorMaxCrashRestarts from 2 -> 0 and exit with RESTART_EXIT_CODE (75).
+    // Run 2: crash with exit code 1. Supervisor must reload maxRestarts=0 and stop immediately without restarting.
+    const workerScript = `
+      import { readFileSync, writeFileSync, existsSync } from "node:fs";
+      import { Database } from "bun:sqlite";
+      const marker = ${JSON.stringify(markerPath)};
+      const dbPath = ${JSON.stringify(path.join(dbDir, GMCP_DB_FILENAME))};
+      const count = existsSync(marker) ? Number(readFileSync(marker, "utf8")) + 1 : 1;
+      writeFileSync(marker, String(count), "utf8");
+      if (count === 1) {
+        const db = new Database(dbPath);
+        db.prepare("INSERT OR REPLACE INTO settings (key, value_json) VALUES (?, ?)").run(
+          "limits",
+          JSON.stringify({ supervisorMaxCrashRestarts: 0, supervisorRestartDelayMs: 50 }),
+        );
+        db.close();
+        process.exit(${RESTART_EXIT_CODE});
+      }
+      process.exit(1);
+    `;
+
+    const events: CrashLogEntry[] = [];
+    const code = await runSupervised({
+      dataDir: dbDir,
+      argv: [process.execPath, "-e", workerScript],
+      enableJobBarrier: false,
+      skipPortCheck: true,
+      stdio: "ignore",
+      onEvent: (e) => events.push(e),
+    });
+
+    expect(code).toBe(1);
+    expect(events.length).toBe(1);
+    expect(events[0]!.action).toBe("restart_limit_reached");
+    expect(events[0]!.maxRestarts).toBe(0);
   });
 });

@@ -1136,12 +1136,13 @@ export async function checkDirectoryCopyLimit(
         const st = await lstat(full);
         bytes += st.size;
         if (bytes > maxBytes) {
-          const mb = Math.round(maxBytes / (1024 * 1024));
+          const limitLabel =
+            maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / (1024 * 1024))} MB` : `${maxBytes} bytes`;
           return {
             ok: false,
             entries,
             bytes,
-            error: `Folder is too large to duplicate (exceeds ${mb} MB).`,
+            error: `Folder is too large to duplicate (exceeds ${limitLabel}).`,
           };
         }
       }
@@ -1359,6 +1360,18 @@ export async function executeFsManage(
                   const msg = "Cannot copy a directory into itself or a subdirectory of itself";
                   await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
                   return textResult(msg, true);
+                }
+                if (srcSt.isDirectory()) {
+                  const limitRes = await checkDirectoryCopyLimit(
+                    abs,
+                    limits.duplicateMaxDirEntries,
+                    limits.duplicateMaxDirBytes,
+                  );
+                  if (!limitRes.ok) {
+                    const msg = limitRes.error ?? "Folder is too large to duplicate.";
+                    await auditTool(exec, ctx, "fs_manage", started, false, summary, msg);
+                    return textResult(msg, true);
+                  }
                 }
                 const copyReleases: Array<() => Promise<void>> = [];
                 let copySnapshotId: string | undefined;

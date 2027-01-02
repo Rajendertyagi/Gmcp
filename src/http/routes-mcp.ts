@@ -239,7 +239,11 @@ function resolveGrantKey(
   return `token:${createHash("sha256").update(rawToken).digest("hex")}`;
 }
 
-async function readAndParseMcpBody(req: Request, maxBytes: number): Promise<ParsedMcpBodyResult> {
+async function readAndParseMcpBody(
+  req: Request,
+  maxBytes: number,
+  maxToolArgBytes?: number,
+): Promise<ParsedMcpBodyResult> {
   const httpMethod = req.method.toUpperCase();
   const headerVersion = req.headers.get("mcp-protocol-version")?.trim() || "";
 
@@ -297,7 +301,44 @@ async function readAndParseMcpBody(req: Request, maxBytes: number): Promise<Pars
   let hasValidArgsShape = false;
   let rawRepoArg: unknown;
 
-  if (parsed && typeof parsed === "object" && !isBatch) {
+  const checkToolArgsCap = (
+    item: unknown,
+  ): Response | null => {
+    if (maxToolArgBytes === undefined || !item || typeof item !== "object") return null;
+    const obj = item as {
+      id?: unknown;
+      method?: unknown;
+      params?: { arguments?: unknown };
+    };
+    if (obj.method !== "tools/call" || obj.params?.arguments === undefined) return null;
+    const argBytes = Buffer.byteLength(JSON.stringify(obj.params.arguments), "utf8");
+    if (argBytes > maxToolArgBytes) {
+      const rpcId =
+        typeof obj.id === "string" || typeof obj.id === "number" || obj.id === null ? obj.id : null;
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          error: {
+            code: -32000,
+            message: `Tool arguments too large (${argBytes} bytes exceeds maxToolArgBytes ${maxToolArgBytes})`,
+          },
+          id: rpcId,
+        },
+        { status: 413 },
+      );
+    }
+    return null;
+  };
+
+  if (Array.isArray(parsed)) {
+    for (const item of parsed) {
+      const capErr = checkToolArgsCap(item);
+      if (capErr) return { kind: "error", response: capErr };
+    }
+  } else if (parsed && typeof parsed === "object") {
+    const capErr = checkToolArgsCap(parsed);
+    if (capErr) return { kind: "error", response: capErr };
+
     const obj = parsed as {
       id?: unknown;
       method?: unknown;
@@ -357,6 +398,8 @@ export async function withMcpDiagnostics<T extends Response>(
     protocolVersion?: string;
     subscriptionsListen?: boolean;
     slowThresholdMs?: number;
+    requestTimeoutMs?: number;
+    jsonRpcId?: JsonRpcId;
   },
   fn: () => Promise<T>,
 ): Promise<Response> {
@@ -391,12 +434,48 @@ export async function withMcpDiagnostics<T extends Response>(
     req.signal.addEventListener("abort", onAbort, { once: true });
   }
 
+  const timeoutMs =
+    info.requestTimeoutMs !== undefined && req.method.toUpperCase() !== "GET" && !subscriptionsListen
+      ? Math.max(1, info.requestTimeoutMs)
+      : undefined;
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+
   try {
-    const res = await fn();
+    const workPromise = fn();
+    let res: Response;
+    if (timeoutMs !== undefined) {
+      const timeoutPromise = new Promise<Response>((resolve) => {
+        timeoutTimer = setTimeout(() => {
+          console.warn(
+            `[gmcp] mcp_request_timeout requestId=${info.requestId} repo=${info.repoId} method=${rpcMethod} tool=${toolLabel} timeoutMs=${timeoutMs}`,
+          );
+          resolve(
+            Response.json(
+              {
+                jsonrpc: "2.0",
+                error: {
+                  code: -32000,
+                  message: `MCP request timed out after ${timeoutMs}ms`,
+                },
+                id: info.jsonRpcId ?? null,
+              },
+              { status: 504 },
+            ),
+          );
+        }, timeoutMs);
+        if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
+      });
+      // Prevent unhandled rejection if the underlying work fails after timeout.
+      workPromise.catch(() => {});
+      res = await Promise.race([workPromise, timeoutPromise]);
+    } else {
+      res = await workPromise;
+    }
     status = res.status;
     return res;
   } finally {
     clearTimeout(slowTimer);
+    if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
     req.signal.removeEventListener("abort", onAbort);
     const durationMs = Date.now() - started;
     const line = `[gmcp] mcp_http requestId=${info.requestId} repo=${info.repoId} method=${rpcMethod} protocolVersion=${protocolVersion} subscriptionsListen=${subscriptionsListen} status=${status} durationMs=${durationMs} client=${clientClosedEarly ? "closed_early" : "ok"}`;
@@ -456,7 +535,11 @@ async function handleRepoMcpRequest(
   // Read and parse the request body BEFORE capturing the repository snapshot so a
   // repository/config mutation during async body streaming cannot bind a new session
   // to a stale repository path or stale permissions.
-  const bodyResult = await readAndParseMcpBody(req, deps.config.limits.maxJsonBodyBytes);
+  const bodyResult = await readAndParseMcpBody(
+    req,
+    deps.config.limits.maxJsonBodyBytes,
+    deps.config.limits.maxToolArgBytes,
+  );
   if (bodyResult.kind === "error") {
     return withCors(bodyResult.response, origin);
   }
@@ -492,9 +575,11 @@ async function handleRepoMcpRequest(
         repoId,
         method: bodyResult.method,
         ...(bodyResult.kind === "parsed" && bodyResult.toolName ? { tool: bodyResult.toolName } : {}),
+        ...(bodyResult.kind === "parsed" && bodyResult.id !== undefined ? { jsonRpcId: bodyResult.id } : {}),
         protocolVersion: bodyResult.protocolVersion,
         subscriptionsListen: bodyResult.subscriptionsListen,
         slowThresholdMs: deps.config.limits.httpSlowRequestThresholdMs,
+        requestTimeoutMs: deps.config.limits.requestTimeoutMs,
       },
       () =>
         handleMcpRequest({
@@ -583,7 +668,11 @@ async function handleUniversalMcpRequest(
     grantKey = resolveGrantKey(false, tokenCheck);
   }
 
-  const bodyResult = await readAndParseMcpBody(req, deps.config.limits.maxJsonBodyBytes);
+  const bodyResult = await readAndParseMcpBody(
+    req,
+    deps.config.limits.maxJsonBodyBytes,
+    deps.config.limits.maxToolArgBytes,
+  );
   if (bodyResult.kind === "error") {
     return withCors(bodyResult.response, origin);
   }
@@ -684,9 +773,11 @@ async function handleUniversalMcpRequest(
         repoId: repoCtx.repoId,
         method: bodyResult.method,
         ...(bodyResult.kind === "parsed" && bodyResult.toolName ? { tool: bodyResult.toolName } : {}),
+        ...(bodyResult.kind === "parsed" && bodyResult.id !== undefined ? { jsonRpcId: bodyResult.id } : {}),
         protocolVersion: bodyResult.protocolVersion,
         subscriptionsListen: bodyResult.subscriptionsListen,
         slowThresholdMs: deps.config.limits.httpSlowRequestThresholdMs,
+        requestTimeoutMs: deps.config.limits.requestTimeoutMs,
       },
       () =>
         handleMcpRequest({
