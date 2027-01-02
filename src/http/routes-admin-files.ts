@@ -259,7 +259,10 @@ export function createAdminFilesRoutes(ctx: AdminV2Context): RouteMap {
     if (!rel) return json({ ok: false, error: "Missing path query param" }, 400);
     try {
       const root = path.resolve(repo.path);
-      const maxPreview = Math.min(ctx.deps.config.limits.maxFileReadBytes, 524_288);
+      const maxPreview = Math.max(
+        Math.min(ctx.deps.config.limits.maxFileReadBytes, 524_288),
+        ctx.deps.config.limits.maxEditableFileBytes,
+      );
       const fileState = await readRepoTextFile({ root, relPath: rel, maxBytes: maxPreview });
       return json({
         ok: true,
@@ -613,8 +616,14 @@ export function createAdminFilesRoutes(ctx: AdminV2Context): RouteMap {
         ...(parsed.data.expectedExists !== undefined ? { expectedExists: parsed.data.expectedExists } : {}),
         ...(parsed.data.force !== undefined ? { force: parsed.data.force } : {}),
         requireConflictGuard: true,
-        maxFileReadBytes: ctx.deps.config.limits.maxFileReadBytes,
-        maxFileWriteBytes: ctx.deps.config.limits.maxFileWriteBytes,
+        maxFileReadBytes: Math.max(
+          ctx.deps.config.limits.maxFileReadBytes,
+          ctx.deps.config.limits.maxEditableFileBytes,
+        ),
+        maxFileWriteBytes: Math.max(
+          ctx.deps.config.limits.maxFileWriteBytes,
+          ctx.deps.config.limits.maxEditableFileBytes,
+        ),
         snapshots: ctx.deps.snapshots,
         maintenance: ctx.deps.maintenance,
         allowEditsWithoutBackup: ctx.deps.config.allowEditsWithoutBackup,

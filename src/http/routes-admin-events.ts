@@ -11,8 +11,15 @@ export function createAdminEventsRoutes(ctx: AdminV2Context): RouteMap {
     const okParam = url.searchParams.get("ok")?.trim();
     const ok = okParam === "true" ? true : okParam === "false" ? false : undefined;
     const q = url.searchParams.get("q")?.trim() || undefined;
-    const limitRaw = Number(url.searchParams.get("limit") ?? "200");
-    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 1000) : 200;
+    const defaultLimit = ctx.deps.config.limits.uiOverviewActivityLimit;
+    const maxLimit = Math.max(
+      1_000,
+      ctx.deps.config.limits.uiOverviewActivityLimit,
+      ctx.deps.config.limits.uiActivityPageLimit,
+    );
+    const limitParam = url.searchParams.get("limit");
+    const limitRaw = limitParam !== null ? Number(limitParam) : defaultLimit;
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), maxLimit) : defaultLimit;
 
     const tzRaw = Number(url.searchParams.get("tzOffsetMinutes") ?? "0");
     const tzOffsetMinutes = Number.isFinite(tzRaw) ? tzRaw : 0;

@@ -125,6 +125,13 @@ function formatNumber(n: number): string {
   return n.toLocaleString();
 }
 
+function parseSafeLimitInt(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (trimmed === "") return null;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
 function matchesLimitSearch(spec: LimitSpec, query: string): boolean {
   if (!query) return true;
   return (
@@ -150,9 +157,8 @@ function LimitField({
   onChange: (next: string) => void;
   onReset: () => void;
 }) {
-  const trimmed = raw.trim();
-  const num = trimmed !== "" ? Number(trimmed) : Number.NaN;
-  const isModified = trimmed !== "" && Number.isSafeInteger(num) && num !== spec.defaultValue;
+  const parsed = parseSafeLimitInt(raw);
+  const isModified = parsed !== null && parsed !== spec.defaultValue;
   const inputId = `limit-${spec.key}`;
 
   return (
@@ -312,7 +318,8 @@ export function SettingsPage({
     return count;
   }, [filteredAdvancedSpecsByGroup]);
 
-  const isAdvancedExpanded = advancedOpen || normalizedSearch.length > 0;
+  const isFiltering = normalizedSearch.length > 0;
+  const isAdvancedExpanded = advancedOpen || isFiltering;
   const refreshStorageStatus = async () => {
     setStorageLoading(true);
     try {
@@ -364,8 +371,8 @@ export function SettingsPage({
         errs[spec.key] = "Required";
         continue;
       }
-      const n = Number(raw);
-      if (!Number.isSafeInteger(n)) {
+      const n = parseSafeLimitInt(raw);
+      if (n === null) {
         errs[spec.key] = "Must be a safe whole number";
         continue;
       }
@@ -417,10 +424,8 @@ export function SettingsPage({
     const lowered: string[] = [];
     for (const spec of limitSpecs) {
       if (!spec.destructiveOnLower) continue;
-      const raw = (limits[spec.key] ?? "").trim();
-      if (raw === "" || raw === String(current[spec.key])) continue;
-      const nextVal = Number(raw);
-      if (Number.isSafeInteger(nextVal) && nextVal < current[spec.key]) {
+      const nextVal = parseSafeLimitInt(limits[spec.key] ?? "");
+      if (nextVal !== null && nextVal < current[spec.key]) {
         lowered.push(`${spec.label}: ${formatNumber(current[spec.key])} → ${formatNumber(nextVal)}`);
       }
     }
@@ -511,12 +516,11 @@ export function SettingsPage({
       const currentLimits = cur?.limits;
       const modifiedLimits: Record<string, number> = {};
       for (const [k, raw] of Object.entries(limits)) {
-        const trimmed = raw.trim();
-        if (trimmed === "") continue;
+        const n = parseSafeLimitInt(raw);
+        if (n === null) continue;
         const prev = currentLimits?.[k as keyof AppLimits];
-        if (prev !== undefined && trimmed === String(prev)) continue;
-        const n = Number(trimmed);
-        if (Number.isSafeInteger(n)) modifiedLimits[k] = n;
+        if (prev !== undefined && n === prev) continue;
+        modifiedLimits[k] = n;
       }
       const nextRedirectHosts = redirectHosts.split(",").map((s) => s.trim()).filter(Boolean);
       const nextCorsOrigins = corsOrigins.split(",").map((s) => s.trim()).filter(Boolean);
@@ -979,8 +983,10 @@ export function SettingsPage({
 
         <Card>
           <CardHeader
-            className="flex-row items-center justify-between gap-3 cursor-pointer select-none"
-            onClick={() => setAdvancedOpen((v) => !v)}
+            className={isFiltering ? "flex-row items-center justify-between gap-3 select-none" : "flex-row items-center justify-between gap-3 cursor-pointer select-none"}
+            onClick={() => {
+              if (!isFiltering) setAdvancedOpen((v) => !v);
+            }}
           >
             <div className="flex items-center gap-2 min-w-0">
               {isAdvancedExpanded ? (
@@ -1007,17 +1013,23 @@ export function SettingsPage({
                 </CardDescription>
               </div>
             </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={(e) => {
-                e.stopPropagation();
-                setAdvancedOpen((v) => !v);
-              }}
-            >
-              {isAdvancedExpanded ? "Hide" : "Show"}
-            </Button>
+            {isFiltering ? (
+              <Badge variant="outline" className="shrink-0">
+                Auto-expanded
+              </Badge>
+            ) : (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setAdvancedOpen((v) => !v);
+                }}
+              >
+                {isAdvancedExpanded ? "Hide" : "Show"}
+              </Button>
+            )}
           </CardHeader>
           {isAdvancedExpanded ? (
             <CardContent className="space-y-6 pt-2">

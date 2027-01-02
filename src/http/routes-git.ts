@@ -404,8 +404,11 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
     if (!repo) return json({ ok: false, error: "Repo not found" }, 404);
 
     const url = new URL(req.url);
-    const limitRaw = Number(url.searchParams.get("limit") ?? "25");
-    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 100) : 25;
+    const defaultLimit = deps.config?.limits.uiGitHistoryPageSize ?? 30;
+    const maxLimit = Math.max(100, defaultLimit);
+    const limitParam = url.searchParams.get("limit");
+    const limitRaw = limitParam !== null ? Number(limitParam) : defaultLimit;
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), maxLimit) : defaultLimit;
     const cursorRaw = Number(url.searchParams.get("cursor") ?? "0");
     const offset = Number.isFinite(cursorRaw) && cursorRaw > 0 ? Math.floor(cursorRaw) : 0;
     const rawRange = url.searchParams.get("range")?.trim() ?? "";
@@ -440,11 +443,12 @@ export function createAdminGitRoutes(deps: AdminGitRouteDeps) {
     if (safeRange) args.push(safeRange);
     if (relClean) args.push("--", relClean);
 
+    const maxStdoutBytes = Math.min(Math.max(262_144, limit * 1_024), 4_194_304);
     const res = await runOneShotCommand({
       cmd: args,
       cwd: repo.path,
-      timeoutMs: 8_000,
-      maxStdoutBytes: 262_144,
+      timeoutMs: deps.config?.limits.gitCommandTimeoutMs ?? 15_000,
+      maxStdoutBytes,
       maxStderrBytes: 16_384,
     });
     if (res.exitCode !== 0 && !res.timedOut) {
