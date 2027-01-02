@@ -137,6 +137,8 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
     }
   }, [applySnapshot]);
 
+  const activityPageLimit = state?.config.limits.uiActivityPageLimit ?? 300;
+
   const loadHistory = useCallback(async () => {
     const seq = ++historyReqSeqRef.current;
     try {
@@ -145,7 +147,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
       if (toolFilter) qs.set("tool", toolFilter);
       if (statusFilter) qs.set("ok", statusFilter);
       if (query.trim()) qs.set("q", query.trim());
-      qs.set("limit", "300");
+      qs.set("limit", String(activityPageLimit));
       const [act, raw] = await Promise.all([
         api<{ items: AuditItem[] }>(`/api/admin/activity?${qs.toString()}`),
         api<{ tail: string }>("/api/admin/logs"),
@@ -157,7 +159,7 @@ export function ActivityPage({ state }: { state: AdminState | null }) {
       if (seq !== historyReqSeqRef.current) return;
       toast.error(err instanceof Error ? err.message : "Failed to load activity");
     }
-  }, [repoFilter, toolFilter, statusFilter, query]);
+  }, [repoFilter, toolFilter, statusFilter, query, activityPageLimit]);
 
   // Global SSE live feed (auto-reconnects with backoff inside subscribeGlobalEvents)
   useEffect(() => {

@@ -45,6 +45,9 @@ export interface GitPanelProps {
   onOpenFile?: (path: string) => void;
   onGitStateChange?: (state: { isGit: boolean; branch: string | null; files: GitChangeFile[] }) => void;
   refreshSignal?: number;
+  gitHistoryPageSize?: number;
+  approvalTimeoutMinSec?: number;
+  approvalTimeoutMaxSec?: number;
 }
 
 export function GitPanel({
@@ -56,6 +59,9 @@ export function GitPanel({
   onOpenFile,
   onGitStateChange,
   refreshSignal,
+  gitHistoryPageSize,
+  approvalTimeoutMinSec,
+  approvalTimeoutMaxSec,
 }: GitPanelProps) {
   const [subTab, setSubTab] = useState<GitPanelTab>(initialTab);
   const [status, setStatus] = useState<GitRepoStatus | null>(null);
@@ -207,11 +213,17 @@ export function GitPanel({
       ) : subTab === "compare" ? (
         <GitCompareTab repoId={repoId} currentBranch={status?.branch ?? null} />
       ) : subTab === "history" ? (
-        <GitHistoryTab repoId={repoId} onOpenFile={onOpenFile} />
+        <GitHistoryTab repoId={repoId} onOpenFile={onOpenFile} pageSize={gitHistoryPageSize} />
       ) : subTab === "stashes" ? (
         <GitStashTab repoId={repoId} onMutated={loadState} />
       ) : (
-        <GitPolicyEditor mode="repo" repoId={repoId} compact />
+        <GitPolicyEditor
+          mode="repo"
+          repoId={repoId}
+          compact
+          approvalTimeoutMinSec={approvalTimeoutMinSec}
+          approvalTimeoutMaxSec={approvalTimeoutMaxSec}
+        />
       )}
     </div>
   );

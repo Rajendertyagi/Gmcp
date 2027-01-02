@@ -90,6 +90,9 @@ export interface WorkspaceDiffsTabProps {
   onToggleCheckpointDiff: (id: string) => void;
   onRevert: (d: DiffEventSummary) => void;
   onLoadOlderDiffs: () => void;
+  gitHistoryPageSize?: number;
+  approvalTimeoutMinSec?: number;
+  approvalTimeoutMaxSec?: number;
 }
 
 export function WorkspaceDiffsTab({
@@ -112,6 +115,9 @@ export function WorkspaceDiffsTab({
   onToggleCheckpointDiff,
   onRevert,
   onLoadOlderDiffs,
+  gitHistoryPageSize,
+  approvalTimeoutMinSec,
+  approvalTimeoutMaxSec,
 }: WorkspaceDiffsTabProps) {
   return (
     <div className="space-y-3">
@@ -140,6 +146,9 @@ export function WorkspaceDiffsTab({
           onOpenFile={onOpenFile}
           onGitStateChange={onGitStateChange}
           refreshSignal={gitRefreshSignal}
+          gitHistoryPageSize={gitHistoryPageSize}
+          approvalTimeoutMinSec={approvalTimeoutMinSec}
+          approvalTimeoutMaxSec={approvalTimeoutMaxSec}
         />
       ) : (
         <DiffEventsList

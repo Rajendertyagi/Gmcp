@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Route, Switch } from "wouter";
 import { Toaster, toast } from "sonner";
-import { api, type AdminState, type TunnelHealth } from "@/lib/api";
+import { api, setSseStallTimeoutMs, type AdminState, type TunnelHealth } from "@/lib/api";
 import { ThemeProvider, useTheme } from "@/lib/theme";
 import { applyCustomTheme, loadCachedCustomTheme, saveCachedCustomTheme } from "@/lib/theme-override";
 import { AppShell } from "@/components/app-shell";
@@ -68,6 +68,13 @@ function AdminApp() {
     }, 30_000);
     return () => clearInterval(timer);
   }, [refreshState, refreshTunnel]);
+
+  useEffect(() => {
+    const ms = state?.config.limits.sseStallTimeoutMs;
+    if (typeof ms === "number") {
+      setSseStallTimeoutMs(ms);
+    }
+  }, [state?.config.limits.sseStallTimeoutMs]);
 
   return (
     <>

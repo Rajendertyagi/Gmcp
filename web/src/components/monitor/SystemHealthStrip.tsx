@@ -11,7 +11,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn, fmtBytes } from "@/lib/utils";
 
-const POLL_INTERVAL_MS = 3_000;
+const DEFAULT_POLL_INTERVAL_MS = 3_000;
 
 function fmtUptime(totalSec: number): string {
   if (!Number.isFinite(totalSec) || totalSec < 0) return "-";
@@ -48,12 +48,18 @@ export function SystemHealthStrip({
   publicBaseUrl,
   liveActiveCalls,
   livePendingApprovals,
+  pollIntervalMs,
 }: {
   tunnel: TunnelHealth | null;
   publicBaseUrl?: string;
   liveActiveCalls?: number;
   livePendingApprovals?: number;
+  pollIntervalMs?: number;
 }) {
+  const effectivePollIntervalMs =
+    typeof pollIntervalMs === "number" && Number.isFinite(pollIntervalMs) && pollIntervalMs > 0
+      ? pollIntervalMs
+      : DEFAULT_POLL_INTERVAL_MS;
   const [telemetry, setTelemetry] = useState<SystemTelemetrySnapshot | null>(null);
   const [paused, setPaused] = useState(
     () => typeof document !== "undefined" && document.visibilityState !== "visible",
@@ -75,7 +81,7 @@ export function SystemHealthStrip({
     const startPolling = () => {
       if (intervalId !== null) return;
       loadTelemetry();
-      intervalId = setInterval(loadTelemetry, POLL_INTERVAL_MS);
+      intervalId = setInterval(loadTelemetry, effectivePollIntervalMs);
     };
 
     const stopPolling = () => {
@@ -102,7 +108,7 @@ export function SystemHealthStrip({
       stopPolling();
       document.removeEventListener("visibilitychange", syncVisibility);
     };
-  }, [loadTelemetry]);
+  }, [loadTelemetry, effectivePollIntervalMs]);
 
   if (!telemetry) {
     return (

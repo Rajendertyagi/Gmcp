@@ -29,7 +29,13 @@ export type LiveGlobalEvent =
   | { type: "diff"; item: DiffEventSummary }
   | { type: "approvals"; items: GitApprovalRecord[] };
 
-const SSE_STALL_TIMEOUT_MS = 45_000;
+let sseStallTimeoutMs = 45_000;
+
+export function setSseStallTimeoutMs(ms: number): void {
+  if (Number.isFinite(ms) && ms > 0) {
+    sseStallTimeoutMs = ms;
+  }
+}
 const SSE_BACKOFF_STEPS_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const;
 
 function subscribeSseStream<T>(
@@ -97,7 +103,7 @@ function subscribeSseStream<T>(
         if (stallTimer) clearTimeout(stallTimer);
         stallTimer = setTimeout(() => {
           ac.abort(new Error("SSE stall timeout"));
-        }, SSE_STALL_TIMEOUT_MS);
+        }, sseStallTimeoutMs);
       };
 
       try {

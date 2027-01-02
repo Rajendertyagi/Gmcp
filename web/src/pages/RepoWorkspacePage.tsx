@@ -271,6 +271,7 @@ export function RepoWorkspacePage({
                 onEditRevision={files.handleEditRevision}
                 onViewDiff={openGitDiffFor}
                 onCloseFile={files.closeSelectedFile}
+                maxEditableFileBytes={state?.config.limits.maxEditableFileBytes}
               />
             ) : null}
 
@@ -330,6 +331,9 @@ export function RepoWorkspacePage({
                 onToggleCheckpointDiff={(id) => void events.toggleCheckpointDiffDetail(id)}
                 onRevert={(d) => void events.revert(d)}
                 onLoadOlderDiffs={() => void events.loadOlderRepoEvents("diff")}
+                gitHistoryPageSize={state?.config.limits.uiGitHistoryPageSize}
+                approvalTimeoutMinSec={state?.config.limits.approvalTimeoutMinSec}
+                approvalTimeoutMaxSec={state?.config.limits.approvalTimeoutMaxSec}
               />
             ) : null}
 

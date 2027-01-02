@@ -4,6 +4,7 @@ import { FileViewer } from "@/components/file-viewer";
 import { ConfirmDialog, FileConflictDialog } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { RepoRuntime } from "@/lib/api";
+import { fmtBytes } from "@/lib/utils";
 import type { DiscardConfirmState, SaveConflictState, SelectedFileState } from "./types";
 
 export interface WorkspaceFileTreePaneProps {
@@ -55,6 +56,7 @@ export interface WorkspaceFilesProps {
   onEditRevision: () => void;
   onViewDiff: (relPath: string) => void;
   onCloseFile: () => void;
+  maxEditableFileBytes?: number;
 }
 
 export function WorkspaceFiles({
@@ -69,7 +71,10 @@ export function WorkspaceFiles({
   onEditRevision,
   onViewDiff,
   onCloseFile,
+  maxEditableFileBytes = 524_288,
 }: WorkspaceFilesProps) {
+  const effectiveMaxEditableBytes =
+    Number.isFinite(maxEditableFileBytes) && maxEditableFileBytes > 0 ? maxEditableFileBytes : 524_288;
   if (fileLoading) {
     return (
       <div className="space-y-2 rounded-lg border border-border bg-background p-4">
@@ -104,8 +109,8 @@ export function WorkspaceFiles({
           ? "Writes paused"
           : !repo.allowWrite
             ? "Read-only repo"
-            : selectedFile.size > 524_288
-              ? "File > 512 KB"
+            : selectedFile.size > effectiveMaxEditableBytes
+              ? `File > ${fmtBytes(effectiveMaxEditableBytes)}`
               : null
       }
       gitChange={selectedGitChange}

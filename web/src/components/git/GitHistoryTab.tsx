@@ -19,9 +19,11 @@ import { gitStatusColor } from "./git-ui-utils";
 export interface GitHistoryTabProps {
   repoId: string;
   onOpenFile?: (path: string) => void;
+  pageSize?: number;
 }
 
-export function GitHistoryTab({ repoId, onOpenFile }: GitHistoryTabProps) {
+export function GitHistoryTab({ repoId, onOpenFile, pageSize = 30 }: GitHistoryTabProps) {
+  const effectivePageSize = Number.isFinite(pageSize) && pageSize > 0 ? Math.floor(pageSize) : 30;
   const [commits, setCommits] = useState<GitLogCommit[]>([]);
   const [loading, setLoading] = useState(true);
   const [hasMore, setHasMore] = useState(false);
@@ -39,7 +41,7 @@ export function GitHistoryTab({ repoId, onOpenFile }: GitHistoryTabProps) {
       setLoading(true);
       try {
         const res = await fetchRepoGitLog(repoId, {
-          limit: 30,
+          limit: effectivePageSize,
           cursor: opts.nextCursor,
           range: rangeFilter.trim() || undefined,
         });
@@ -52,7 +54,7 @@ export function GitHistoryTab({ repoId, onOpenFile }: GitHistoryTabProps) {
         setLoading(false);
       }
     },
-    [repoId, rangeFilter],
+    [repoId, rangeFilter, effectivePageSize],
   );
 
   useEffect(() => {

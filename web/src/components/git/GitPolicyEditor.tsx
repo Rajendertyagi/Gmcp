@@ -21,6 +21,8 @@ interface GitPolicyEditorProps {
   mode: "global" | "repo";
   repoId?: string;
   compact?: boolean;
+  approvalTimeoutMinSec?: number;
+  approvalTimeoutMaxSec?: number;
 }
 
 type PolicyFieldKey =
@@ -103,10 +105,10 @@ const RUN_CMD_MODE_OPTIONS: Array<{ value: RunCmdGitPolicyMode; label: string }>
   { value: "off", label: "Off" },
 ];
 
-function clampTimeout(raw: string, fallback: number): number {
+function clampTimeout(raw: string, fallback: number, minSec: number, maxSec: number): number {
   const n = Number.parseInt(raw, 10);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(15, Math.min(600, n));
+  if (!Number.isFinite(n)) return Math.max(minSec, Math.min(maxSec, fallback));
+  return Math.max(minSec, Math.min(maxSec, n));
 }
 
 function DecisionToggle({
@@ -179,7 +181,19 @@ function RunCmdModeToggle({
   );
 }
 
-export function GitPolicyEditor({ mode, repoId, compact = false }: GitPolicyEditorProps) {
+export function GitPolicyEditor({
+  mode,
+  repoId,
+  compact = false,
+  approvalTimeoutMinSec = 15,
+  approvalTimeoutMaxSec = 600,
+}: GitPolicyEditorProps) {
+  const normalizedMin =
+    Number.isFinite(approvalTimeoutMinSec) && approvalTimeoutMinSec >= 1 ? Math.floor(approvalTimeoutMinSec) : 15;
+  const normalizedMax =
+    Number.isFinite(approvalTimeoutMaxSec) && approvalTimeoutMaxSec >= 1 ? Math.floor(approvalTimeoutMaxSec) : 600;
+  const minTimeoutSec = Math.min(normalizedMin, normalizedMax);
+  const maxTimeoutSec = Math.max(normalizedMin, normalizedMax);
   const [policy, setPolicy] = useState<GitPolicyConfig | null>(null);
   const [timeoutInput, setTimeoutInput] = useState("120");
   const [hasOverride, setHasOverride] = useState(false);
@@ -243,7 +257,7 @@ export function GitPolicyEditor({ mode, repoId, compact = false }: GitPolicyEdit
 
   const commitTimeoutInput = (): number => {
     const fallback = policy?.approvalTimeoutSec ?? 120;
-    const clamped = clampTimeout(timeoutInput, fallback);
+    const clamped = clampTimeout(timeoutInput, fallback, minTimeoutSec, maxTimeoutSec);
     setTimeoutInput(String(clamped));
     if (policy && clamped !== policy.approvalTimeoutSec) {
       setField("approvalTimeoutSec", clamped);
@@ -488,8 +502,8 @@ export function GitPolicyEditor({ mode, repoId, compact = false }: GitPolicyEdit
             <span className="text-xs text-muted-foreground">Approval wait timeout:</span>
             <Input
               type="number"
-              min={15}
-              max={600}
+              min={minTimeoutSec}
+              max={maxTimeoutSec}
               value={timeoutInput}
               onChange={(e) => {
                 setTimeoutInput(e.target.value);
@@ -498,7 +512,9 @@ export function GitPolicyEditor({ mode, repoId, compact = false }: GitPolicyEdit
               onBlur={commitTimeoutInput}
               className="w-20 h-8 font-mono text-xs"
             />
-            <span className="text-xs text-muted-foreground">seconds (15–600)</span>
+            <span className="text-xs text-muted-foreground">
+              seconds ({minTimeoutSec}–{maxTimeoutSec})
+            </span>
           </div>
 
           <Button type="button" size="sm" onClick={() => void save()} disabled={saving || !dirty}>

@@ -363,7 +363,7 @@ export function AppShell({
         {restartRequired ? (
           <div className="flex shrink-0 min-w-0 flex-wrap items-center justify-between gap-3 border-b border-warning/30 bg-warning/10 px-4 py-1.5 text-xs text-warning">
             <span className="min-w-0 break-words">
-              Port or bind host changed in <code>data/config.json</code>. Restart <code>gmcp.exe</code> for the new listener address to take effect.
+              One or more restart-required settings changed (listener address in <code>data/config.json</code> or restart-only limits). Restart <code>gmcp.exe</code> for all changes to take effect.
             </span>
             <Button
               variant="outline"

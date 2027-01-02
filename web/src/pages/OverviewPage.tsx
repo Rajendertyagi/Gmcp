@@ -93,20 +93,24 @@ export function OverviewPage({
   const [activeCallsCount, setActiveCallsCount] = useState<number | undefined>(undefined);
   const [fleetRefreshSignal, setFleetRefreshSignal] = useState(0);
 
+  const overviewActivityLimit = state?.config.limits.uiOverviewActivityLimit ?? 200;
+
   const loadOverviewActivity = useCallback(() => {
     const tzOffsetMinutes = new Date().getTimezoneOffset();
     void api<{
       items: AuditItem[];
       dailyCounts?: DailyAuditCount[];
       auditCoverage?: AuditCoverage;
-    }>(`/api/admin/activity?limit=200&tzOffsetMinutes=${encodeURIComponent(String(tzOffsetMinutes))}`)
+    }>(
+      `/api/admin/activity?limit=${encodeURIComponent(String(overviewActivityLimit))}&tzOffsetMinutes=${encodeURIComponent(String(tzOffsetMinutes))}`,
+    )
       .then((r) => {
         setActivity(r.items);
         if (Array.isArray(r.dailyCounts)) setDailyCounts(r.dailyCounts);
         if (r.auditCoverage) setAuditCoverage(r.auditCoverage);
       })
       .catch(() => {});
-  }, []);
+  }, [overviewActivityLimit]);
 
   const loadApprovals = useCallback(() => {
     void fetchGitApprovals()
@@ -274,6 +278,7 @@ export function OverviewPage({
         publicBaseUrl={state?.config.publicBaseUrl}
         liveActiveCalls={activeCallsCount}
         livePendingApprovals={approvals.length}
+        pollIntervalMs={state?.config.limits.monitorPollIntervalMs}
       />
 
       {/* KPI Cards */}
@@ -314,10 +319,10 @@ export function OverviewPage({
           </CardHeader>
           <CardContent>
             <div className="text-3xl font-semibold tracking-tight tabular-nums">
-              {activity.length >= 200 ? "200+" : activity.length}
+              {activity.length >= overviewActivityLimit ? `${overviewActivityLimit}+` : activity.length}
             </div>
             <p className="text-xs text-muted-foreground mt-1 tabular-nums">
-              {activity.length >= 200 ? "last 200 · " : ""}
+              {activity.length >= overviewActivityLimit ? `last ${overviewActivityLimit} · ` : ""}
               {okCount} ok · {failCount} failed
             </p>
           </CardContent>

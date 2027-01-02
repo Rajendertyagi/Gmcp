@@ -17,6 +17,8 @@ import {
   Sparkles,
   ChevronDown,
   ChevronRight,
+  Search,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -53,35 +55,163 @@ interface AutostartStatus {
   detail?: string;
 }
 
-const GROUP_META: Array<{ id: LimitGroup; title: string; description: string }> = [
-  {
-    id: "Activity & History",
+const GROUP_ORDER: readonly LimitGroup[] = [
+  "Activity & History",
+  "Processes & Shell",
+  "Git & Approvals",
+  "MCP & Requests",
+  "Auth & Security",
+  "Live Monitor",
+  "Server & Ops",
+  "Files & Logs",
+  "Media & Browser",
+] as const;
+
+const GROUP_META: Record<LimitGroup, { title: string; description: string }> = {
+  "Activity & History": {
     title: "Activity & History",
     description:
-      "Controls how long tool calls, command outputs, and diffs are kept and how much memory/disk they may use.",
+      "Controls event retention, snapshots, goals, steer notes, and default Web UI history page sizes.",
   },
-  {
-    id: "MCP & Requests",
+  "Processes & Shell": {
+    title: "Processes & Shell",
+    description:
+      "Controls concurrent managed background processes, run_cmd auto-handoff waits, and ring buffer caps.",
+  },
+  "Git & Approvals": {
+    title: "Git & Approvals",
+    description:
+      "Controls Git approval timeouts, queue/history caps, Git command timeouts, concurrency, and diff payload limits.",
+  },
+  "MCP & Requests": {
     title: "MCP & Requests",
-    description: "Controls session idle timeouts, request/command timeouts, and payload ceilings.",
+    description:
+      "Controls MCP session idle/sweep timers, request and command timeouts, payload ceilings, and SSE stall detection.",
   },
-  {
-    id: "Files & Logs",
+  "Auth & Security": {
+    title: "Auth & Security",
+    description:
+      "Controls OAuth access/refresh/code lifetimes and PIN brute-force lockout thresholds.",
+  },
+  "Live Monitor": {
+    title: "Live Monitor",
+    description:
+      "Controls fleet telemetry probe timeouts, cache TTLs, concurrency caps, and Web UI health polling interval.",
+  },
+  "Server & Ops": {
+    title: "Server & Ops",
+    description:
+      "Controls crash-restart supervisor thresholds, HTTP idle/slow/gzip thresholds, and tunnel watchdog probe timers.",
+  },
+  "Files & Logs": {
     title: "Files & Logs",
-    description: "Controls file read/write ceilings, command output size, and audit log rotation size.",
+    description:
+      "Controls file read/write/inline-edit ceilings, search caps, archive/copy safety bounds, and audit log rotation.",
   },
-];
+  "Media & Browser": {
+    title: "Media & Browser",
+    description:
+      "Controls Office/PDF extraction, OCR/screenshot timeouts, inline image caps, and headless CDP browser limits.",
+  },
+};
 
-const PRUNING_LIMIT_KEYS: Array<keyof AppLimits> = [
-  "eventRetentionDays",
-  "eventMaxItemsPerRepo",
-  "eventTotalByteBudgetMb",
+const PAIRED_LIMIT_BOUNDS: ReadonlyArray<readonly [keyof AppLimits, keyof AppLimits]> = [
+  ["approvalTimeoutMinSec", "approvalTimeoutMaxSec"],
+  ["runCmdWaitMs", "runCmdMaxWaitMs"],
+  ["searchDefaultMaxResults", "searchAbsoluteMaxResults"],
 ];
 
 function formatNumber(n: number): string {
   return n.toLocaleString();
 }
 
+function matchesLimitSearch(spec: LimitSpec, query: string): boolean {
+  if (!query) return true;
+  return (
+    spec.label.toLowerCase().includes(query) ||
+    spec.key.toLowerCase().includes(query) ||
+    spec.description.toLowerCase().includes(query) ||
+    spec.group.toLowerCase().includes(query)
+  );
+}
+
+function LimitField({
+  spec,
+  raw,
+  err,
+  warning,
+  onChange,
+  onReset,
+}: {
+  spec: LimitSpec;
+  raw: string;
+  err?: string;
+  warning?: string;
+  onChange: (next: string) => void;
+  onReset: () => void;
+}) {
+  const trimmed = raw.trim();
+  const num = trimmed !== "" ? Number(trimmed) : Number.NaN;
+  const isModified = trimmed !== "" && Number.isSafeInteger(num) && num !== spec.defaultValue;
+  const inputId = `limit-${spec.key}`;
+
+  return (
+    <div className="rounded-md border border-border bg-background p-3 space-y-1.5">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <label htmlFor={inputId} className="text-xs font-medium">
+              {spec.label}
+            </label>
+            <Badge variant={spec.applies === "live" ? "success" : "warning"}>
+              {spec.applies === "live" ? "Applies live" : "Restart required"}
+            </Badge>
+          </div>
+          <span className="text-xs font-mono text-muted-foreground">{spec.key}</span>
+        </div>
+        {isModified ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-6 px-1.5 text-xs text-muted-foreground shrink-0"
+            onClick={onReset}
+            title={`Reset to default (${formatNumber(spec.defaultValue)})`}
+          >
+            <RotateCcw className="h-3 w-3" />
+            Reset
+          </Button>
+        ) : null}
+      </div>
+      <p className="text-xs text-muted-foreground">{spec.description}</p>
+      <div className="flex items-center gap-2">
+        <Input
+          id={inputId}
+          type="number"
+          step={1}
+          min={spec.hardMin ?? 1}
+          max={spec.hardMax}
+          value={raw}
+          onChange={(e) => onChange(e.target.value)}
+          className="font-mono text-xs"
+          aria-invalid={Boolean(err)}
+        />
+        <span className="text-xs text-muted-foreground shrink-0">{spec.unit}</span>
+      </div>
+      <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground flex-wrap">
+        <span>
+          Recommended: {formatNumber(spec.min)}–{formatNumber(spec.max)} {spec.unit} · Default{" "}
+          {formatNumber(spec.defaultValue)}
+        </span>
+      </div>
+      {err ? (
+        <p className="text-xs text-destructive">{err}</p>
+      ) : warning ? (
+        <p className="rounded border border-warning/30 bg-warning/10 px-2 py-1 text-xs text-warning">{warning}</p>
+      ) : null}
+    </div>
+  );
+}
 export function SettingsPage({
   state,
   onSaved,
@@ -100,10 +230,10 @@ export function SettingsPage({
   const [redirectHosts, setRedirectHosts] = useState("");
   const [corsOrigins, setCorsOrigins] = useState("");
   const [limits, setLimits] = useState<Record<string, string>>({});
+  const [limitSearch, setLimitSearch] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [pruneConfirmOpen, setPruneConfirmOpen] = useState(false);
-
   const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
@@ -141,9 +271,16 @@ export function SettingsPage({
     });
   }, [limitSpecs]);
 
+  const normalizedSearch = limitSearch.trim().toLowerCase();
+
+  const filteredCommonLimitSpecs = useMemo(
+    () => commonLimitSpecs.filter((spec) => matchesLimitSearch(spec, normalizedSearch)),
+    [commonLimitSpecs, normalizedSearch],
+  );
+
   const advancedSpecsByGroup = useMemo(() => {
     const map = new Map<LimitGroup, LimitSpec[]>();
-    for (const g of GROUP_META) map.set(g.id, []);
+    for (const g of GROUP_ORDER) map.set(g, []);
     for (const spec of limitSpecs) {
       if (spec.tier !== "common") {
         map.get(spec.group)?.push(spec);
@@ -152,6 +289,30 @@ export function SettingsPage({
     return map;
   }, [limitSpecs]);
 
+  const filteredAdvancedSpecsByGroup = useMemo(() => {
+    const map = new Map<LimitGroup, LimitSpec[]>();
+    for (const g of GROUP_ORDER) {
+      const specs = advancedSpecsByGroup.get(g) ?? [];
+      map.set(
+        g,
+        specs.filter((spec) => matchesLimitSearch(spec, normalizedSearch)),
+      );
+    }
+    return map;
+  }, [advancedSpecsByGroup, normalizedSearch]);
+
+  const totalAdvancedCount = useMemo(
+    () => limitSpecs.filter((s) => s.tier !== "common").length,
+    [limitSpecs],
+  );
+
+  const filteredAdvancedCount = useMemo(() => {
+    let count = 0;
+    for (const specs of filteredAdvancedSpecsByGroup.values()) count += specs.length;
+    return count;
+  }, [filteredAdvancedSpecsByGroup]);
+
+  const isAdvancedExpanded = advancedOpen || normalizedSearch.length > 0;
   const refreshStorageStatus = async () => {
     setStorageLoading(true);
     try {
@@ -191,20 +352,21 @@ export function SettingsPage({
     setLimits(nextLimits);
   }, [state]);
 
-  const { limitErrors, legacyOutOfRange } = useMemo(() => {
+  const { limitErrors, limitWarnings } = useMemo(() => {
     const errs: Record<string, string> = {};
-    const legacy: Record<string, boolean> = {};
-    const current = state?.config.limits;
+    const warns: Record<string, string> = {};
+    const parsedValues: Partial<Record<keyof AppLimits, number>> = {};
+    const specByKey = new Map<keyof AppLimits, LimitSpec>();
     for (const spec of limitSpecs) {
+      specByKey.set(spec.key, spec);
       const raw = (limits[spec.key] ?? "").trim();
-      const unchanged = current !== undefined && raw === String(current[spec.key]);
-      if (!raw) {
+      if (raw === "") {
         errs[spec.key] = "Required";
         continue;
       }
       const n = Number(raw);
-      if (!Number.isInteger(n)) {
-        errs[spec.key] = "Must be a whole number";
+      if (!Number.isSafeInteger(n)) {
+        errs[spec.key] = "Must be a safe whole number";
         continue;
       }
       const hardMin = spec.hardMin ?? 1;
@@ -216,13 +378,25 @@ export function SettingsPage({
         errs[spec.key] = `Maximum allowed is ${formatNumber(spec.hardMax)} ${spec.unit}`;
         continue;
       }
-      const outOfRange = n < spec.min || n > spec.max;
-      if (outOfRange && unchanged) {
-        legacy[spec.key] = true;
+      parsedValues[spec.key] = n;
+      if (n < spec.min) {
+        warns[spec.key] = `Below recommended minimum (${formatNumber(spec.min)} ${spec.unit}). Saves unclamped.`;
+      } else if (n > spec.max) {
+        warns[spec.key] = `Above recommended maximum (${formatNumber(spec.max)} ${spec.unit}). Saves unclamped.`;
       }
     }
-    return { limitErrors: errs, legacyOutOfRange: legacy };
-  }, [limitSpecs, limits, state?.config.limits]);
+    for (const [lowerKey, upperKey] of PAIRED_LIMIT_BOUNDS) {
+      const lowerVal = parsedValues[lowerKey];
+      const upperVal = parsedValues[upperKey];
+      if (lowerVal !== undefined && upperVal !== undefined && lowerVal > upperVal) {
+        const lowerLabel = specByKey.get(lowerKey)?.label ?? lowerKey;
+        const upperLabel = specByKey.get(upperKey)?.label ?? upperKey;
+        errs[lowerKey] = `Must be <= ${upperLabel} (${formatNumber(upperVal)})`;
+        errs[upperKey] = `Must be >= ${lowerLabel} (${formatNumber(lowerVal)})`;
+      }
+    }
+    return { limitErrors: errs, limitWarnings: warns };
+  }, [limitSpecs, limits]);
 
   const hasLimitValidationErrors = Object.keys(limitErrors).length > 0;
 
@@ -241,18 +415,17 @@ export function SettingsPage({
     const current = state?.config.limits;
     if (!current) return [];
     const lowered: string[] = [];
-    for (const key of PRUNING_LIMIT_KEYS) {
-      const spec = limitSpecs.find((s) => s.key === key);
-      const raw = (limits[key] ?? "").trim();
-      if (raw === String(current[key])) continue;
+    for (const spec of limitSpecs) {
+      if (!spec.destructiveOnLower) continue;
+      const raw = (limits[spec.key] ?? "").trim();
+      if (raw === "" || raw === String(current[spec.key])) continue;
       const nextVal = Number(raw);
-      if (Number.isInteger(nextVal) && nextVal < current[key]) {
-        lowered.push(`${spec?.label ?? key}: ${formatNumber(current[key])} → ${formatNumber(nextVal)}`);
+      if (Number.isSafeInteger(nextVal) && nextVal < current[spec.key]) {
+        lowered.push(`${spec.label}: ${formatNumber(current[spec.key])} → ${formatNumber(nextVal)}`);
       }
     }
     return lowered;
   }, [limitSpecs, limits, state?.config.limits]);
-
   const toggleAutostart = async (enabled: boolean) => {
     setAutostartBusy(true);
     try {
@@ -309,6 +482,19 @@ export function SettingsPage({
     }
   };
 
+  const resetGroupLimitsToDefaults = (group: LimitGroup) => {
+    const groupSpecs = advancedSpecsByGroup.get(group) ?? [];
+    if (groupSpecs.length === 0) return;
+    setLimits((prev) => {
+      const next = { ...prev };
+      for (const spec of groupSpecs) {
+        next[spec.key] = String(spec.defaultValue);
+      }
+      return next;
+    });
+    toast.info(`${GROUP_META[group].title} defaults filled in — click Save settings to apply.`);
+  };
+
   const resetAllLimitsToDefaults = () => {
     const next: Record<string, string> = { ...limits };
     for (const spec of limitSpecs) {
@@ -326,12 +512,12 @@ export function SettingsPage({
       const modifiedLimits: Record<string, number> = {};
       for (const [k, raw] of Object.entries(limits)) {
         const trimmed = raw.trim();
+        if (trimmed === "") continue;
         const prev = currentLimits?.[k as keyof AppLimits];
         if (prev !== undefined && trimmed === String(prev)) continue;
         const n = Number(trimmed);
-        if (Number.isInteger(n)) modifiedLimits[k] = n;
+        if (Number.isSafeInteger(n)) modifiedLimits[k] = n;
       }
-
       const nextRedirectHosts = redirectHosts.split(",").map((s) => s.trim()).filter(Boolean);
       const nextCorsOrigins = corsOrigins.split(",").map((s) => s.trim()).filter(Boolean);
       const patch: Record<string, unknown> = {};
@@ -392,7 +578,12 @@ export function SettingsPage({
       const baseMsg = res.restartRequired
         ? "Settings saved (restart required for one or more changed settings)"
         : "Runtime settings saved to SQLite & applied live";
-      toast.success(notes.length > 0 ? `${baseMsg}. ${notes.join("; ")}.` : baseMsg);
+      const fullMsg = notes.length > 0 ? `${baseMsg}. ${notes.join("; ")}.` : baseMsg;
+      if (res.warnings && res.warnings.length > 0) {
+        toast.warning(fullMsg);
+      } else {
+        toast.success(fullMsg);
+      }
       onSaved(res.restartRequired);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to save config");
@@ -732,83 +923,58 @@ export function SettingsPage({
             </SettingsRow>
           </div>
 
-            {commonLimitSpecs.length > 0 ? (
-              <div className="grid sm:grid-cols-2 gap-3 pt-2 border-t border-border">
-                {commonLimitSpecs.map((spec) => {
-                  const raw = limits[spec.key] ?? "";
-                  const num = Number(raw.trim());
-                  const isModified = Number.isInteger(num) && num !== spec.defaultValue;
-                  const err = limitErrors[spec.key];
-                  const isLegacy = Boolean(legacyOutOfRange[spec.key]);
-                  const inputId = `limit-${spec.key}`;
-                  return (
-                    <div
-                      key={spec.key}
-                      className="rounded-md border border-border bg-background p-3 space-y-1.5"
+          {limitSpecs.length > 0 ? (
+            <div className="space-y-3 pt-2 border-t border-border">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="relative flex-1 min-w-52 max-w-md">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    type="search"
+                    value={limitSearch}
+                    onChange={(e) => setLimitSearch(e.target.value)}
+                    placeholder={`Filter all ${limitSpecs.length} limits by name, key, description, or group...`}
+                    aria-label="Filter limits"
+                    className="h-8 pl-8 pr-8 text-xs"
+                  />
+                  {limitSearch ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="absolute right-1 top-1/2 h-6 w-6 -translate-y-1/2 text-muted-foreground"
+                      onClick={() => setLimitSearch("")}
+                      aria-label="Clear limit filter"
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <label htmlFor={inputId} className="text-xs font-medium">
-                              {spec.label}
-                            </label>
-                            <Badge variant={spec.applies === "live" ? "success" : "warning"}>
-                              {spec.applies === "live" ? "Applies live" : "Restart required"}
-                            </Badge>
-                          </div>
-                          <span className="text-xs font-mono text-muted-foreground">{spec.key}</span>
-                        </div>
-                        {isModified ? (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            className="h-6 px-1.5 text-xs text-muted-foreground"
-                            onClick={() =>
-                              setLimits((prev) => ({ ...prev, [spec.key]: String(spec.defaultValue) }))
-                            }
-                            title={`Reset to default (${formatNumber(spec.defaultValue)})`}
-                          >
-                            <RotateCcw className="h-3 w-3" />
-                            Reset
-                          </Button>
-                        ) : null}
-                      </div>
-                      <p className="text-xs text-muted-foreground">{spec.description}</p>
-                      <div className="flex items-center gap-2">
-                        <Input
-                          id={inputId}
-                          type="number"
-                          step={1}
-                          min={spec.min}
-                          max={spec.max}
-                          value={raw}
-                          onChange={(e) =>
-                            setLimits((prev) => ({ ...prev, [spec.key]: e.target.value }))
-                          }
-                          className="font-mono text-xs"
-                          aria-invalid={Boolean(err)}
-                        />
-                        <span className="text-xs text-muted-foreground shrink-0">{spec.unit}</span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground flex-wrap">
-                        <span>
-                          Min {formatNumber(spec.min)} · Max {formatNumber(spec.max)} · Default{" "}
-                          {formatNumber(spec.defaultValue)}
-                        </span>
-                      </div>
-                      {err ? (
-                        <p className="text-xs text-destructive">{err}</p>
-                      ) : isLegacy ? (
-                        <p className="text-xs text-warning">
-                          Legacy value outside Settings range (kept as-is unless you edit this field).
-                        </p>
-                      ) : null}
-                    </div>
-                  );
-                })}
+                      <X className="h-3 w-3" />
+                    </Button>
+                  ) : null}
+                </div>
+                {normalizedSearch ? (
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    Showing {filteredCommonLimitSpecs.length + filteredAdvancedCount} of {limitSpecs.length} limits
+                  </span>
+                ) : null}
               </div>
-            ) : null}
+
+              {filteredCommonLimitSpecs.length > 0 ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {filteredCommonLimitSpecs.map((spec) => (
+                    <LimitField
+                      key={spec.key}
+                      spec={spec}
+                      raw={limits[spec.key] ?? ""}
+                      err={limitErrors[spec.key]}
+                      warning={limitWarnings[spec.key]}
+                      onChange={(next) => setLimits((prev) => ({ ...prev, [spec.key]: next }))}
+                      onReset={() => setLimits((prev) => ({ ...prev, [spec.key]: String(spec.defaultValue) }))}
+                    />
+                  ))}
+                </div>
+              ) : normalizedSearch ? (
+                <p className="text-xs text-muted-foreground">No basic limits match "{limitSearch.trim()}".</p>
+              ) : null}
+            </div>
+          ) : null}
         </SettingsSection>
 
         <Card>
@@ -817,20 +983,27 @@ export function SettingsPage({
             onClick={() => setAdvancedOpen((v) => !v)}
           >
             <div className="flex items-center gap-2 min-w-0">
-              {advancedOpen ? (
+              {isAdvancedExpanded ? (
                 <ChevronDown className="h-4 w-4 text-muted-foreground shrink-0" />
               ) : (
                 <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
               )}
               <div>
                 <CardTitle className="flex items-center gap-2 flex-wrap">
-                  Advanced Settings
+                  Advanced Settings ({totalAdvancedCount})
+                  {normalizedSearch ? (
+                    <Badge variant="outline" className="tabular-nums">
+                      {filteredAdvancedCount} matching
+                    </Badge>
+                  ) : null}
                   {advancedLimitErrorCount > 0 ? (
-                    <Badge variant="destructive">{advancedLimitErrorCount} error{advancedLimitErrorCount === 1 ? "" : "s"}</Badge>
+                    <Badge variant="destructive">
+                      {advancedLimitErrorCount} error{advancedLimitErrorCount === 1 ? "" : "s"}
+                    </Badge>
                   ) : null}
                 </CardTitle>
                 <CardDescription>
-                  Transport mode, local auth, OAuth redirect hosts, CORS, and granular payload/history limits.
+                  Transport mode, local auth, OAuth redirect hosts, CORS, and granular limits across all 9 groups.
                 </CardDescription>
               </div>
             </div>
@@ -843,10 +1016,10 @@ export function SettingsPage({
                 setAdvancedOpen((v) => !v);
               }}
             >
-              {advancedOpen ? "Hide" : "Show"}
+              {isAdvancedExpanded ? "Hide" : "Show"}
             </Button>
           </CardHeader>
-          {advancedOpen ? (
+          {isAdvancedExpanded ? (
             <CardContent className="space-y-6 pt-2">
               <div className="space-y-3">
                 <div className="border-b border-border pb-1.5 flex items-center justify-between gap-2">
@@ -922,7 +1095,9 @@ export function SettingsPage({
                   <div>
                     <h3 className="text-sm font-medium">Advanced Limits &amp; Retention</h3>
                     <p className="text-xs text-muted-foreground">
-                      All limits apply live when saved. Total history budget is measured in UTF-8 bytes (MB); per-item output and diff caps are measured in characters.
+                      Most limits apply live when saved; fields marked Restart required take effect after restarting{" "}
+                      <code>gmcp.exe</code>. Total history budget is measured in UTF-8 bytes (MB); per-item output and
+                      diff caps are measured in characters.
                     </p>
                   </div>
                   <Button
@@ -937,17 +1112,39 @@ export function SettingsPage({
                   </Button>
                 </div>
 
-                {GROUP_META.map((group) => {
-                  const specs = advancedSpecsByGroup.get(group.id) ?? [];
+                {normalizedSearch && filteredAdvancedCount === 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    No advanced limits match "{limitSearch.trim()}".
+                  </p>
+                ) : null}
+
+                {GROUP_ORDER.map((groupId) => {
+                  const group = GROUP_META[groupId];
+                  const specs = filteredAdvancedSpecsByGroup.get(groupId) ?? [];
                   if (specs.length === 0) return null;
                   return (
-                    <div key={group.id} className="space-y-3">
-                      <div className="border-b border-border pb-1.5">
-                        <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{group.title}</h4>
-                        <p className="text-xs text-muted-foreground">{group.description}</p>
+                    <div key={groupId} className="space-y-3">
+                      <div className="border-b border-border pb-1.5 flex items-start justify-between gap-2 flex-wrap">
+                        <div className="min-w-0">
+                          <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                            {group.title}
+                          </h4>
+                          <p className="text-xs text-muted-foreground">{group.description}</p>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-6 px-2 text-xs text-muted-foreground shrink-0"
+                          onClick={() => resetGroupLimitsToDefaults(groupId)}
+                          title={`Reset ${group.title} advanced limits to defaults`}
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Reset group
+                        </Button>
                       </div>
 
-                      {group.id === "Activity & History" ? (
+                      {groupId === "Activity & History" ? (
                         <div className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
                           <strong className="text-foreground">How limits interact:</strong> History keeps items for up to{" "}
                           <span className="font-mono text-foreground">{effectiveRetention}d</span> and up to{" "}
@@ -959,76 +1156,18 @@ export function SettingsPage({
                         </div>
                       ) : null}
 
-                      <div className="grid sm:grid-cols-2 gap-3">
-                        {specs.map((spec) => {
-                          const raw = limits[spec.key] ?? "";
-                          const num = Number(raw.trim());
-                          const isModified = Number.isInteger(num) && num !== spec.defaultValue;
-                          const err = limitErrors[spec.key];
-                          const isLegacy = Boolean(legacyOutOfRange[spec.key]);
-                          const inputId = `limit-${spec.key}`;
-                          return (
-                            <div
-                              key={spec.key}
-                              className="rounded-md border border-border bg-background p-3 space-y-1.5"
-                            >
-                              <div className="flex items-start justify-between gap-2">
-                                <div className="min-w-0">
-                                  <label htmlFor={inputId} className="text-xs font-medium block">
-                                    {spec.label}
-                                  </label>
-                                  <span className="text-xs font-mono text-muted-foreground">{spec.key}</span>
-                                </div>
-                                {isModified ? (
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="sm"
-                                    className="h-6 px-1.5 text-xs text-muted-foreground"
-                                    onClick={() =>
-                                      setLimits((prev) => ({ ...prev, [spec.key]: String(spec.defaultValue) }))
-                                    }
-                                    title={`Reset to default (${formatNumber(spec.defaultValue)})`}
-                                  >
-                                    <RotateCcw className="h-3 w-3" />
-                                    Reset
-                                  </Button>
-                                ) : null}
-                              </div>
-                              <p className="text-xs text-muted-foreground">{spec.description}</p>
-                              <div className="flex items-center gap-2">
-                                <Input
-                                  id={inputId}
-                                  type="number"
-                                  step={1}
-                                  min={spec.min}
-                                  max={spec.max}
-                                  value={raw}
-                                  onChange={(e) =>
-                                    setLimits((prev) => ({ ...prev, [spec.key]: e.target.value }))
-                                  }
-                                  className="font-mono text-xs"
-                                  aria-invalid={Boolean(err)}
-                                />
-                                <span className="text-xs text-muted-foreground shrink-0">{spec.unit}</span>
-                              </div>
-                              <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground flex-wrap">
-                                <span>
-                                  Min {formatNumber(spec.min)} · Max {formatNumber(spec.max)} · Default{" "}
-                                  {formatNumber(spec.defaultValue)}
-                                </span>
-                                <span>{spec.applies === "live" ? "Applies live" : "Restart required"}</span>
-                              </div>
-                              {err ? (
-                                <p className="text-xs text-destructive">{err}</p>
-                              ) : isLegacy ? (
-                                <p className="text-xs text-warning">
-                                  Legacy value outside Settings range (kept as-is unless you edit this field).
-                                </p>
-                              ) : null}
-                            </div>
-                          );
-                        })}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        {specs.map((spec) => (
+                          <LimitField
+                            key={spec.key}
+                            spec={spec}
+                            raw={limits[spec.key] ?? ""}
+                            err={limitErrors[spec.key]}
+                            warning={limitWarnings[spec.key]}
+                            onChange={(next) => setLimits((prev) => ({ ...prev, [spec.key]: next }))}
+                            onReset={() => setLimits((prev) => ({ ...prev, [spec.key]: String(spec.defaultValue) }))}
+                          />
+                        ))}
                       </div>
                     </div>
                   );
@@ -1046,7 +1185,11 @@ export function SettingsPage({
         </div>
       </form>
 
-      <GitPolicyEditor mode="global" />
+      <GitPolicyEditor
+        mode="global"
+        approvalTimeoutMinSec={state?.config.limits.approvalTimeoutMinSec}
+        approvalTimeoutMaxSec={state?.config.limits.approvalTimeoutMaxSec}
+      />
 
       <MemorySettingsCard
         state={state}

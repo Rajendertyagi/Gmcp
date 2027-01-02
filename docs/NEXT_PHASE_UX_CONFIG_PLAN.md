@@ -1,11 +1,13 @@
 # GMcp Next-Phase Master Plan — Configurable Limits, Git Policy, OpenChamber UX & Custom Pills
 
-**Branch:** `feat/ai-memory-v2` (current verified head `07d9e7e`; `master` / `origin/master` untouched)  
+**Branch:** `feat/ai-memory-v2` (current verified head `1981b59`; `master` / `origin/master` untouched)  
 **Storage Baseline:** SQLite runtime (`data/gmcp.sqlite` via `SqliteAppConfigStore` / `SqliteSettingsStore`) + bootstrap `<dataDir>/config.json` (`{ schemaVersion: 1, bindHost, port }`).  
 **Status:**
 - **Batch 1 (Git Policy + Unified `run_cmd`/`proc_manage` Gate):** **COMPLETE & PASSED** (`07d9e7e`, Windows CI `#53189484701`).
-- **Batch 2 (Backend Configurable Limits Inventory + Warn-Don't-Block Contract):** **READY TO EXECUTE**.
-- **Batch 3 (Settings UX + `@pierre/diffs` Bundle Test + Phases 6–8):** **GATED ON BATCH 2**.
+- **Batch 2 (Backend Configurable Limits Inventory + Warn-Don't-Block Contract + Timeout Cancellation):** **COMPLETE & PASSED** (`1981b59`, Windows CI `#53282660668`).
+- **Batch 3A (Settings UX + UI-Consumed Limits + `@pierre/diffs` Bundle Guard):** **READY TO EXECUTE**.
+- **Batch 3B (Phase 6 Custom Metric Pills Builder):** **GATED ON BATCH 3A**.
+- **Batch 3C (Phase 7 OpenChamber File Viewer/Git Layout + Phase 8 `gmcp.bootstrap.json`):** **GATED ON BATCH 3B**.
 **Dependencies:** Zero new npm packages or plugins required.
 
 ---
@@ -30,7 +32,7 @@ All Batch 1 deliverables are implemented, audited, and passing Windows CI (`#531
 
 ---
 
-## Batch 2 — Backend Configurable Limits Inventory & Validation Contract
+## Batch 2 — Backend Configurable Limits Inventory & Validation Contract (COMPLETE — `1981b59`)
 
 ### A. API, Schema & Persistence Contracts (Must Match Exactly)
 
@@ -98,7 +100,7 @@ Keep all 17 existing keys, defaults, and `tier` (`"common" | "advanced"`) values
 | `src/mcp/tools/search.ts:17-18,51` | `searchDefaultMaxResults` / `searchAbsoluteMaxResults` / `searchMaxStderrBytes` | `200` / `5000` / `16384` | `10–1000` / `100–50000` / `2048–262144` | `1` | Files & Logs | `common` / `advanced` / `advanced` | Live | No | `search_files` result & stderr caps |
 | `src/mcp/tools/fs.ts:38,418-420` | `fsOpCacheMax` / `fsOpCacheTtlMs` / `zipMaxEntries` / `zipMaxUncompressedBytes` / `zipMaxListBytes` / `duplicateMaxDirEntries` / `duplicateMaxDirBytes` | `128` / `600000` / `5000` / `536870912` / `2097152` / `1000` / `104857600` | `16–1024` / `60000–3600000` / `100–100000` / `10485760–4294967296` / `131072–16777216` / `50–20000` / `1048576–1073741824` | `1` | Files & Logs | `advanced` | Live | No | FS idempotency, zip-bomb & duplicate caps |
 | `src/store/sqlite/audit.ts:10` | `auditDailyCacheTtlMs` | `60000` | `5000–300000` | `1` | Files & Logs | `advanced` | Live | No | Daily audit summary cache TTL |
-| `web/src/pages/RepoWorkspacePage.tsx` | `maxEditableFileBytes` | `524288` | `65536–5242880` | `1` | Files & Logs | `common` | Live | No | Inline editor ceiling (consumed in Batch 3) |
+| `web/src/features/repo-workspace/WorkspaceFiles.tsx:107` | `maxEditableFileBytes` | `524288` | `65536–5242880` | `1` | Files & Logs | `common` | Live | No | Inline editor ceiling (consumed in Batch 3A) |
 | `src/util/media-extract.ts:65-66` | `mediaMaxOfficeOutputBytes` / `mediaMaxScannedOcrPages` | `20971520` / `10` | `1048576–104857600` / `1–100` | `1` | Media & Browser | `advanced` / `common` | Live | No | Office extraction & scanned PDF OCR caps |
 | `src/mcp/tools/media.ts:39` | `mediaMaxInlineImageBytes` | `2097152` | `262144–20971520` | `1` | Media & Browser | `advanced` | Live | No | Inline image return cap |
 | `src/util/win-media.ts` | `winMediaTimeoutMs` / `winPdfRenderTimeoutMs` | `15000` / `30000` | `3000–120000` / `5000–300000` | `1` | Media & Browser | `advanced` | Live | No | Windows OCR/screenshot & PDF render timeouts |
@@ -106,19 +108,33 @@ Keep all 17 existing keys, defaults, and `tier` (`"common" | "advanced"`) values
 
 ---
 
-## Batch 3 — Settings UX, `@pierre/diffs` Bundle Test & Phases 6–8
+## Batch 3 — Settings UX, `@pierre/diffs` Bundle Guard & Phases 6–8
 
-### 1. Settings UX (`web/src/pages/SettingsPage.tsx`, `web/src/lib/api/types.ts`, UI limit consumers)
-- Group all `LIMIT_SPECS` by `LimitGroup` (9 groups), showing `tier === "common"` (labeled **Basic**) by default with a collapsed **`Advanced settings (N)`** accordion per group.
-- Per-field label, description, default, recommended range (`Recommended: min–max unit`), **`Live`** / **`Restart`** badge, per-field **Reset**, and per-group **Reset group**.
-- **Warn, don't block:** Render amber warnings from `warnings[]` (and inline client-side preview when outside `[min, max]`) while allowing save; hard-reject `< hardMin` / `NaN` / non-integer. Keep confirmation dialog for `destructiveOnLower: true`.
-- **Restart banner:** When `POST /api/admin/config` returns `restartRequired: true`, show inline **"Restart now"** button wired to `POST /api/admin/server/restart`.
-- Wire UI-consumed limits (`monitorPollIntervalMs`, `maxEditableFileBytes`, `sseStallTimeoutMs`, `uiOverviewActivityLimit`, `uiActivityPageLimit`, `uiGitHistoryPageSize`, `approvalTimeoutMinSec` / `approvalTimeoutMaxSec`) from `AdminState.config.limits`.
+### Batch 3A — Settings UX, UI-Consumed Limits & `@pierre/diffs` Bundle Guard (READY TO EXECUTE)
+
+#### 1. Settings UX (`web/src/pages/SettingsPage.tsx`, `web/src/components/app-shell.tsx`)
+- **Exhaustive 9-group catalog + search:** Replace the partial 3-group `GROUP_META` array with an exhaustive `Record<LimitGroup, { title: string; description: string }>` covering all 9 `LimitGroup`s (`Activity & History`, `Processes & Shell`, `Git & Approvals`, `MCP & Requests`, `Auth & Security`, `Live Monitor`, `Server & Ops`, `Files & Logs`, `Media & Browser`) so zero specs are silently dropped. Show all `tier === "common"` (**Basic**) fields by default with a collapsed **`Advanced settings (N)`** section organized by group (plus a lightweight search/filter input across all 69 limits and per-group **Reset group**).
+- **Single shared `<LimitField />` component:** Used by both Basic and Advanced sections to render label, description, default, recommended range (`Recommended: min–max unit`), **`Live`** / **`Restart required`** badge (`applies === "restart"`), live warning/error text, and per-field **Reset** without duplicating JSX.
+- **Warn, don't block (hard bounds only on `<Input>`):**
+  - Add `noValidate` to `<form onSubmit={handleSubmit}>` and bind `<Input type="number" min={spec.hardMin ?? 1} max={spec.hardMax} />` (never `min={spec.min} max={spec.max}`) so native HTML5 validation never blocks warn-don't-block values or overrides custom `limitErrors`.
+  - Validate `Number.isSafeInteger(n)` (also in `commitSave`, `loweringPruneLimits`, and `isModified` with `raw.trim() !== ""`), `>= hardMin`, `<= hardMax`, and the 3 paired-limit invariants (`approvalTimeoutMinSec <= approvalTimeoutMaxSec`, `runCmdWaitMs <= runCmdMaxWaitMs`, `searchDefaultMaxResults <= searchAbsoluteMaxResults`) client-side. Attach paired errors to **both** keys when violated so Basic↔Advanced pairs auto-expand Advanced via `advancedLimitErrorCount > 0`.
+  - Show inline live warning previews (for both saved and unsaved values outside `[spec.min, spec.max]`) and toast warnings from `POST /api/admin/config` `warnings[]` using **semantic warning tokens only** (`text-warning`, `bg-warning/10`, `border-warning/30`, `<Badge variant="warning">`) — never raw `amber-*` classes (`tests/ui-token-guard.test.ts`).
+  - Derive the destructive-on-lower confirmation list dynamically from `limitSpecs.filter((s) => s.destructiveOnLower)` (covering all 5 destructive-on-lower keys including `maxSnapshotsPerRepo` and `gitApprovalMaxHistory`), removing hardcoded `PRUNING_LIMIT_KEYS`.
+- **Reuse existing `AppShell` restart banner:** Do not add a duplicate banner in `SettingsPage.tsx`. Generalize `web/src/components/app-shell.tsx:366` copy so it covers both listener address changes and restart-only limits, and update `SettingsPage.tsx:925` copy so it no longer claims all limits apply live.
 - Keep `tests/ui-token-guard.test.ts` green and responsive (`grid-cols-1 sm:grid-cols-2`).
 
-### 2. `@pierre/diffs` Built-Bundle Regression Test
-- `"@pierre/diffs": "1.7.3"` is **already pinned** in `web/package.json:12`.
-- Add a test asserting the built `web/dist/index.html` bundle still contains `@pierre/diffs` syntax-highlighting output.
+#### 2. UI-Consumed Limits (7 Keys, Exact Live Targets)
+- `monitorPollIntervalMs` → `web/src/components/monitor/SystemHealthStrip.tsx:14,78` (pass `pollIntervalMs` prop from `OverviewPage.tsx:272`; include `pollIntervalMs` in the polling `useEffect` dependency array).
+- `maxEditableFileBytes` → `web/src/features/repo-workspace/WorkspaceFiles.tsx:107-108` (pass `maxEditableFileBytes` from `RepoWorkspacePage.tsx:262` and format the read-only reason dynamically with `fmtBytes`).
+- `sseStallTimeoutMs` → `web/src/lib/api/events.ts:32,96-101` (already re-exported via `web/src/lib/api.ts:3`) via a module-level `setSseStallTimeoutMs(ms)` helper synced once in `web/src/App.tsx` from `state?.config.limits.sseStallTimeoutMs` (read dynamically by `resetStallTimer()` on each chunk/keepalive without tearing down active SSE streams).
+- `uiOverviewActivityLimit` → `web/src/pages/OverviewPage.tsx:102` (replace hardcoded `limit=200`).
+- `uiActivityPageLimit` → `web/src/pages/ActivityPage.tsx:148` (replace hardcoded `limit=300`).
+- `uiGitHistoryPageSize` → `web/src/components/git/GitHistoryTab.tsx:42` (replace hardcoded `limit: 30`; pass via `GitPanel` ← `RepoWorkspacePage`).
+- `approvalTimeoutMinSec` / `approvalTimeoutMaxSec` → `web/src/components/git/GitPolicyEditor.tsx:106-110,489-501` (replace all 3 hardcoded `15`/`600` spots — `clampTimeout`, `<Input min/max>`, and `"seconds (15–600)"` label; pass bounds from both mount points: `SettingsPage.tsx:1049` and `GitPanel.tsx:214` ← `RepoWorkspacePage.tsx`).
+
+#### 3. `@pierre/diffs@1.7.3` Built-Bundle Regression Guard (`tests/ui-bundle-guard.test.ts`)
+- `"@pierre/diffs": "1.7.3"` is already exact-pinned in `web/package.json` and pruned via `pruneUnusedHighlighterAssets()` in `web/vite.config.ts:14-61`; CI runs `bun run build:ui` before `bun test` (`.github/workflows/ci.yml:50-54`), and `tests/admin-ui.test.ts:10` already imports `../web/dist/index.html` directly.
+- Add lightweight `tests/ui-bundle-guard.test.ts` (zero browser/Playwright deps) asserting: (1) `web/package.json` keeps an exact `@pierre/diffs` version pin (no `^`/`~`), and (2) `web/dist/index.html` stays under `5 MB` (currently `2.17 MB`, catching any +12 MB Shiki regression), contains verified highlights/diff markers (`pierre-dark`, `pierre-light`, `diffs-container`, `Shiki disabled`), and does not inline pruned Shiki language/WASM tables.
 
 ### 3. Phase 6 — Visual WebUI Custom Metric Pills Builder
 - **Storage & Schema Contract (SQLite):**
@@ -155,9 +171,11 @@ Keep all 17 existing keys, defaults, and `tier` (`"common" | "advanced"`) values
   - Live-apply verification without restart for snapshots (`maxSnapshotsPerRepo` pruning), approvals (`gitApprovalMaxPending`/`gitApprovalMaxHistory`), and `gitMaxDiffBytes`.
   - Supervisor read-only boot read of `settings.limits` closes SQLite cleanly and falls back to defaults when DB is absent.
   - Update `tests/stage1-hardening.test.ts` for the warn-don't-block contract while keeping `tests/lifecycle-recovery.test.ts` (`tier === "common" | "advanced"`) green.
-- **Batch 3:**
-  - Per-field Reset and group Reset restore exact defaults in `SettingsPage.tsx`; `tests/ui-token-guard.test.ts` stays green.
-  - Built-bundle test verifies `@pierre/diffs` syntax-highlighting output in `web/dist/index.html`.
+- **Batch 3A:**
+  - All 9 `LimitGroup`s render in `SettingsPage.tsx` with per-field Reset, group Reset, search filter, `destructiveOnLower`-driven prune confirmation, paired-limit + `Number.isSafeInteger` validation, and warn-don't-block previews using semantic `warning` tokens (`tests/ui-token-guard.test.ts` green).
+  - All 7 UI-consumed limits wire cleanly to their live components (`SystemHealthStrip`, `WorkspaceFiles`, `events.ts`, `OverviewPage`, `ActivityPage`, `GitHistoryTab`, `GitPolicyEditor`).
+  - `tests/ui-bundle-guard.test.ts` verifies `@pierre/diffs` exact version pin and `web/dist/index.html` singlefile bundle size + highlights pruning invariants.
+- **Batch 3B & 3C:**
   - `tests/wp7-route-parity.test.ts` covers every new admin route (`pills/test`, `render-markdown`, etc.).
   - SQLite `RUNTIME_SETTINGS_KEYS` migration/parity tests pass with `"monitor"` added.
 - **Per-Batch Gate:** `bun run check`, `bun --cwd web run typecheck`, `bun run lint`, `bun run build:ui`, and full `bun test` + green Windows CI.
