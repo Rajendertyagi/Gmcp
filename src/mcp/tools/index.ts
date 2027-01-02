@@ -42,6 +42,7 @@ export type ToolRegistrar = <TInput extends z.ZodObject<z.ZodRawShape>>(
 
 export interface ToolExecContext {
   requestId: string;
+  signal?: AbortSignal | undefined;
   serverPort?: number;
   audit?: AuditLog;
   events?: RepoEventBus;

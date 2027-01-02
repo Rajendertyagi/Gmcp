@@ -151,6 +151,11 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
             shell = detected.kind;
           }
 
+          if (exec.signal?.aborted) {
+            await auditTool(exec, ctx, "run_cmd", started, false, summary, "request_timeout");
+            return textResult("Command aborted: MCP request timed out", true);
+          }
+
           const cwdRel = toRepoRelative(ctx.root, cwdAbs).replaceAll("\\", "/");
           const configuredHead = Math.max(1, limits.procHeadBytes);
           const configuredTail = Math.max(1, limits.procTailBytes);
@@ -172,6 +177,7 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
             maxTotal: limits.maxManagedProcsTotal,
             headBytes: headCap,
             tailBytes: tailCap,
+            maxCombinedBytes: effectiveCap,
           });
 
           trackedPid = entry.pid;
@@ -184,10 +190,35 @@ export function registerCmdTools(registerTool: ToolRegistrar, ctx: RepoContext, 
             ? Math.max(100, Math.min(waitMs ?? timeoutMs ?? defaultRunWaitMs, maxRunWaitMs))
             : Math.max(1, Math.min(timeoutMs ?? waitMs ?? limits.cmdTimeoutMs, maxRunWaitMs));
 
-          const raced = await Promise.race([
-            entry.drainPromise.then(() => "exited" as const),
-            Bun.sleep(effectiveWait).then(() => "timeout" as const),
-          ]);
+          let cleanupAbort: (() => void) | undefined;
+          const abortPromise = exec.signal
+            ? new Promise<"aborted">((resolve) => {
+                if (exec.signal!.aborted) {
+                  resolve("aborted");
+                  return;
+                }
+                const onAbort = () => resolve("aborted");
+                exec.signal!.addEventListener("abort", onAbort, { once: true });
+                cleanupAbort = () => exec.signal!.removeEventListener("abort", onAbort);
+              })
+            : undefined;
+          let raced: "exited" | "timeout" | "aborted";
+          try {
+            raced = await Promise.race([
+              entry.drainPromise.then(() => "exited" as const),
+              Bun.sleep(effectiveWait).then(() => "timeout" as const),
+              ...(abortPromise ? [abortPromise] : []),
+            ]);
+          } finally {
+            cleanupAbort?.();
+          }
+
+          if (raced === "aborted") {
+            await stopManagedProcess(entry);
+            untrackActivePid(entry.pid);
+            await auditTool(exec, ctx, "run_cmd", started, false, summary, "request_timeout");
+            return textResult("Command aborted: MCP request timed out", true);
+          }
 
           if (raced === "timeout" && autoHandoff) {
             // Promote cleanly to proc_manage without killing.

@@ -16,7 +16,6 @@ import {
   writeRepoTextFile,
 } from "../store/file-ops.ts";
 import {
-  checkDirectoryCopyLimit,
   executeFsManage,
   findUniqueDuplicatePath,
   validateEntryName,
@@ -447,17 +446,7 @@ export function createAdminFilesRoutes(ctx: AdminV2Context): RouteMap {
         const srcAbs = await resolveRepoPath(root, targetPath);
         const srcRel = toRepoRelative(root, srcAbs).replaceAll("\\", "/");
         if (srcRel === ".") return json({ ok: false, error: "Cannot duplicate repository root" }, 400);
-        const srcSt = await stat(srcAbs);
-        if (srcSt.isDirectory()) {
-          const limitRes = await checkDirectoryCopyLimit(
-            srcAbs,
-            ctx.deps.config.limits.duplicateMaxDirEntries,
-            ctx.deps.config.limits.duplicateMaxDirBytes,
-          );
-          if (!limitRes.ok) {
-            return json({ ok: false, error: limitRes.error ?? "Folder is too large to duplicate." }, 413);
-          }
-        }
+        // Directory copy size/entry limits are enforced once inside executeFsManage under path locks.
         const dupRel = await findUniqueDuplicatePath(root, targetPath);
         manageInput = {
           action: "copy",
@@ -552,13 +541,18 @@ export function createAdminFilesRoutes(ctx: AdminV2Context): RouteMap {
       const res = await executeFsManage(repoCtx, ctx.deps.config.limits, exec, manageInput);
       const text = res.content[0]?.type === "text" ? res.content[0].text : "";
       if (res.isError) {
-        if (text.toLowerCase().includes("maintenance")) {
+        const lower = text.toLowerCase();
+        if (lower.includes("maintenance")) {
           return Response.json(
             { ok: false, code: "MAINTENANCE_ACTIVE", error: "Server is undergoing storage maintenance. Retry shortly." },
             { status: 503, headers: { "Retry-After": "5" } },
           );
         }
-        const status = text.toLowerCase().includes("not found") ? 404 : 400;
+        const status = lower.includes("too large to duplicate")
+          ? 413
+          : lower.includes("not found")
+            ? 404
+            : 400;
         return json({ ok: false, error: text || "File operation failed" }, status);
       }
       const data = JSON.parse(text) as Record<string, unknown>;

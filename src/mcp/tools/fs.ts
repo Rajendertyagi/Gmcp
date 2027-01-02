@@ -536,6 +536,9 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
           let replayedCount = 0;
 
           for (const file of files) {
+            if (exec.signal?.aborted) {
+              throw new Error("Operation aborted: MCP request timed out");
+            }
             try {
               const abs = await resolveRepoPath(ctx.root, file.path);
               const relClean = toRepoRelative(ctx.root, abs).replaceAll("\\", "/");
@@ -581,6 +584,7 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
                 snapshots: exec.snapshots,
                 maintenance: exec.maintenance,
                 allowEditsWithoutBackup: exec.allowEditsWithoutBackup,
+                ...(exec.signal ? { signal: exec.signal } : {}),
               });
               if (exec.events && res.diff) {
                 exec.events.recordDiff({
@@ -1062,7 +1066,7 @@ export function registerFsWriteTools(registerTool: ToolRegistrar, ctx: RepoConte
           ),
           !ok,
         );
-        }));
+        }, exec.signal));
       } catch (err) {
         const msg = asErrorMessage(err, relPath);
         await auditTool(exec, ctx, "fs_edit_file", started, false, summary, msg);
@@ -1226,7 +1230,7 @@ export async function executeFsManage(
               await mkdir(abs, { recursive: true });
               await auditTool(exec, ctx, "fs_manage", started, true, summary);
               return textResult(JSON.stringify({ ok: true, action, path: relClean }, null, 2));
-            }),
+            }, exec.signal),
           );
         }
 
@@ -1432,6 +1436,7 @@ export async function executeFsManage(
                   ),
                 );
               },
+              exec.signal,
             ),
           );
         }
@@ -1484,6 +1489,7 @@ export async function executeFsManage(
                   ),
                 );
               },
+              exec.signal,
             ),
           );
         }
@@ -1561,7 +1567,7 @@ export async function executeFsManage(
                   2,
                 ),
               );
-            }),
+            }, exec.signal),
           );
         }
 
@@ -1806,7 +1812,7 @@ export async function executeFsManage(
                 2,
               ),
             );
-          }),
+          }, exec.signal),
         );
       } catch (err) {
         const msg = asErrorMessage(err, rawTargetPath ?? archivePath ?? rawMultiPaths?.[0] ?? sources?.[0]);

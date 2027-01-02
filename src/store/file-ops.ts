@@ -92,6 +92,7 @@ export interface WriteTextOptions {
   preserveEncoding?: boolean;
   /** Compute unified diff for event streams (default true). */
   computeDiff?: boolean;
+  signal?: AbortSignal;
   maxFileReadBytes: number;
   maxFileWriteBytes: number;
   snapshots?: SnapshotStore | undefined;
@@ -769,7 +770,7 @@ export async function writeRepoTextFile(opts: WriteTextOptions): Promise<WriteTe
       } finally {
         await guardRes.release?.();
       }
-    });
+    }, opts.signal);
   });
 }
 

@@ -23,6 +23,7 @@ export interface McpHandleOptions {
   serverName: string;
   serverVersion: string;
   requestId: string;
+  signal?: AbortSignal;
   audit?: AuditLog;
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
@@ -50,7 +51,7 @@ export const MAX_STATEFUL_SESSIONS = 100;
 export const DEFAULT_LOOPBACK_GRANT_KEY = "loopback_open";
 const STATEFUL_SWEEP_INTERVAL_MS = 30_000;
 
-const requestIdStorage = new AsyncLocalStorage<string>();
+const requestContextStorage = new AsyncLocalStorage<{ requestId: string; signal?: AbortSignal }>();
 
 type SessionEntry = {
   transport: WebStandardStreamableHTTPServerTransport;
@@ -367,7 +368,9 @@ async function createConnected(
     repo: options.repo,
     limits: options.config.limits,
     requestId: options.requestId,
-    getRequestId: () => requestIdStorage.getStore() ?? options.requestId,
+    getRequestId: () => requestContextStorage.getStore()?.requestId ?? options.requestId,
+    ...(options.signal ? { signal: options.signal } : {}),
+    getRequestSignal: () => requestContextStorage.getStore()?.signal ?? options.signal,
     serverPort: options.config.port,
     ...(publicBaseUrl ? { publicBaseUrl } : {}),
     ...(options.audit ? { audit: options.audit } : {}),
@@ -571,15 +574,21 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
     };
     try {
       // Reuse existing session transport/server. Do not close here.
-      const response = await requestIdStorage.run(options.requestId, () =>
-        entry.transport.handleRequest(options.request, handleOpts),
+      const response = await requestContextStorage.run(
+        { requestId: options.requestId, ...(options.signal ? { signal: options.signal } : {}) },
+        () => entry.transport.handleRequest(options.request, handleOpts),
       );
       // Defensive cleanup for DELETE when onsessionclosed is not triggered by SDK.
       if (method === "DELETE") {
         await closeSession(requestSessionId);
       }
       if (countsAsInFlight) {
-        const tracked = trackSseStreamInFlight(response, entry, releaseInFlight, options.request.signal);
+        const tracked = trackSseStreamInFlight(
+          response,
+          entry,
+          releaseInFlight,
+          options.signal ?? options.request.signal,
+        );
         if (tracked) {
           releaseOnStreamEnd = true;
           return tracked;
@@ -648,8 +657,9 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
     });
     transport = connected.transport;
     server = connected.server;
-    const response = await requestIdStorage.run(options.requestId, () =>
-      transport!.handleRequest(options.request, handleOpts),
+    const response = await requestContextStorage.run(
+      { requestId: options.requestId, ...(options.signal ? { signal: options.signal } : {}) },
+      () => transport!.handleRequest(options.request, handleOpts),
     );
     if (mode === "stateful" && transport.sessionId) {
       keepStatefulSession = true;
@@ -675,7 +685,7 @@ export async function handleMcpRequest(options: McpHandleOptions): Promise<Respo
           response,
           created,
           finishInitInFlight,
-          options.request.signal,
+          options.signal ?? options.request.signal,
         );
         if (tracked) {
           return tracked;

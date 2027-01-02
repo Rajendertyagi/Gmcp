@@ -128,7 +128,14 @@ function drainWaitQueue(): void {
  * file and directory-subtree locks. Guarantees zero AB-BA deadlocks and preserves
  * full concurrency across non-overlapping paths and unrelated repositories.
  */
-export async function withPathLocks<T>(specs: PathLockSpec[], fn: () => Promise<T>): Promise<T> {
+export async function withPathLocks<T>(
+  specs: PathLockSpec[],
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    throw new Error("Operation aborted");
+  }
   if (specs.length === 0) return fn();
   const normalized = normalizeLockSpecs(specs);
   if (normalized.length === 0) return fn();
@@ -136,12 +143,43 @@ export async function withPathLocks<T>(specs: PathLockSpec[], fn: () => Promise<
   if (canGrantNow(normalized, waitQueue)) {
     activeHolders.add(normalized);
   } else {
-    await new Promise<void>((resolve) => {
-      waitQueue.push({ specs: normalized, grant: resolve });
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const waiter: Waiter = {
+        specs: normalized,
+        grant: () => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        },
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const idx = waitQueue.indexOf(waiter);
+        if (idx >= 0) {
+          waitQueue.splice(idx, 1);
+          drainWaitQueue();
+        }
+        reject(new Error("Operation aborted"));
+      };
+      if (signal) {
+        if (signal.aborted) {
+          settled = true;
+          reject(new Error("Operation aborted"));
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      waitQueue.push(waiter);
     });
   }
 
   try {
+    if (signal?.aborted) {
+      throw new Error("Operation aborted");
+    }
     return await fn();
   } finally {
     activeHolders.delete(normalized);
@@ -153,8 +191,12 @@ export async function withPathLocks<T>(specs: PathLockSpec[], fn: () => Promise<
  * Per-file async mutex so concurrent reads/checks/writes/deletes/reverts on the
  * same canonical path inside GMcp run strictly one at a time.
  */
-export async function withFileLock<T>(absPath: string, fn: () => Promise<T>): Promise<T> {
-  return withPathLocks([{ path: absPath, mode: "file" }], fn);
+export async function withFileLock<T>(
+  absPath: string,
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  return withPathLocks([{ path: absPath, mode: "file" }], fn, signal);
 }
 
 /**
@@ -162,16 +204,25 @@ export async function withFileLock<T>(absPath: string, fn: () => Promise<T>): Pr
  * against concurrent edits to any descendant file while keeping unrelated
  * directories and repositories parallel.
  */
-export async function withSubtreeLock<T>(absPath: string, fn: () => Promise<T>): Promise<T> {
-  return withPathLocks([{ path: absPath, mode: "subtree" }], fn);
+export async function withSubtreeLock<T>(
+  absPath: string,
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  return withPathLocks([{ path: absPath, mode: "subtree" }], fn, signal);
 }
 
 /**
  * Acquire file locks for multiple paths atomically in deterministic binary code-unit order.
  */
-export async function withFileLocks<T>(absPaths: string[], fn: () => Promise<T>): Promise<T> {
+export async function withFileLocks<T>(
+  absPaths: string[],
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
   return withPathLocks(
     absPaths.map((p) => ({ path: p, mode: "file" as const })),
     fn,
+    signal,
   );
 }

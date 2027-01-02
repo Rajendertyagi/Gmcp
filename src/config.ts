@@ -1129,6 +1129,13 @@ export const limitsBaseSchema = z.object(limitsBaseShape);
 // hardMin/hardMax, NaN, or non-integer fail validation with HTTP 400.
 export const limitsPatchSchema = limitsBaseSchema.partial();
 
+export class LimitValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LimitValidationError";
+  }
+}
+
 export function validateLimitsPatch(
   patch: Partial<Record<keyof AppLimits, number | undefined>>,
   currentLimits?: Partial<Pick<AppLimits, "approvalTimeoutMinSec" | "approvalTimeoutMaxSec">>,
@@ -1147,7 +1154,7 @@ export function validateLimitsPatch(
     ) {
       const boundDesc =
         spec.hardMax !== undefined ? `an integer between ${hardMin} and ${spec.hardMax}` : `an integer >= ${hardMin}`;
-      throw new Error(`Invalid limit "${spec.key}": expected ${boundDesc}, received ${String(raw)}`);
+      throw new LimitValidationError(`Invalid limit "${spec.key}": expected ${boundDesc}, received ${String(raw)}`);
     }
     limits[spec.key] = raw;
     if (raw < spec.min) {
@@ -1162,7 +1169,7 @@ export function validateLimitsPatch(
     const effectiveMax =
       limits.approvalTimeoutMaxSec ?? currentLimits?.approvalTimeoutMaxSec ?? DEFAULT_LIMITS.approvalTimeoutMaxSec;
     if (effectiveMin > effectiveMax) {
-      throw new Error(
+      throw new LimitValidationError(
         `Invalid limits: "approvalTimeoutMinSec" (${effectiveMin}) cannot exceed "approvalTimeoutMaxSec" (${effectiveMax})`,
       );
     }

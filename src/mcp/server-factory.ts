@@ -31,6 +31,8 @@ export interface ServerBuildOptions {
   limits: AppLimits;
   requestId: string;
   getRequestId?: () => string;
+  signal?: AbortSignal;
+  getRequestSignal?: () => AbortSignal | undefined;
   audit?: AuditLog;
   events?: RepoEventBus;
   snapshots?: SnapshotStore;
@@ -209,7 +211,17 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
         })();
 
         const runTool = async (): Promise<CallToolResult> => {
+          const activeSignal = options.getRequestSignal ? options.getRequestSignal() : options.signal;
+          if (activeSignal?.aborted) {
+            return {
+              isError: true,
+              content: [{ type: "text", text: "MCP request timed out or was aborted." }],
+            };
+          }
           const result = await cb(cleanArgs, extra);
+          if (activeSignal?.aborted) {
+            return result;
+          }
           return appendSteerNotesToResult(result, {
             shouldPiggyback,
             steer: options.steer,
@@ -242,9 +254,13 @@ export function createRepoMcpServer(options: ServerBuildOptions): McpServer {
   };
 
   const getRequestId = options.getRequestId;
+  const getRequestSignal = options.getRequestSignal;
   registerRepoTools(registerTool, options.repo, options.limits, {
     get requestId() {
       return getRequestId ? getRequestId() : options.requestId;
+    },
+    get signal() {
+      return getRequestSignal ? getRequestSignal() : options.signal;
     },
     ...(options.serverPort !== undefined ? { serverPort: options.serverPort } : {}),
     ...(options.audit ? { audit: options.audit } : {}),

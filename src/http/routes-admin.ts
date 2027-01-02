@@ -4,7 +4,7 @@ import { z } from "zod";
 import { BackupRestoreError, type MaintenanceController } from "../store/backup.ts";
 import { MemoryError, memoryPolicyPatchSchema } from "../store/memory.ts";
 import type { AppConfig, AppLimits } from "../types.ts";
-import { appConfigSchema, LIMIT_SPECS, limitsPatchSchema, validateLimitsPatch, type AppConfigStore, type LimitWarningInfo } from "../config.ts";
+import { appConfigSchema, LIMIT_SPECS, limitsPatchSchema, LimitValidationError, validateLimitsPatch, type AppConfigStore, type LimitWarningInfo } from "../config.ts";
 import type { OAuthStore } from "../auth/oauth.ts";
 import type { TokenStore } from "../auth/tokens.ts";
 import type { RepoRegistryStore } from "../repos/registry.ts";
@@ -341,6 +341,11 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
       let restartRequired = false;
 
       const saved = await deps.configStore.update((current) => {
+        // Re-validate inside the serialized update lock against authoritative current.limits
+        // so concurrent patches cannot merge into contradictory bounds (e.g. min > max).
+        validatedLimits = patch.limits
+          ? validateLimitsPatch(patch.limits, current.limits)
+          : { limits: {}, warnings: [] };
         prevConfigSnapshot = {
           ...current,
           disabledTools: [...current.disabledTools],
@@ -445,6 +450,9 @@ export function createAdminRoutes(deps: AdminRouteDeps) {
         pruned,
       });
     } catch (err) {
+      if (err instanceof LimitValidationError) {
+        return json({ ok: false, error: err.message }, 400);
+      }
       if (err instanceof BackupRestoreError) {
         if (err.code === "MAINTENANCE_ACTIVE") {
           return Response.json(

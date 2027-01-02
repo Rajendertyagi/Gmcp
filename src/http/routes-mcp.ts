@@ -401,7 +401,7 @@ export async function withMcpDiagnostics<T extends Response>(
     requestTimeoutMs?: number;
     jsonRpcId?: JsonRpcId;
   },
-  fn: () => Promise<T>,
+  fn: (signal: AbortSignal) => Promise<T>,
 ): Promise<Response> {
   const started = Date.now();
   const threshold = info.slowThresholdMs ?? DEFAULT_SLOW_THRESHOLD_MS;
@@ -422,11 +422,15 @@ export async function withMcpDiagnostics<T extends Response>(
   }, threshold);
   if (typeof slowTimer.unref === "function") slowTimer.unref();
 
+  const abortController = new AbortController();
   const onAbort = () => {
     clientClosedEarly = true;
     console.warn(
       `[gmcp] mcp_client_closed requestId=${info.requestId} repo=${info.repoId} method=${rpcMethod} tool=${toolLabel} elapsedMs=${Date.now() - started}`,
     );
+    if (!abortController.signal.aborted) {
+      abortController.abort(req.signal.reason ?? new Error("Client disconnected"));
+    }
   };
   if (req.signal.aborted) {
     onAbort();
@@ -441,33 +445,49 @@ export async function withMcpDiagnostics<T extends Response>(
   let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 
   try {
-    const workPromise = fn();
+    const workPromise = fn(abortController.signal);
     let res: Response;
     if (timeoutMs !== undefined) {
-      const timeoutPromise = new Promise<Response>((resolve) => {
+      let timedOut = false;
+      const timeoutPromise = new Promise<"timeout">((resolve) => {
         timeoutTimer = setTimeout(() => {
+          timedOut = true;
           console.warn(
             `[gmcp] mcp_request_timeout requestId=${info.requestId} repo=${info.repoId} method=${rpcMethod} tool=${toolLabel} timeoutMs=${timeoutMs}`,
           );
-          resolve(
-            Response.json(
-              {
-                jsonrpc: "2.0",
-                error: {
-                  code: -32000,
-                  message: `MCP request timed out after ${timeoutMs}ms`,
-                },
-                id: info.jsonRpcId ?? null,
-              },
-              { status: 504 },
-            ),
-          );
+          if (!abortController.signal.aborted) {
+            abortController.abort(new Error(`MCP request timed out after ${timeoutMs}ms`));
+          }
+          resolve("timeout");
         }, timeoutMs);
         if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
       });
       // Prevent unhandled rejection if the underlying work fails after timeout.
-      workPromise.catch(() => {});
-      res = await Promise.race([workPromise, timeoutPromise]);
+      const settledWork = workPromise.then(
+        (response) => ({ kind: "response" as const, response }),
+        (err) => ({ kind: "error" as const, err }),
+      );
+      const winner = await Promise.race([settledWork, timeoutPromise]);
+      if (winner === "timeout" || timedOut) {
+        // Wait briefly for the aborted operation (e.g. child process termination or lock release)
+        // to finish stopping before returning 504 so a client retry cannot race with it.
+        await Promise.race([settledWork, Bun.sleep(1500)]);
+        res = Response.json(
+          {
+            jsonrpc: "2.0",
+            error: {
+              code: -32000,
+              message: `MCP request timed out after ${timeoutMs}ms`,
+            },
+            id: info.jsonRpcId ?? null,
+          },
+          { status: 504 },
+        );
+      } else if (winner.kind === "error") {
+        throw winner.err;
+      } else {
+        res = winner.response;
+      }
     } else {
       res = await workPromise;
     }
@@ -581,7 +601,7 @@ async function handleRepoMcpRequest(
         slowThresholdMs: deps.config.limits.httpSlowRequestThresholdMs,
         requestTimeoutMs: deps.config.limits.requestTimeoutMs,
       },
-      () =>
+      (signal) =>
         handleMcpRequest({
           config: deps.config,
           repo: repoCtx,
@@ -589,6 +609,7 @@ async function handleRepoMcpRequest(
           serverName: deps.serverName,
           serverVersion: deps.version,
           requestId,
+          signal,
           routePath,
           grantKey,
           validateFreshInit: async () => {
@@ -779,7 +800,7 @@ async function handleUniversalMcpRequest(
         slowThresholdMs: deps.config.limits.httpSlowRequestThresholdMs,
         requestTimeoutMs: deps.config.limits.requestTimeoutMs,
       },
-      () =>
+      (signal) =>
         handleMcpRequest({
           config: deps.config,
           repo: repoCtx,
@@ -787,6 +808,7 @@ async function handleUniversalMcpRequest(
           serverName: deps.serverName,
           serverVersion: deps.version,
           requestId,
+          signal,
           routePath,
           grantKey,
           universalMode: true,

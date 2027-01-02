@@ -82,8 +82,45 @@ export class TailBuffer {
     return this.totalBytes;
   }
 
+  get retainedBytes(): number {
+    return this.head.byteLength + this.tail.byteLength;
+  }
+
   get truncated(): boolean {
     return this.overflowed;
+  }
+
+  shrinkTo(maxBytes: number): void {
+    const cap = Math.max(0, Math.floor(maxBytes));
+    const current = this.head.byteLength + this.tail.byteLength;
+    if (current <= cap) return;
+    this.overflowed = true;
+    if (cap === 0) {
+      this.head = new Uint8Array(0);
+      this.tail = new Uint8Array(0);
+      return;
+    }
+    const configuredSum = this.headCap + this.tailCap;
+    const targetHead =
+      configuredSum > 0 ? Math.min(this.head.byteLength, Math.floor((cap * this.headCap) / configuredSum)) : 0;
+    const targetTail = cap - targetHead;
+    const keepTail = Math.min(this.tail.byteLength, targetTail);
+    const keepHead = Math.min(this.head.byteLength, cap - keepTail);
+    if (this.head.byteLength > keepHead) {
+      const extraForTail = cap - targetHead;
+      if (this.tail.byteLength < extraForTail) {
+        const combined = new Uint8Array(current);
+        combined.set(this.head, 0);
+        combined.set(this.tail, this.head.byteLength);
+        this.head = combined.slice(0, targetHead);
+        this.tail = combined.slice(current - extraForTail);
+        return;
+      }
+      this.head = this.head.slice(0, keepHead);
+    }
+    if (this.tail.byteLength > keepTail) {
+      this.tail = this.tail.slice(this.tail.byteLength - keepTail);
+    }
   }
 
   toString(): string {
@@ -253,6 +290,7 @@ export interface SpawnManagedProcessSpec {
   maxTotal?: number;
   headBytes?: number;
   tailBytes?: number;
+  maxCombinedBytes?: number;
   onCrash?: ManagedProcess["onCrash"];
 }
 
@@ -275,6 +313,7 @@ export interface ManagedProcess {
   pendingStdinLine: string;
   stdout: TailBuffer;
   stderr: TailBuffer;
+  maxCombinedBytes?: number;
   proc: ReturnType<typeof Bun.spawn<"pipe", "pipe", "pipe">>;
   drainPromise: Promise<void>;
   restartOnCrash: boolean;
@@ -310,14 +349,21 @@ function pruneExited(maxTotal = MAX_MANAGED_TOTAL): void {
   }
 }
 
-async function drainIntoBuffer(stream: ReadableStream<Uint8Array> | null, buf: TailBuffer): Promise<void> {
+async function drainIntoBuffer(
+  stream: ReadableStream<Uint8Array> | null,
+  buf: TailBuffer,
+  onPush?: () => void,
+): Promise<void> {
   if (!stream) return;
   const reader = stream.getReader();
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (value) buf.push(value);
+      if (value) {
+        buf.push(value);
+        onPush?.();
+      }
     }
   } catch {
     // stream closed/aborted
@@ -396,9 +442,34 @@ function attachProcessLifecycle(entry: ManagedProcess, proc: ReturnType<typeof B
   delete entry.endedAt;
   entry.stdinOpen = true;
 
+  const enforceCombinedCap =
+    entry.maxCombinedBytes !== undefined
+      ? () => {
+          const maxBytes = entry.maxCombinedBytes!;
+          const outBytes = entry.stdout.retainedBytes;
+          const errBytes = entry.stderr.retainedBytes;
+          if (outBytes + errBytes <= maxBytes) return;
+          const half = Math.floor(maxBytes / 2);
+          let outCap: number;
+          let errCap: number;
+          if (outBytes <= half) {
+            outCap = outBytes;
+            errCap = maxBytes - outCap;
+          } else if (errBytes <= half) {
+            errCap = errBytes;
+            outCap = maxBytes - errCap;
+          } else {
+            outCap = half;
+            errCap = maxBytes - half;
+          }
+          if (outBytes > outCap) entry.stdout.shrinkTo(outCap);
+          if (errBytes > errCap) entry.stderr.shrinkTo(errCap);
+        }
+      : undefined;
+
   entry.drainPromise = Promise.all([
-    drainIntoBuffer(proc.stdout, entry.stdout),
-    drainIntoBuffer(proc.stderr, entry.stderr),
+    drainIntoBuffer(proc.stdout, entry.stdout, enforceCombinedCap),
+    drainIntoBuffer(proc.stderr, entry.stderr, enforceCombinedCap),
     proc.exited.catch(() => -1),
   ]).then(([, , code]) => {
     const exitCode = typeof code === "number" ? code : -1;
@@ -528,6 +599,7 @@ export function spawnManagedProcess(
     ...(params.maxTotal !== undefined ? { maxTotal: params.maxTotal } : {}),
     ...(params.headBytes !== undefined ? { headBytes: params.headBytes } : {}),
     ...(params.tailBytes !== undefined ? { tailBytes: params.tailBytes } : {}),
+    ...(params.maxCombinedBytes !== undefined ? { maxCombinedBytes: params.maxCombinedBytes } : {}),
     ...(params.onCrash ? { onCrash: params.onCrash } : {}),
   };
 
@@ -548,6 +620,7 @@ export function spawnManagedProcess(
     pendingStdinLine: "",
     stdout,
     stderr,
+    ...(params.maxCombinedBytes !== undefined ? { maxCombinedBytes: params.maxCombinedBytes } : {}),
     proc,
     drainPromise: Promise.resolve(),
     restartOnCrash: Boolean(params.restartOnCrash),
@@ -598,6 +671,11 @@ export async function stopManagedProcess(entry: ManagedProcess): Promise<void> {
       // ignore
     }
     await killPidTreeSafe(entry.pid);
+    try {
+      entry.proc.kill();
+    } catch {
+      // ignore if already exited
+    }
     await Promise.race([entry.drainPromise, Bun.sleep(2000)]);
     // Move to "exited" after the process ends so pruneExited() can clean it up.
     entry.status = "exited";

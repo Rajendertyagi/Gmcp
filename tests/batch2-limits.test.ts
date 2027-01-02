@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_CONFIG, LIMIT_SPECS, parseConfigFile, validateLimitsPatch } from "../src/config.ts";
@@ -18,6 +19,7 @@ import {
 } from "../src/ops/supervisor.ts";
 import { GmcpDatabase } from "../src/store/database.ts";
 import { GMCP_DB_FILENAME } from "../src/store/schema.ts";
+import { withFileLock } from "../src/store/file-lock.ts";
 import { startGmcpServer, type GmcpServerHandle } from "../src/server.ts";
 import { closeAllTestStores, openTestStoresInDir } from "./helpers/sqlite-test-env.ts";
 
@@ -511,7 +513,25 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
     const copyBytesText = await copyBytesRes.text();
     expect(copyBytesText).toContain("exceeds 500 bytes");
 
-    // 3. run_cmd caps output at maxCmdOutputBytes even when maxCmdOutputBytes > 48 KiB default (< procHeadBytes + procTailBytes)
+    // 2b. WebUI duplicate returns 413 on limit exceeded (and scans only once via executeFsManage)
+    await fetch(`${srv.url}/api/admin/config`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ limits: { duplicateMaxDirEntries: 2, duplicateMaxDirBytes: 100_000 } }),
+    });
+    const webDup413 = await fetch(`${srv.url}/api/admin/repos/r1/files/manage`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ action: "duplicate", path: "src-dir" }),
+    });
+    expect(webDup413.status).toBe(413);
+    const webDup413Json = (await webDup413.json()) as { ok: boolean; error?: string };
+    expect(webDup413Json.ok).toBe(false);
+    expect(webDup413Json.error).toContain("exceeds 2 items");
+    const routesAdminFilesSrc = await readFile(path.join(process.cwd(), "src/http/routes-admin-files.ts"), "utf8");
+    expect(routesAdminFilesSrc).not.toContain("checkDirectoryCopyLimit");
+
+    // 3. run_cmd caps stdout + stderr combined at maxCmdOutputBytes even when > 48 KiB default
     await fetch(`${srv.url}/api/admin/config`, {
       method: "POST",
       headers: adminHeaders,
@@ -530,7 +550,11 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
       params: {
         name: "run_cmd",
         arguments: {
-          cmd: [process.execPath, "-e", "process.stdout.write('X'.repeat(90000))"],
+          cmd: [
+            process.execPath,
+            "-e",
+            "process.stdout.write('X'.repeat(50000)); process.stderr.write('E'.repeat(50000));",
+          ],
           autoHandoff: false,
         },
       },
@@ -542,16 +566,26 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
     const rpcPayload = JSON.parse(dataLine ? dataLine.slice(6) : cmdText) as {
       result?: { content?: Array<{ text?: string }> };
     };
-    const toolPayload = JSON.parse(rpcPayload.result!.content![0]!.text!) as { stdout: string; outputTruncated: boolean };
+    const toolPayload = JSON.parse(rpcPayload.result!.content![0]!.text!) as {
+      stdout: string;
+      stderr: string;
+      outputTruncated: boolean;
+    };
     expect(toolPayload.outputTruncated).toBe(true);
-    expect(Buffer.byteLength(toolPayload.stdout, "utf8")).toBeLessThan(60_000);
+    const combinedBytes =
+      Buffer.byteLength(toolPayload.stdout, "utf8") + Buffer.byteLength(toolPayload.stderr, "utf8");
+    // Combined payload across stdout + stderr is bounded by maxCmdOutputBytes (55_000) plus omission markers.
+    expect(combinedBytes).toBeLessThan(56_000);
+    expect(toolPayload.stdout).toContain("X");
+    expect(toolPayload.stderr).toContain("E");
 
-    // 4. requestTimeoutMs: lower to 120ms and run a command that sleeps 1500ms -> HTTP 504
+    // 4. requestTimeoutMs: 504 actually kills a timed-out command so it cannot write after timeout
     await fetch(`${srv.url}/api/admin/config`, {
       method: "POST",
       headers: adminHeaders,
-      body: JSON.stringify({ limits: { requestTimeoutMs: 120 } }),
+      body: JSON.stringify({ limits: { requestTimeoutMs: 150 } }),
     });
+    const sentinelPath = path.join(repoDir, "after-timeout.txt");
     const timeoutRes = await callMcp({
       jsonrpc: "2.0",
       id: 5,
@@ -559,7 +593,11 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
       params: {
         name: "run_cmd",
         arguments: {
-          cmd: [process.execPath, "-e", "setTimeout(() => {}, 1500)"],
+          cmd: [
+            process.execPath,
+            "-e",
+            `setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(sentinelPath)}, 'LATE'), 450)`,
+          ],
           waitMs: 2000,
           autoHandoff: false,
         },
@@ -567,8 +605,70 @@ describe("Batch 2: Configurable limits schema, warn-don't-block contract, live a
     });
     expect(timeoutRes.status).toBe(504);
     const timeoutJson = (await timeoutRes.json()) as { error?: { message?: string }; id?: number };
-    expect(timeoutJson.error?.message).toContain("timed out after 120ms");
+    expect(timeoutJson.error?.message).toContain("timed out after 150ms");
     expect(timeoutJson.id).toBe(5);
+    await Bun.sleep(600);
+    expect(existsSync(sentinelPath)).toBe(false);
+
+    // 4b. requestTimeoutMs: 504 cancels a queued fs_write_batch waiting on a file lock so it cannot write after timeout
+    const lockedPath = path.join(repoDir, "locked-after-timeout.txt");
+    let releaseLock!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let lockAcquired!: () => void;
+    const acquiredPromise = new Promise<void>((resolve) => {
+      lockAcquired = resolve;
+    });
+    const holder = withFileLock(lockedPath, async () => {
+      lockAcquired();
+      await lockHeld;
+    });
+    await acquiredPromise;
+    const writeTimeoutRes = await callMcp({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: {
+        name: "fs_write_batch",
+        arguments: {
+          files: [{ path: "locked-after-timeout.txt", content: "SHOULD_NOT_WRITE", mode: "overwrite" }],
+        },
+      },
+    });
+    expect(writeTimeoutRes.status).toBe(504);
+    releaseLock();
+    await holder;
+    await Bun.sleep(100);
+    expect(existsSync(lockedPath)).toBe(false);
+
+    // 5. Concurrent POST /api/admin/config updates cannot merge into approvalTimeoutMinSec > approvalTimeoutMaxSec
+    await fetch(`${srv.url}/api/admin/config`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ limits: { approvalTimeoutMinSec: 15, approvalTimeoutMaxSec: 300 } }),
+    });
+    const [rMin, rMax] = await Promise.all([
+      fetch(`${srv.url}/api/admin/config`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ limits: { approvalTimeoutMinSec: 200 } }),
+      }),
+      fetch(`${srv.url}/api/admin/config`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ limits: { approvalTimeoutMaxSec: 100 } }),
+      }),
+    ]);
+    const statuses = [rMin.status, rMax.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 400]);
+    const stateRes = await fetch(`${srv.url}/api/admin/state`, { headers: adminHeaders });
+    const stateJson = (await stateRes.json()) as {
+      config: { limits: { approvalTimeoutMinSec: number; approvalTimeoutMaxSec: number } };
+    };
+    expect(stateJson.config.limits.approvalTimeoutMinSec).toBeLessThanOrEqual(
+      stateJson.config.limits.approvalTimeoutMaxSec,
+    );
   });
 
   test("runSupervised reloads supervisor limits from SQLite on RESTART_EXIT_CODE (75)", async () => {
